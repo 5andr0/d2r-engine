@@ -12,7 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if a.first().map(String::as_str) == Some("--dxbc") {
-        // --dxbc <path> <key> <out>: write one permutation's DXBC bytes for a disassembler
+        // --dxbc <path> <key> <out>: write one permutation's DXBC bytes for offline inspection
         let bytes = g.read(&a[1]).map_err(|e| e.0)?;
         let s = d2r_assets::shader_container::ShaderResource::parse(&bytes)?;
         std::fs::write(&a[3], s.dxbc(a[2].parse()?)?)?;

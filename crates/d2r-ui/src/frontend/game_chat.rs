@@ -1,4 +1,4 @@
-//! lane lobby: the in-game chat window (reference captures 31 to 36 in `S/ingame-ui-refs`).
+//! In-game chat window.
 //!
 //! SOURCE (installed layouts and strings, 3.3.93847 frozen host):
 //! - `chatpanelhd.json` `ChatPanel` (40, 835), drawn when the window is open:

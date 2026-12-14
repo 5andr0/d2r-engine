@@ -69,7 +69,7 @@ Research-only checkouts include D2R-Tools, Rusty Demon, and BlenderGR2rs. No sou
 
 The PopcornFX Unreal plugin was inspected at `c0b46bb47d817679fec3b951b71ed5a386852d7b` in ignored `.local/research/popcornfx-unreal`. Its source is under the [PopcornFX Community License](https://www.popcornfx.com/popcornfx-community-license/), not MIT/BSD. No plugin source or separately downloadable SDK binaries were incorporated into this engine. Its plugin runtime terms do not establish permission for a standalone custom-engine integration; PopcornFX provides a separate custom SDK evaluation/licensing route.
 
-[REA / rea-agents](https://github.com/morluto/rea) 6.8.0 (MIT), [Ghidra](https://github.com/NationalSecurityAgency/ghidra) 12.1.4 (Apache-2.0 and bundled dependency notices), Node.js 24.22.2 (MIT and bundled dependency notices), and Eclipse Temurin JDK 21.0.13+9 (GPLv2 with Classpath Exception and bundled notices) are installed as local research tools under the user's `./tools/rea` directory. Their distributions retain their upstream licenses. They are not linked into or redistributed with the game engine. `d3dcompiler_47.dll` is loaded from Windows System32 for offline shader inspection; the shader probe uses the installed Windows SDK and GPU driver. Extracted D2R shader bytecode and generated disassembly stay in ignored local artifact directories.
+`d3dcompiler_47.dll` is loaded from Windows System32 for offline shader inspection; the shader probe uses the installed Windows SDK and GPU driver. Extracted D2R shader bytecode stays in ignored local artifact directories.
 
 ## Notices and rights
 

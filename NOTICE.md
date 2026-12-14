@@ -66,6 +66,11 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## DirectXMath
+
+Matrix inverse helper in `crates/d2r-render-map/src/background_inverse.rs` retains its MIT notice
+(`crates/d2r-render-map/src/background_inverse.MIT.txt`, Copyright (c) Microsoft Corporation).
+
 ## Diablo II
 
 Diablo II and Diablo II: Resurrected game data are not part of this repository. Programs read them at run time

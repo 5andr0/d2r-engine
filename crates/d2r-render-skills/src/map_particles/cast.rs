@@ -3933,7 +3933,7 @@ impl CastFx {
                 println!("{line}");
             }
             let gworld = translate(fc.anchor0);
-            let ginst = ParticleInstance { serial: self.serial + crate::runcast::FIRE_CAST_GROUND_SERIAL, world: gworld, world_bounds: transform_bounds(&effect.bounds, &gworld), source: format!("{} overlay glowing ground (cast, runcast ORDER-8)", self.report.skill), ..inst.clone() };
+            let ginst = ParticleInstance { serial: self.serial + crate::runcast::FIRE_CAST_GROUND_SERIAL, world: gworld, world_bounds: transform_bounds(&effect.bounds, &gworld), source: format!("{} overlay glowing ground (cast, runcast)", self.report.skill), ..inst.clone() };
             out.push((inst, spiral));
             out.push((ginst, ground));
         } else {
@@ -4495,7 +4495,7 @@ fn attach_stamped_part(
                     Some(id) => player_caster::wait(id, c.clone(), now - caster.joined as f64, release_s, caster.clip.clone().ok().flatten().unwrap_or_default()),
                     None => crate::runcast::wait_for_action(c.clone(), now, release_s, action_stamp),
                 }
-                println!("906 cast {name} run + cast: missile plan at the release tick, {release_s:.3} s after the press (runcast ORDER-5)");
+                println!("906 cast {name} run + cast: missile plan at the release tick, {release_s:.3} s after the press");
                 for cfx in all.iter().filter(|f| f.overlay) {
                     println!("906 cast {name} caster overlay {} at {:?}{}", cfx.key, cfx.anchor, if cfx.report.first { format!(" facing {:?}; {}", cfx.dir, cfx.report.policies.join("; ")) } else { " (policies as the first cast)".to_string() });
                 }
@@ -4817,7 +4817,7 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
     }
     match made {
         Ok(Some(t)) => {
-            println!("906 cast {} ticker started (castapi CastTicker, 25 Hz game frames on the cast clock){}", t.name, if part.release() { format!(" at the run + cast release tick from the caster root {:?}, release time {:.4} s (runcast ORDER-6)", t.cast.origin, t.cast.release.time) } else { String::new() });
+            println!("906 cast {} ticker started (castapi CastTicker, 25 Hz game frames on the cast clock){}", t.name, if part.release() { format!(" at the run + cast release tick from the caster root {:?}, release time {:.4} s", t.cast.origin, t.cast.release.time) } else { String::new() });
             list.push(t);
         }
         Ok(None) => {}

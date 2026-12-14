@@ -124,12 +124,11 @@ fn tile_programs_read_set() {
     tile_programs_read_set_with(None);
 }
 
-/// The token walker's immediate read set matches the reference (independent d3dcompiler_47
-/// disassembly, tools/cb_reads.py) program by program.
+/// The token walker's immediate read set matches an external reference read-set file program by program.
 #[test]
-#[ignore = "reads the d3dcompiler read sets outside git (S/bank1133/reads1.json under D2R_ROOT)"]
-fn tile_programs_read_set_equals_the_disassembly() {
-    let path = root().join("S/bank1133/reads1.json");
+#[ignore = "reads external constant-buffer read sets from D2R_BANK_READS_ORACLE outside git"]
+fn tile_programs_read_set_equals_the_reference() {
+    let path = std::path::PathBuf::from(std::env::var_os("D2R_BANK_READS_ORACLE").expect("D2R_BANK_READS_ORACLE"));
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     tile_programs_read_set_with(Some(serde_json::from_slice(&bytes).unwrap()));
 }
@@ -150,13 +149,13 @@ fn tile_programs_read_set_with(oracle: Option<serde_json::Value>) {
             let name = format!("{}:{key}", path.rsplit('/').next().unwrap());
             let want: BTreeSet<String> = o[&name]["reads"].as_object().unwrap().keys().cloned().collect();
             let got: BTreeSet<String> = reads.rows.iter().map(|(c, r)| format!("cb{c}[{r}]")).collect();
-            assert_eq!(got, want, "{name}: token walker vs d3dcompiler disassembly");
+            assert_eq!(got, want, "{name}: token walker vs reference read set");
             assert_eq!(o[&name]["sha"].as_str().unwrap(), &sha[..8], "{name} sha");
         }
         programs.push((stage, bank, reads));
     }
     if oracle.is_none() {
-        eprintln!("note: S/bank1133/reads1.json absent, disassembly cross-check not run");
+        eprintln!("note: external read-set oracle absent, reference cross-check not run");
     }
     let read = bank_rows_read(&programs).unwrap();
     // CB3[3] is unread by these programs, but the reflection family takes PS CB3[3].xy from the
@@ -169,7 +168,7 @@ fn tile_programs_read_set_with(oracle: Option<serde_json::Value>) {
         assert!(read.contains(&(blk, row)), "{what} is not read");
     }
     // PS CB10[0] is read (.x exposure only, written by the setter): CB10[0].yzw unread is a
-    // component fact the disassembly shows (cb10[0].x); recorded, not asserted here.
+    // component fact of the shader bytecode (cb10[0].x); recorded, not asserted here.
     assert!(read.contains(&(24, 0)));
 }
 

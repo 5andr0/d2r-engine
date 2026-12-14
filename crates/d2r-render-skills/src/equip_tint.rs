@@ -329,6 +329,43 @@ mod gpu {
         assert!(mismatches.is_empty(), "cold state and selected (state, priority, shift): {mismatches:?}");
     }
 
+    #[test]
+    fn whole_body_chill_and_freeze_tint_applies_without_worn_equipment_and_clears() {
+        let mut cb2 = vec![0u8; 0x150];
+        cb2[0..4].copy_from_slice(&0.5f32.to_le_bytes());
+        cb2[MASK_FLOOR_AT..MASK_FLOOR_AT + 4].copy_from_slice(&1.0f32.to_le_bytes());
+        let tint = Tint {
+            stage: StageState::Withheld,
+            items: None,
+            tables: None,
+            transforms: vec![],
+            state_transforms: vec![],
+            unit_state_cb2_list: vec![
+                (1, 100, 108, cb2.clone()),
+                (11, 100, 108, cb2.clone()),
+            ],
+            pipelines: None,
+            cb2: BTreeMap::new(),
+            state_cb2: BTreeMap::new(),
+            colours: Default::default(),
+            selectors: BTreeMap::new(),
+            note: String::new(),
+            receipt: json!({}),
+            ethereal: crate::equip::ethereal::Ethereal::new(std::path::PathBuf::new(), ITEM_KEY),
+        };
+        const HERO_ID: u32 = 9901;
+        // Cold and freeze states must produce full-body mask_floor=1.0 tint even when no gear is worn.
+        for state in [11u8, 1u8] {
+            crate::shapeshift::set_player_states(&[((0, HERO_ID), vec![state])]);
+            let (shift, block) = tint.unit_state_cb2(HERO_ID).expect("whole-body cold/freeze tint");
+            assert_eq!(shift, 108);
+            assert_eq!(&block[MASK_FLOOR_AT..MASK_FLOOR_AT + 4], &1.0f32.to_le_bytes());
+        }
+        // Clearing states immediately clears the whole-body tint.
+        crate::shapeshift::set_player_states(&[]);
+        assert!(tint.unit_state_cb2(HERO_ID).is_none());
+    }
+
     /// What the tint thread reads and translates.
     struct Tables {
         items: Items,

@@ -1,6 +1,6 @@
 //! D2Common code constant tables as reconstructed by D2MOO.
 //!
-//! D2MOO is MIT licensed: "Copyright (c) 2020-2025 The Phrozen Keep community"
+//! D2MOO is MIT licensed: Copyright (c) 2020-2025 The Phrozen Keep community
 //! (see the D2MOO section of the repository's `NOTICE.md`). These are code
 //! constants of the original D2Common binary, not game data
 //! files. Numeric `LVLPREST_*` values follow D2MOO `DataTbls/LevelsIds.h` enum order.

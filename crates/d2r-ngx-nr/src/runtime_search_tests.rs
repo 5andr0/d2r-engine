@@ -138,7 +138,7 @@ fn depth_bound_and_no_drive_or_system_roots() {
     assert!(rep.selected.is_none(), "a copy 11 folders below the game root is beyond the bound");
     put(&steam.join(r"steamapps\common\Deep Game\1\2\3\4\5\6\7\8\9\10").join(DLL), "NVIDIA 310.9.16.0");
     assert!(search(&Sources { steam_roots: vec![steam], ..Sources::default() }, &Fake).selected.is_some());
-    for broad in [r"C:\", r"C:\Program Files", r"c:\program files (x86)", r"C:\Users", r"C:\Users\someone", r"D:\"] {
+    for broad in [r"C:\", r"C:\Program Files", r"c:\program files (x86)", r"C:\Users", r"C:\Users\Default", r"D:\"] {
         assert!(too_broad(Path::new(broad)), "{broad}");
     }
     for ok in [r"D:\Diablo II Resurrected", r"C:\Program Files (x86)\Steam\steamapps\common\Hogwarts Legacy", r"C:\Games\X"] {

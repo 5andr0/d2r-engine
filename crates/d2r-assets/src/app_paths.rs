@@ -130,61 +130,61 @@ mod tests {
         let tmp = PathBuf::from("/tmp");
 
         // Windows
-        let win_env = env_of(&[("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"), ("USERPROFILE", r"C:\Users\alice")]);
+        let win_env = env_of(&[("LOCALAPPDATA", r"C:\Users\Default\AppData\Local"), ("USERPROFILE", r"C:\Users\Default")]);
         assert_eq!(
             resolve_cache_root(Platform::Windows, &win_env, tmp.clone()),
-            PathBuf::from(r"C:\Users\alice\AppData\Local").join("D2RES").join("cache")
+            PathBuf::from(r"C:\Users\Default\AppData\Local").join("D2RES").join("cache")
         );
         assert_eq!(
             resolve_config_root(Platform::Windows, &win_env),
-            Some(PathBuf::from(r"C:\Users\alice\AppData\Local").join("D2RES"))
+            Some(PathBuf::from(r"C:\Users\Default\AppData\Local").join("D2RES"))
         );
         // Windows fallback without LOCALAPPDATA
-        let win_no_local = env_of(&[("USERPROFILE", r"C:\Users\alice")]);
+        let win_no_local = env_of(&[("USERPROFILE", r"C:\Users\Default")]);
         assert_eq!(
             resolve_cache_root(Platform::Windows, &win_no_local, tmp.clone()),
             tmp.join("D2RES").join("cache")
         );
         assert_eq!(
             resolve_config_root(Platform::Windows, &win_no_local),
-            Some(PathBuf::from(r"C:\Users\alice").join(".d2res"))
+            Some(PathBuf::from(r"C:\Users\Default").join(".d2res"))
         );
 
         // macOS
-        let mac_env = env_of(&[("HOME", "/Users/alice")]);
+        let mac_env = env_of(&[("HOME", "/Users/user")]);
         assert_eq!(
             resolve_cache_root(Platform::MacOs, &mac_env, tmp.clone()),
-            PathBuf::from("/Users/alice").join("Library").join("Caches").join("D2RES")
+            PathBuf::from("/Users/user").join("Library").join("Caches").join("D2RES")
         );
         assert_eq!(
             resolve_config_root(Platform::MacOs, &mac_env),
-            Some(PathBuf::from("/Users/alice").join("Library").join("Application Support").join("D2RES"))
+            Some(PathBuf::from("/Users/user").join("Library").join("Application Support").join("D2RES"))
         );
 
         // Linux with explicit XDG vars
         let xdg_env = env_of(&[
-            ("HOME", "/home/alice"),
-            ("XDG_CACHE_HOME", "/var/cache/alice"),
-            ("XDG_CONFIG_HOME", "/etc/alice"),
+            ("HOME", "/home/user"),
+            ("XDG_CACHE_HOME", "/var/cache/user"),
+            ("XDG_CONFIG_HOME", "/etc/user"),
         ]);
         assert_eq!(
             resolve_cache_root(Platform::Linux, &xdg_env, tmp.clone()),
-            PathBuf::from("/var/cache/alice").join("d2res")
+            PathBuf::from("/var/cache/user").join("d2res")
         );
         assert_eq!(
             resolve_config_root(Platform::Linux, &xdg_env),
-            Some(PathBuf::from("/etc/alice").join("d2res"))
+            Some(PathBuf::from("/etc/user").join("d2res"))
         );
 
         // Linux fallback to $HOME/.cache/d2res and $HOME/.config/d2res (empty XDG ignored)
-        let linux_home = env_of(&[("HOME", "/home/alice"), ("XDG_CACHE_HOME", ""), ("XDG_CONFIG_HOME", "")]);
+        let linux_home = env_of(&[("HOME", "/home/user"), ("XDG_CACHE_HOME", ""), ("XDG_CONFIG_HOME", "")]);
         assert_eq!(
             resolve_cache_root(Platform::Linux, &linux_home, tmp.clone()),
-            PathBuf::from("/home/alice").join(".cache").join("d2res")
+            PathBuf::from("/home/user").join(".cache").join("d2res")
         );
         assert_eq!(
             resolve_config_root(Platform::Linux, &linux_home),
-            Some(PathBuf::from("/home/alice").join(".config").join("d2res"))
+            Some(PathBuf::from("/home/user").join(".config").join("d2res"))
         );
     }
 }

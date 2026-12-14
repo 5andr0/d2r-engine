@@ -284,37 +284,37 @@ mod path_tests {
 
     #[test]
     fn resolves_windows_macos_and_linux_settings_dir() {
-        let win = env_of(&[("LOCALAPPDATA", r"C:\Users\alice\AppData\Local"), ("USERPROFILE", r"C:\Users\alice")]);
+        let win = env_of(&[("LOCALAPPDATA", r"C:\Users\Default\AppData\Local"), ("USERPROFILE", r"C:\Users\Default")]);
         assert_eq!(
             resolve_settings_dir(Platform::Windows, &win),
-            Some(PathBuf::from(r"C:\Users\alice\AppData\Local").join("D2RES"))
+            Some(PathBuf::from(r"C:\Users\Default\AppData\Local").join("D2RES"))
         );
 
-        let win_fb = env_of(&[("USERPROFILE", r"C:\Users\alice")]);
+        let win_fb = env_of(&[("USERPROFILE", r"C:\Users\Default")]);
         assert_eq!(
             resolve_settings_dir(Platform::Windows, &win_fb),
-            Some(PathBuf::from(r"C:\Users\alice").join(".d2res"))
+            Some(PathBuf::from(r"C:\Users\Default").join(".d2res"))
         );
 
-        let mac = env_of(&[("HOME", "/Users/alice")]);
+        let mac = env_of(&[("HOME", "/Users/user")]);
         assert_eq!(
             resolve_settings_dir(Platform::MacOs, &mac),
-            Some(PathBuf::from("/Users/alice").join("Library").join("Application Support").join("D2RES"))
+            Some(PathBuf::from("/Users/user").join("Library").join("Application Support").join("D2RES"))
         );
 
-        let linux_xdg = env_of(&[("XDG_CONFIG_HOME", "/srv/cfg"), ("HOME", "/home/alice")]);
+        let linux_xdg = env_of(&[("XDG_CONFIG_HOME", "/srv/cfg"), ("HOME", "/home/user")]);
         assert_eq!(
             resolve_settings_dir(Platform::Linux, &linux_xdg),
             Some(PathBuf::from("/srv/cfg").join("d2res"))
         );
 
-        let linux_home = env_of(&[("HOME", "/home/alice")]);
+        let linux_home = env_of(&[("HOME", "/home/user")]);
         assert_eq!(
             resolve_settings_dir(Platform::Linux, &linux_home),
-            Some(PathBuf::from("/home/alice").join(".config").join("d2res"))
+            Some(PathBuf::from("/home/user").join(".config").join("d2res"))
         );
 
-        let override_env = env_of(&[("D2R_SETTINGS_DIR", "/custom/settings"), ("HOME", "/home/alice")]);
+        let override_env = env_of(&[("D2R_SETTINGS_DIR", "/custom/settings"), ("HOME", "/home/user")]);
         assert_eq!(
             resolve_settings_dir(Platform::Linux, &override_env),
             Some(PathBuf::from("/custom/settings"))

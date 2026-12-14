@@ -3684,7 +3684,7 @@ mod tests {
         frame(&mut b, &mut state);
         let view = b.view().unwrap().clone();
         assert!(view.part_overrides.is_empty() && b.part_menu().is_none(), "no selector before the renderer publishes");
-        // census S/integrator/model-parts132/parts.json: zealot1 head hd1..hd4 + authored nil, torso zz1..zz7
+        // zealot1 head hd1..hd4 + authored nil, torso zz1..zz7
         let parts = vec![
             ("torso".to_owned(), vec!["zz1".to_owned(), "zz2".to_owned()]),
             ("head".to_owned(), vec!["hd1".to_owned(), "nil".to_owned()]),

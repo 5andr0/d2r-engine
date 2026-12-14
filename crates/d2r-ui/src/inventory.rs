@@ -671,7 +671,7 @@ impl InventoryPanel {
     }
 
     /// The weapon swap tab (`weaponswap_right_arm` / `weaponswap_left_arm` focus) under the pointer in
-    /// the last drawn frame, for the host's "Swap Weapons" hover text (`S/ingame-ui-refs/24-weapon-swap.png`).
+    /// the last drawn frame, for the host's "Swap Weapons" hover text.
     pub fn hovered_swap_tab(&self) -> Option<Rect> {
         self.swap_hover
     }

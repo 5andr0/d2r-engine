@@ -61,7 +61,7 @@
 //!   `op base` the row stays [`Why::ByLevel`].
 //!   - SOURCE (legacy code reconstruction, D2MOO `D2Common/src/D2StatList.cpp`, the op cases 2 to 5): the bonus
 //!     is `(base >> ValShift) * value >> nOpParam` with base = the owner's `op base` stat.
-//!   - Retail reference (`S/loadperf1204/refs/retail-item-per-ilvl-stats-20261205.png`, Enigma): "+68 to
+//!   - Retail reference (Enigma): "+68 to
 //!     Strength (Based on Character Level)" and "91% Better Chance of Getting Magic Items (Based on Character
 //!     Level)". Enigma's rune word values are 6 and 8 in eighths per level; both lines fit level 91 and no other
 //!     level (6 * 91 >> 3 = 68, 8 * 91 >> 3 = 91).

@@ -17,7 +17,7 @@
 //!   The program's declarations are: global flags, one typed UAV u4 (Texture2D, float),
 //!   `vThreadID.xy`, 5 temps, thread group 8 x 8 x 1. It declares NO constant buffer, so the
 //!   lookup depends on the program alone (CPU reading of the installed container's SHEX
-//!   declaration tokens, no disassembly);
+//!   declaration tokens only);
 //! - null images: the sealed actor177 ActorSkin152 rule of d2r_shader / iridia
 //!   (t20..t24, t30..t33, t39, t40, t44..t48 null, "accepted177" provenance).
 //!
