@@ -1,4 +1,4 @@
-//! Opt-in CPU preparation of one vine pod death set. The scene still owns all staging.
+//! Background CPU preparation of one vine pod death set. The scene still owns all staging.
 use super::{ANIM_SEP, Bodies, EffectProgram, anim_on, load_set, routed};
 use crate::host_jobs::{self, Job};
 use d2r_assets::{gamefiles::read_under, source::ExtractedFolder};
@@ -60,15 +60,24 @@ fn prepare(extracted: &Path, scene: Weak<()>) -> Delivery<Loaded> {
     Ok((set, load_set(&mut src, set)?))
 }
 
-/// One per scene. Enable at scene creation with `D2R_VINE_DEATH_AHEAD=1`.
+fn env_on(value: Option<&str>) -> bool {
+    value.map_or(true, |v| v.trim() != "0")
+}
+
+/// One per scene. Enabled by default; disable at scene creation with `D2R_VINE_DEATH_AHEAD=0`.
 pub struct VineDeathAhead(State<Loaded>);
+
+impl VineDeathAhead {
+    fn from_flags(env: Option<&str>, is_routed: bool, anim: bool) -> Self {
+        let on = env_on(env) && is_routed && anim;
+        Self(if on { State::Armed } else { State::Closed })
+    }
+}
 
 impl Default for VineDeathAhead {
     fn default() -> Self {
-        let on = std::env::var("D2R_VINE_DEATH_AHEAD").is_ok_and(|v| v.trim() == "1")
-            && routed(PROGRAM)
-            && anim_on();
-        Self(if on { State::Armed } else { State::Closed })
+        let val = std::env::var("D2R_VINE_DEATH_AHEAD").ok();
+        Self::from_flags(val.as_deref(), routed(PROGRAM), anim_on())
     }
 }
 
@@ -176,6 +185,30 @@ mod tests {
         Job::Attached {
             result: Mutex::new(rx),
             done: Arc::new(AtomicBool::new(finished)),
+        }
+    }
+
+    #[test]
+    fn default_enabled_and_zero_opts_out() {
+        assert!(env_on(None));
+        assert!(env_on(Some("")));
+        assert!(env_on(Some("1")));
+        assert!(env_on(Some(" 1 ")));
+        assert!(!env_on(Some("0")));
+        assert!(!env_on(Some(" 0 ")));
+
+        assert!(matches!(VineDeathAhead::from_flags(None, true, true).0, State::Armed));
+        assert!(matches!(VineDeathAhead::from_flags(Some("1"), true, true).0, State::Armed));
+        assert!(matches!(VineDeathAhead::from_flags(Some("0"), true, true).0, State::Closed));
+        assert!(matches!(VineDeathAhead::from_flags(Some(" 0 "), true, true).0, State::Closed));
+        assert!(matches!(VineDeathAhead::from_flags(None, false, true).0, State::Closed));
+        assert!(matches!(VineDeathAhead::from_flags(None, true, false).0, State::Closed));
+
+        if std::env::var_os("D2R_VINE_DEATH_AHEAD").is_none()
+            && routed(PROGRAM)
+            && anim_on()
+        {
+            assert!(matches!(VineDeathAhead::default().0, State::Armed));
         }
     }
 
