@@ -655,8 +655,21 @@ impl GameFiles {
     }
     /// Whole file `rel`: served directly from CASC + bounded in-memory LRU cache by default,
     /// or through the loose disk mirror when `D2R_GAME_FILES_MIRROR=1` / `D2R_GAME_FILES_OFFLINE=1`.
+    /// When mod hooks are registered, active `asset.read_raw`, `table.parse_tsv`, and
+    /// `asset.parse_json` callbacks run on the returned bytes without mutating the CASC cache.
     pub fn read(&self, rel: &str) -> Result<Vec<u8>> {
         self.read_io(rel).map_err(|e| Error(e.to_string()))
+    }
+
+    /// Reads the raw unhooked bytes of `rel` from CASC / mirror without invoking mod hooks.
+    pub fn read_io_unhooked(&self, rel: &str) -> io::Result<Vec<u8>> {
+        if !mirror_enabled() {
+            return self.read_casc_memory(rel);
+        }
+        match self.ensure_bytes(rel, true)? {
+            (_, Some(bytes)) => Ok(bytes),
+            (path, None) => std::fs::read(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
     }
 
     /// Direct in-memory CASC read checked against the catalogue by size and content key
@@ -703,13 +716,9 @@ impl GameFiles {
     }
 
     pub fn read_io(&self, rel: &str) -> io::Result<Vec<u8>> {
-        if !mirror_enabled() {
-            return self.read_casc_memory(rel);
-        }
-        match self.ensure_bytes(rel, true)? {
-            (_, Some(bytes)) => Ok(bytes),
-            (path, None) => std::fs::read(&path).map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
-        }
+        let bytes = self.read_io_unhooked(rel)?;
+        let (bytes, _) = crate::mod_hooks::apply_global_asset_hooks(rel, bytes);
+        Ok(bytes)
     }
 }
 
@@ -737,11 +746,13 @@ pub fn read_from_roots(roots: &[PathBuf], rel: &str) -> io::Result<Vec<u8>> {
         }
         let lower = r.join(rel.replace('\\', "/").to_ascii_lowercase());
         if lower.is_file() {
-            return std::fs::read(&lower);
+            let bytes = std::fs::read(&lower)?;
+            return Ok(crate::mod_hooks::apply_global_asset_hooks(rel, bytes).0);
         }
         let exact = r.join(rel);
         if exact.is_file() {
-            return std::fs::read(&exact);
+            let bytes = std::fs::read(&exact)?;
+            return Ok(crate::mod_hooks::apply_global_asset_hooks(rel, bytes).0);
         }
     }
     Err(io::Error::new(io::ErrorKind::NotFound, format!("{rel}: absent from every root")))

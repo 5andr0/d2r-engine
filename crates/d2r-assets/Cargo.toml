@@ -15,3 +15,7 @@ flate2.workspace = true
 structured-zstd.workspace = true
 md-5.workspace = true
 casc-reader.workspace = true
+d2r-mod = { path = "../d2r-mod", default-features = false }
+
+[dev-dependencies]
+d2r-mod = { path = "../d2r-mod", features = ["wasm"] }

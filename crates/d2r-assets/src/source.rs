@@ -132,13 +132,17 @@ impl AssetSource for ExtractedFolder {
         let relative = resource_path(name)?;
         if let Some(g) = crate::gamefiles::active() {
             let rel = relative.to_string_lossy();
-            let data = g.read(&rel)?;
+            let raw = g.read_io_unhooked(&rel).map_err(|e| Error(e.to_string()))?;
+            let (data, modified) = crate::mod_hooks::apply_global_asset_hooks(&rel, raw);
             require(data.len() as u64 <= self.max_bytes, "Original resource exceeds byte limit")?;
-            // deps 1209 lh-srcid: the storage served (and checked) these bytes under this key.
             let a = AssetBytes::new(rel.replace('\\', "/"), data);
-            return Ok(match g.content_key_bytes(&rel) {
-                Some(k) => a.with_content_key(k),
-                None => a,
+            return Ok(if modified {
+                a
+            } else {
+                match g.content_key_bytes(&rel) {
+                    Some(k) => a.with_content_key(k),
+                    None => a,
+                }
             });
         }
         let path = self
@@ -164,10 +168,9 @@ impl AssetSource for ExtractedFolder {
             data.len() as u64 <= self.max_bytes,
             "Original resource grew beyond byte limit",
         )?;
-        Ok(AssetBytes::new(
-            relative.to_string_lossy().replace('\\', "/"),
-            data,
-        ))
+        let norm_rel = relative.to_string_lossy().replace('\\', "/");
+        let (data, _) = crate::mod_hooks::apply_global_asset_hooks(&norm_rel, data);
+        Ok(AssetBytes::new(norm_rel, data))
     }
 }
 

@@ -28,6 +28,7 @@ members = [
     "crates/d2r-quality", # Original quality tier selection rules (pure CPU)
     "crates/d2r-cinema", # Cinematics menu, movie playback and Credits roll
     "crates/d2r-modules", # Module framework and init graph (pure std)
+    "crates/d2r-mod", # Modular mod system (hooks, data patches, wasmi Wasm host, Rust plugins)
     "crates/d2r-xr-rig", # VR hand, finger and arm retargeting (pure CPU)
     "crates/d2r-xr", # VR session layer (stereo math, pacing, replay; OpenXR behind openxr)
 ]
@@ -54,6 +55,11 @@ publish = false
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
 thiserror = "=2.0.21"
+toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
+# Use portable-dispatch (flat loop interpreter) rather than auto-dispatch: under stable
+# x86_64-pc-windows-msvc at opt-level 3, LLVM does not reliably emit sibling tail calls for
+# wasmi's recursive handlers, which overflows native thread stacks in guest loops.
+wasmi = { version = "=2.0.6", default-features = false, features = ["stable", "std", "validate", "portable-dispatch"] }
 sha2 = "=0.10.9"
 byteorder = "=1.5.0"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }

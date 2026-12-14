@@ -10,6 +10,7 @@ pub mod gamefiles_index;
 pub mod shader_container;
 pub mod gr2;
 pub mod hitch; // hitch: long-frame cause spans (timing only)
+pub mod mod_hooks;
 pub mod prepared;
 pub mod prepared_bundle;
 pub mod model;
