@@ -402,3 +402,55 @@ fn speech_auto_scrolls_at_layout_rate() {
         "expected {expected}, got {after}",
     );
 }
+
+#[test]
+fn speech_scroll_finishes_when_text_leaves_view_top_and_manual_scroll_holds_control() {
+    use crate::assets::GameReader;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let reader = GameReader::new().expect("the installed game files");
+    let assets = Assets::load(Box::new(reader)).unwrap();
+    let s = SpeechLayout::load(&assets).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let text = "Greetings, stranger. Stay a while and listen.";
+
+    // Frame 0 (fresh): starts at -scroll_start_offset (80.0), never finished even for short text.
+    let input0 = Input::default();
+    let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+    let drawn0 = draw_speech(&mut ui, &s, "speech_end", text, true);
+    drop(ui);
+    assert!(!drawn0.finished, "fresh line must not finish on its first frame");
+    assert!((state.scroll[&id(&["speech_end"])] - 80.).abs() < 1e-3);
+
+    // Mid-scroll: 1 second in (80 + 34.5 = 114.5), still below text_y (330) + line height.
+    let mid_input = Input { dt: 1.0, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &mid_input, &mut state, 1920, 1080);
+    let mid = draw_speech(&mut ui, &s, "speech_end", text, false);
+    drop(ui);
+    assert!(!mid.finished, "line must still be scrolling while visible in the view");
+
+    // Advance enough time for the whole text to scroll cleanly past the top of the view.
+    let end_input = Input { dt: 20.0, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &end_input, &mut state, 1920, 1080);
+    let end = draw_speech(&mut ui, &s, "speech_end", text, false);
+    drop(ui);
+    assert!(end.finished, "automatic scroll must report finished once text leaves the view top");
+
+    // Starting a fresh line resets manual control; wheel input takes over and suppresses auto-finish.
+    let mut ui = Ui::new(&assets, &mut fonts, &input0, &mut state, 1920, 1080);
+    let fresh2 = draw_speech(&mut ui, &s, "speech_end", text, true);
+    let (_, view, _) = speech_rects(&s, |v| ui.px(v), [ui.w, ui.h]);
+    drop(ui);
+    assert!(!fresh2.finished);
+    let wheel_input = Input { cursor: view.center(), wheel: -1, dt: 0.1, ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &wheel_input, &mut state, 1920, 1080);
+    let manual = draw_speech(&mut ui, &s, "speech_end", text, false);
+    drop(ui);
+    assert!(!manual.finished);
+    let mut ui = Ui::new(&assets, &mut fonts, &end_input, &mut state, 1920, 1080);
+    let held = draw_speech(&mut ui, &s, "speech_end", text, false);
+    drop(ui);
+    assert!(!held.finished, "manual scroll keeps control instead of auto-finishing");
+}

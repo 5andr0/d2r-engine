@@ -38,9 +38,10 @@
 //! UNRESOLVED (not applied):
 //! - where the dialog sits at run time: the installed rect, `verticalOffset` and the NPC's screen position. The
 //!   presenter keeps its own AUTHORED anchor.
-//! - the automatic scroll: the unit of `scrollRate`, and how it relates to the classic per-line rate (classic
-//!   D2Client `Text.cpp`: a leading number on the string, offset = (ms / 4) x rate / 1024 px, default 8; legacy code
-//!   reconstruction). Text moves only by the user's wheel or arrows, and a click ends the line.
+//! - how `$ScrollSpeechSpeed` relates to the classic per-line rate (classic D2Client `Text.cpp`: a leading number on
+//!   the string, offset = (ms / 4) x rate / 1024 px, default 8; legacy code reconstruction). The panel scrolls upward
+//!   at `(-scrollRate) * 60` layout units/s until the text leaves the view top (`DialogMessage:ScrollingTextEnd`),
+//!   unless the user scrolls manually with the wheel or scroll bar.
 //! - `isFullscreenScroll`, the disabled-row colour, `ButtonTemplate` use.
 
 use serde_json::Value;
@@ -119,7 +120,7 @@ pub struct SpeechLayout {
     pub text_w: f32,
     pub style: Style,
     pub scroll_start_offset: f32,
-    /// Recorded, not applied (module UNRESOLVED).
+    /// Layout units per 60 Hz frame (`$ScrollSpeechSpeed`, negative = upward).
     pub scroll_rate: f32,
     /// relative to the border's right edge (`ScrollBarBackground` anchor x 1)
     pub controller: LRect,
@@ -343,6 +344,10 @@ pub struct SpeechDrawn {
     pub rect: Rect,
     /// The cursor is over the scroll bar (a click there scrolls and does not end the line).
     pub over_bar: bool,
+    /// The automatic scroll moved the last line cleanly past the top of the view
+    /// (`onSpeechOverMessage` / `DialogMessage:ScrollingTextEnd`). False on a fresh line, while
+    /// manual scrolling holds control, or when automatic scroll is disabled.
+    pub finished: bool,
 }
 
 /// Smoothly advance the speech subtitle at D2R's installed
@@ -359,11 +364,14 @@ pub fn draw_speech(ui: &mut Ui<'_>, l: &SpeechLayout, wid: &str, text: &str, fre
     let st = l.style.align(l.style.h, VAlign::Top);
     let line_h = ui.line_h(&l.style);
     let lines = wrap(ui, text, &st, ui.px(l.text_w));
-    let content_h = ui.px(l.text_y) + line_h * lines.len() as f32;
+    // Lead-in (`text_y`), wrapped text height, then one view of run-out so scrolling to the end
+    // moves the last line cleanly past the top of the view (same run-out rule as `quest_speech_panel`).
+    let run_distance_px = ui.px(l.text_y) + line_h * lines.len() as f32;
+    let content_h = run_distance_px + view.h;
     // Keep the reading position in layout units. The shared scroll widget uses output pixels
     // for this frame's wheel, buttons and thumb geometry.
     let sid = id(&[wid]);
-    let max_scroll_px = (content_h - view.h).max(0.);
+    let max_scroll_px = run_distance_px.max(0.);
     let max_scroll_layout = if ui.scale > 0. { max_scroll_px / ui.scale } else { 0. };
     let mut retained = if fresh {
         ui.st.speech_manual_scroll.remove(&sid);
@@ -380,13 +388,12 @@ pub fn draw_speech(ui: &mut Ui<'_>, l: &SpeechLayout, wid: &str, text: &str, fre
     // D2R's `ScrollSpeechWidget` uses negative `scrollStartOffset` (-80) and negative `scrollRate`
     // (`$ScrollSpeechSpeed` = -0.575 layout units per 60 Hz frame = 34.5 layout units/s upward).
     let scroll_rate_per_s = (-l.scroll_rate) * 60.;
-    if npc_speech_scroll_on()
+    let auto_active = npc_speech_scroll_on()
         && !fresh
         && !auto_stopped
         && scroll_rate_per_s > 0.
-        && max_scroll_layout > 0.
-        && ui.input.dt > 0.
-    {
+        && max_scroll_layout > 0.;
+    if auto_active && ui.input.dt > 0. {
         retained = (retained + scroll_rate_per_s * ui.input.dt).min(max_scroll_layout);
     }
     let before_px = ui.px(retained);
@@ -405,12 +412,15 @@ pub fn draw_speech(ui: &mut Ui<'_>, l: &SpeechLayout, wid: &str, text: &str, fre
         ui.pop_clip();
         off
     });
+    let mut manual_override = false;
     if !fresh && (off - before_px.clamp(0., max_scroll_px)).abs() > 0.5 {
         ui.st.speech_manual_scroll.insert(sid);
+        manual_override = true;
     }
     let retained = if ui.scale > 0. { off / ui.scale } else { retained };
     ui.st.scroll.insert(sid, retained);
-    SpeechDrawn { rect: border, over_bar: bar.contains(ui.input.cursor) }
+    let finished = auto_active && !manual_override && retained >= max_scroll_layout - 1e-3;
+    SpeechDrawn { rect: border, over_bar: bar.contains(ui.input.cursor), finished }
 }
 
 #[cfg(test)]
