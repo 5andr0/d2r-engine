@@ -59,6 +59,14 @@ pub struct PiecePlacement {
     /// maze rooms of at most 12x12 tiles); `room_seeds` then holds exactly one seed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub single_room: bool,
+    /// `levels.txt` Id of this piece when it differs from [`MapPlan::level`] (e.g. a town or
+    /// preset level placed inside a joined multi-level outdoor plan).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_id: Option<u16>,
+    /// `levels.txt` `LevelType` of this piece when it differs from [`MapPlan::level_type`]
+    /// (selects the piece's DT1 file list via `lvltypes.txt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_type: Option<i32>,
 }
 
 impl PiecePlacement {
@@ -288,6 +296,8 @@ impl MapPlan {
                 size_tiles: None,
                 origin_tiles: None,
                 single_room: false,
+                level_id: None,
+                level_type: None,
             }],
             wild: WildRooms::default(),
             preset_units: Vec::new(),
@@ -354,6 +364,8 @@ impl MapPlan {
                 origin_tiles: p.origin_tiles,
                 single_room: p.single_room,
                 size_tiles: (!p.single_room && (size[0] > CELL_TILES || size[1] > CELL_TILES)).then_some(size),
+                level_id: p.level_id,
+                level_type: p.level_type,
             });
             for (r, &init_seed) in p.room_rects(size).iter().zip(&p.room_seeds) {
                 preset_rooms.push(PresetRoom {
@@ -406,6 +418,8 @@ impl MapPlan {
                     size_tiles: None,
                     origin_tiles: t.origin_tiles,
                     single_room: t.single_room,
+                    level_id: None,
+                    level_type: None,
                 };
                 for q in probe.room_rects(size) {
                     let c = [q[0], q[1]];
@@ -430,6 +444,8 @@ impl MapPlan {
                 size_tiles: None,
                 origin_tiles: t.origin_tiles,
                 single_room: t.single_room,
+                level_id: t.level_id,
+                level_type: t.level_type,
             });
         }
         Ok(Self {
@@ -631,5 +647,27 @@ mod tests {
         plan.validate(&Jail).unwrap();
         plan.pieces[1].origin_tiles = Some([11, 4]);
         assert!(plan.validate(&Jail).is_err(), "touching is fine, one tile of overlap is not");
+    }
+
+    #[test]
+    fn piece_level_fields_round_trip_and_omit_when_none() {
+        let mut plan = MapPlan::single(5, 0, [8, 8], vec![7]).unwrap();
+        let plain_piece = serde_json::to_string(&plan.pieces[0]).unwrap();
+        assert!(!plain_piece.contains("levelId") && !plain_piece.contains("levelType"), "{plain_piece}");
+        let plain_tile = serde_json::to_string(&plan.to_layout(&Sizes).unwrap().tiles[0]).unwrap();
+        assert!(!plain_tile.contains("levelId") && !plain_tile.contains("levelType"), "{plain_tile}");
+
+        plan.level = 41;
+        plan.level_type = Some(16);
+        plan.pieces[0].level_id = Some(40);
+        plan.pieces[0].level_type = Some(12);
+        let piece_json = serde_json::to_string(&plan.pieces[0]).unwrap();
+        assert!(piece_json.contains(r#""levelId":40"#) && piece_json.contains(r#""levelType":12"#), "{piece_json}");
+        let layout = plan.to_layout(&Sizes).unwrap();
+        assert_eq!((layout.tiles[0].level_id, layout.tiles[0].level_type), (Some(40), Some(12)));
+        let tile_val = serde_json::to_value(&layout.tiles[0]).unwrap();
+        assert_eq!((&tile_val["levelId"], &tile_val["levelType"]), (&serde_json::json!(40), &serde_json::json!(12)));
+        let back = MapPlan::from_layout(&layout, 1, 41, &Sizes).unwrap();
+        assert_eq!((back.pieces[0].level_id, back.pieces[0].level_type), (Some(40), Some(12)));
     }
 }

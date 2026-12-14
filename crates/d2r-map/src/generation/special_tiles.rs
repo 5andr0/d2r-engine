@@ -118,6 +118,8 @@ pub struct PickTables {
     presets: HashMap<i64, PresetRow>,
     /// Levels Id -> `Warp0..7` (LvlWarp ids, -1 none).
     level_warps: HashMap<i64, [i64; 8]>,
+    /// Levels Id -> `LevelType` (`levels.txt`).
+    level_types: HashMap<i64, i64>,
     /// LvlWarp Id -> `LitVersion` != 0.
     warp_lit: HashMap<i64, bool>,
 }
@@ -152,6 +154,7 @@ impl PickTables {
             );
         }
         let mut level_warps = HashMap::new();
+        let mut level_types = HashMap::new();
         for r in &excel(src, "levels.txt")?.rows {
             if let Some(id) = num(field(r, "Id")) {
                 let mut w = [-1i64; 8];
@@ -159,6 +162,11 @@ impl PickTables {
                     *v = num(field(r, &format!("Warp{i}"))).unwrap_or(-1);
                 }
                 level_warps.insert(id, w);
+                if id > 0 {
+                    if let Some(lt) = num(field(r, "LevelType")) {
+                        level_types.insert(id, lt);
+                    }
+                }
             }
         }
         let mut warp_lit = HashMap::new();
@@ -168,7 +176,7 @@ impl PickTables {
                 *warp_lit.entry(id).or_insert(false) |= lit;
             }
         }
-        Ok(Self { lvltypes, presets, level_warps, warp_lit })
+        Ok(Self { lvltypes, presets, level_warps, level_types, warp_lit })
     }
 
     /// room-tiles step 2 BuildDt1List for a preset room: the level type's files by the LvlPrest Dt1Mask,
@@ -204,6 +212,28 @@ impl PickTables {
     /// LvlPrest `AutoMap` and `LevelId` of a Def.
     pub(crate) fn preset_automap(&self, def: i64) -> Option<(bool, i64)> {
         self.presets.get(&def).map(|r| (r.automap, r.level))
+    }
+
+    /// Resolve the `levels.txt` `(level_id, level_type)` that owns a preset tile's DT1 file list
+    /// and warp tables. A joined multi-level plan carries one top-level `levelId`/`levelType` for
+    /// its wilderness out-rooms while town and preset-level pieces belong to their own level.
+    /// Precedence: explicit per-tile `levelId` / `levelType`, then `lvlprest.txt` `LevelId` (> 0)
+    /// mapped through `levels.txt` `LevelType`, then the layout/region fallback.
+    pub fn resolve_preset_level(
+        &self,
+        tile: &Value,
+        def: i64,
+        fallback_level_id: i64,
+        fallback_level_type: i64,
+    ) -> (i64, i64) {
+        let explicit_lv = tile.get("levelId").and_then(Value::as_i64).filter(|&id| id > 0);
+        let explicit_lt = tile.get("levelType").and_then(Value::as_i64);
+        let preset_lv = self.presets.get(&def).map(|r| r.level).filter(|&id| id > 0);
+        let lv = explicit_lv.or(preset_lv).unwrap_or(fallback_level_id);
+        let lt = explicit_lt
+            .or_else(|| (lv > 0).then(|| self.level_types.get(&lv).copied()).flatten())
+            .unwrap_or(fallback_level_type);
+        (lv, lt)
     }
 
     /// BuildDt1List for any room mask (a generated room's create-time mask).
@@ -530,6 +560,7 @@ struct TilePickOut {
 #[allow(clippy::too_many_arguments)]
 fn annotate_preset_tile(
     t: &Value,
+    level_id: i64,
     level_type: i64,
     seeds: &HashMap<[i64; 2], u32>,
     tables: &PickTables,
@@ -565,7 +596,8 @@ fn annotate_preset_tile(
             }
         }
     }
-    let list: Vec<(String, Arc<Vec<Dt1Tile>>)> = match tables.room_dt1_list(level_type, def) {
+    let (_, tile_level_type) = tables.resolve_preset_level(t, def, level_id, level_type);
+    let list: Vec<(String, Arc<Vec<Dt1Tile>>)> = match tables.room_dt1_list(tile_level_type, def) {
         Ok(l) => l.into_iter().map(|p| reader.dt1(src, &p).map(|v| (p, v))).collect::<Result<_>>()?,
         Err(e) => {
             out.skipped.push(json!({"def": def, "source": ds1_path, "reason": e.0}));
@@ -759,6 +791,7 @@ pub fn annotate_layout(
         return Ok(report);
     }
     let level_type = layout["levelType"].as_i64().unwrap_or(2);
+    let level_id = layout["levelId"].as_i64().unwrap_or(0);
     annotate_generated_rooms(layout, tables, reader, src, policy, &mut report)?;
     let mut seeds: HashMap<[i64; 2], u32> = HashMap::new();
     for r in layout["presetRooms"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
@@ -770,7 +803,7 @@ pub fn annotate_layout(
         return Ok(report);
     };
     for t in tiles.iter_mut() {
-        let out = annotate_preset_tile(t, level_type, &seeds, tables, presets, reader, src, policy)?;
+        let out = annotate_preset_tile(t, level_id, level_type, &seeds, tables, presets, reader, src, policy)?;
         apply_tile_pick_out(t, out, &mut report);
     }
     Ok(report)
@@ -796,6 +829,7 @@ where
         return Ok(report);
     }
     let level_type = layout["levelType"].as_i64().unwrap_or(2);
+    let level_id = layout["levelId"].as_i64().unwrap_or(0);
     annotate_generated_rooms(layout, tables, reader, src, policy, &mut report)?;
     let mut seeds: HashMap<[i64; 2], u32> = HashMap::new();
     for r in layout["presetRooms"].as_array().map(|a| a.as_slice()).unwrap_or(&[]) {
@@ -808,7 +842,7 @@ where
     };
     if !super::floors::floors_par_on() || tiles.len() < 8 {
         for t in tiles.iter_mut() {
-            let out = annotate_preset_tile(t, level_type, &seeds, tables, presets, reader, src, policy)?;
+            let out = annotate_preset_tile(t, level_id, level_type, &seeds, tables, presets, reader, src, policy)?;
             apply_tile_pick_out(t, out, &mut report);
         }
         return Ok(report);
@@ -840,7 +874,7 @@ where
                     loop {
                         let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(t) = tiles_ref.get(idx) else { break };
-                        let r = annotate_preset_tile(t, level_type, seeds, tables, presets, &mut wreader, &mut *wsrc, policy);
+                        let r = annotate_preset_tile(t, level_id, level_type, seeds, tables, presets, &mut wreader, &mut *wsrc, policy);
                         *results[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
                     }
                 });
@@ -851,7 +885,7 @@ where
             loop {
                 let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(t) = tiles_ref.get(idx) else { break };
-                let r = annotate_preset_tile(t, level_type, &seeds, tables, presets, reader, src, policy);
+                let r = annotate_preset_tile(t, level_id, level_type, &seeds, tables, presets, reader, src, policy);
                 *results[idx].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
             }
             for w in workers {
@@ -1413,5 +1447,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn resolve_preset_level_precedence() {
+        let mut presets = HashMap::new();
+        presets.insert(
+            301,
+            PresetRow {
+                dt1_mask: 0x1fff,
+                kill_edge: false,
+                fill_blanks: false,
+                automap: true,
+                level: 40,
+                scan: true,
+                files: Vec::new(),
+            },
+        );
+        presets.insert(
+            5,
+            PresetRow {
+                dt1_mask: 0x1,
+                kill_edge: false,
+                fill_blanks: false,
+                automap: false,
+                level: 0,
+                scan: false,
+                files: Vec::new(),
+            },
+        );
+        let mut level_types = HashMap::new();
+        level_types.insert(40, 12);
+        level_types.insert(41, 16);
+        let tables = PickTables {
+            lvltypes: HashMap::new(),
+            presets,
+            level_warps: HashMap::new(),
+            level_types,
+            warp_lit: HashMap::new(),
+        };
+
+        // Explicit tile levelId/levelType wins over everything.
+        let explicit = json!({"def": 5, "levelId": 40, "levelType": 12});
+        assert_eq!(tables.resolve_preset_level(&explicit, 5, 41, 16), (40, 12));
+
+        // Explicit levelId alone resolves LevelType from levels.txt.
+        let explicit_lv = json!({"def": 5, "levelId": 40});
+        assert_eq!(tables.resolve_preset_level(&explicit_lv, 5, 41, 16), (40, 12));
+
+        // Without per-tile overrides, lvlprest.txt LevelId (> 0) resolves via levels.txt LevelType.
+        let legacy_town = json!({"def": 301});
+        assert_eq!(tables.resolve_preset_level(&legacy_town, 301, 41, 16), (40, 12));
+
+        // Regular wilderness preset (lvlprest LevelId == 0) keeps the layout fallback.
+        let wild_piece = json!({"def": 5});
+        assert_eq!(tables.resolve_preset_level(&wild_piece, 5, 0, 2), (0, 2));
+        assert_eq!(tables.resolve_preset_level(&wild_piece, 5, 41, 16), (41, 16));
     }
 }

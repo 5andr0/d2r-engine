@@ -790,8 +790,17 @@ pub fn join_plans(parts: &[SeedPlan], sizes: &dyn crate::placement::PieceSizes) 
             q.hd = [q.tile[0] * 10 + 5, q.tile[1] * 10 + 5];
             q
         }));
+        let piece_level_id = (p.plan.level != 0 && p.plan.level != plan.level).then_some(p.plan.level);
+        let piece_level_type =
+            (p.plan.level_type.unwrap_or(2) != plan.level_type.unwrap_or(2)).then_some(p.plan.level_type.unwrap_or(2));
         for q in &p.plan.pieces {
             let mut q = q.clone();
+            if q.level_id.is_none() {
+                q.level_id = piece_level_id;
+            }
+            if q.level_type.is_none() {
+                q.level_type = piece_level_type;
+            }
             if on_cells {
                 q.cell = [q.cell[0] + oc[0], q.cell[1] + oc[1]];
                 q.origin_tiles = q.origin_tiles.map(|o| [o[0] + off[0], o[1] + off[1]]);

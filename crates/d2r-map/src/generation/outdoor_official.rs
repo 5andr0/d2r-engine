@@ -4226,6 +4226,8 @@ impl LevelLayout {
                 size_tiles: p.instance_size,
                 origin_tiles: p.origin,
                 single_room: p.single_room,
+                level_id: None,
+                level_type: None,
             })
             .collect();
         let mut wild = WildRooms::default();

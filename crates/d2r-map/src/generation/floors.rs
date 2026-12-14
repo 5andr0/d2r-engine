@@ -1388,8 +1388,9 @@ fn arrival_rooms(
         match &rooms[i].2 {
             Src::Preset(ti, def, path, _) => {
                 if !ctxs.contains_key(ti) {
-                    let lv = level_at(joined, level_id, [rooms[i].0[0], rooms[i].0[1]]);
-                    let c = fw::PresetTilePickCtx::load(pt, &mut reader.pick, &mut *reader.source, level_type as i64, lv, *def, path);
+                    let fallback_lv = level_at(joined, level_id, [rooms[i].0[0], rooms[i].0[1]]);
+                    let (tile_lv, tile_lt) = pt.resolve_preset_level(&tiles[*ti], *def, fallback_lv, level_type as i64);
+                    let c = fw::PresetTilePickCtx::load(pt, &mut reader.pick, &mut *reader.source, tile_lt, tile_lv, *def, path);
                     ctxs.insert(*ti, c);
                 }
             }
@@ -1433,22 +1434,26 @@ fn arrival_rooms(
     let ordered: Vec<fw::OrderedRoom<'_>> = rooms
         .iter()
         .map(|(rect, _, src, seed)| {
-            let opaque = |why: String| fw::OrderedRoom { src: fw::RoomSrc::Opaque(why), local: [0, 0, rect[2], rect[3]], offset: [rect[0], rect[1]], seed: *seed };
+            let room_fallback_lv = level_at(joined, level_id, [rect[0], rect[1]]);
+            let opaque = |why: String, lv: i64| fw::OrderedRoom { src: fw::RoomSrc::Opaque(why), local: [0, 0, rect[2], rect[3]], offset: [rect[0], rect[1]], seed: *seed, level_id: lv };
             match src {
-                Src::Preset(ti, _, _, local) => match ctxs.get(ti) {
-                    Some(Ok(c)) => fw::OrderedRoom { src: fw::RoomSrc::Preset(c), local: *local, offset: [rect[0] - local[0], rect[1] - local[1]], seed: *seed },
-                    Some(Err(e)) => opaque(format!("preset pick context: {e}")),
-                    None => opaque("not loaded".into()),
-                },
+                Src::Preset(ti, def, _, local) => {
+                    let (tile_lv, _) = pt.resolve_preset_level(&tiles[*ti], *def, room_fallback_lv, level_type as i64);
+                    match ctxs.get(ti) {
+                        Some(Ok(c)) => fw::OrderedRoom { src: fw::RoomSrc::Preset(c), local: *local, offset: [rect[0] - local[0], rect[1] - local[1]], seed: *seed, level_id: tile_lv },
+                        Some(Err(e)) => opaque(format!("preset pick context: {e}"), tile_lv),
+                        None => opaque("not loaded".into(), tile_lv),
+                    }
+                }
                 Src::Interior(k) => match gens.get(k) {
-                    Some(Ok(g)) => fw::OrderedRoom { src: fw::RoomSrc::Generated(g), local: [0, 0, 8, 8], offset: [rect[0], rect[1]], seed: *seed },
-                    Some(Err(e)) => opaque(e.clone()),
-                    None => opaque("not loaded".into()),
+                    Some(Ok(g)) => fw::OrderedRoom { src: fw::RoomSrc::Generated(g), local: [0, 0, 8, 8], offset: [rect[0], rect[1]], seed: *seed, level_id: room_fallback_lv },
+                    Some(Err(e)) => opaque(e.clone(), room_fallback_lv),
+                    None => opaque("not loaded".into(), room_fallback_lv),
                 },
             }
         })
         .collect();
-    let res = fw::build_ordered(&ordered, level_id, &order, true, fw::fw_order().roll);
+    let res = fw::build_ordered(&ordered, &order, true, fw::fw_order().roll);
     for (i, r) in res.into_iter().enumerate() {
         if init_built(&rooms[i].2) {
             continue;
@@ -1545,15 +1550,20 @@ fn preset_tile_one(
             "reason": "Single preset room larger than 8x8: floor writer order unresolved"}));
         return Ok(part);
     }
-    // loadperf Report 80: hoist per-tile DS1/DT1/index resolution once for all rooms of this tile.
+    // Resolve this preset tile's own level id and level type so town/preset-level pieces inside
+    // a joined multi-level plan load their own lvltypes.txt DT1 list (e.g. Lut Gholein LevelType 12
+    // with Shop.dt1 inside the joined Act II desert plan whose wilderness out-rooms are LevelType 16).
+    let (tile_level_id, tile_level_type) = tables_pick(t)
+        .map(|pt| pt.resolve_preset_level(p, def, level_id, level_type as i64))
+        .unwrap_or((level_id, level_type as i64));
     let pick_ctx: Option<std::result::Result<super::floor_writer_room::PresetTilePickCtx, String>> =
         tables_pick(t).map(|pt| {
             super::floor_writer_room::PresetTilePickCtx::load(
                 pt,
                 &mut reader.pick,
                 &mut *reader.source,
-                level_type as i64,
-                level_id,
+                tile_level_type,
+                tile_level_id,
                 def,
                 &path,
             )
@@ -1580,7 +1590,7 @@ fn preset_tile_one(
                 }
                 dz += sz;
             }
-            let res = super::floor_writer_room::preset_tile_writer_ordered(ctx, level_id, &rooms, fw);
+            let res = super::floor_writer_room::preset_tile_writer_ordered(ctx, tile_level_id, &rooms, fw);
             ordered = keys.into_iter().zip(res).collect();
         }
     }
@@ -1703,7 +1713,7 @@ fn preset_tile_one(
                     fallback = Some(e.clone());
                     Some(super::floor_writer_room::preset_room_records_with_ctx(
                         ctx,
-                        level_id,
+                        tile_level_id,
                         rect,
                         seed as u32,
                         &|lib: &str| biome.rules_for(lib),
@@ -1713,7 +1723,7 @@ fn preset_tile_one(
                 }
                 (Some(Ok(ctx)), None) => Some(super::floor_writer_room::preset_room_records_with_ctx(
                     ctx,
-                    level_id,
+                    tile_level_id,
                     rect,
                     seed as u32,
                     &|lib: &str| biome.rules_for(lib),

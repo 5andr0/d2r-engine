@@ -653,6 +653,8 @@ pub(crate) struct OrderedRoom<'c> {
     /// The instance origin in the common tile frame (merge geometry = offset + local).
     pub(crate) offset: [i64; 2],
     pub(crate) seed: u32,
+    /// `levels.txt` Id of this room (used for orientation 8/9 and lit-warp checks).
+    pub(crate) level_id: i64,
 }
 
 /// Builds `rooms` in `order`; with `merge` a border cell merges into an already-built room that holds a matching
@@ -660,7 +662,6 @@ pub(crate) struct OrderedRoom<'c> {
 /// in `rooms` order; None for rooms not in `order` and rooms without a pick context.
 pub(crate) fn build_ordered(
     rooms: &[OrderedRoom<'_>],
-    level_id: i64,
     order: &[usize],
     merge: bool,
     roll: bool,
@@ -779,15 +780,15 @@ pub(crate) fn build_ordered(
                 Ok((BorderPolicy::NoNeighbourBuilt, false))
             };
             match &room.src {
-                RoomSrc::Preset(ctx) => build_room(ctx, level_id, room.local, &mut rng, &mut hook),
-                RoomSrc::Generated(g) => build_generated(g, level_id, &mut rng, &mut hook),
+                RoomSrc::Preset(ctx) => build_room(ctx, room.level_id, room.local, &mut rng, &mut hook),
+                RoomSrc::Generated(g) => build_generated(g, room.level_id, &mut rng, &mut hook),
                 RoomSrc::Opaque(_) => unreachable!(),
             }
         } else {
             let mut hook = |_: [i64; 2], _: i32, _: u32| Ok((BorderPolicy::default(), false));
             match &room.src {
-                RoomSrc::Preset(ctx) => build_room(ctx, level_id, room.local, &mut rng, &mut hook),
-                RoomSrc::Generated(g) => build_generated(g, level_id, &mut rng, &mut hook),
+                RoomSrc::Preset(ctx) => build_room(ctx, room.level_id, room.local, &mut rng, &mut hook),
+                RoomSrc::Generated(g) => build_generated(g, room.level_id, &mut rng, &mut hook),
                 RoomSrc::Opaque(_) => unreachable!(),
             }
         };
@@ -841,8 +842,8 @@ pub(crate) fn preset_tile_writer_ordered(
     let n = rooms.len();
     let ordered = mode.order && ctx.init_built;
     let order: Vec<usize> = if ordered { (0..n).rev().collect() } else { (0..n).collect() };
-    let rs: Vec<OrderedRoom<'_>> = rooms.iter().map(|&(local, seed)| OrderedRoom { src: RoomSrc::Preset(ctx), local, offset: [0, 0], seed }).collect();
-    build_ordered(&rs, level_id, &order, ordered, mode.roll).into_iter().map(|r| r.unwrap_or_else(|| Err("room not built".into()))).collect()
+    let rs: Vec<OrderedRoom<'_>> = rooms.iter().map(|&(local, seed)| OrderedRoom { src: RoomSrc::Preset(ctx), local, offset: [0, 0], seed, level_id }).collect();
+    build_ordered(&rs, &order, ordered, mode.roll).into_iter().map(|r| r.unwrap_or_else(|| Err("room not built".into()))).collect()
 }
 
 /// `D2R_FW_ARRIVAL=x,y` (tiles of the joined floor layout, the frame of `presetRooms`) names the

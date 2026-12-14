@@ -324,6 +324,12 @@ pub struct Tile {
     /// room that holds it. None keeps the old JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size_tiles: Option<[i32; 2]>,
+    /// `levels.txt` Id of this preset when it differs from the layout's `levelId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_id: Option<u16>,
+    /// `levels.txt` `LevelType` of this preset when it differs from the layout's `levelType`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_type: Option<i32>,
 }
 
 /// Tile origin of a cell: `cell * 8` (the one place the cell grid turns into tiles).
@@ -542,7 +548,7 @@ pub fn generate_piece(tables: &LayoutTables, seed: u32, with_preset_rooms: bool)
         for x in 0..grid_w {
             let def = level.grids[0].get(x, y)? as i32;
             if def != 0 {
-                tiles.push(Tile { x, y, def, file_index: picked_file(level.grids[2].get(x, y)?), origin_tiles: None, single_room: false, size_tiles: None });
+                tiles.push(Tile { x, y, def, file_index: picked_file(level.grids[2].get(x, y)?), origin_tiles: None, single_room: false, size_tiles: None, level_id: None, level_type: None });
             }
         }
     }
