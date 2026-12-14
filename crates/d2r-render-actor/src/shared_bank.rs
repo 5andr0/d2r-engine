@@ -521,7 +521,7 @@ mod tests {
         assert_eq!(parse_mode(""), 1);
         assert_eq!(parse_mode("1"), 1);
         assert_eq!(parse_mode("ab1"), 1);
-        assert_eq!(parse_mode("ab"), 300);
+        assert_eq!(parse_mode("ab300"), 300);
         assert!(!on_at(0, 0) && on_at(1, 7));
         assert!(on_at(3, 0) && on_at(3, 2) && !on_at(3, 3) && !on_at(3, 5) && on_at(3, 6));
     }

@@ -386,8 +386,9 @@ fn tint_rows_and_draw_keys() {
     assert_eq!(&bank[r + 0x148..r + 0x14C], &0f32.to_le_bytes(), "item mask floor 0");
     assert_eq!(&bank[r + 0x14C..r + 0x1B0], &[0xAAu8; 0x64][..], "CB2 20.w..26 kept (AO weight 21.z)");
     assert_eq!(&bank[r + 0x1B0..r + 0x1B4], &0f32.to_le_bytes(), "CB2[27].x = 0 (HOST POLICY)");
+    assert_eq!(&bank[r + 0x1B4..r + 0x1B8], &0f32.to_le_bytes(), "CB2[27].y = 0 (outline gate)");
     assert_eq!(bank[r - 1], 0xAA);
-    assert_eq!(bank[r + 0x1B4], 0xAA);
+    assert_eq!(bank[r + 0x1B8], 0xAA);
     assert!(tint::apply_tint_root16(&mut bank, &cb2[..0x120]).is_err());
     let k = tint::draw_key("bow#Amazon look", Some(7), Some((8, 18)));
     assert_eq!(k, "bow#Amazon look#u7#c8.18");

@@ -203,9 +203,8 @@ mod tests {
     use crate::map_particles::{ParticleEffect, buff::set_avatar_root, native_particles::NativeEffect};
     use crate::map_player_hit as player;
     use crate::prepared::packaging;
-    use d2r_assets::prepared::{Cache, ExtractedRoots, Inputs, Mode, Outputs, Preparer};
+    use d2r_assets::prepared::{Cache, Inputs, InstalledGame, Mode, Outputs, Preparer};
     use d2r_particles::pvm::{EffectInstance, InstanceConfig, SeedPolicy, SlotRule};
-    use std::path::PathBuf;
 
     struct ArmorPack(MissilePlan);
 
@@ -315,12 +314,20 @@ mod tests {
         assert_eq!(event.units[0].motion.live_range_s(), Some(0.));
         player::set_unlimited_cast_mana(false);
 
-        let root = PathBuf::from(std::env::var_os("D2R_ROOT").unwrap()).join(".local/extracted");
+        // ParticleEffect::load reads loose prepared bundle files from disk.
+        d2r_assets::prepared_bundle::set_thread_override_for_test(Some(false));
+        struct BundleGuard;
+        impl Drop for BundleGuard {
+            fn drop(&mut self) {
+                d2r_assets::prepared_bundle::set_thread_override_for_test(None);
+            }
+        }
+        let _bundle_guard = BundleGuard;
         let dir = std::env::temp_dir().join(format!("bone-armor-pack-{}", std::process::id()));
         let cache = Cache::open(&dir, Mode::On).unwrap();
-        let entry = cache.ensure(&ArmorPack(plan.clone()), &ExtractedRoots(vec![root.clone()])).unwrap();
+        let entry = cache.ensure(&ArmorPack(plan.clone()), &InstalledGame).unwrap();
         let bundle = entry.path(&format!("bundles/fx-{}", plan.bundle_key()));
-        let effect = NativeEffect::load(&root, ParticleEffect::load(&plan.program, &bundle, &entry.path("")).unwrap()).unwrap();
+        let effect = NativeEffect::load(game.mirror(), ParticleEffect::load(&plan.program, &bundle, &entry.path("")).unwrap()).unwrap();
         let program = Arc::new(d2r_particles::pvm::EffectProgram::bind(&read(&plan.program).unwrap()).unwrap());
         let mut vm = EffectInstance::new(program, InstanceConfig {
             native_axes: true, slot_rule: SlotRule::Native, seed: SeedPolicy::Native { root_word: 17 }, ..Default::default()
@@ -341,5 +348,6 @@ mod tests {
         vm.tick_frame(1. / 60.).unwrap();
         assert!(effect.frames(&vm).unwrap().iter().all(|f| f.sample[304..308] == [0; 4]));
         println!("Bone Armor installed front: 180 frames, spawn totals {:?}, three different mesh poses", vm.spawned_totals);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

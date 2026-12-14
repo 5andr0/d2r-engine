@@ -879,7 +879,7 @@ mod tests {
     /// One isolated weighted pass. Zero light inputs exercise binding and submission only.
     #[cfg(all(windows, feature = "map-viewer"))]
     #[test]
-    #[ignore = "requires gpu_run, installed game assets and the product shader translator"]
+    #[ignore = "requires gpu_run, pinned historical vine program (identity hold), and the product shader translator"]
     fn installed_vine_liquid_submission() {
         use crate::map_particles::{diablo::CLASSIC_HZ, particle_gpu, ident, translate};
         use crate::world_device::{open_world_device, plain_vulkan_owner};

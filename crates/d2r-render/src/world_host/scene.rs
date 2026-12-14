@@ -6090,7 +6090,7 @@ impl Scene {
         // Odd flips copy pair target 1 back into o0 (timed in the particle slot),
         // so everything below reads the fixed `self.hdr`.
         {
-            let flips = crate::hdr_pair::finish_frame(&mut encoder);
+            let flips = crate::hdr_pair::finish_frame(&mut encoder); // HDR_PAIR FINISH
             OTHER_FLIPS.store(flips - HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), std::sync::atomic::Ordering::Relaxed);
             static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
             if crate::hdr_pair::views().is_some() && LAST.swap(flips, std::sync::atomic::Ordering::Relaxed) != flips {

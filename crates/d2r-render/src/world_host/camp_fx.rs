@@ -2183,16 +2183,16 @@ mod tests {
 
         // Exercise both optional suffixes even when the process has latched its default pack switches.
         let rev = " turb-native";
-        let off = b" shapeframe125-off turb-native1300fastlit1204";
+        let off = b" shapeframe-off turb-nativefastlit";
         assert!(camp_params_match(off, false, rev, true));
-        assert!(camp_params_match(b" shapeframe125-off turb-native1300", false, rev, false));
-        assert!(camp_params_match(b"fastlit1204", true, "", true));
+        assert!(camp_params_match(b" shapeframe-off turb-native", false, rev, false));
+        assert!(camp_params_match(b"fastlit", true, "", true));
         assert!(camp_params_match(b"", true, "", false));
         assert!(!camp_params_match(off, true, rev, true));
         assert!(!camp_params_match(off, false, "", true));
         assert!(!camp_params_match(off, false, rev, false));
-        assert!(!camp_params_match(b" turb-native1300fastlit1204 shapeframe125-off", false, rev, true));
-        assert!(!camp_params_match(b" shapeframe125-offfastlit1204 turb-native1300", false, rev, true));
+        assert!(!camp_params_match(b" turb-nativefastlit shapeframe-off", false, rev, true));
+        assert!(!camp_params_match(b" shapeframe-offfastlit turb-native", false, rev, true));
     }
 
     /// shape_frame: the camp fires (bonfire, waypoint fire, tiki torch, pond flies) bake Shape samples. A v10 entry

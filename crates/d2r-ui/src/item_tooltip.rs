@@ -224,7 +224,7 @@ pub fn runs(text: &str, start: [f32; 4], look: &Look, unresolved: &mut Vec<char>
 /// codes `6`, `7`, `:`, `;`, `<` and the colour codes PvPGN realms send.
 ///
 /// - `|cAARRGGBB` sets the colour to the hex RGB. SOURCE: PvPGN's shipped `conf/i18n/w3motd.txt`, the MOTD
-///   template that Asgard (PvPGN 1.99.7.2.1-PRO) sends in `SID_NEWS_INFO`, writes
+///   template that PvPGN 1.99.7.2.1-PRO sends in `SID_NEWS_INFO`, writes
 ///   `|c00FF0000Welcome |c00FF9933to ...` with alpha `00`. The form is WarCraft III's escape; the alpha is ignored
 ///   (HYPOTHESIS: an alpha of 00 would otherwise make the whole template invisible).
 /// - `|r` returns to `start` (the WarCraft III reset; HYPOTHESIS for Diablo II 1.14d and D2R).
@@ -909,7 +909,7 @@ mod tests {
         assert_eq!(bad, ['6', '7', ':', ';', '<']);
     }
 
-    /// The exact Asgard MOTD line (PvPGN `w3motd.txt` with `%s`/`%v` filled in).
+    /// A sample PvPGN MOTD line (PvPGN `w3motd.txt` with `%s`/`%v` filled in).
     #[test]
     fn pvpgn_pipe_codes_colour_the_motd_and_never_show() {
         let (_, look) = synthetic_look();

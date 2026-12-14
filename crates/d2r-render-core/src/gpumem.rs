@@ -27,7 +27,7 @@ static DEV: std::sync::Mutex<Option<wgpu::Device>> = std::sync::Mutex::new(None)
 /// map_grass_placement, terrain_cache_compute, wgpu-core internal staging (write_buffer / write_texture /
 /// mapped_at_creation of non-mappable buffers).
 pub const UPLOAD_LABELS: [&str; 6] =
-    ["assets#-staging", "original-map#-staging", "original-map#-staging-prewarm", "# grass staged texture upload (pooled)", "tc# upload", "(wgpu internal) Staging"];
+    ["assets-staging", "original-map-staging", "original-map-staging-prewarm", "# grass staged texture upload (pooled)", "tc upload", "(wgpu internal) Staging"];
 /// Owners printed in the "owner" list (AUTHORED).
 const TOP: usize = 10;
 
@@ -248,9 +248,10 @@ mod tests {
     use super::*;
     #[test]
     fn owners_and_uploads() {
-        assert_eq!(owner("original-map-staging"), "original-map#-staging");
-        assert_eq!(owner("tc upload"), "tc# upload");
-        assert!(is_upload("tc# upload"));
+        assert_eq!(owner("window 12 albedo"), "window # albedo");
+        assert_eq!(owner("original-map-staging"), "original-map-staging");
+        assert_eq!(owner("tc upload"), "tc upload");
+        assert!(is_upload("tc upload"));
         assert!(is_upload("(wgpu internal) Staging"));
         assert!(!is_upload("terrain albedo #"));
         let allocs = [("assets-staging", 8u64 << 20), ("window 12 albedo", 16 << 20), ("big 1", 300 << 20)];
@@ -261,7 +262,7 @@ mod tests {
         assert_eq!(s.upload_block_bytes, 64 << 20);
         assert_eq!(s.owners["big #"].dedicated, 1);
         let l = lines(10.0, &s);
-        assert!(l[1].contains("upload owner: assets#-staging"), "{l:?}");
+        assert!(l[1].contains("upload owner: assets-staging"), "{l:?}");
         assert!(l.iter().any(|x| x.contains("dedicated: big #")));
         let a = [10, 20, 3, 4, 5, 6, 7, 8, 9];
         let b = [12, 20, 3, 4, 5, 6, 7, 8, 9];

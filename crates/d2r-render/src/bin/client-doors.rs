@@ -540,7 +540,7 @@ mod imp {
     fn doors_requires_unique_hidden_owner_and_exact_mode() {
         let records = DOORS.iter().filter_map(|d| checked_record("doors", d.1)).collect::<Vec<_>>();
         assert_eq!(records, [15, 16, 23]);
-        assert!(DOORS.iter().all(|d| checked_record("doors", d.1).is_none()));
+        assert!(DOORS.iter().all(|d| checked_record("all", d.1).is_none()));
         assert_eq!(HIDDEN_STEPS.map(|s| s.1), [2, 5, 4]);
         for (_, mode) in HIDDEN_STEPS {
             let row = (42, 16, mode, [30., 10., 50., 60.]);

@@ -111,9 +111,9 @@ fn ident() -> Option<&'static str> {
 const ZSTD_V2_LEVEL: i32 = 9;
 const ZSTD_V2_WLOG: u32 = 27;
 const ZSTD_LDM_MIN_BYTES: usize = 2 << 20;
-const SENTINEL_V_QUOTED: &[u8] = b"\"__D2PB1204_V__\"";
-const SENTINEL_F_QUOTED: &[u8] = b"\"__D2PB1204_F__\"";
-const SENTINEL_W_QUOTED: &[u8] = b"\"__D2PB1204_W__\"";
+const SENTINEL_V_QUOTED: &[u8] = b"\"__D2PB_V__\"";
+const SENTINEL_F_QUOTED: &[u8] = b"\"__D2PB_F__\"";
+const SENTINEL_W_QUOTED: &[u8] = b"\"__D2PB_W__\"";
 /// The marks section after the records of a v1/v2 archive (inside the v2 trailer
 /// digest): this magic, the record count (u32), one byte per record in record order, 1 = the entry
 /// passed `validate_artifact` when it was stored. Readers before 1209 stop after the records.

@@ -23,7 +23,7 @@ pub const PROFILE_HD: &str = "data/global/ui/layouts/_profilehd.json";
 pub const PROFILE_LV: &str = "data/global/ui/layouts/_profilelv.json";
 pub const LAYOUTS: &str = "data/global/ui/layouts/";
 pub const FONT_EXOCET: &str = "data/hd/ui/fonts/exocetblizzardot-medium.otf";
-pub const FONT_FORMAL: &str = "data/hd/ui/fonts/formal_bt.ttf";
+pub const FONT_FORMAL: &str = "data/hd/ui/fonts/formal436bt.ttf";
 pub const FONT_BLIZZARD_GLOBAL: &str = "data/hd/ui/fonts/blizzardglobal-v5_81.ttf";
 /// The installed layout holding `LanguageFontRemapper` (SOURCE, frozen host 3.3.93847).
 pub const GLOBAL_DATA: &str = "data/global/ui/layouts/globaldatahd.json";

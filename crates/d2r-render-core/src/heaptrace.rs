@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(demangle("_ZN3std2rt10lang_start17h0123456789abcdefE"), "std::rt::lang_start");
         assert_eq!(demangle("_ZN63_$LT$alloc..vec..Vec$LT$T$GT$$u20$as$u20$core..clone..Clone$GT$5clone17h0123456789abcdefE"), "<alloc::vec::Vec<T> as core::clone::Clone>::clone");
         assert_eq!(demangle("memcpy"), "memcpy");
-        assert_eq!(demangle("RNvNtNtCsdqObitDJyUX_10d2r_render13map_particles8cast113720extend_catalogue"), "d2r_render::map_particles::cast::extend_catalogue");
+        assert_eq!(demangle("RNvNtNtCsdqObitDJyUX_10d2r_render13map_particles4cast16extend_catalogue"), "d2r_render::map_particles::cast::extend_catalogue");
         // The tracer itself (the test binary has the system allocator, so feed it directly).
         MIN.store(1 << 20, Relaxed);
         sym::init();
