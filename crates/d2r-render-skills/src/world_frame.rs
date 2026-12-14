@@ -319,6 +319,9 @@ pub enum WorldUnitCommand {
     /// asks for the hit overlay of `hit_class` at the unit ([`UnitFeed::hits`]), as the knockback branch of the
     /// hit overlay selector does for the refresh.
     HitRefresh { server_id: u32, generation: u32, revision: u64, hit_class: u8 },
+    /// Optional attack and cast animation rate percentages (clamped 15..=175; `None` = 100% 1x speed).
+    /// Applies to attack modes (`Attack1`, `Attack2`, and confirmed Act II `HirelingJab`) and cast (`Cast`).
+    AnimRates { server_id: u32, generation: u32, attack_rate_pct: Option<u32>, cast_rate_pct: Option<u32> },
 }
 
 /// The rider seat of a mount kind: `D2R_RIDER_BONE`, else the kind's seat bone from [`RIDER_BONES`] (None: the
@@ -412,6 +415,16 @@ pub struct UnitStage {
     pub held: std::collections::BTreeMap<UnitHeld, usize>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TrackedFade {
+    mode: crate::map_units::UnitMode,
+    since: f64,
+    clip_at_change: f64,
+    at: f64,
+    rate_scale: f64,
+    clip: Option<&'static str>,
+}
+
 #[derive(Clone, Debug)]
 struct Tracked {
     unit: WorldUnit,
@@ -419,14 +432,20 @@ struct Tracked {
     facing: Option<f32>,
     /// Host seconds when the current (monmode, token) arrived.
     mode_since: f64,
+    /// Accumulated scaled clip seconds before `mode_rate_since` for the current mode.
+    mode_clip_base: f64,
+    /// Host seconds when the current playback rate began for this mode.
+    mode_rate_since: f64,
+    /// Optional attack rate percent (clamped 15..=175) for attack modes and confirmed Act II Jab.
+    attack_rate_pct: Option<u32>,
+    /// Optional cast rate percent (clamped 15..=175) for cast mode.
+    cast_rate_pct: Option<u32>,
     /// Host seconds when the last spawn or update arrived (the travel start, `speed_xz`).
     moved_since: f64,
     /// The confirmed local Act II Jab receipt revision ([`WorldUnitCommand::HirelingJab`]).
     jab: Option<u64>,
-    /// The last drawn-mode change: the outgoing mode, its start and the change time (host seconds),
-    /// staged as [`external_units::UnitFade`] for [`FADE_KEEP_S`].
-    /// Plus the outgoing skill-bound clip (`sq_state::Drawn::clip`).
-    fade: Option<(crate::map_units::UnitMode, f64, f64, Option<&'static str>)>,
+    /// The last drawn-mode change, staged as [`external_units::UnitFade`] for [`FADE_KEEP_S`].
+    fade: Option<TrackedFade>,
     /// The mode entries before the current one, oldest first (`sq_state::resolve`).
     held: Vec<crate::sq_state::ModeEntry>,
     /// The running classic turn of the drawn facing ([`MonsterTurn`]); None draws `facing` as it is.
@@ -551,6 +570,49 @@ impl Tracked {
         Some(crate::sq_state::ModeEntry { mode, skill, since: self.mode_since })
     }
 
+    fn reset_mode_clock(&mut self, now_s: f64) {
+        self.mode_since = now_s;
+        self.mode_clip_base = 0.0;
+        self.mode_rate_since = now_s;
+    }
+
+    fn rate_scale_for(&self, mode: crate::map_units::UnitMode) -> f64 {
+        use crate::map_units::UnitMode as M;
+        let pct = match mode {
+            M::Attack1 | M::Attack2 => self.attack_rate_pct,
+            M::HirelingJab if self.jab_receipt() => self.attack_rate_pct,
+            M::Cast => self.cast_rate_pct,
+            _ => None,
+        };
+        pct.map_or(1.0, |p| f64::from(p.clamp(15, 175)) / 100.0)
+    }
+
+    fn current_rate_scale(&self) -> f64 {
+        self.render_mode().map_or(1.0, |mode| self.rate_scale_for(mode))
+    }
+
+    fn clip_t_for_draw(&self, draw: &crate::sq_state::Drawn, now_s: f64) -> f64 {
+        if draw.since == self.mode_since {
+            (self.mode_clip_base + (now_s - self.mode_rate_since).max(0.0) * self.rate_scale_for(draw.mode)).max(0.0)
+        } else {
+            (now_s - draw.since).max(0.0)
+        }
+    }
+
+    fn clip_t_at(&self, now_s: f64) -> f64 {
+        match self.draw_state() {
+            Some(draw) => self.clip_t_for_draw(&draw, now_s),
+            None => (self.mode_clip_base + (now_s - self.mode_rate_since).max(0.0) * self.current_rate_scale()).max(0.0),
+        }
+    }
+
+    fn stage_fade(&self, now_s: f64) -> Option<TrackedFade> {
+        let d = self.draw_state()?;
+        let rate_scale = if d.since == self.mode_since { self.rate_scale_for(d.mode) } else { 1.0 };
+        let clip_at_change = self.clip_t_for_draw(&d, now_s);
+        Some(TrackedFade { mode: d.mode, since: d.since, clip_at_change, at: now_s, rate_scale, clip: d.clip })
+    }
+
     /// What the unit draws: SQ / SC through the kind's skill states (`sq_state::resolve`); every
     /// other mode, the Act II Jab receipt and `D2R_MONSTER_SQ=0` as requested.
     fn draw_state(&self) -> Option<crate::sq_state::Drawn> {
@@ -672,6 +734,10 @@ impl WorldUnits {
                         unit,
                         facing,
                         mode_since: now_s,
+                        mode_clip_base: 0.0,
+                        mode_rate_since: now_s,
+                        attack_rate_pct: None,
+                        cast_rate_pct: None,
                         moved_since: now_s,
                         jab: None,
                         fade: None,
@@ -701,14 +767,14 @@ impl WorldUnits {
                         crate::cast_shake::cast(&unit.monstats, skill);
                     }
                     if unit.frozen {
-                        t.frozen_clip_t.get_or_insert((now_s - t.mode_since).max(0.) as f32);
+                        t.frozen_clip_t.get_or_insert(t.clip_t_at(now_s) as f32);
                         t.was_frozen = true;
                         t.fade = None;
                     } else {
                         if t.frozen_clip_t.is_some() {
                             t.frozen_clip_t = None;
                             if !restarted {
-                                t.mode_since = now_s;
+                                t.reset_mode_clock(now_s);
                             }
                         }
                         if !matches!(unit.monmode, 0 | 12) {
@@ -717,11 +783,11 @@ impl WorldUnits {
                         if restarted {
                             // The outgoing drawn mode fades out (map_cows move notes).
                             // The outgoing draw is the resolved one; the old entry is held for a miss.
-                            t.fade = t.draw_state().map(|d| (d.mode, d.since, now_s, d.clip));
+                            t.fade = t.stage_fade(now_s);
                             if let Some(e) = t.entry() {
                                 crate::sq_state::hold(&mut t.held, e);
                             }
-                            t.mode_since = now_s;
+                            t.reset_mode_clock(now_s);
                         }
                     }
                     let old_facing = t.facing;
@@ -751,12 +817,12 @@ impl WorldUnits {
                         // A mode restart of this same batch already staged the outgoing Jab at its own
                         // time (the Update comes first; its restart moved `mode_since` to now). Restaging here would
                         // fade out from the Jab's first pose (`from_t` 0). D2R_MONSTER_JAB_FADE=0: restage.
-                        let staged = jab_fade_on() && t.fade.is_some_and(|(_, _, at, _)| at == now_s);
+                        let staged = jab_fade_on() && t.fade.is_some_and(|f| f.at == now_s);
                         if !staged {
-                            t.fade = t.draw_state().map(|d| (d.mode, d.since, now_s, d.clip));
+                            t.fade = t.stage_fade(now_s);
                         }
                         t.jab = revision;
-                        t.mode_since = now_s;
+                        t.reset_mode_clock(now_s);
                     }
                 }
                 WorldUnitCommand::StateFlags { server_id, generation, flags } => {
@@ -764,7 +830,7 @@ impl WorldUnits {
                         let frozen_now = (flags & external_units::EXT_STATE_FROZEN) != 0;
                         let live = t.render_mode().is_some_and(|m| m.live());
                         if frozen_now && live {
-                            t.state_frozen_clip_t.get_or_insert((now_s - t.mode_since).max(0.) as f32);
+                            t.state_frozen_clip_t.get_or_insert(t.clip_t_at(now_s) as f32);
                         } else {
                             t.state_frozen_clip_t = None;
                         }
@@ -790,6 +856,20 @@ impl WorldUnits {
                     if t.hit_refresh != Some(revision) {
                         t.hit_refresh = Some(revision);
                         out.hits.push(UnitHit { key, hit_class, ground_xz: t.unit.ground_xz, facing: t.facing, monstats: t.unit.monstats.clone() });
+                    }
+                }
+                WorldUnitCommand::AnimRates { server_id, generation, attack_rate_pct, cast_rate_pct } => {
+                    let Some(t) = server_key(generation, server_id).and_then(|k| self.units.get_mut(&k)) else {
+                        out.refused.push((server_id, generation, "anim rates without a spawn"));
+                        continue;
+                    };
+                    let old_scale = t.current_rate_scale();
+                    t.attack_rate_pct = attack_rate_pct.map(|p| p.clamp(15, 175));
+                    t.cast_rate_pct = cast_rate_pct.map(|p| p.clamp(15, 175));
+                    let new_scale = t.current_rate_scale();
+                    if (old_scale - new_scale).abs() > f64::EPSILON {
+                        t.mode_clip_base += (now_s - t.mode_rate_since).max(0.0) * old_scale;
+                        t.mode_rate_since = now_s;
                     }
                 }
             }
@@ -917,14 +997,14 @@ impl WorldUnits {
                 Ok((facing, mode, y)) => {
                     // The resolved draw (a skill state clip, or the state kept on a miss, with its own clock).
                     let draw_state = t.draw_state().unwrap_or(crate::sq_state::Drawn { mode, since: t.mode_since, clip: None });
-                    let (mode, since) = (draw_state.mode, draw_state.since);
+                    let mode = draw_state.mode;
                     let frozen_pose = mode.live()
                         && external_units::monster_states_on()
                         && (t.state_flags & external_units::EXT_STATE_FROZEN) != 0;
                     let clip_t = if frozen_pose {
-                        t.state_frozen_clip_t.unwrap_or_else(|| (now_s - since).max(0.) as f32)
+                        t.state_frozen_clip_t.unwrap_or_else(|| t.clip_t_for_draw(&draw_state, now_s) as f32)
                     } else {
-                        (now_s - since).max(0.) as f32
+                        t.clip_t_for_draw(&draw_state, now_s) as f32
                     };
                     let unit = external_units::ExternalUnit {
                         monstats: u.monstats.clone(),
@@ -949,13 +1029,13 @@ impl WorldUnits {
                         // No fade when the draw did not change (a miss keeps the current state).
                         let fade = (!(u.frozen || frozen_pose)).then(|| {
                             t.fade
-                                .filter(|&(_, _, at, _)| now_s - at < FADE_KEEP_S)
-                                .filter(|&(from, since, _, clip)| (from, since, clip) != (draw_state.mode, draw_state.since, draw_state.clip))
-                                .map(|(from, since, at, from_clip)| external_units::UnitFade {
-                                    from,
-                                    from_t: (now_s - since).max(0.) as f32,
-                                    elapsed: (now_s - at).max(0.) as f32,
-                                    from_clip,
+                                .filter(|f| now_s - f.at < FADE_KEEP_S)
+                                .filter(|f| (f.mode, f.since, f.clip) != (draw_state.mode, draw_state.since, draw_state.clip))
+                                .map(|f| external_units::UnitFade {
+                                    from: f.mode,
+                                    from_t: (f.clip_at_change + (now_s - f.at).max(0.) * f.rate_scale) as f32,
+                                    elapsed: (now_s - f.at).max(0.) as f32,
+                                    from_clip: f.clip,
                                 })
                         }).flatten();
                         store.set_fade(key, fade);
@@ -1413,7 +1493,7 @@ mod tests {
         };
         let key = jab.key().unwrap();
         let revision = |revision| HirelingJab { server_id: 1, generation: 2, revision };
-        let tracked = |unit: WorldUnit, jab| Tracked { unit, facing: None, mode_since: 0., moved_since: 0., jab, fade: None, held: Vec::new(), turn: None, frozen_clip_t: None, was_frozen: false, shattered_emitted: std::cell::Cell::new(false), state_flags: 0, state_frozen_clip_t: None, mount: None, hit_refresh: None };
+        let tracked = |unit: WorldUnit, jab| Tracked { unit, facing: None, mode_since: 0., mode_clip_base: 0., mode_rate_since: 0., attack_rate_pct: None, cast_rate_pct: None, moved_since: 0., jab, fade: None, held: Vec::new(), turn: None, frozen_clip_t: None, was_frozen: false, shattered_emitted: std::cell::Cell::new(false), state_flags: 0, state_frozen_clip_t: None, mount: None, hit_refresh: None };
         assert_eq!(external_units::mode_from_monmode(11), None);
         assert_eq!(tracked(WorldUnit { monmode: 11, ..jab.clone() }, None).render_mode(), None);
         assert_eq!(tracked(unit(1, 2), Some(1)).render_mode(), Some(Mode::Neutral));
@@ -1834,5 +1914,96 @@ mod tests {
         assert_eq!(w.apply(vec![refresh(8)], 1.8).hits.len(), 1, "a new refresh");
         let stray = w.apply(vec![WorldUnitCommand::HitRefresh { server_id: 9, generation: 1, revision: 1, hit_class: 0x4d }], 1.9);
         assert!(stray.hits.is_empty() && stray.refused.len() == 1, "no spawn");
+    }
+
+    #[test]
+    fn anim_rates_scale_attack_jab_and_cast_without_backward_jumps() {
+        use crate::map_units::UnitMode as Mode;
+        use WorldUnitCommand::{AnimRates, HirelingJab, Remove, Spawn, Update};
+        let mut w = WorldUnits::default();
+        let mut store = external_units::ExternalUnits::default();
+        let ready = |_: &str, _: &str| KindReady::Ready;
+        let hire = WorldUnit {
+            server_id: 7,
+            generation: 1,
+            monstats: "act2hire".into(),
+            entity_path: "data/hd/character/enemy/act2hire.json".into(),
+            facing: Some(0.5),
+            monmode: 4, // A1
+            mode_token: 1,
+            ..unit(7, 1)
+        };
+        let key = hire.key().unwrap();
+        let stray = w.apply(vec![AnimRates { server_id: 7, generation: 1, attack_rate_pct: Some(150), cast_rate_pct: Some(125) }], 0.5);
+        assert_eq!(stray.refused.len(), 1);
+
+        // Spawn in A1 with 150% attack rate and 130% cast rate.
+        let feed = w.apply(
+            vec![
+                Spawn(hire.clone()),
+                AnimRates { server_id: 7, generation: 1, attack_rate_pct: Some(150), cast_rate_pct: Some(130) },
+            ],
+            1.0,
+        );
+        assert!(feed.refused.is_empty());
+        w.stage(1.2, &ready, &flat, &mut store);
+        let u = store.get(key).unwrap();
+        assert_eq!(u.mode, Mode::Attack1);
+        assert!((u.clip_t - 0.3).abs() < 1e-5, "0.2s * 1.5 = 0.3s, got {}", u.clip_t);
+
+        // Mid-swing debuff lowers attack rate to 75%: clip advances continuously from 0.3s without jumping back.
+        w.apply(
+            vec![AnimRates { server_id: 7, generation: 1, attack_rate_pct: Some(75), cast_rate_pct: Some(130) }],
+            1.2,
+        );
+        w.stage(1.4, &ready, &flat, &mut store);
+        let u = store.get(key).unwrap();
+        assert!((u.clip_t - 0.45).abs() < 1e-5, "0.3s + 0.2s * 0.75 = 0.45s, got {}", u.clip_t);
+
+        // Confirmed Act II Jab uses attack_rate_pct (clamped to 15..=175).
+        w.apply(
+            vec![
+                HirelingJab { server_id: 7, generation: 1, revision: Some(1) },
+                AnimRates { server_id: 7, generation: 1, attack_rate_pct: Some(250), cast_rate_pct: Some(130) },
+            ],
+            2.0,
+        );
+        w.stage(2.2, &ready, &flat, &mut store);
+        let u = store.get(key).unwrap();
+        assert_eq!(u.mode, Mode::HirelingJab);
+        assert!((u.clip_t - 0.35).abs() < 1e-5, "0.2s * 1.75 (clamped) = 0.35s, got {}", u.clip_t);
+
+        // Cast mode (SC = 7) scales with cast_rate_pct, not attack_rate_pct.
+        w.apply(
+            vec![
+                Update(WorldUnit { monmode: 7, mode_token: 2, ..hire.clone() }),
+                HirelingJab { server_id: 7, generation: 1, revision: None },
+            ],
+            3.0,
+        );
+        w.stage(3.5, &ready, &flat, &mut store);
+        let u = store.get(key).unwrap();
+        assert_eq!(u.mode, Mode::Cast);
+        assert!((u.clip_t - 0.65).abs() < 1e-5, "0.5s * 1.30 = 0.65s, got {}", u.clip_t);
+
+        // Neutral (NU = 1) stays at 1x speed even with rates set.
+        w.apply(vec![Update(WorldUnit { monmode: 1, mode_token: 3, ..hire.clone() })], 4.0);
+        w.stage(4.4, &ready, &flat, &mut store);
+        let u = store.get(key).unwrap();
+        assert_eq!(u.mode, Mode::Neutral);
+        assert!((u.clip_t - 0.4).abs() < 1e-5, "neutral stays 1x, got {}", u.clip_t);
+
+        // Clearing rates or respawning under a new generation returns to 1x speed.
+        w.apply(
+            vec![
+                Remove { server_id: 7, generation: 1 },
+                Spawn(WorldUnit { generation: 2, monmode: 4, mode_token: 4, ..hire }),
+            ],
+            5.0,
+        );
+        let next_key = server_key(2, 7).unwrap();
+        w.stage(5.2, &ready, &flat, &mut store);
+        let u = store.get(next_key).unwrap();
+        assert!((u.clip_t - 0.2).abs() < 1e-5, "new spawn resets to 1x, got {}", u.clip_t);
     }
 }
