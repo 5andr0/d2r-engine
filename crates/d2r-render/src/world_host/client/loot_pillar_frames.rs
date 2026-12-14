@@ -65,7 +65,7 @@ fn pillar_frames() -> Result<(), String> {
         GroundItemHost::loot_pillars(&mut host, &[key]);
         // The drop uses Instant, even with fixed dt. Capture before rendering,
         // decide which frame to keep from its actual post-render state.
-        let mut airborne = false;
+        let mut airborne: Option<([f32; 3], u64)> = None;
         let deadline = Instant::now() + Duration::from_secs(45);
         let (anchor, serial) = loop {
             if Instant::now() >= deadline {
@@ -78,30 +78,52 @@ fn pillar_frames() -> Result<(), String> {
                 .ground_item_actors
                 .as_ref()
                 .ok_or("no ground actors")?;
-            if let Some((arrival, at)) = actors.landed_item(key) {
-                snapshot(&host, "02-landing.png")?;
-                if !airborne || arrival != 1 {
-                    return Err("no observed fresh flight before landing".into());
-                }
-                let mut live = host
-                    .scene
+            let live_pillars = || {
+                host.scene
                     .p_streamer
                     .casts
                     .iter()
-                    .filter(|fx| fx.report.program == FX && !fx.report.finished);
+                    .filter(|fx| fx.report.program == FX && !fx.report.finished)
+            };
+            if let Some((arrival, at)) = actors.landed_item(key) {
+                snapshot(&host, "02-landing.png")?;
+                let Some((flight_at, flight_serial)) = airborne else {
+                    return Err("no observed fresh flight before landing".into());
+                };
+                if arrival != 1 || flight_at != at {
+                    return Err("landing arrival or anchor diverged from flight destination".into());
+                }
+                let mut live = live_pillars();
                 let fx = live.next().ok_or("no pillar at first landing")?;
-                if live.next().is_some() || fx.report.origin != at {
-                    return Err("duplicate or misplaced pillar".into());
+                if live.next().is_some() || fx.report.origin != at || fx.serial() != flight_serial {
+                    return Err("duplicate, restarted, or misplaced pillar at landing".into());
                 }
                 break (at, fx.serial());
             }
-            if !absent(&host) {
-                return Err("pillar before landing".into());
-            }
-            if !airborne && host.ground_item_flights().contains(&(key, 1)) {
-                snapshot(&host, "01-flight.png")?;
-                airborne = true;
+            if let Some((arrival, at)) = actors.destination_item(key) {
+                if arrival != 1 {
+                    return Err("unexpected flight arrival".into());
+                }
+                let mut live = live_pillars();
+                let fx = live.next().ok_or("no pillar during visible drop flight")?;
+                if live.next().is_some() || fx.report.origin != at {
+                    return Err("duplicate or misplaced pillar during flight".into());
+                }
+                if let Some((first_at, first_serial)) = airborne {
+                    if first_at != at || fx.serial() != first_serial {
+                        return Err("pillar restarted or moved during flight".into());
+                    }
+                    grab.borrow_mut().pending.take();
+                } else if host.ground_item_flights().contains(&(key, 1)) {
+                    snapshot(&host, "01-flight.png")?;
+                    airborne = Some((at, fx.serial()));
+                } else {
+                    grab.borrow_mut().pending.take();
+                }
             } else {
+                if !absent(&host) {
+                    return Err("pillar before item destination resolved".into());
+                }
                 grab.borrow_mut().pending.take();
             }
         };
@@ -304,6 +326,7 @@ fn glow_sequence(host: &mut WorldScene, out: &Path, burst: &str) -> Result<(), S
         let actors = host.scene.ground_item_actors.as_ref().ok_or("lost ground actors")?;
         let streamer = &host.scene.p_streamer;
         let burst_id = host.loot_pillars.burst_serial(key);
+        let tracked_pillar = host.loot_pillars.pillar_serial(key);
         let landed = actors.landed_item(key);
         let present_item = (DROP..PICKUP).contains(&i);
         if actors.has_ground_item(key) != present_item
@@ -316,7 +339,8 @@ fn glow_sequence(host: &mut WorldScene, out: &Path, burst: &str) -> Result<(), S
             .filter(|fx| !fx.report.finished && relevant(&fx.report.program)).collect();
         let destination = actors.destination_item(key);
         if !present_item {
-            if burst_id.is_some() || landed.is_some() || destination.is_some() || !live.is_empty()
+            if burst_id.is_some() || tracked_pillar.is_some() || landed.is_some()
+                || destination.is_some() || !live.is_empty()
                 || streamer.instances.values().any(|v| relevant(&v.key))
             {
                 return Err(format!("effect outside item lifetime at {i}"));
@@ -324,42 +348,47 @@ fn glow_sequence(host: &mut WorldScene, out: &Path, burst: &str) -> Result<(), S
         } else {
             let (revision, anchor) = destination.ok_or("missing visible drop destination")?;
             let id = burst_id.ok_or("no early burst serial")?;
-            if revision != 1 || !anchor.iter().all(|v| v.is_finite()) || id == 0 {
-                return Err(format!("invalid arrival at {i}"));
-            }
-            if i == DROP {
-                arrival = Some((anchor, id));
-            }
-            if arrival != Some((anchor, id)) {
-                return Err(format!("destination or burst serial changed at {i}"));
-            }
             let flying = actors.flights().contains(&(key, revision));
             let mut pillars = live.iter().filter(|fx| fx.report.program == PILLAR);
             let pillar = pillars.next().map(|fx| fx.serial());
             if pillars.next().is_some() {
                 return Err(format!("duplicate pillar at {i}"));
             }
+            let pillar_serial = pillar.ok_or_else(|| format!("missing live pillar at {i}"))?;
+            if tracked_pillar != Some(pillar_serial)
+                || revision != 1
+                || !anchor.iter().all(|v| v.is_finite())
+                || id == 0
+                || pillar_serial == 0
+                || pillar_serial == id
+            {
+                return Err(format!("invalid arrival at {i}"));
+            }
+            if i == DROP {
+                arrival = Some((anchor, id, pillar_serial));
+            }
+            if arrival != Some((anchor, id, pillar_serial)) {
+                return Err(format!("destination, burst serial, or pillar serial changed at {i}"));
+            }
             if let Some(at) = landed {
-                if flying || at != (revision, anchor) || i <= DROP || prepared[1].is_none() {
-                    return Err(format!("landing before visible prepared burst or wrong anchor at {i}"));
-                }
-                let serial = pillar.ok_or("no pillar at landing or pillar interrupted")?;
-                if serial == 0 || serial == id || landing.is_some_and(|first| first != serial) {
-                    return Err(format!("invalid pillar identity at {i}"));
+                if flying || at != (revision, anchor) || i <= DROP
+                    || prepared[0].is_none() || prepared[1].is_none()
+                {
+                    return Err(format!(
+                        "landing before visible prepared pillar/burst or wrong anchor at {i}"
+                    ));
                 }
                 if landing.is_none() {
-                    println!("DROP_STAGE landing={i} pillar={serial} burst={id}");
-                    landing = Some(serial);
+                    println!("DROP_STAGE landing={i} pillar={pillar_serial} burst={id}");
+                    landing = Some(i);
                 }
             } else {
-                if !flying || landing.is_some() || pillar.is_some()
-                    || streamer.instances.values().any(|v| v.key == PILLAR)
-                {
-                    return Err(format!("missing flight or premature pillar at {i}"));
+                if !flying || landing.is_some() {
+                    return Err(format!("missing flight or unexpected airborne state at {i}"));
                 }
                 if i == DROP {
                     println!("DROP_STAGE flight=30 item=crs");
-                    println!("DROP_STAGE airborne=30 burst={id}");
+                    println!("DROP_STAGE airborne=30 pillar={pillar_serial} burst={id}");
                 }
             }
             let mut seen_burst = false;
@@ -420,6 +449,14 @@ fn glow_sequence(host: &mut WorldScene, out: &Path, burst: &str) -> Result<(), S
     let [Some(p), Some(b)] = prepared else {
         return Err("missing prepared live records for pillar or burst".into());
     };
+    let Some(land_frame) = landing else {
+        return Err("drop never landed".into());
+    };
+    if p != b || p >= land_frame {
+        return Err(format!(
+            "pillar and burst did not become visible together during flight: prepared_pillar={p} prepared_burst={b} landing={land_frame}"
+        ));
+    }
     println!("DROP_STAGE prepared_pillar={p} prepared_burst={b}");
     println!("DROP_STAGE pickup=150 cleared=30");
     Ok(())

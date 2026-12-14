@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn fresh_glow_starts_at_destination_before_pillar() {
+    fn fresh_glow_and_pillar_start_together_at_destination() {
         let mut p = Pillars::default();
         p.select([7].into_iter());
         let target = Some(Ground::Destination(FIRST));
@@ -181,14 +181,17 @@ mod tests {
 
         p.arriving([7, 7].into_iter());
         assert!(step(&mut p, Some(Ground::Loading), true).is_empty());
-        // First flight has a floor destination but no landed_item yet.
         assert!(p.changes(|_| None, |_| false).1.is_empty());
+        // First flight frame has a floor destination: both burst and pillar start together.
         assert_eq!(step(&mut p, target, true), [Change::Start(7, FIRST)]);
+        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![], vec![(7, FIRST)]));
         p.bursts.0.get_mut(&7).unwrap().serial = Some(42);
+        p.live.insert(7, (FIRST, 100));
+        // Subsequent flight and landing frames keep both live with zero restart or duplication.
         assert!(step(&mut p, target, true).is_empty());
-        assert_eq!(p.changes(|_| Some(FIRST), |_| false).1, vec![(7, FIRST)]);
-        assert!(step(&mut p, target, true).is_empty());
+        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![], vec![]));
         assert_eq!(p.burst_serial(7), Some(42));
+        assert_eq!(p.pillar_serial(7), Some(100));
     }
 
     #[test]
@@ -283,25 +286,66 @@ mod tests {
         p.arriving([7].into_iter());
 
         // Fresh drop in flight: destination is known, item has not landed yet.
+        // Both arrival burst and light pillar start together on the same frame and anchor.
+        let flight_anchor = Some(FIRST).or(None);
         assert_eq!(step(&mut p, Some(Ground::Destination(FIRST)), true), [Change::Start(7, FIRST)]);
+        assert_eq!(p.changes(|_| flight_anchor, |_| true), (vec![], vec![(7, FIRST)]));
         p.bursts.0.get_mut(&7).unwrap().serial = Some(42);
-        assert_eq!(p.changes(|_| None, |_| true), (vec![], vec![]));
-
-        // Still airborne on subsequent frame: burst stays live without replaying, pillar remains absent.
-        assert!(step(&mut p, Some(Ground::Destination(FIRST)), true).is_empty());
-        assert_eq!(p.changes(|_| None, |_| true), (vec![], vec![]));
-
-        // Landing: pillar spawns at the same floor anchor while burst continues undisturbed.
-        assert!(step(&mut p, Some(Ground::Destination(FIRST)), true).is_empty());
-        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![], vec![(7, FIRST)]));
         p.live.insert(7, (FIRST, 100));
         assert_eq!(p.burst_serial(7), Some(42));
+        assert_eq!(p.pillar_serial(7), Some(100));
+
+        // Still airborne on subsequent frame: neither effect replays, restarts, or duplicates.
+        assert!(step(&mut p, Some(Ground::Destination(FIRST)), true).is_empty());
+        assert_eq!(p.changes(|_| flight_anchor, |_| true), (vec![], vec![]));
+        assert_eq!(p.burst_serial(7), Some(42));
+        assert_eq!(p.pillar_serial(7), Some(100));
+
+        // Landing: destination_item transitions to landed_item at the exact same anchor.
+        // Pillar persists smoothly with the same serial and burst continues undisturbed.
+        let landed_anchor = Some(FIRST).or(Some(FIRST));
+        assert!(step(&mut p, Some(Ground::Destination(FIRST)), true).is_empty());
+        assert_eq!(p.changes(|_| landed_anchor, |_| true), (vec![], vec![]));
+        assert_eq!(p.burst_serial(7), Some(42));
+        assert_eq!(p.pillar_serial(7), Some(100));
+
+        // Already-landed item leaving view still keeps its pillar via landed_item fallback.
+        let offscreen_landed = None.or(Some(FIRST));
+        assert_eq!(p.changes(|_| offscreen_landed, |_| true), (vec![], vec![]));
+        assert_eq!(p.pillar_serial(7), Some(100));
 
         // Pickup while selection still holds key: both burst and pillar are retired cleanly.
         assert_eq!(step(&mut p, None, true), [Change::Stop(42)]);
         assert_eq!(p.changes(|_| None, |_| true), (vec![100], vec![]));
         assert_eq!(p.burst_serial(7), None);
+        assert_eq!(p.pillar_serial(7), None);
         assert!(p.bursts.is_empty());
         assert!(p.live.is_empty());
+    }
+
+    #[test]
+    fn filter_deselect_and_reselect_tears_down_both_then_restores_only_pillar() {
+        let mut p = Pillars::default();
+        p.select([7].into_iter());
+        p.arriving([7].into_iter());
+        let target = Some(Ground::Destination(FIRST));
+
+        // Launch both effects together in flight.
+        assert_eq!(step(&mut p, target, true), [Change::Start(7, FIRST)]);
+        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![], vec![(7, FIRST)]));
+        p.bursts.0.get_mut(&7).unwrap().serial = Some(42);
+        p.live.insert(7, (FIRST, 100));
+
+        // Filter deselect stops both effects immediately.
+        p.select(std::iter::empty());
+        assert_eq!(step(&mut p, target, true), [Change::Stop(42)]);
+        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![100], vec![]));
+        assert_eq!(p.burst_serial(7), None);
+        assert_eq!(p.pillar_serial(7), None);
+
+        // Filter re-enable on the same item restores only the pillar without replaying the burst.
+        p.select([7].into_iter());
+        assert!(step(&mut p, target, true).is_empty());
+        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![], vec![(7, FIRST)]));
     }
 }

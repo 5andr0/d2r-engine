@@ -1,5 +1,6 @@
-//! Fresh glow drops can burst at the destination during flight.
-//! Only a settled ground actor can own a persistent pillar.
+//! Fresh glow drops start both the arrival burst and the persistent light pillar
+//! together at the floor destination during flight. Already-settled items spawn
+//! their pillar without replaying the one-shot burst.
 use super::super::item_gleam::GleamOwner;
 use crate::ground_actors::GroundItemActors;
 use crate::map_particles::{
@@ -43,6 +44,11 @@ impl Pillars {
         self.bursts.serial(key)
     }
 
+    #[cfg(test)]
+    pub(super) fn pillar_serial(&self, key: u64) -> Option<u64> {
+        self.live.get(&key).map(|&(_, id)| id)
+    }
+
     pub(super) fn select(&mut self, keys: impl Iterator<Item = u64>) {
         self.selected.clear();
         self.selected.extend(keys);
@@ -50,13 +56,13 @@ impl Pillars {
 
     fn changes(
         &mut self,
-        landed: impl Fn(u64) -> Option<Landing>,
+        anchor: impl Fn(u64) -> Option<Landing>,
         alive: impl Fn(u64) -> bool,
     ) -> (Vec<u64>, Vec<(u64, Landing)>) {
         let mut wanted: BTreeMap<_, _> = self
             .selected
             .iter()
-            .filter_map(|&k| Some((k, landed(k)?)))
+            .filter_map(|&k| Some((k, anchor(k)?)))
             .collect();
         let mut stop = Vec::new();
         self.live.retain(|key, (point, id)| {
@@ -84,9 +90,13 @@ impl Pillars {
             .filter(|(_, fx)| !fx.report.finished)
             .map(|(index, fx)| (fx.serial(), index))
             .collect();
-        // Resolve the one-shot independently of settled pillar creation and renewal.
+        // Start the arrival burst and persistent light pillar together at the same floor anchor.
+        // Fall back to landed_item for already-settled items whose floor point is off-screen.
         self.bursts.frame(&self.selected, s, actors, &active);
-        let (stop, start) = self.changes(|k| actors?.landed_item(k), |id| active.contains_key(&id));
+        let (stop, start) = self.changes(
+            |k| actors.and_then(|g| pillar_anchor(g, k)),
+            |id| active.contains_key(&id),
+        );
         for id in stop {
             if let Some(&index) = active.get(&id) {
                 s.casts[index].hard_kill();
@@ -158,6 +168,10 @@ impl Pillars {
         s.casts.push(fx);
         Ok(serial)
     }
+}
+
+fn pillar_anchor(actors: &GroundItemActors, key: u64) -> Option<Landing> {
+    actors.destination_item(key).or_else(|| actors.landed_item(key))
 }
 
 fn bind() -> Result<Arc<NativeEffect>, String> {
