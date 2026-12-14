@@ -1126,6 +1126,9 @@ pub struct Scene {
     /// The front-end stage heroes (character create / select; `frontend`). None outside it.
     pub frontend: Option<super::frontend::FrontendHeroes>,
     pub(super) frontend_detail: Option<super::frontend::StageDetail>,
+    /// Four-pass HDR Warlock weapon outline pipeline (lazily created on first Warlock weapon frame).
+    pub(crate) warlock_outline: Option<crate::warlock_gpu::WarlockOutlinePass>,
+    pub(crate) warlock_outline_withheld: bool,
     /// The other player units of the connected world (`others`). None until the first.
     pub others: Option<super::others::Others>,
     pub player_actor: Option<crate::map_avatar::Avatars>, // diablo avatars (bounded block): Sorceress + Diablo, loaded once
@@ -2330,6 +2333,8 @@ impl Scene {
             avatar_footsteps: 0,
             frontend: None,
             frontend_detail: None,
+            warlock_outline: None,
+            warlock_outline_withheld: false,
             others: None,
             cast_clock: 0.,
             // Skull cores (installed models through the GameFiles-aware source); any missing input withholds only the core.
@@ -6093,6 +6098,49 @@ impl Scene {
             }
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Particles);
+        if crate::warlock_gpu::outline_enabled() && !self.warlock_outline_withheld {
+            if let Some(fe) = self.frontend.as_ref() {
+                if let Some((def, state)) = fe.warlock_outline_info() {
+                    let needs_init = self
+                        .warlock_outline
+                        .as_ref()
+                        .is_none_or(|p| p.hdr_format() != self.hdr.format());
+                    if needs_init {
+                        match crate::warlock_gpu::WarlockOutlinePass::new(
+                            &self.dev.owner,
+                            &self.args.root,
+                            &self.standard_pipeline,
+                            self.hdr.format(),
+                            def,
+                        ) {
+                            Ok(pass) => self.warlock_outline = Some(pass),
+                            Err(e) => {
+                                println!("warlock outline WITHHELD ({e})");
+                                self.warlock_outline_withheld = true;
+                            }
+                        }
+                    }
+                    if let Some(outline) = self.warlock_outline.as_mut() {
+                        if let Err(e) = outline.encode(
+                            &device,
+                            &queue,
+                            &mut encoder,
+                            &self.hdr,
+                            &self.hdr_v,
+                            &self.depth_v,
+                            f.seconds,
+                            0.0,
+                            def,
+                            Some(state),
+                            |pass, pipe, ps_group| fe.record_warlock_outline(pass, pipe, ps_group),
+                        ) {
+                            println!("warlock outline encode WITHHELD ({e})");
+                            self.warlock_outline_withheld = true;
+                        }
+                    }
+                }
+            }
+        }
         // `D2R_COPY_PROBE=N` times N HDR copies into a scratch
         // texture (no effect on the image; off by default).
         {
@@ -7311,7 +7359,7 @@ impl Scene {
             bench_pass: _,
             support_lease, support_request, support_submitted, body_request, body_frame_owner, body_submitted, render_workers, dev,
             ahead_views, health, args, env, light_sources, camp, sanctuary, emitter_anchor,
-            env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail,
+            env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail, warlock_outline: _, warlock_outline_withheld: _,
             others, player_actor, hide_avatar_dead, unit_at, cast_clock, skull_cores, model_missiles, hammer_body112, standard_bodies,
             vine_death_ahead,
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,

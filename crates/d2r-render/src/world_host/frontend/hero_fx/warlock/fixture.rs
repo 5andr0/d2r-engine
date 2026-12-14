@@ -64,7 +64,7 @@ fn capture(host: &mut FrontendScene, path: &Path) -> Result<(), String> {
 }
 
 const HAND: &str = "vfx_warlock_hand.particles";
-const BLADE: &str = "vfx_levitating_scimitar_objectfx.particles";
+const BLADE: &str = "vfx_levitating_falchion_objectfx.particles";
 
 // Match the live cast first. A cached program alone says nothing about its socket.
 fn socket_program<'a>(
@@ -87,7 +87,7 @@ fn socket_program<'a>(
 #[test]
 fn socket_program_follows_serial_independent_of_cast_order() {
     let hand = "player/vfx_warlock_hand.particles";
-    let blade = "item/vfx_levitating_scimitar_objectfx.particles";
+    let blade = "item/vfx_levitating_falchion_objectfx.particles";
     let casts = [(27, blade), (9, "unrelated"), (14, hand)];
     assert_eq!(socket_program(HAND, 3, 14, casts).unwrap(), hand);
     assert_eq!(socket_program(BLADE, 8, 27, casts).unwrap(), blade);
@@ -116,6 +116,21 @@ fn check_pose(host: &FrontendScene) -> Result<(), String> {
     println!("grip={:?} wrist={:?} dy={dy}", &grip[12..15], &wrist[12..15]);
     if !dy.is_finite() || dy <= 0. {
         return Err("sword grip is not above wrist".into());
+    }
+    if crate::warlock_gpu::fresnel_enabled() && set.warlock_effects.is_none() {
+        return Err("Warlock actor missing decoded WarlockEffectsDefinitionComponent".into());
+    }
+    if crate::warlock_gpu::outline_enabled() {
+        if host.scene.warlock_outline_withheld || host.scene.warlock_outline.is_none() {
+            return Err(format!(
+                "Warlock outline pass not active (initialized={}, withheld={})",
+                host.scene.warlock_outline.is_some(),
+                host.scene.warlock_outline_withheld
+            ));
+        }
+        if heroes.warlock_outline_info().is_none() {
+            return Err("Warlock outline info missing for staged falchion".into());
+        }
     }
     let fx = &host.hero_fx.warlock;
     if !super::super::on() {
@@ -193,7 +208,7 @@ fn installed_warlock_confirmed_selection() -> Result<(), String> {
     let mut source = d2r_assets::source::ExtractedFolder::new(d2r_assets::gamefiles::require().mirror())
         .map_err(|e| e.to_string())?;
     let items = Items::load(&mut source)?;
-    let worn = vec![("scm".to_owned(), "rarm".to_owned())];
+    let worn = vec![("flc".to_owned(), "rarm".to_owned())];
     let gfx = items.worn_components(&worn)?;
     assert_ne!(gfx, [0xff; 11]);
     let live: [LiveColored; 1] = [("Warlock".into(), "Warlock".into(), gfx, [0xff; 11], vec![], 0)];
@@ -203,7 +218,7 @@ fn installed_warlock_confirmed_selection() -> Result<(), String> {
     assert_eq!(hero.family, "1hs");
     assert!(hero.selected.is_none());
     let sword = hero.items.iter().find(|i| i.slot == 5).ok_or("missing sword")?;
-    assert_eq!(sword.unit, items.unit_path("scm")?);
+    assert_eq!(sword.unit, items.unit_path("flc")?);
     println!("{} {} {}", hero.clip, sword.unit, sword.socket);
     let mut host = FrontendScene::open(root, "dx12", SIZE, &stages)?;
     let result = (|| -> Result<(), String> {

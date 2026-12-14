@@ -377,6 +377,7 @@ pub fn skin_maps_missing(maps: &d2r_assets::model::TextureMaps) -> Vec<&'static 
 pub struct SkinGroup {
     pub first_index: u32,
     pub index_count: u32,
+    pub material_name: String,
     pub maps: d2r_assets::model::TextureMaps,
     pub material: SkinMaterial,
 }
@@ -392,6 +393,8 @@ pub struct SkinMesh {
     pub raw_facts: Value,
     /// Index of the same mesh in the actor's Standard body meshes (its fallback draws).
     pub body_mesh: usize,
+    /// True when this mesh belongs to the actor's `rarm` unit part.
+    pub is_rarm: bool,
 }
 impl SkinMesh {
     /// Checks the raw28 rows against the decoded model ([`crate::map_hair::check_raw28`]).
@@ -399,7 +402,7 @@ impl SkinMesh {
     /// across model components, so the fallback draws are matched by index, not by name).
     pub fn new(raw: &d2r_assets::vertex::RawVertexStream, mesh: &d2r_assets::model::Mesh, palette: &[u32], groups: Vec<SkinGroup>, body_mesh: usize) -> Result<Self> {
         let raw_facts = crate::map_hair::check_raw28(raw, mesh)?;
-        Ok(Self { name: mesh.name.clone(), raw28: raw.bytes().to_vec(), indices: mesh.indices.clone(), palette: palette.to_vec(), groups, raw_facts, body_mesh })
+        Ok(Self { name: mesh.name.clone(), raw28: raw.bytes().to_vec(), indices: mesh.indices.clone(), palette: palette.to_vec(), groups, raw_facts, body_mesh, is_rarm: false })
     }
 }
 /// The Standard body draws (body mesh index, first index) the skin replaces while bound.
@@ -556,6 +559,8 @@ pub struct SkinGpu {
     meshes: Vec<SkinMeshGpu>,
     roots: Vec<wgpu::Buffer>,
     ps2: wgpu::Buffer,
+    ps2_rarm: Option<wgpu::Buffer>,
+    warlock_effects: Option<(d2r_assets::warlock_effects::ModelEffects, u32)>,
     ps4: wgpu::Buffer,
     donor_ps6: Option<wgpu::Buffer>,
     _static: Vec<wgpu::Buffer>,
@@ -600,7 +605,7 @@ impl SkinGpu {
     pub(crate) fn bind_surface(owner: &crate::precise_stage::PreciseOwner, root: &std::path::Path,
         program: &d2r_shader_iridia::PreparedGraphics, lut: Option<wgpu::Texture>, pass: SurfacePass, meshes: &[SkinMesh],
         views: &[(String,wgpu::TextureView)], lights: &[wgpu::Buffer;3], first_bank: &[u8], donor_images: &[(u32,wgpu::TextureView)], shadows: Option<crate::map_standard::StandardShadows<'_>>) -> Result<Self> {
-        Self::bind_surface_geometry(owner, root, program, lut, pass, meshes, views, lights, first_bank, donor_images, shadows, None)
+        Self::bind_surface_with_warlock(owner, root, program, lut, pass, meshes, views, lights, first_bank, donor_images, shadows, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -608,6 +613,15 @@ impl SkinGpu {
         program: &d2r_shader_iridia::PreparedGraphics, lut: Option<wgpu::Texture>, pass: SurfacePass, meshes: &[SkinMesh],
         views: &[(String,wgpu::TextureView)], lights: &[wgpu::Buffer;3], first_bank: &[u8], donor_images: &[(u32,wgpu::TextureView)], shadows: Option<crate::map_standard::StandardShadows<'_>>,
         geometry: Option<&std::collections::BTreeMap<usize, (wgpu::Buffer, wgpu::Buffer)>>) -> Result<Self> {
+        Self::bind_surface_with_warlock(owner, root, program, lut, pass, meshes, views, lights, first_bank, donor_images, shadows, geometry, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_surface_with_warlock(owner: &crate::precise_stage::PreciseOwner, root: &std::path::Path,
+        program: &d2r_shader_iridia::PreparedGraphics, lut: Option<wgpu::Texture>, pass: SurfacePass, meshes: &[SkinMesh],
+        views: &[(String,wgpu::TextureView)], lights: &[wgpu::Buffer;3], first_bank: &[u8], donor_images: &[(u32,wgpu::TextureView)], shadows: Option<crate::map_standard::StandardShadows<'_>>,
+        geometry: Option<&std::collections::BTreeMap<usize, (wgpu::Buffer, wgpu::Buffer)>>,
+        warlock: Option<(&d2r_assets::warlock_effects::ModelEffects, u32, &crate::warlock_gpu::WarlockEffectTextures)>) -> Result<Self> {
         use crate::map_hair::{HAIR_ROOTS, PALETTE_BYTES, Res, compare_sites, table_sampler};
         use crate::need;
         use crate::precise_stage as ps;
@@ -623,7 +637,23 @@ impl SkinGpu {
         // Static CBs (bank roots written per frame by `stage`).
         let uniform = |label: &str, bytes: &[u8]| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents: bytes, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST });
         let roots: Vec<wgpu::Buffer> = HAIR_ROOTS.iter().map(|(n, r)| uniform(n, &first_bank[r * 1536..(r + 1) * 1536])).collect();
-        let ps2 = uniform("1138 skin PS CB2 (steady root16 + colourisation identity)", &skin_root16(first_bank)?);
+        let mut base_r16 = skin_root16(first_bank)?;
+        if warlock.is_some() {
+            d2r_assets::warlock_effects::write_cb2_slice(&mut base_r16, None, d2r_assets::warlock_effects::ModelRole::Disabled, None).map_err(bad)?;
+        }
+        let ps2 = uniform("skin PS CB2", &base_r16);
+        let ps2_rarm = if let Some((def, mask_channel, _)) = warlock {
+            let mut rarm_r16 = base_r16.clone();
+            let role = if crate::warlock_gpu::fresnel_enabled() {
+                d2r_assets::warlock_effects::ModelRole::Arm { mask_channel }
+            } else {
+                d2r_assets::warlock_effects::ModelRole::Disabled
+            };
+            d2r_assets::warlock_effects::write_cb2_slice(&mut rarm_r16, Some(def), role, None).map_err(bad)?;
+            Some(uniform("skin PS CB2 (warlock rarm)", &rarm_r16))
+        } else {
+            None
+        };
         let ps4 = uniform("1138 skin PS CB4 (donor source root 18)", &[0u8; 1536]);
         let donor_ps6 = shadows.is_none().then(|| uniform("1138 skin PS CB6 (donor source root 20)", &[0u8; 1536]));
         let ps6 = shadows.map(|shadow| shadow.spot_matrices).or(donor_ps6.as_ref()).expect("material CB6");
@@ -655,11 +685,14 @@ impl SkinGpu {
         }
 
         // Sealed null-SRV slots: a 1x1 zero image of the declared kind (D3D12 null SRV reads 0).
-        let fixture_bindings: Vec<u32> = if pass == SurfacePass::PlayerSkin {
+        let mut fixture_bindings: Vec<u32> = if pass == SurfacePass::PlayerSkin {
             skin_null_fixtures()?.iter().map(|f| f["binding"].as_u64().map(|b| b as u32).ok_or_else(|| bad("null fixture binding"))).collect::<Result<_>>()?
         } else {
             [20,21,22,23,24,30,31,32,33,39,40,41,44,45,46,47,48].map(|s|s+32).to_vec()
         };
+        if warlock.is_some() {
+            fixture_bindings.retain(|b| !(52..=56).contains(b));
+        }
         let mut images: Vec<wgpu::Texture> = vec![];
         let mut zero: Vec<((ps::TexDim, bool), wgpu::TextureView)> = vec![];
         for r in fs.bindings() {
@@ -725,7 +758,7 @@ impl SkinGpu {
                     let resource = match (r.binding, r.kind) {
                         (0, _) => Res::Buffer(roots[2].clone()),
                         (1, _) => Res::Buffer(roots[3].clone()),
-                        (2, _) => Res::Buffer(ps2.clone()),
+                        (2, _) => Res::Buffer(if m.is_rarm { ps2_rarm.as_ref().unwrap_or(&ps2).clone() } else { ps2.clone() }),
                         (3, _) => Res::Buffer(roots[4].clone()),
                         (4, _) => Res::Buffer(ps4.clone()),
                         (6, _) => Res::Buffer(ps6.clone()),
@@ -735,6 +768,11 @@ impl SkinGpu {
                         (40, _) => Res::Buffer(lights[2].clone()),
                         (72, ps::BindingKind::Texture { .. }) if shadows.is_some() => Res::View(shadows.unwrap().spots.clone()),
                         (48, ps::BindingKind::Texture { .. }) => Res::View(lut_view.clone().ok_or_else(||bad("missing preintegrated skin LUT"))?),
+                        (b @ 52..=56, ps::BindingKind::Texture { .. }) if warlock.is_some() => {
+                            let (_, _, textures) = warlock.unwrap();
+                            let v = textures.view_for_slot(b - 32, 0x200, &g.material_name).ok_or_else(|| bad(format!("warlock skin texture t{}", b - 32)))?;
+                            Res::View(v.clone())
+                        }
                         (b @ (42 | 43 | 44 | 45 | 47), _) => {
                             let name = SKIN_MAPS.iter().find(|(s, _)| *s == b - 32).map(|(_, n)| *n).ok_or_else(|| bad("skin map slot"))?;
                             let path = g.maps.get(name).ok_or_else(|| bad(format!("{}: skin map {name}", m.name)))?;
@@ -808,6 +846,8 @@ impl SkinGpu {
             meshes: gpu_meshes,
             roots,
             ps2,
+            ps2_rarm,
+            warlock_effects: warlock.map(|(def, ch, _)| (def.clone(), ch)),
             ps4,
             donor_ps6,
             _static: vec![draw_word],
@@ -845,10 +885,32 @@ impl SkinGpu {
     }
     /// [`Self::stage`] into any write sink (the player stage's belt).
     pub fn stage_via(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], source_bank: &[u8], skin: &[[f32; 16]]) -> Result<()> {
-        self.stage_surface_via(queue, bank, source_bank, skin, false)
+        self.stage_surface_via_warlock(queue, bank, source_bank, skin, false, None)
+    }
+    /// [`Self::stage_via`] with live Warlock runtime state for `rarm` skin FRESNEL parameters.
+    pub fn stage_warlock_via(
+        &mut self,
+        queue: &mut dyn crate::upload::Write,
+        bank: &[u8],
+        source_bank: &[u8],
+        skin: &[[f32; 16]],
+        warlock_state: Option<&d2r_assets::warlock_effects::RuntimeState>,
+    ) -> Result<()> {
+        self.stage_surface_via_warlock(queue, bank, source_bank, skin, false, warlock_state)
     }
     /// [`Self::stage_surface`] into any write sink.
     pub(crate) fn stage_surface_via(&mut self, queue: &mut dyn crate::upload::Write, bank: &[u8], source_bank: &[u8], skin: &[[f32; 16]], authored_palette: bool) -> Result<()> {
+        self.stage_surface_via_warlock(queue, bank, source_bank, skin, authored_palette, None)
+    }
+    fn stage_surface_via_warlock(
+        &mut self,
+        queue: &mut dyn crate::upload::Write,
+        bank: &[u8],
+        source_bank: &[u8],
+        skin: &[[f32; 16]],
+        authored_palette: bool,
+        warlock_state: Option<&d2r_assets::warlock_effects::RuntimeState>,
+    ) -> Result<()> {
         use crate::map_hair::{HAIR_ROOTS, palette_bytes};
         let n = crate::map_terrain::BANK_BYTES;
         crate::need(bank.len() == n && source_bank.len() == n, "whole28 banks")?;
@@ -860,7 +922,20 @@ impl SkinGpu {
         if matches!(self.pass, SurfacePass::Ghost(..)) {
             root16[19 * 16 + 8..19 * 16 + 12].copy_from_slice(&crate::map_ghostly::OPACITY.to_le_bytes());
         }
+        if self.warlock_effects.is_some() {
+            d2r_assets::warlock_effects::write_cb2_slice(&mut root16, None, d2r_assets::warlock_effects::ModelRole::Disabled, None).map_err(bad)?;
+        }
         queue.write(&self.ps2, 0, &root16);
+        if let (Some(ps2_rarm), Some((def, mask_channel))) = (&self.ps2_rarm, &self.warlock_effects) {
+            let mut rarm_r16 = root16.clone();
+            let role = if crate::warlock_gpu::fresnel_enabled() {
+                d2r_assets::warlock_effects::ModelRole::Arm { mask_channel: *mask_channel }
+            } else {
+                d2r_assets::warlock_effects::ModelRole::Disabled
+            };
+            d2r_assets::warlock_effects::write_cb2_slice(&mut rarm_r16, Some(def), role, warlock_state).map_err(bad)?;
+            queue.write(ps2_rarm, 0, &rarm_r16);
+        }
         match self.pass {
             SurfacePass::CutoutDepth(cutoff) => queue.write(&self.ps4, 0, &cutoff.to_le_bytes()),
             SurfacePass::Ghost(_, material) => queue.write(&self.ps4, 0, bytemuck::cast_slice(&material.block)),

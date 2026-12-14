@@ -103,7 +103,7 @@ fn meshes(bytes: &[u8], visible: u32) -> Result<(Vec<ActorMesh>, Option<crate::f
                 let path = section.texture_maps.get(*name).filter(|s| !s.is_empty()).ok_or_else(|| bad(format!("missing {name}")))?;
                 Ok(((*name).into(), path.replace('\\', "/").to_ascii_lowercase()))
             }).collect::<Result<_>>()?;
-            groups.push(ActorGroup { first_index: section.first_index, index_count: section.index_count, maps, block });
+            groups.push(ActorGroup { first_index: section.first_index, index_count: section.index_count, material_name: section.material_name, maps, block });
         }
         if groups.is_empty() { continue; }
         let raw = mesh.raw_vertices;

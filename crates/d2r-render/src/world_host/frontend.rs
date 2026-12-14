@@ -672,6 +672,10 @@ pub struct FrontendHeroes {
     /// (look, own actor's slot of the shown stage, slot index of the shown stage)
     staged_looks: Vec<(usize, Option<usize>, usize)>,
     staged_items: Vec<String>,
+    /// Staged held-weapon keys eligible for the Warlock four-pass HDR weapon outline.
+    staged_outline_items: Vec<String>,
+    /// Authored Warlock model effects definition and current runtime state for staged outline weapons.
+    warlock_outline_state: Option<(d2r_assets::warlock_effects::ModelEffects, d2r_assets::warlock_effects::RuntimeState)>,
     /// Bodies and item units staged in the last frame.
     pub drawn: [usize; 2],
     /// The chosen create hero (slot index of the shown stage): it plays its selected pose.
@@ -857,7 +861,7 @@ impl FrontendHeroes {
             }
         }
         let staged_once = vec![false; looks.len()];
-        Ok(Self { looks, act1_skin_looks: BTreeSet::new(), items, item_rigs, copies: BTreeMap::new(), tint, body_tints: BTreeMap::new(), stages: slots, active: None, ring: None, ring_frame: 0, staged_looks: vec![], staged_items: vec![], drawn: [0; 2], chosen: None, placed_chosen: None,
+        Ok(Self { looks, act1_skin_looks: BTreeSet::new(), items, item_rigs, copies: BTreeMap::new(), tint, body_tints: BTreeMap::new(), stages: slots, active: None, ring: None, ring_frame: 0, staged_looks: vec![], staged_items: vec![], staged_outline_items: vec![], warlock_outline_state: None, drawn: [0; 2], chosen: None, placed_chosen: None,
             staged_once, prestage: vec![], prestage_now: false, prestage_warm: false, prestaged_last: 0, stage_act1: vec![] })
     }
 
@@ -1056,6 +1060,8 @@ impl FrontendHeroes {
         let _span = d2r_assets::hitch::span("realm hero stage"); // timing only
         self.staged_looks.clear();
         self.staged_items.clear();
+        self.staged_outline_items.clear();
+        self.warlock_outline_state = None;
         self.drawn = [0; 2];
         let Some((stage, only)) = self.active else { return Ok(()) };
         // The spot shadow receivers (spot_shadow): the installed receiver pipeline and the spot texel offsets.
@@ -1091,8 +1097,9 @@ impl FrontendHeroes {
         let mut errors = vec![];
         let mut worlds: BTreeMap<String, Vec<(usize, [f32; 16])>> = BTreeMap::new();
         let mut skin_rows: BTreeMap<String, Vec<(String, Vec<(String, Vec<u8>)>)>> = BTreeMap::new();
+        let mut outline_candidates: BTreeSet<String> = BTreeSet::new();
         let act1_skin = crate::spot_shadow::act1_skin_active(pipeline);
-        let Self { looks, act1_skin_looks, items, item_rigs, copies, tint, body_tints, stages, staged_looks, staged_items, staged_once, prestage, prestage_now, prestage_warm, prestaged_last, stage_act1, .. } = self;
+        let Self { looks, act1_skin_looks, items, item_rigs, copies, tint, body_tints, stages, staged_looks, staged_items, staged_outline_items, warlock_outline_state, staged_once, prestage, prestage_now, prestage_warm, prestaged_last, stage_act1, .. } = self;
         if staged_once.len() < looks.len() {
             staged_once.resize(looks.len(), false); // late looks (put_slot)
         }
@@ -1234,6 +1241,18 @@ impl FrontendHeroes {
                     let bone = actor.set().bone_index(item.socket).ok_or_else(|| format!("no socket {}", item.socket))?;
                     let socket = pose.world.get(bone).ok_or("socket bone outside the pose")?;
                     let w = d2r_animation::multiply(&d2r_animation::multiply(&item.local, socket), &world);
+                    if matches!(item.slot, 5 | 6) {
+                        if let Some(def) = actor.set().warlock_effects.as_ref() {
+                            let state = actor
+                                .warlock_state()
+                                .copied()
+                                .unwrap_or_else(|| d2r_assets::warlock_effects::RuntimeState::from_definition(def));
+                            if state.weapon_outline_enabled && state.weapon_outline_intensity > 0.0 {
+                                outline_candidates.insert(draw.clone());
+                                *warlock_outline_state = Some((def.clone(), state));
+                            }
+                        }
+                    }
                     worlds.entry(draw).or_default().extend((0..n).map(|m| (m, w)));
                 }
                 Ok(())
@@ -1267,7 +1286,12 @@ impl FrontendHeroes {
             let staged = models.stage_terrain(device, queue, pipe, &mut ring, &tinted, windows, terrain, w);
             let staged = staged.map_err(|e| e.to_string()).and_then(|()| crate::equip::write_skin(models, queue, skin_rows.get(unit)));
             match staged {
-                Ok(()) if models.drawn_last_frame == w.len() => staged_items.push(unit.clone()),
+                Ok(()) if models.drawn_last_frame == w.len() => {
+                    if outline_candidates.contains(unit) {
+                        staged_outline_items.push(unit.clone());
+                    }
+                    staged_items.push(unit.clone());
+                }
                 Ok(()) => errors.push(format!("{unit}: {} of {} instances staged", models.drawn_last_frame, w.len())),
                 Err(e) => errors.push(format!("{unit}: {e}")),
             }
@@ -1309,6 +1333,33 @@ impl FrontendHeroes {
                 models.record(pass);
             }
         }
+    }
+
+    /// Returns the active Warlock model effects definition and runtime state when at least one
+    /// Warlock weapon was staged this frame for the four-pass HDR weapon outline.
+    pub fn warlock_outline_info(
+        &self,
+    ) -> Option<(&d2r_assets::warlock_effects::ModelEffects, &d2r_assets::warlock_effects::RuntimeState)> {
+        if self.staged_outline_items.is_empty() {
+            return None;
+        }
+        self.warlock_outline_state.as_ref().map(|(def, state)| (def, state))
+    }
+
+    /// Records the staged Warlock weapons into an outline render pass (`ps_models_outline_p`).
+    pub fn record_warlock_outline(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        ps_group: &wgpu::BindGroup,
+    ) -> usize {
+        let mut drawn = 0;
+        for unit in &self.staged_outline_items {
+            if let Some(models) = self.items.get(unit).map(|m| &m.0).or_else(|| self.copies.get(unit).map(|c| &c.0)) {
+                drawn += models.record_outline(pass, pipeline, ps_group);
+            }
+        }
+        drawn
     }
 }
 
@@ -2240,7 +2291,7 @@ impl FrontendScene {
             h.prestage_now = std::mem::take(&mut self.idle);
             h.prestage_warm = self.open_warm && self.warming;
         }
-        if let Some(h) = self.scene.frontend.as_ref() {
+        if let Some(h) = self.scene.frontend.as_mut() {
             self.hero_fx.frame(h, self.active, &mut self.scene.p_streamer, &self.scene.args.root);
         }
         self.hero_fx.prepare_attachments(&mut self.scene, &f.projection);

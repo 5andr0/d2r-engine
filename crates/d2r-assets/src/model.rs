@@ -20,6 +20,7 @@ pub struct TopologyGroup {
     pub first_index: u32,
     pub index_count: u32,
     pub material: u32,
+    pub material_name: String,
     pub texture_maps: TextureMaps,
     /// Original material `ExtendedData.technique` (e.g. `StandardMaterial`, `GrungeMaterial`, `TerrainMaterial`).
     pub technique: Option<String>,
@@ -245,6 +246,10 @@ pub fn read_model(r: &mut Reader) -> Result<Model> {
         if r.has(node, "MaterialBindings")? {
             for binding in array(r, node, "MaterialBindings")? {
                 let material = object(r, binding, "Material")?;
+                let mut material_name = String::new();
+                if material.data.valid() && material.type_ref.valid() && r.has(material, "Name")? {
+                    material_name = string(r, material, "Name")?;
+                }
                 let mut maps = TextureMaps::new();
                 material_maps(r, material, &mut maps, "", 0)?;
                 let mut technique = None;
@@ -257,7 +262,7 @@ pub fn read_model(r: &mut Reader) -> Result<Model> {
                         }
                     }
                 }
-                materials.push((maps, technique));
+                materials.push((material_name, maps, technique));
             }
         }
         let mut groups = vec![];
@@ -272,11 +277,12 @@ pub fn read_model(r: &mut Reader) -> Result<Model> {
                         && (material as usize) < materials.len(),
                     "Original group range/material out of bounds",
                 )?;
-                let (ref maps, ref technique) = materials[material as usize];
+                let (ref material_name, ref maps, ref technique) = materials[material as usize];
                 groups.push(TopologyGroup {
                     first_index: first * 3,
                     index_count: count * 3,
                     material,
+                    material_name: material_name.clone(),
                     texture_maps: maps.clone(),
                     technique: technique.clone(),
                 });
@@ -287,11 +293,12 @@ pub fn read_model(r: &mut Reader) -> Result<Model> {
                 !skinned && materials.len() <= 1,
                 "Missing topology groups for material splitting",
             )?;
-            let (maps, technique) = materials.first().cloned().unwrap_or_default();
+            let (material_name, maps, technique) = materials.first().cloned().unwrap_or_default();
             groups.push(TopologyGroup {
                 first_index: 0,
                 index_count: topology_indices.len() as u32,
                 material: 0,
+                material_name,
                 texture_maps: maps,
                 technique,
             });

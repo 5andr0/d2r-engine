@@ -383,6 +383,7 @@ fn fast_cursor_pick_matches_legacy_depth_and_hits() {
         groups: vec![ActorGroup {
             first_index: 0,
             index_count: 3,
+            material_name: String::new(),
             maps: Default::default(),
             block: [0; 4],
         }],
@@ -402,6 +403,7 @@ fn fast_cursor_pick_matches_legacy_depth_and_hits() {
         groups: vec![ActorGroup {
             first_index: 0,
             index_count: 3,
+            material_name: String::new(),
             maps: Default::default(),
             block: [0; 4],
         }],

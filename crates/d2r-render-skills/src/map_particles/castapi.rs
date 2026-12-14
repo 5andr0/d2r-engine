@@ -696,6 +696,10 @@ pub trait EffectMotion: Send + Sync {
     fn host_int_at(&self, _t: f32) -> Option<(&'static str, i32)> {
         None
     }
+    /// A float host attribute at unit age `t` (e.g. `__a_WarlockEffectValue`). Default: none.
+    fn host_float_at(&self, _t: f32) -> Option<(&'static str, f32)> {
+        None
+    }
     /// The committed path updates of a unit whose
     /// missile tests units once per path update (classic `MISSMODE_HandleMissileCollision` on the Step.cpp saved
     /// steps). cast hands them to the unit's hitend flight. None (default): the drawn-path sampling.

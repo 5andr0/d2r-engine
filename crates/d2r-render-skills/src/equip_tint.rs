@@ -50,7 +50,7 @@ const ROOT16_AT: usize = 16 * 1536;
 pub const COLOUR_ROWS_BYTES: usize = 0x120;
 /// CB2[20].z: the mask floor.
 pub const MASK_FLOOR_AT: usize = 0x148;
-/// CB2[27].x: the t20..t24 branch switch.
+/// CB2[27].x: the Fresnel branch switch (`0x1B0`), followed by CB2[27].y (`0x1B4`) outline gate.
 pub const BRANCH_AT: usize = 0x1B0;
 
 /// Writes item colour directly into a 1,536-byte root16 (PS CB2) slice without cloning
@@ -62,7 +62,18 @@ pub fn apply_tint_root16_slice(root16: &mut [u8], cb2: &[u8]) -> Result<(), Stri
     root16[..COLOUR_ROWS_BYTES].copy_from_slice(&cb2[..COLOUR_ROWS_BYTES]);
     root16[MASK_FLOOR_AT..MASK_FLOOR_AT + 4].copy_from_slice(&cb2[MASK_FLOOR_AT..MASK_FLOOR_AT + 4]);
     root16[BRANCH_AT..BRANCH_AT + 4].copy_from_slice(&0f32.to_le_bytes());
+    root16[BRANCH_AT + 4..BRANCH_AT + 8].copy_from_slice(&0f32.to_le_bytes());
     Ok(())
+}
+
+/// Writes Warlock Fresnel and outline constants into a 1,536-byte root16 (PS CB2) slice.
+pub fn apply_warlock_model_effects_root16_slice(
+    root16: &mut [u8],
+    def: Option<&d2r_assets::warlock_effects::ModelEffects>,
+    role: d2r_assets::warlock_effects::ModelRole,
+    state: Option<&d2r_assets::warlock_effects::RuntimeState>,
+) -> Result<(), String> {
+    d2r_assets::warlock_effects::write_cb2_slice(root16, def, role, state)
 }
 
 /// Writes the item colour into a whole28 bank's root16: CB2 0x000..0x11F and the mask floor from `cb2`
@@ -693,8 +704,21 @@ impl BodyTints {
             }
         }
         let mut all_ready = true;
+        let split_rarm = actor.set.warlock_effects.is_some();
+        let mut grouped: Vec<((u32, u32), Vec<&'static str>)> = Vec::new();
         for (colour, parts) in crate::equip::tint::body_groups(selectors) {
-            let mut slot = old.iter().position(|g| g.0 == colour).and_then(|i| old.swap_remove(i).2);
+            if split_rarm && parts.len() > 1 && parts.contains(&"rarm") {
+                let others: Vec<&'static str> = parts.into_iter().filter(|&p| p != "rarm").collect();
+                if !others.is_empty() {
+                    grouped.push((colour, others));
+                }
+                grouped.push((colour, vec!["rarm"]));
+            } else {
+                grouped.push((colour, parts));
+            }
+        }
+        for (colour, parts) in grouped {
+            let mut slot = old.iter().position(|g| g.0 == colour && g.1 == parts).and_then(|i| old.swap_remove(i).2);
             let cb2 = tint.cb2(colour).cloned();
             let (Some(cb2), Some(body)) = (cb2, tint.body_pipeline()) else {
                 all_ready = false;

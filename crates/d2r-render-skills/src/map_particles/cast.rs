@@ -3693,6 +3693,10 @@ impl CastFx {
             if let Some((name, v)) = self.motion.as_ref().and_then(|m| m.host_int_at(t)) {
                 self.inst.set_host_int(name, v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
             }
+            // A host float that the motion sets at this age (e.g. `__a_WarlockEffectValue`).
+            if let Some((name, v)) = self.motion.as_ref().and_then(|m| m.host_float_at(t)) {
+                self.inst.set_host_float(name, v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
+            }
             // SpawnVFXConnected target bone (`__a_TargetBone`) rewritten every tick.
             if let Some((name, v, ty)) = self.motion.as_ref().and_then(|m| m.host_float3_at(t)) {
                 self.inst.set_host_float3(name, v, ty).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;

@@ -150,11 +150,58 @@ fn timelines_of(skeleton: &str) -> Option<String> {
     skeleton.rsplit_once("/skeleton/").map(|(dir, _)| format!("{dir}/animation/combined.timelines"))
 }
 
+/// One `AnimateWarlockEffect` timeline event driving arm Fresnel, weapon outline, or hand VFX intensity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WarlockEffectEvent {
+    pub time: f32,
+    pub duration: f32,
+    pub effect_type: u32,
+    pub part: u32,
+    pub start_value: f32,
+    pub end_value: f32,
+    pub easing: u32,
+    pub use_current_as_start: bool,
+}
+
+/// Parses `AnimateWarlockEffect` events for `clip` from `combined.timelines`.
+pub fn warlock_effect_events(tl: &Value, clip: &str) -> Vec<WarlockEffectEvent> {
+    let mut out = Vec::new();
+    let Some(events) = tl["timelines"][clip]["animationEvents"].as_array() else {
+        return out;
+    };
+    for e in events {
+        if e["type"].as_str() != Some("AnimateWarlockEffect") {
+            continue;
+        }
+        let p: BTreeMap<&str, &Value> = e["eventParams"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|x| Some((x["parameterName"].as_str()?, &x["value"])))
+            .collect();
+        let u = |k: &str| p.get(k).and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let f = |k: &str| p.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+        let b = |k: &str| p.get(k).and_then(|v| v.as_bool()).unwrap_or(false);
+        out.push(WarlockEffectEvent {
+            time: e["eventTimestamp"].as_f64().unwrap_or(0.0) as f32,
+            duration: e["duration"].as_f64().unwrap_or(0.0) as f32,
+            effect_type: u("warlockEffectType"),
+            part: u("warlockEffectPart"),
+            start_value: f("startValue"),
+            end_value: f("endValue"),
+            easing: u("easingFunction"),
+            use_current_as_start: b("useCurrentValueAsStart"),
+        });
+    }
+    out
+}
+
 /// The clip effects of every chosen create hero of `specs`: entity -> its chosen clips; the programs with the
 /// longest clip that plays them (pack clock); notes.
 #[derive(Clone, Debug, Default)]
 pub struct HeroFxPlan {
     pub entities: BTreeMap<String, HeroClips>,
+    pub warlock_anims: BTreeMap<String, BTreeMap<String, Vec<WarlockEffectEvent>>>,
     pub programs: Vec<(String, f32)>,
     pub notes: Vec<String>,
 }
@@ -198,6 +245,18 @@ pub fn plan(root: &Path, specs: &[StageSpec]) -> HeroFxPlan {
                 }
                 Err(e) => plan.notes.push(format!("{path}: {e}")),
             }
+        }
+        let mut anims = BTreeMap::new();
+        if let Some(map) = tl["timelines"].as_object() {
+            for clip_name in map.keys() {
+                let we = warlock_effect_events(&tl, clip_name);
+                if !we.is_empty() {
+                    anims.insert(clip_name.clone(), we);
+                }
+            }
+        }
+        if !anims.is_empty() {
+            plan.warlock_anims.insert(h.entity.clone(), anims);
         }
         plan.entities.insert(h.entity.clone(), clips);
     }
@@ -297,10 +356,55 @@ impl HeroFx {
     }
 
     /// Every frame after the heroes stepped (`FrontendHeroes::show`): starts the events the chosen hero's clip
-    /// crossed and updates the bone worlds its effects follow.
-    pub fn frame(&mut self, heroes: &FrontendHeroes, stage: usize, s: &mut ParticleStreamer, root: &Path) {
+    /// crossed, evaluates `AnimateWarlockEffect` tracks, and updates the bone worlds its effects follow.
+    pub fn frame(&mut self, heroes: &mut FrontendHeroes, stage: usize, s: &mut ParticleStreamer, root: &Path) {
         if !on() {
             return;
+        }
+        if let Some(slots) = heroes.stages.get(stage) {
+            let slot_count = slots.len();
+            for slot_idx in 0..slot_count {
+                let look = heroes.stages[stage][slot_idx].look;
+                let has_own = heroes.stages[stage][slot_idx].own.is_some();
+                let entity = heroes
+                    .looks
+                    .get(look)
+                    .map(|l| l.0.split(' ').next().unwrap_or("").to_string())
+                    .unwrap_or_default();
+                let Some(anims) = self.plan.warlock_anims.get(&entity) else { continue };
+                let actor = if has_own {
+                    heroes.stages[stage][slot_idx].own.as_mut()
+                } else {
+                    heroes.looks.get_mut(look).map(|l| &mut l.1)
+                };
+                let Some(actor) = actor else { continue };
+                let Some((clip, t, _, _)) = actor.clip_now() else { continue };
+                let clip = clip.to_string();
+                let Some(events) = anims.get(&clip) else { continue };
+                if let Some(state) = actor.warlock_state_mut() {
+                    for ev in events {
+                        if t < ev.time {
+                            continue;
+                        }
+                        let start = if ev.use_current_as_start {
+                            state.current_animation_value(ev.effect_type, ev.part)
+                        } else {
+                            ev.start_value
+                        };
+                        let elapsed = t - ev.time;
+                        let val = d2r_assets::warlock_effects::eval_animation(
+                            start,
+                            ev.end_value,
+                            ev.easing,
+                            elapsed,
+                            ev.duration,
+                        );
+                        state.apply_animation_value(ev.effect_type, ev.part, val);
+                    }
+                    let hand_val = state.hand_effect_value;
+                    self.warlock.set_hand_effect_value(hand_val);
+                }
+            }
         }
         self.warlock.frame(heroes, stage, s, root);
         let chosen = heroes.chosen.filter(|_| heroes.active.is_some_and(|(st, _)| st == stage)).map(|c| (stage, c));
@@ -472,5 +576,14 @@ mod tests {
         let ama = read("amazon");
         let tl = ama["timelines"].as_object().unwrap();
         assert!(tl.keys().filter(|k| k.contains("_fe_")).all(|k| clip_events(&ama, k).unwrap().0.is_empty()));
+        let warlock = read("warlock");
+        let intro_anim = warlock_effect_events(&warlock, "hth_fe_neutral_to_selected");
+        assert_eq!(intro_anim.len(), 3, "expected 3 AnimateWarlockEffect tracks on Warlock intro: {intro_anim:?}");
+        assert!(intro_anim.iter().any(|e| e.effect_type == 0 && e.part == 0 && (e.end_value - 1.0).abs() < 1e-6));
+        assert!(intro_anim.iter().any(|e| e.effect_type == 1 && e.part == 1 && (e.end_value - 1.0).abs() < 1e-6));
+        assert!(intro_anim.iter().any(|e| e.effect_type == 2 && e.part == 0 && (e.end_value - 1.0).abs() < 1e-6));
+        let desel_anim = warlock_effect_events(&warlock, "hth_fe_selected_to_neutral");
+        assert_eq!(desel_anim.len(), 3);
+        assert!(desel_anim.iter().all(|e| e.end_value == 0.0));
     }
 }

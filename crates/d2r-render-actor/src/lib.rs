@@ -47,6 +47,8 @@ pub mod map_hair_weighted;
 #[cfg(feature = "map-shadow")]
 pub mod map_skin;
 #[cfg(feature = "map-shadow")]
+pub mod warlock_gpu;
+#[cfg(feature = "map-shadow")]
 pub mod map_zombie_surface;
 #[cfg(feature = "map-shadow")]
 pub mod map_ghostly;

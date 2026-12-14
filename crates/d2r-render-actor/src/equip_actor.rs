@@ -156,6 +156,40 @@ impl ModelInstances {
         n
     }
 
+    /// Records staged visible meshes into a Warlock outline pass (Pass A emission or Pass C
+    /// interior cutout) using the caller's `ps_models_outline_p` pipeline and group-1 bind group.
+    pub fn record_outline(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        pipeline: &wgpu::RenderPipeline,
+        ps_group: &wgpu::BindGroup,
+    ) -> usize {
+        let mut n = 0;
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(1, ps_group, &[]);
+        for m in &self.models {
+            let Some(g) = &m.gpu else { continue };
+            for &(off, root0, mask, _) in &m.staged {
+                if mask == 0 {
+                    continue;
+                }
+                let r0 = root0.unwrap_or(off);
+                for d in &g.draws {
+                    if mask != u32::MAX && m.mesh_layers.get(d.mesh).copied().unwrap_or(u32::MAX) & mask == 0 {
+                        continue;
+                    }
+                    let (vb, ib) = &g.vbs[d.mesh];
+                    pass.set_bind_group(0, g.palettes.get(d.mesh).map_or(&g.group0, |p| &p.1), &[r0, off]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
     /// Batch evidence of the shared geometry: (meshes, vertex buffers shared, index buffers shared) between this
     /// copy and `other` (the same buffer objects, wgpu identity).
     pub fn shares_geometry(&self, other: &Self) -> (usize, usize, usize) {
@@ -224,10 +258,15 @@ impl PlayerActor {
         &self, g: &ActorGpu, device: &wgpu::Device, pipeline: &StandardPipeline,
         ring: &BankRing, pose: &ActorPose, bank: &[u8],
         views: &[(String, wgpu::TextureView)], cold_pose: bool,
+        warlock: Option<(&crate::warlock_gpu::WarlockEffectTextures, u32)>,
     ) -> Result<ActorGpu> {
         use wgpu::util::DeviceExt;
         if !cold_pose {
-            return g.bind_preview_shared_geometry(device, pipeline, ring, pose, bank, &self.donor_images, views, &pipeline.lights, &self.set, None);
+            return ActorGpu::bind_views_with_warlock(
+                device, pipeline, ring, pose, g.source_bank.clone(), bank,
+                &self.donor_images, views, &pipeline.lights, None, &self.set.emissive.draws,
+                Some(&g.vbs), None, warlock,
+            );
         }
         need(g.vbs.len() == pose.meshes.len() && g.vbs.iter().zip(&pose.meshes)
             .all(|((vb, ib), m)| cold_mesh_matches(vb.size(), ib.size(), m)), "cold tint actor mesh layout")?;
@@ -239,8 +278,8 @@ impl PlayerActor {
             });
             (vb, ib.clone())
         }).collect();
-        ActorGpu::bind_views_with_t13(device, pipeline, ring, pose, g.source_bank.clone(), bank,
-            &self.donor_images, views, &pipeline.lights, None, &self.set.emissive.draws, Some(&geometry), None)
+        ActorGpu::bind_views_with_warlock(device, pipeline, ring, pose, g.source_bank.clone(), bank,
+            &self.donor_images, views, &pipeline.lights, None, &self.set.emissive.draws, Some(&geometry), None, warlock)
     }
 
     /// The actor updates only its bone palettes on key 4. Refresh the tint pose
@@ -276,11 +315,33 @@ impl PlayerActor {
         if fresh && cold_pose {
             self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound body tint"))?, queue)?;
         }
+        let warlock_rarm = !full_body
+            && parts.contains(&"rarm")
+            && self.set.warlock_effects.is_some()
+            && crate::warlock_gpu::fresnel_enabled();
+        let warlock_tex = if warlock_rarm {
+            self.warlock_textures.as_deref().map(|wt| (wt, 0x200u32))
+        } else {
+            None
+        };
+        let apply_warlock = |r16: &mut [u8]| -> Result<()> {
+            if warlock_rarm {
+                if let Some(def) = self.set.warlock_effects.as_ref() {
+                    let role = d2r_assets::warlock_effects::ModelRole::Arm {
+                        mask_channel: self.set.warlock_rarm_mask_channel,
+                    };
+                    d2r_assets::warlock_effects::write_cb2_slice(r16, Some(def), role, self.warlock_state())
+                        .map_err(bad)?;
+                }
+            }
+            Ok(())
+        };
         if fresh && crate::map_actor::actor_fast_stage_on() {
             if let Some(cached) = self.cached_bank().filter(|c| c.len() >= 17 * 1536) {
                 let mut r16 = [0u8; 1536];
                 r16.copy_from_slice(&cached[16 * 1536..17 * 1536]);
                 tint_root16(&mut r16).map_err(bad)?;
+                apply_warlock(&mut r16)?;
                 let t = slot.as_mut().ok_or_else(|| bad("bound body tint"))?;
                 if !(actor_tint_weapon_fast_on() && t.last_r16.as_ref() == Some(&r16)) {
                     t.gpu.write_root16_slice(queue, &r16)?;
@@ -294,12 +355,15 @@ impl PlayerActor {
             None => bank(&g.source_bank)?,
         };
         tint(&mut b).map_err(bad)?;
+        if b.len() >= 17 * 1536 {
+            apply_warlock(&mut b[16 * 1536..17 * 1536])?;
+        }
         if !fresh {
             *slot = None;
             let names = self.set.mesh_parts().ok_or_else(|| bad("no UnitPart residency of the set's meshes"))?;
             let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
             let pose = self.set.pose_key(&self.pose_key_now()?)?;
-            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose)?;
+            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose, warlock_tex)?;
             let (tinted, untinted): (Vec<(usize, u32)>, Vec<(usize, u32)>) = if full_body {
                 (gpu.draws.iter().map(|d| (d.mesh, d.first)).collect(), Vec::new())
             } else {
@@ -353,7 +417,7 @@ impl PlayerActor {
             *slot = None;
             let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
             let pose = self.set.pose_key(&self.pose_key_now()?)?;
-            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose)?;
+            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose, None)?;
             let tinted: Vec<(usize, u32)> = gpu.draws.iter().map(|d| (d.mesh, d.first)).collect();
             let receipt = json!({"stateShift": selector.1, "tintedDraws": tinted.len()});
             *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, cold_raw20: Vec::new(), last_r16: None, receipt });
@@ -393,6 +457,10 @@ impl PlayerActor {
             for t in tints {
                 skip.extend(&t.tinted);
             }
+            #[cfg(feature = "map-shadow")]
+            if let Some(rarm) = self.warlock_rarm.as_ref().filter(|r| !r.rarm_draws.is_empty()) {
+                skip.extend(&rarm.rarm_draws);
+            }
             g.record_body(pass, off, off, &skip, "body", trace);
             #[cfg(feature = "map-shadow")]
             if let Some(s) = &self.skin {
@@ -406,6 +474,15 @@ impl PlayerActor {
                 let mut other = self.skin_skip.clone();
                 other.extend(&t.untinted);
                 t.gpu.record_body(pass, off, off, &other, "tint", trace);
+            }
+            #[cfg(feature = "map-shadow")]
+            if let Some(rarm) = self.warlock_rarm.as_ref().filter(|r| !r.rarm_draws.is_empty()) {
+                let mut rarm_skip = self.skin_skip.clone();
+                rarm_skip.extend(&rarm.other_draws);
+                for t in tints {
+                    rarm_skip.extend(&t.tinted);
+                }
+                rarm.gpu.record_body(pass, off, off, &rarm_skip, "warlock_rarm", trace);
             }
         }
     }

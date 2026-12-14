@@ -1,116 +1,13 @@
 //! Source parameters only. Field order and numeric representation are not a GPU ABI.
-use d2r_assets::{gamefiles::{self, GameFiles}, prepared::sha256_hex, shader_container::ShaderResource, texture};
-use serde::{Deserialize, Serialize};
-use serde_json::json;
+use d2r_assets::{
+    gamefiles::{self, GameFiles},
+    prepared::sha256_hex,
+    shader_container::ShaderResource,
+    texture,
+    warlock_effects::decode,
+};
+use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use serde_json::Value;
-
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Fresnel {
-    pub hand_fresnel_gradient_cursor: f64,
-    pub hand_fresnel_u_scroll_step: f64,
-    pub hand_fresnel_v_scroll_step: f64,
-    pub hand_fresnel_power: f64,
-    pub hand_fresnel_alpha: f64,
-    pub hand_noise_base_contribution: f64,
-    pub hand_noise_blend_contribution: f64,
-    #[serde(rename = "handUVScaleX")]
-    pub hand_uv_scale_x: f64,
-    #[serde(rename = "handUVScaleY")]
-    pub hand_uv_scale_y: f64,
-    pub weapon_fresnel_gradient_cursor: f64,
-    pub weapon_fresnel_u_scroll_step: f64,
-    pub weapon_fresnel_v_scroll_step: f64,
-    pub weapon_fresnel_power: f64,
-    pub weapon_fresnel_alpha: f64,
-    pub weapon_noise_base_contribution: f64,
-    pub weapon_noise_blend_contribution: f64,
-    #[serde(rename = "weaponUVScaleX")]
-    pub weapon_uv_scale_x: f64,
-    #[serde(rename = "weaponUVScaleY")]
-    pub weapon_uv_scale_y: f64,
-    pub vertical_cursor_step: f64,
-    pub mirrored_weapon_starting_strength: f64,
-    pub is_on_arm: bool,
-    pub is_on_weapon: bool,
-    pub is_on_mirrored_weapon: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct Outline {
-    pub hand_outline_gradient_cursor: f64,
-    pub hand_outline_u_scroll_step: f64,
-    pub hand_outline_v_scroll_step: f64,
-    pub hand_outline_intensity: f64,
-    pub hand_noise_base_contribution: f64,
-    pub hand_noise_blend_contribution: f64,
-    pub weapon_outline_gradient_cursor: f64,
-    pub weapon_outline_u_scroll_step: f64,
-    pub weapon_outline_v_scroll_step: f64,
-    pub weapon_outline_intensity: f64,
-    pub weapon_noise_base_contribution: f64,
-    pub weapon_noise_blend_contribution: f64,
-    pub vertical_cursor_step: f64,
-    pub horizontal_cursor_offset: f64,
-    pub mirrored_weapon_starting_strength: f64,
-    pub is_on_arm: bool,
-    pub is_on_weapon: bool,
-    pub is_on_mirrored_weapon: bool,
-}
-
-#[derive(Debug, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct ModelEffects {
-    pub fresnel_effect_settings: Fresnel,
-    pub outline_effect_settings: Outline,
-    #[serde(rename = "GradientRemap")]
-    pub gradient_remap: String,
-    #[serde(rename = "NoiseBase")]
-    pub noise_base: String,
-    #[serde(rename = "NoiseBlend")]
-    pub noise_blend: String,
-    #[serde(rename = "WarlockEffectGradient")]
-    pub warlock_effect_gradient: String,
-    #[serde(rename = "WarlockEffectMaskHand")]
-    pub warlock_effect_mask_hand: String,
-    #[serde(rename = "WarlockEffectMaskGlove")]
-    pub warlock_effect_mask_glove: String,
-}
-
-pub fn decode(unit: &Value) -> Result<Option<ModelEffects>, String> {
-    let entities = unit["entities"].as_array().ok_or("missing entities")?;
-    let mut rows = entities.iter()
-        .filter_map(|entity| entity["components"].as_array())
-        .flatten()
-        .filter(|row| row["type"] == "WarlockEffectsDefinitionComponent");
-    let Some(row) = rows.next() else {
-        return Ok(None);
-    };
-    if rows.next().is_some() {
-        return Err("ambiguous Warlock model effects".into());
-    }
-    if row["fresnelEffectSettings"]["type"] != "FresnelModelEffectParameters"
-        || row["outlineEffectSettings"]["type"] != "OutlineModelEffectParameters"
-    {
-        return Err("unexpected model effect parameter type".into());
-    }
-    let effects: ModelEffects = serde_json::from_value(row.clone()).map_err(|e| e.to_string())?;
-    for path in [
-        &effects.gradient_remap,
-        &effects.noise_base,
-        &effects.noise_blend,
-        &effects.warlock_effect_gradient,
-        &effects.warlock_effect_mask_hand,
-        &effects.warlock_effect_mask_glove,
-    ] {
-        if !path.starts_with("data/") || !path.ends_with(".texture") {
-            return Err("invalid model effect texture reference".into());
-        }
-    }
-    Ok(Some(effects))
-}
 
 
 fn installed(game: &GameFiles, path: &str) -> Vec<u8> {

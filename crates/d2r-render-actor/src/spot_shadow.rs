@@ -188,7 +188,48 @@ pub fn bind_skin(
     first_bank: &[u8],
     donor_images: &[(u32, wgpu::TextureView)],
 ) -> crate::Result<crate::map_skin::SkinGpu> {
+    bind_skin_with_warlock(owner, root, programs, meshes, views, pipeline, first_bank, donor_images, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bind_skin_with_warlock(
+    owner: &crate::precise_stage::PreciseOwner,
+    root: &std::path::Path,
+    programs: &crate::map_skin::SkinPrograms,
+    meshes: &[crate::map_skin::SkinMesh],
+    views: &[(String, wgpu::TextureView)],
+    pipeline: &StandardPipeline,
+    first_bank: &[u8],
+    donor_images: &[(u32, wgpu::TextureView)],
+    warlock: Option<(&d2r_assets::warlock_effects::ModelEffects, u32, &crate::warlock_gpu::WarlockEffectTextures, &d2r_shader_iridia::PreparedGraphics)>,
+) -> crate::Result<crate::map_skin::SkinGpu> {
     use crate::map_skin::{SkinGpu, SurfacePass, skin_lut};
+    if let Some((def, mask_channel, textures, warlock_program)) = warlock {
+        let lut = if crate::caster_shared::lut_shared() {
+            crate::map_skin::shared_lookup(owner, &programs.lut)?
+        } else {
+            skin_lut(owner.device(), owner.queue(), programs)?
+        };
+        let shadows = receiver_for(pipeline).map(|r| r);
+        let mut gpu = SkinGpu::bind_surface_with_warlock(
+            owner,
+            root,
+            warlock_program,
+            Some(lut),
+            SurfacePass::PlayerSkin,
+            meshes,
+            views,
+            &pipeline.lights,
+            first_bank,
+            donor_images,
+            shadows.as_ref().map(|r| r.shadows()),
+            None,
+            Some((def, mask_channel, textures)),
+        )?;
+        gpu.receipt["programs"] = programs.receipt.clone();
+        gpu.receipt["warlock_fresnel_skin"] = serde_json::json!(true);
+        return Ok(gpu);
+    }
     let Some(r) = receiver_for(pipeline) else {
         return SkinGpu::bind(owner, root, programs, meshes, views, &pipeline.lights, first_bank, donor_images);
     };

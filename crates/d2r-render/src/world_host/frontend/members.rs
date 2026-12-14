@@ -320,7 +320,7 @@ mod tests {
         use d2r_animation::multiply;
         let mut source = ExtractedFolder::new(d2r_assets::gamefiles::require().mirror()).unwrap();
         let items = Items::load(&mut source).unwrap();
-        let worn = vec![("scm".to_owned(), "rarm".to_owned())];
+        let worn = vec![("flc".to_owned(), "rarm".to_owned())];
         let gfx = items.worn_components(&worn).unwrap();
         let request = Request {
             key: "select-1-warlock".into(),
@@ -332,7 +332,7 @@ mod tests {
         assert_eq!(hero.family, "1hs");
         assert!(hero.selected.is_none());
         let sword = hero.items.iter().find(|i| i.slot == 5).unwrap();
-        assert_eq!(sword.unit, items.unit_path("scm").unwrap());
+        assert_eq!(sword.unit, items.unit_path("flc").unwrap());
         assert!(!look.items.is_empty());
         let set = &look.set;
         let hand = set.bone_index("R_Wrist_END").unwrap();

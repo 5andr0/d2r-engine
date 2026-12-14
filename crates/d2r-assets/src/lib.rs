@@ -21,6 +21,7 @@ pub mod stop; // start: process-wide stop request seen by library loops
 pub mod terrain_arrays;
 pub mod texture;
 pub mod vertex;
+pub mod warlock_effects;
 
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]

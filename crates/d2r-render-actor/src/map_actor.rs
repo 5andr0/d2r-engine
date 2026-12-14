@@ -109,6 +109,7 @@ fn load_worn_mask(source: &mut dyn AssetSource, maps: &TextureMaps, textures: &m
 pub struct ActorGroup {
     pub first_index: u32,
     pub index_count: u32,
+    pub material_name: String,
     pub maps: TextureMaps,
     /// camp ember: the group material's 16-byte scalar block as the original loader leaves it
     /// (`d2r_map` `model_import::scalar_block`: word 3 = `EmissiveIntensity`), bound as PS b4 (root 18)
@@ -858,6 +859,10 @@ pub struct ActorSet {
     /// Lazily precomputed per-mesh active-bone local AABBs for fast cursor picking
     /// (`D2R_FAST_CURSOR_HITS=0` restores legacy full-vertex pick).
     pick_bounds: std::sync::OnceLock<std::sync::Arc<Vec<corpse_pick::PickMeshBounds>>>,
+    /// Decoded `WarlockEffectsDefinitionComponent` from the entity JSON when present.
+    pub warlock_effects: Option<d2r_assets::warlock_effects::ModelEffects>,
+    /// Mask channel (`0=lit/R`, `1=med/G`, `2=hvy/B`) for the loaded `rarm` armor variant.
+    pub warlock_rarm_mask_channel: u32,
 }
 /// Source animation input selected by the Bestiary for a resolved actor.
 pub enum PreviewAnimation<'a> {
@@ -1051,6 +1056,8 @@ impl ActorSet {
         let preview = materials == ActorMaterials::Preview;
         let connected_ghost_materials = materials == ActorMaterials::ConnectedEnemy;
         let root: Value = serde_json::from_slice(entity).map_err(bad)?;
+        let warlock_effects = d2r_assets::warlock_effects::decode(&root).map_err(bad)?;
+        let mut warlock_rarm_mask_channel = 0u32;
         let mut root_rotation = None;
         let mut do_not_inherit = None;
         for e in root["entities"].as_array().into_iter().flatten() {
@@ -1190,6 +1197,14 @@ impl ActorSet {
             };
             let mut reader = Reader::new(asset.bytes())?;
             let model = read_model(&mut reader)?;
+            if component.part == "rarm" {
+                let variant_or_path = if component.variant.is_empty() {
+                    path.as_str()
+                } else {
+                    component.variant.as_str()
+                };
+                warlock_rarm_mask_channel = d2r_assets::warlock_effects::rarm_mask_channel(variant_or_path);
+            }
             let material_blocks = if preview || connected_ghost_materials {
                 match emissive::material_blocks(&path, asset.bytes()) {
                     Ok(blocks) => blocks,
@@ -1398,7 +1413,7 @@ impl ActorSet {
                                     textures.push(LoadedTexture::decode(path.clone(), &bytes)?);
                                 }
                             }
-                            Ok(Some(crate::map_skin::SkinGroup { first_index: g.first_index, index_count: g.index_count, maps: g.texture_maps.clone(), material }))
+                            Ok(Some(crate::map_skin::SkinGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), material }))
                         })();
                         match group {
                             Ok(Some(sg)) => skin_groups.push(sg),
@@ -1429,7 +1444,7 @@ impl ActorSet {
                         if !textures.iter().any(|t|t.path()==mask) {
                             textures.push(LoadedTexture::decode(mask.clone(), &source.read(mask)?)?);
                         }
-                        cutouts.push((cutoff,crate::map_skin::SkinGroup {first_index:g.first_index,index_count:g.index_count,maps:g.texture_maps.clone(),material}));
+                        cutouts.push((cutoff,crate::map_skin::SkinGroup {first_index:g.first_index,index_count:g.index_count,material_name:g.material_name.clone(),maps:g.texture_maps.clone(),material}));
                     }
                     caster_groups.push((g.first_index, g.index_count, crate::map_actor_shadow::material_double_sided(asset.bytes(), &m.name, Some(mesh_index), g.material)?));
                     let block = material_blocks.get(&(mesh_index, g.material, g.first_index, g.index_count))
@@ -1447,7 +1462,7 @@ impl ActorSet {
                         }
                     }
                     let block = if preview { block } else { [0; 4] };
-                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, maps: g.texture_maps.clone(), block });
+                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block });
                     if preview {
                         material_groups.push((m.name.clone(), source_group));
                     }
@@ -1471,7 +1486,10 @@ impl ActorSet {
                 if !skin_groups.is_empty() {
                     // The skin groups are also Standard groups, so this mesh is pushed to `meshes` at meshes.len().
                     match crate::map_skin::SkinMesh::new(raw, m, &palette, skin_groups, meshes.len()) {
-                        Ok(s) => skin.push(s),
+                        Ok(mut s) => {
+                            s.is_rarm = component.part == "rarm";
+                            skin.push(s);
+                        }
                         Err(e) => println!("906 player skin WITHHELD for {} ({e}); the Standard substitution keeps drawing it", m.name),
                     }
                 }
@@ -1601,6 +1619,8 @@ impl ActorSet {
             skin4: std::sync::OnceLock::new(),
             full_clips: std::sync::OnceLock::new(),
             pick_bounds: std::sync::OnceLock::new(),
+            warlock_effects,
+            warlock_rarm_mask_channel,
             preview_sources: sources,
         }, missing_clips))
     }
@@ -1636,7 +1656,7 @@ impl ActorSet {
                     maps.entry(name.to_owned()).or_insert_with(|| d2r_map::generation::model_import::MISSING_MAP_TEXTURE.to_owned());
                 }
                 groups.entry(material).or_default().push(SkinGroup {
-                    first_index: group.first_index, index_count: group.index_count, maps,
+                    first_index: group.first_index, index_count: group.index_count, material_name: group.material_name.clone(), maps,
                     material: SkinMaterial { skin_shading: f32::from(u8::from(material.skin)), kind: 0 },
                 });
             }
@@ -1644,7 +1664,7 @@ impl ActorSet {
                 let raw = mesh.raw28.as_ref().ok_or_else(|| bad(format!("Ghostly {} lacks an original skinned vertex stream", mesh.name)))?;
                 batches.entry(material).or_default().push(SkinMesh {
                     name: mesh.name.clone(), body_mesh: i, raw28: raw.clone(), palette: mesh.palette.clone(),
-                    indices: mesh.indices.clone(), raw_facts: Value::Null, groups,
+                    indices: mesh.indices.clone(), raw_facts: Value::Null, groups, is_rarm: false,
                 });
             }
         }
@@ -1811,7 +1831,7 @@ impl ActorSet {
                 name: m.name.clone(),
                 raw20,
                 indices: m.indices.clone(),
-                groups: m.groups.iter().map(|g| ActorGroup { first_index: g.first_index, index_count: g.index_count, maps: g.maps.clone(), block: g.block }).collect(),
+                groups: m.groups.iter().map(|g| ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.maps.clone(), block: g.block }).collect(),
             })
             .collect();
         Ok(ActorPose { meshes, textures: self.textures.clone(), root_rotation: self.root_rotation, receipt: self.receipt(clip, duration, seconds, receipts) })
@@ -2131,11 +2151,14 @@ impl ActorGpu {
     /// Writes steady-state root16 directly from a 1,536-byte root16 slice without
     /// requiring a full 43 KiB whole28 bank allocation.
     pub fn write_root16_slice(&self, queue: &wgpu::Queue, root16: &[u8]) -> Result<()> {
+        self.write_root16_slice_via(&mut crate::upload::Queued(queue), root16)
+    }
+    pub fn write_root16_slice_via(&self, w: &mut dyn crate::upload::Write, root16: &[u8]) -> Result<()> {
         need(root16.len() == 1536, "root16 slice")?;
         let r16 = crate::map_standard::steady_state_root16(root16);
         let mut last = self.root16_written.lock().unwrap_or_else(|e| e.into_inner());
         if crate::shared_bank::needs_write(&mut last, &r16, crate::shared_bank::donor_roots_on()) {
-            queue.write_buffer(&self.root16, 0, &r16);
+            w.write(&self.root16, 0, &r16);
         }
         Ok(())
     }
@@ -2256,6 +2279,18 @@ impl ActorGpu {
         source_bank: Vec<u8>, first_bank: &[u8], donor_images: &[(u32, wgpu::TextureView)], views: &[(String, wgpu::TextureView)],
         lights: &[wgpu::Buffer; 3], t13: Option<&str>, emissive: &[usize], shared_geometry: Option<&[(wgpu::Buffer, wgpu::Buffer)]>, shadows: Option<crate::map_standard::StandardShadows<'_>>,
     ) -> Result<Self> {
+        Self::bind_views_with_warlock(
+            device, pipeline, ring, pose, source_bank, first_bank, donor_images, views, lights, t13, emissive, shared_geometry, shadows, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bind_views_with_warlock(
+        device: &wgpu::Device, pipeline: &StandardPipeline, ring: &BankRing, pose: &ActorPose,
+        source_bank: Vec<u8>, first_bank: &[u8], donor_images: &[(u32, wgpu::TextureView)], views: &[(String, wgpu::TextureView)],
+        lights: &[wgpu::Buffer; 3], t13: Option<&str>, emissive: &[usize], shared_geometry: Option<&[(wgpu::Buffer, wgpu::Buffer)]>, shadows: Option<crate::map_standard::StandardShadows<'_>>,
+        warlock: Option<(&crate::warlock_gpu::WarlockEffectTextures, u32)>,
+    ) -> Result<Self> {
         use wgpu::util::DeviceExt;
         need(first_bank.len() == BANK_BYTES && source_bank.len() == BANK_BYTES, "whole28 banks")?;
         let vbs = if let Some(shared) = shared_geometry {
@@ -2272,7 +2307,7 @@ impl ActorGpu {
         };
         let meshes: Vec<(&str, &[ActorGroup])> = pose.meshes.iter().map(|m| (m.name.as_str(), m.groups.as_slice())).collect();
         let BoundDraws { source_buffer, root16, draws, bound } = bind_material_draws(
-            device, pipeline, ring, &meshes, &source_bank, first_bank, donor_images, views, lights, t13, emissive, shadows)?;
+            device, pipeline, ring, &meshes, &source_bank, first_bank, donor_images, views, lights, t13, emissive, shadows, warlock)?;
         let ring_root = |r: u64| wgpu::BindingResource::Buffer(wgpu::BufferBinding { buffer: &ring.buffer, offset: r * 1536, size: wgpu::BufferSize::new(1536) });
         let (layouts, vertex_bindings, _) = pipeline.actor_layouts();
         let mut e0 = vec![];
@@ -2411,7 +2446,7 @@ fn bind_draws(
     t13: Option<&str>,
 ) -> Result<BoundDraws> {
     bind_material_draws(device, pipeline, ring, meshes, source_bank, first_bank,
-        donor_images, views, lights, t13, &[], None)
+        donor_images, views, lights, t13, &[], None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2428,6 +2463,7 @@ fn bind_material_draws(
     t13: Option<&str>,
     emissive: &[usize],
     shadows: Option<crate::map_standard::StandardShadows<'_>>,
+    warlock: Option<(&crate::warlock_gpu::WarlockEffectTextures, u32)>,
 ) -> Result<BoundDraws> {
     use wgpu::util::DeviceExt;
         let source_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -2495,10 +2531,17 @@ fn bind_material_draws(
                             if let Some((_, name)) = ACTOR_MAPS.iter().find(|(s, _)| *s == slot) {
                                 wgpu::BindingResource::TextureView(view(&g.maps[*name])?)
                             } else if (20..=24).contains(&slot) && !donor_images.iter().any(|(s, _)| *s == slot) {
-                                // ps_models_p keys 104 / 112 declare t20..t24 and read them
-                                // only inside `if_nz cb2[27].x`; the item colour draw writes CB2[27].x = 0
-                                // (`equip_tint::apply_tint_root16`), so the group's albedo fills the slots unread.
-                                wgpu::BindingResource::TextureView(view(&g.maps["AlbedoTexture"])?)
+                                if let Some((wt, model_type)) = warlock {
+                                    let v = wt
+                                        .view_for_slot(slot, model_type, &g.material_name)
+                                        .ok_or_else(|| bad(format!("warlock effect image t{slot}")))?;
+                                    wgpu::BindingResource::TextureView(v)
+                                } else {
+                                    // ps_models_p keys 104 / 112 declare t20..t24 and read them
+                                    // only inside `if_nz cb2[27].x`; the item colour draw writes CB2[27].x = 0
+                                    // (`equip_tint::apply_tint_root16`), so the group's albedo fills the slots unread.
+                                    wgpu::BindingResource::TextureView(view(&g.maps["AlbedoTexture"])?)
+                                }
                             } else {
                                 let v = donor_images.iter().find(|(s, _)| *s == slot).ok_or_else(|| bad(format!("donor image t{slot}")))?;
                                 wgpu::BindingResource::TextureView(&v.1)
@@ -2798,7 +2841,7 @@ impl ModelInstances {
                         any_mask_loaded |= ok;
                         all_declared_masks_ready &= ok;
                     }
-                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, maps: g.texture_maps.clone(), block: [0; 4] });
+                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block: [0; 4] });
                 }
                 meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone(), groups });
                 mesh_layers.push(m.render_layer);
@@ -2859,7 +2902,7 @@ impl ModelInstances {
                         textures.push(LoadedTexture::decode(t.clone(), &source.read(t)?)?);
                     }
                 }
-                groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, maps: g.texture_maps.clone(), block: [0; 4] });
+                groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block: [0; 4] });
             }
             meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone(), groups });
             mesh_layers.push(m.render_layer);
@@ -3462,6 +3505,16 @@ pub fn state_clip(states: &Value, state: &str) -> Result<(String, String)> {
 /// AUTHORED / UNRESOLVED (labelled in `receipt`): idle<->run switches at once
 /// (no start/stop clips, no blending); facing turns instantly to the move direction
 /// (no turn rates; heading not quantized to 64 directions); plus the Standard VS/PS substitutions of `SUBSTITUTIONS`.
+#[cfg(feature = "map-shadow")]
+pub(crate) struct WarlockRarmGpu {
+    pub(crate) gpu: ActorGpu,
+    pub(crate) rebinds: u64,
+    pub(crate) skin4: bool,
+    pub(crate) rarm_draws: Vec<(usize, u32)>,
+    pub(crate) other_draws: Vec<(usize, u32)>,
+    pub(crate) raw20: Vec<Vec<u8>>,
+}
+
 pub struct PlayerActor {
     river_secondary: bool,
     device: Option<wgpu::Device>,
@@ -3558,6 +3611,16 @@ pub struct PlayerActor {
     keep_skin: bool,
     /// Body draws (mesh index, first index) replaced by the bound skin.
     skin_skip: Vec<(usize, u32)>,
+    /// Live Warlock Fresnel and outline state (initialized from `ActorSet::warlock_effects`).
+    warlock_state: Option<d2r_assets::warlock_effects::RuntimeState>,
+    /// Shared per-device `t20..t24` textures for Warlock arm Fresnel (`rarm`).
+    #[cfg(feature = "map-shadow")]
+    pub(crate) warlock_textures: Option<std::sync::Arc<crate::warlock_gpu::WarlockEffectTextures>>,
+    /// Untinted `ps_models_p#96` draw pass covering Warlock `rarm` non-skin meshes.
+    #[cfg(feature = "map-shadow")]
+    pub(crate) warlock_rarm: Option<WarlockRarmGpu>,
+    #[cfg(feature = "map-shadow")]
+    warlock_rarm_withheld: bool,
     /// The raw20 arrays of the per-frame CPU skin, reused frame to frame.
     skin_buf: Vec<Vec<u8>>,
     /// Persistent skin worker (spawned at the first per-frame skin; D2R_SKIN_WORKER=0 off).
@@ -3907,6 +3970,10 @@ impl PlayerActor {
         // Diagnostic only: zero when the skeleton has no foot child bones (not an error).
         let forward_check = model_forward(&set, run).unwrap_or([0.; 3]);
         let yaw = facing_yaw(set.root_rotation, forward, heading_direction(0.))?;
+        let warlock_state = set
+            .warlock_effects
+            .as_ref()
+            .map(d2r_assets::warlock_effects::RuntimeState::from_definition);
         Ok(Self {
             set,
             hair_off: false,
@@ -3953,6 +4020,13 @@ impl PlayerActor {
             kept_skin: None,
             keep_skin: false,
             skin_skip: vec![],
+            warlock_state,
+            #[cfg(feature = "map-shadow")]
+            warlock_textures: None,
+            #[cfg(feature = "map-shadow")]
+            warlock_rarm: None,
+            #[cfg(feature = "map-shadow")]
+            warlock_rarm_withheld: false,
             skin_buf: vec![],
             skin_worker: None,
             awaits_skin4: false,
@@ -3999,6 +4073,14 @@ impl PlayerActor {
     pub fn set(&self) -> &ActorSet {
         &self.set
     }
+    /// Current live Warlock Fresnel and outline state, if this actor declares `WarlockEffectsDefinitionComponent`.
+    pub fn warlock_state(&self) -> Option<&d2r_assets::warlock_effects::RuntimeState> {
+        self.warlock_state.as_ref()
+    }
+    /// Mutable live Warlock Fresnel and outline state (for `AnimateWarlockEffect` updates).
+    pub fn warlock_state_mut(&mut self) -> Option<&mut d2r_assets::warlock_effects::RuntimeState> {
+        self.warlock_state.as_mut()
+    }
     /// The shared set (for another actor of the same look).
     pub fn shared_set(&self) -> std::sync::Arc<ActorSet> {
         self.set.clone()
@@ -4017,6 +4099,16 @@ impl PlayerActor {
         self.skin_buf.clear();
         self.hair_off = false;
         self.skin_off = false;
+        #[cfg(feature = "map-shadow")]
+        {
+            self.warlock_rarm = None;
+            self.warlock_rarm_withheld = false;
+        }
+        if self.set.warlock_effects.is_some() && self.warlock_state.is_none() {
+            self.warlock_state = self.set.warlock_effects.as_ref().map(d2r_assets::warlock_effects::RuntimeState::from_definition);
+        } else if self.set.warlock_effects.is_none() {
+            self.warlock_state = None;
+        }
     }
 
     /// Swap to a clip-updated `ActorSet` built over the exact same body
@@ -5230,6 +5322,9 @@ impl PlayerActor {
                     self.prewarmed_hair = None;
                     self.prewarmed_skin = None;
                     self.kept_skin = None;
+                    self.warlock_textures = None;
+                    self.warlock_rarm = None;
+                    self.warlock_rarm_withheld = false;
                 }
             }
             self.device = Some(device.clone());
@@ -5551,6 +5646,20 @@ impl PlayerActor {
             crate::frame_trace::add_since(crate::frame_trace::Slot::ActorHairNs, h0);
         }
         #[cfg(feature = "map-shadow")]
+        if let (Some(def), Some((owner, root))) = (self.set.warlock_effects.as_ref(), hair) {
+            if self.warlock_textures.is_none() && crate::warlock_gpu::fresnel_enabled() {
+                match crate::warlock_gpu::shared_textures(owner, root, def) {
+                    Ok(tex) => self.warlock_textures = Some(tex),
+                    Err(e) => {
+                        if !self.warlock_rarm_withheld {
+                            println!("warlock fresnel textures WITHHELD ({e})");
+                            self.warlock_rarm_withheld = true;
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(feature = "map-shadow")]
         if let Some((owner, root)) = hair.filter(|_| self.skin_on()) {
             // skin_ms = the body skinning above plus this skin stage (bind frame included).
             let k0 = std::time::Instant::now();
@@ -5567,7 +5676,32 @@ impl PlayerActor {
                         (None, None) => crate::map_skin::SkinPrograms::prepare(shaders, &device.limits())?,
                     };
                     let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
-                    let bound = crate::spot_shadow::bind_skin(owner, root, &programs, &self.set.skin, views, pipeline, &b, &self.donor_images); // Spot shadow receiver
+                    let warlock_prog = if let (Some(_), Some(_)) = (&self.set.warlock_effects, &self.warlock_textures) {
+                        match crate::warlock_gpu::shared_fresnel_skin_program(owner, shaders) {
+                            Ok(p) => Some(p),
+                            Err(e) => {
+                                println!("warlock fresnel skin program WITHHELD ({e}); using standard skin program");
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let bound = if let (Some(def), Some(wt), Some(wp)) = (&self.set.warlock_effects, &self.warlock_textures, &warlock_prog) {
+                        crate::spot_shadow::bind_skin_with_warlock(
+                            owner,
+                            root,
+                            &programs,
+                            &self.set.skin,
+                            views,
+                            pipeline,
+                            &b,
+                            &self.donor_images,
+                            Some((def, self.set.warlock_rarm_mask_channel, wt.as_ref(), wp.as_ref())),
+                        )
+                    } else {
+                        crate::spot_shadow::bind_skin(owner, root, &programs, &self.set.skin, views, pipeline, &b, &self.donor_images)
+                    };
                     if self.keep_skin || crate::fur_shared::hair_cache_on() {
                         self.kept_skin = Some(programs);
                     }
@@ -5593,12 +5727,13 @@ impl PlayerActor {
                         Some(p) => p,
                         None => self.set.pose_matrices_key(&pk)?,
                     };
+                    let warlock_state = self.warlock_state.as_ref();
                     let res = if actor_bank_inplace {
                         let source_bank = &self.gpu.as_ref().ok_or_else(|| bad("bound actor"))?.source_bank;
-                        self.skin.as_mut().ok_or_else(|| bad("bound skin"))?.stage_via(&mut *up, &b, source_bank, &pose.skin)
+                        self.skin.as_mut().ok_or_else(|| bad("bound skin"))?.stage_warlock_via(&mut *up, &b, source_bank, &pose.skin, warlock_state)
                     } else {
                         let source_bank = self.gpu.as_ref().ok_or_else(|| bad("bound actor"))?.source_bank.clone();
-                        self.skin.as_mut().ok_or_else(|| bad("bound skin"))?.stage_via(&mut *up, &b, &source_bank, &pose.skin)
+                        self.skin.as_mut().ok_or_else(|| bad("bound skin"))?.stage_warlock_via(&mut *up, &b, &source_bank, &pose.skin, warlock_state)
                     };
                     shared_pose = Some(pose);
                     res
@@ -5609,6 +5744,79 @@ impl PlayerActor {
             }
             self.skin_ms += k0.elapsed().as_secs_f64() * 1e3;
             crate::frame_trace::add_since(crate::frame_trace::Slot::ActorFaceNs, k0);
+        }
+        #[cfg(feature = "map-shadow")]
+        if let (Some(def), Some(wt), Some((owner, root))) = (
+            self.set.warlock_effects.as_ref(),
+            self.warlock_textures.as_ref(),
+            hair.filter(|_| !self.warlock_rarm_withheld && crate::warlock_gpu::fresnel_enabled()),
+        ) {
+            let needs_bind = self.warlock_rarm.as_ref().is_none_or(|r| r.rebinds != self.rebinds);
+            if needs_bind {
+                self.warlock_rarm = None;
+                let bound = (|| -> Result<WarlockRarmGpu> {
+                    let g = self.gpu.as_ref().ok_or_else(|| bad("bound actor"))?;
+                    let names = self.set.mesh_parts().ok_or_else(|| bad("no UnitPart residency of meshes"))?;
+                    let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
+                    let arm_pipe = crate::warlock_gpu::shared_fresnel_arm_pipeline(owner, root, pipeline)?;
+                    let pose = self.set.pose_key(&pk)?;
+                    let skin4 = g.is_skin4();
+                    let gpu = if skin4 {
+                        use wgpu::util::DeviceExt;
+                        let geometry: Vec<_> = g.vbs.iter().zip(&pose.meshes).map(|((_, ib), mesh)| {
+                            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("warlock rarm posed raw20"),
+                                contents: &mesh.raw20,
+                                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                            });
+                            (vb, ib.clone())
+                        }).collect();
+                        ActorGpu::bind_views_with_warlock(
+                            device, &arm_pipe, ring, &pose, g.source_bank.clone(), &b,
+                            &self.donor_images, views, &arm_pipe.lights, None, &[], Some(&geometry), None,
+                            Some((wt.as_ref(), 0x200)),
+                        )?
+                    } else {
+                        ActorGpu::bind_views_with_warlock(
+                            device, &arm_pipe, ring, &pose, g.source_bank.clone(), &b,
+                            &self.donor_images, views, &arm_pipe.lights, None, &[], Some(&g.vbs), None,
+                            Some((wt.as_ref(), 0x200)),
+                        )?
+                    };
+                    let (rarm_draws, other_draws): (Vec<(usize, u32)>, Vec<(usize, u32)>) = gpu
+                        .draws
+                        .iter()
+                        .map(|d| (d.mesh, d.first))
+                        .partition(|(m, _)| names.get(*m).is_some_and(|n| *n == "rarm"));
+                    Ok(WarlockRarmGpu { gpu, rebinds: self.rebinds, skin4, rarm_draws, other_draws, raw20: Vec::new() })
+                })();
+                match bound {
+                    Ok(r) => self.warlock_rarm = Some(r),
+                    Err(e) => {
+                        println!("warlock rarm fresnel WITHHELD ({e})");
+                        self.warlock_rarm_withheld = true;
+                    }
+                }
+            }
+            if let Some(r) = self.warlock_rarm.as_mut() {
+                if r.skin4 {
+                    self.set.skin_into_key(&pk, &mut r.raw20)?;
+                    r.gpu.write_vertices_via(up, &r.raw20)?;
+                }
+                let mut r16 = [0u8; 1536];
+                r16.copy_from_slice(&b[16 * 1536..17 * 1536]);
+                let role = d2r_assets::warlock_effects::ModelRole::Arm {
+                    mask_channel: self.set.warlock_rarm_mask_channel,
+                };
+                d2r_assets::warlock_effects::write_cb2_slice(&mut r16, Some(def), role, self.warlock_state.as_ref())
+                    .map_err(bad)?;
+                r.gpu.write_root16_slice_via(up, &r16)?;
+            }
+        } else {
+            #[cfg(feature = "map-shadow")]
+            if !crate::warlock_gpu::fresnel_enabled() {
+                self.warlock_rarm = None;
+            }
         }
         #[cfg(feature = "map-shadow")]
         if player_pose_share_on() {
@@ -5657,6 +5865,22 @@ impl PlayerActor {
 
     fn record_plain(&self, pass: &mut wgpu::RenderPass<'_>, trace: &mut impl bench_draw::Draws) {
         if let (Some(g), Some(off)) = (&self.gpu, self.staged) {
+            #[cfg(feature = "map-shadow")]
+            if let Some(rarm) = self.warlock_rarm.as_ref().filter(|r| !r.rarm_draws.is_empty()) {
+                let mut skip = self.skin_skip.clone();
+                skip.extend(&rarm.rarm_draws);
+                g.record_body(pass, off, off, &skip, "body", trace);
+                if let Some(s) = &self.skin {
+                    s.record_skin(pass, &[], trace);
+                }
+                if let Some(h) = &self.hair {
+                    h.record_hair(pass, trace);
+                }
+                let mut rarm_skip = self.skin_skip.clone();
+                rarm_skip.extend(&rarm.other_draws);
+                rarm.gpu.record_body(pass, off, off, &rarm_skip, "warlock_rarm", trace);
+                return;
+            }
             g.record_body(pass, off, off, &self.skin_skip, "body", trace);
             #[cfg(feature = "map-shadow")]
             if let Some(s) = &self.skin {
