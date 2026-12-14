@@ -79,6 +79,8 @@ static ROOF_BOXES: std::sync::Mutex<std::collections::BTreeSet<String>> = std::s
 pub fn preload_for_join(root: &std::path::Path, class: Option<u8>) {
     // The glass programs (a glass item can drop at join), prepared during character select.
     super::glass::preload_programs(root, "character select preload_for_join");
+    // Mouse-over warp light programs (all 3 installed files), bound off the render thread before first hover.
+    super::warp_light::preload_async();
     if cast::on() {
         crate::map_particles::castbg::preload(root);
     }

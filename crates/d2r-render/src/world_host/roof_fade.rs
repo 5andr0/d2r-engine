@@ -85,14 +85,25 @@ pub fn warp_highlight_on() -> bool {
     std::env::var("D2R_WARP_HIGHLIGHT").map_or(true, |v| v.trim() != "0")
 }
 
-/// The warp highlight stays this long after the last hover report: only a missed frame of the
-/// client's hover (retail clears it as soon as the pointer leaves; the 0.25 s hold lingered about 0.5 s with the pick
+/// The warp highlight stays this long after the last timed hover report: only a missed frame of the
+/// harness hover (retail clears it as soon as the pointer leaves; the 0.25 s hold lingered about 0.5 s with the pick
 /// latency). `D2R_WARP_HOVER_HOLD_MS=<ms>` sets another hold (250: the earlier value).
 fn warp_hover_hold() -> f64 {
     static HOLD: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
     *HOLD.get_or_init(|| std::env::var("D2R_WARP_HOVER_HOLD_MS").ok().and_then(|v| v.trim().parse::<f64>().ok()).map_or(0.05, |ms| ms.max(0.) / 1000.))
 }
-static WARP_HOVER: std::sync::Mutex<Option<([f32; 2], f64)>> = std::sync::Mutex::new(None);
+/// Safety expiry for live per-frame hover reports (cleared on mouse leave via [`clear_warp_hover`]).
+const LIVE_WARP_HOLD_S: f64 = 5.0;
+
+#[derive(Clone, Copy)]
+struct WarpHover {
+    rel_hd: [f32; 2],
+    act_hd: Option<[f32; 2]>,
+    at: f64,
+    live: bool,
+}
+
+static WARP_HOVER: std::sync::Mutex<Option<WarpHover>> = std::sync::Mutex::new(None);
 
 /// A `LitVersion == 1` warp at player-relative HD offset
 /// `(dx, dz) = (warp_subtile - player_subtile) * 2.0` is hovered. Adding `focus` (`unit_at`) in
@@ -102,7 +113,26 @@ pub fn hover_warp_rel(rel_hd: [f32; 2], now: f64) {
         return;
     }
     if let Ok(mut g) = WARP_HOVER.lock() {
-        *g = Some((rel_hd, now));
+        *g = Some(WarpHover { rel_hd, act_hd: None, at: now, live: false });
+    }
+}
+
+/// Live per-frame warp doorway hover from the connected client: carries the warp's fixed act HD position
+/// (resolving directly against the active plan origin so player motion never shifts it) and stays active
+/// across slow streaming frames until [`clear_warp_hover`] is called on mouse leave.
+pub fn hover_warp_live(rel_hd: [f32; 2], act_hd: Option<[f32; 2]>, now: f64) {
+    if !warp_highlight_on() {
+        return;
+    }
+    if let Ok(mut g) = WARP_HOVER.lock() {
+        *g = Some(WarpHover { rel_hd, act_hd, at: now, live: true });
+    }
+}
+
+/// Clears the active warp doorway hover immediately when the pointer leaves the warp.
+pub fn clear_warp_hover() {
+    if let Ok(mut g) = WARP_HOVER.lock() {
+        *g = None;
     }
 }
 
@@ -110,10 +140,16 @@ fn active_warp_hover(focus: [f32; 3], now: f64) -> Option<[f32; 2]> {
     if !warp_highlight_on() {
         return None;
     }
-    WARP_HOVER
-        .lock()
-        .ok()?
-        .and_then(|(rel, at)| (now - at <= warp_hover_hold()).then_some([focus[0] + rel[0], focus[2] + rel[1]]))
+    let h = WARP_HOVER.lock().ok()?.as_ref().copied()?;
+    let hold = if h.live { LIVE_WARP_HOLD_S } else { warp_hover_hold() };
+    if now - h.at > hold {
+        return None;
+    }
+    if let (Some(act), Some(origin)) = (h.act_hd, super::generated::with_plan(|p| p.origin_tiles)) {
+        Some(crate::object_pick::actors::act_to_plan_hd(act, origin))
+    } else {
+        Some([focus[0] + h.rel_hd[0], focus[2] + h.rel_hd[1]])
+    }
 }
 
 /// One placed draw candidate in a window's `bankDraws` for hovered `LitVersion == 1` warp doorway highlighting.
