@@ -147,7 +147,7 @@ fn gold_limits_follow_the_server() {
     assert_eq!(max_withdraw(Some(0), Some(7_000), Some(12)), Some(7_000));
     assert_eq!(max_withdraw(Some(130_000), Some(7_000), Some(12)), Some(0), "gold above the limit leaves no room");
     // deposit: min(gold, stash limit - bank)
-    assert_eq!(max_deposit(Some(80_000), Some(60_000), Some(12)), Some(40_000));
+    assert_eq!(max_deposit(Some(80_000), Some(60_000), Some(12)), Some(80_000));
     assert_eq!(max_deposit(Some(5_000), Some(0), Some(12)), Some(5_000));
     assert_eq!(max_deposit(Some(5_000), Some(250_000), Some(12)), Some(5_000), "a level 12 stash holds more than the old 200,000");
     assert_eq!(max_deposit(Some(5_000), Some(2_500_000), Some(12)), Some(0), "a full stash takes nothing");

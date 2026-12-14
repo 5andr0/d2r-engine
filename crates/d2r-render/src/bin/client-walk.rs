@@ -229,6 +229,64 @@ mod imp {
         v.get(v.len() / 2).copied()
     }
 
+    /// Expected run-stop deceleration clip when settling from `Run` into a standing mode.
+    fn expected_stop_clip(prev_mode: Option<L>, mode: L, standing: &str) -> Option<String> {
+        if prev_mode != Some(L::Run) {
+            return None;
+        }
+        let prefix = standing.split('_').next()?;
+        match mode {
+            L::Neutral => Some(format!("{prefix}_stop_run")),
+            L::TownNeutral => Some(format!("{prefix}_stop_run_town")),
+            _ => None,
+        }
+    }
+
+    /// Highest adopted static floor-fixture point inside the first plan level (e.g. Rogue Encampment
+    /// for joined Act I plans), sampled on a 2 HD grid. Falls back to the global highest point when no
+    /// plan level bounds are present.
+    fn bridge_deck_point(host: &mut WorldScene) -> Option<[f32; 3]> {
+        let level_bounds = d2r_render::world_host::generated::plan_levels().first().map(|(_, [ox, oz, w, h])| {
+            [
+                *ox as f32 * 10.,
+                *oz as f32 * 10.,
+                (*ox + *w) as f32 * 10.,
+                (*oz + *h) as f32 * 10.,
+            ]
+        });
+        if let (Some(lb), Some((_, source, _))) = (level_bounds, host.stage_parts()) {
+            let mut best: Option<[f32; 3]> = None;
+            let mut has_fields = false;
+            for field in d2r_render::world_host::floor_physics::fields(&source.floor) {
+                has_fields = true;
+                let x0 = field.bounds[0].max(lb[0]);
+                let z0 = field.bounds[1].max(lb[1]);
+                let x1 = field.bounds[2].min(lb[2]);
+                let z1 = field.bounds[3].min(lb[3]);
+                if x0 > x1 || z0 > z1 {
+                    continue;
+                }
+                let mut x = x0;
+                while x <= x1 {
+                    let mut z = z0;
+                    while z <= z1 {
+                        if let Some(y) = field.sample(x, z)
+                            && best.is_none_or(|b| y > b[1])
+                        {
+                            best = Some([x, y, z]);
+                        }
+                        z += 2.;
+                    }
+                    x += 2.;
+                }
+            }
+            if has_fields {
+                return best;
+            }
+        }
+        d2r_render::world_host::floor_physics::highest_point()
+    }
+
     pub fn run() -> Result<i32, String> {
         let a = args()?;
         std::fs::create_dir_all(&a.out).map_err(|e| e.to_string())?;
@@ -279,6 +337,7 @@ mod imp {
         let mut failed = 0;
         let mut at = start;
         let mut dir = 1f32;
+        let mut prev_mode: Option<L> = None;
         for (name, mode, percent) in CASES {
             let (path, ground, rate) = motion(mode, percent);
             let m = HeroMotion { mode, rate };
@@ -286,6 +345,7 @@ mod imp {
             let from = at;
             let mut samples: Vec<(f32, Vec<(String, [f32; 3])>)> = Vec::new();
             let mut clips = std::collections::BTreeSet::new();
+            let mut last_clip: Option<(String, String)> = None;
             let mut dumped = Vec::new();
             let dumps = [0.6f32, 1.4, 2.2].map(|f| f * a.seconds / 2.4);
             let mut next = 0;
@@ -303,6 +363,7 @@ mod imp {
                 if let Some((feet, moving, standing, r)) = host.hero_feet() {
                     samples.push((case_at.elapsed().as_secs_f32(), feet));
                     let drawn = host.hero_clip().unwrap_or_default();
+                    last_clip = Some((drawn.clone(), standing.clone()));
                     clips.insert((drawn, moving, standing, (r * 1e4).round() as i32));
                 }
                 if due {
@@ -332,11 +393,23 @@ mod imp {
             let n_planted = planted.len();
             let slide = median(planted);
             let fraction = slide.map(|s| if ground > 0. { s / ground } else { 0. });
-            // The drawn loop is the mode's slot: the moving clip while moving, the standing clip otherwise.
+            // The drawn loop is the mode's slot: the moving clip while moving, or the standing clip otherwise
+            // (after `Run`, the matching run-stop transition clip may play before settling into `standing`).
             // The rate on the actor's loop clock is the case's source rate. The foot slide is measured, not judged: the
             // source rule plays base walk and run at 1.0 whatever the clip's own stride.
             let want = ((if mode.moving() { rate } else { 1. }) * 1e4).round() as i32;
-            let draws_mode = !clips.is_empty() && clips.iter().all(|(drawn, moving, standing, r)| *r == want && if mode.moving() { drawn == moving } else { drawn == standing });
+            let draws_mode = !clips.is_empty()
+                && clips.iter().all(|(drawn, moving, standing, r)| {
+                    *r == want
+                        && if mode.moving() {
+                            drawn == moving
+                        } else {
+                            drawn == standing || expected_stop_clip(prev_mode, mode, standing).as_deref() == Some(drawn.as_str())
+                        }
+                })
+                && (mode.moving()
+                    || (clips.iter().any(|(drawn, _, standing, _)| drawn == standing)
+                        && last_clip.as_ref().is_some_and(|(drawn, standing)| drawn == standing)));
             let ok = draws_mode && (!mode.moving() || n_planted > 0);
             if !ok {
                 failed += 1;
@@ -352,12 +425,14 @@ mod imp {
             rows.push(serde_json::json!({"case": name, "mode": format!("{mode:?}"), "velocity_percent": percent, "path_velocity": path, "ground_hd_per_s": ground, "rate": rate,
                 "planted_foot_median_hd_per_s": slide, "planted_pairs": n_planted, "slide_fraction_of_ground": fraction, "frames": samples.len(), "clips": clip_list, "dumps": dumped, "ok": ok}));
             dir = -dir;
+            prev_mode = Some(mode);
         }
-        // Bridge case (int "in the bridge we are under the bridge"): the hero stands at the highest static floor
-        // fixture point of the resident pieces (`floor_physics`, the camp's bridge deck); its lowest contact joint
-        // must be within 1 HD of that floor. Skipped with D2R_FLOOR_PHYSICS=0 (no field adopted).
+        // Bridge case: the hero stands at the highest static floor fixture point within the requested
+        // first level (`floor_physics`, e.g. the Rogue Encampment bridge deck rather than outer-level
+        // terrain in a joined Act I plan); its lowest contact joint must be within 1 HD of that floor.
+        // Skipped with D2R_FLOOR_PHYSICS=0 (no field adopted).
         let mut bridge = serde_json::Value::Null;
-        if let Some(top) = d2r_render::world_host::floor_physics::highest_point() {
+        if let Some(top) = bridge_deck_point(&mut host) {
             let act = host.plan_to_act_hd([top[0], top[2]]);
             let case_at = Instant::now();
             let mut feet_y = None::<f32>;
