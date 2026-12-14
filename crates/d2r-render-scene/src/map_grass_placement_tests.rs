@@ -486,3 +486,96 @@ fn grassc_staging_budget() {
     assert_eq!(p.staging_cap_bytes(), 384 << 20);
     assert!(p.staging_sizes().is_empty());
 }
+
+#[test]
+fn canonical_bitonic_schedule_sorts_arbitrary_permutations() {
+    assert_eq!(canonical_sort_len(0), 512);
+    assert_eq!(canonical_sort_len(128), 512);
+    assert_eq!(canonical_sort_len(512), 512);
+    assert_eq!(canonical_sort_len(513), 1024);
+    assert_eq!(canonical_sort_len(1_327_104), 2_097_152);
+    assert_eq!(bitonic_schedule(512), vec![(0, 0)]);
+    assert_eq!(bitonic_schedule(1024), vec![(0, 0), (1024, 512), (1024, 0)]);
+    assert_eq!(
+        bitonic_schedule(2048),
+        vec![(0, 0), (1024, 512), (1024, 0), (2048, 1024), (2048, 512), (2048, 0)]
+    );
+
+    // Simulate the exact WGSL bitonic sort schedule over arbitrary permutations with duplicates and sentinels.
+    let run_sort = |input: &[u32], pow2_n: usize| -> Vec<u32> {
+        let mut keys: Vec<u32> = input.to_vec();
+        keys.resize(pow2_n, u32::MAX);
+        // local_sort_512 per 512-element block
+        for base in (0..pow2_n).step_by(512) {
+            let mut k = 2usize;
+            while k <= 512 {
+                let mut j = k >> 1;
+                while j > 0 {
+                    let low_mask = j - 1;
+                    for t in 0..256 {
+                        let lo = ((t & !low_mask) << 1) | (t & low_mask);
+                        let hi = lo | j;
+                        let asc = ((base + lo) & k) == 0;
+                        let (a, b) = (keys[base + lo], keys[base + hi]);
+                        if if asc { b < a } else { a < b } {
+                            keys[base + lo] = b;
+                            keys[base + hi] = a;
+                        }
+                    }
+                    j >>= 1;
+                }
+                k <<= 1;
+            }
+        }
+        // global_step and local_merge_512 for k >= 1024
+        for &(k, j) in bitonic_schedule(pow2_n as u32).iter().skip(1) {
+            let (k, j) = (k as usize, j as usize);
+            if j > 0 {
+                let low_mask = j - 1;
+                for t in 0..(pow2_n / 2) {
+                    let lo = ((t & !low_mask) << 1) | (t & low_mask);
+                    let hi = lo | j;
+                    let asc = (lo & k) == 0;
+                    let (a, b) = (keys[lo], keys[hi]);
+                    if if asc { b < a } else { a < b } {
+                        keys[lo] = b;
+                        keys[hi] = a;
+                    }
+                }
+            } else {
+                for base in (0..pow2_n).step_by(512) {
+                    let asc = (base & k) == 0;
+                    let mut lj = 256usize;
+                    while lj > 0 {
+                        let low_mask = lj - 1;
+                        for t in 0..256 {
+                            let lo = ((t & !low_mask) << 1) | (t & low_mask);
+                            let hi = lo | lj;
+                            let (a, b) = (keys[base + lo], keys[base + hi]);
+                            if if asc { b < a } else { a < b } {
+                                keys[base + lo] = b;
+                                keys[base + hi] = a;
+                            }
+                        }
+                        lj >>= 1;
+                    }
+                }
+            }
+        }
+        keys
+    };
+
+    for (count, pow2_n) in [(700usize, 1024usize), (1500usize, 2048usize)] {
+        let mut expected: Vec<u32> = (0..count as u32).map(|i| (i.wrapping_mul(2654435761) >> 16) % 500).collect();
+        let mut perm_a = expected.clone();
+        let mut perm_b = expected.clone();
+        perm_b.reverse();
+        perm_a.rotate_left(137);
+        expected.sort_unstable();
+        let out_a = run_sort(&perm_a, pow2_n);
+        let out_b = run_sort(&perm_b, pow2_n);
+        assert_eq!(&out_a[..count], expected.as_slice());
+        assert_eq!(out_a, out_b);
+        assert!(out_a[count..].iter().all(|&v| v == u32::MAX));
+    }
+}

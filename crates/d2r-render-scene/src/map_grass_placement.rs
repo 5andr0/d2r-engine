@@ -37,6 +37,450 @@ static AB_CB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new
 pub fn set_ab(off: bool) {
     AB_CB.store(off, std::sync::atomic::Ordering::Relaxed);
 }
+/// Deterministic canonical ordering of emitted grass placement records (`D2R_GRASS_DETERMINISTIC=1`).
+/// Off by default so steady-state gameplay pays zero extra GPU work or scratch memory.
+pub fn deterministic_order() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_GRASS_DETERMINISTIC").is_ok_and(|v| v.trim() == "1"))
+}
+/// Power-of-two sort table length for a placement capacity (at least one 512-element local block).
+pub fn canonical_sort_len(capacity: u32) -> u32 {
+    capacity.max(1).next_power_of_two().max(512)
+}
+/// Step schedule `(k, j)` for hybrid bitonic sort over `pow2_n` elements.
+/// Entry 0 is `(0, 0)` (used by init, initial 512-element local sort, gather and copy-back).
+/// For each outer stage `k >= 1024`, `j > 256` runs global compare-exchange steps and `j == 0`
+/// runs the fused 512-element shared-memory merge for `j = 256..1`.
+pub fn bitonic_schedule(pow2_n: u32) -> Vec<(u32, u32)> {
+    let mut steps = vec![(0u32, 0u32)];
+    let mut k = 1024u32;
+    while k <= pow2_n {
+        let mut j = k >> 1;
+        while j >= 512 {
+            steps.push((k, j));
+            j >>= 1;
+        }
+        steps.push((k, 0));
+        match k.checked_shl(1) {
+            Some(next) => k = next,
+            None => break,
+        }
+    }
+    steps
+}
+
+const CANONICAL_ORDER_WGSL: &str = r#"
+struct SortKey {
+    k0: u32,
+    k1: u32,
+    idx: u32,
+    pad: u32,
+};
+
+struct SortParams {
+    k: u32,
+    j: u32,
+    capacity: u32,
+    pow2_n: u32,
+};
+
+@group(0) @binding(0) var<storage, read_write> records: array<u32>;
+@group(0) @binding(1) var<storage, read> counter: array<u32>;
+@group(0) @binding(2) var<storage, read_write> keys: array<SortKey>;
+@group(0) @binding(3) var<storage, read_write> scratch: array<u32>;
+@group(1) @binding(0) var<uniform> params: SortParams;
+
+var<workgroup> tile: array<SortKey, 512>;
+
+fn clamped_count(cap: u32) -> u32 {
+    return min(counter[1u], cap);
+}
+
+fn active_pow2(n: u32, pow2_n: u32) -> u32 {
+    if (n <= 1u) {
+        return 0u;
+    }
+    let p = 1u << (32u - countLeadingZeros(n - 1u));
+    return min(max(p, 512u), pow2_n);
+}
+
+fn record_hash(idx: u32) -> vec2<u32> {
+    let base = idx * 40u;
+    var h0: u32 = 2166136261u;
+    var h1: u32 = 374761393u;
+    for (var w: u32 = 0u; w < 40u; w = w + 1u) {
+        let v = records[base + w];
+        h0 = (h0 ^ v) * 16777619u;
+        h1 = (h1 ^ (v + w * 2654435761u)) * 2246822519u;
+        h1 = (h1 << 13u) | (h1 >> 19u);
+    }
+    return vec2<u32>(h0, h1);
+}
+
+fn less_than(a: SortKey, b: SortKey) -> bool {
+    if (a.idx == 0xFFFFFFFFu) {
+        return false;
+    }
+    if (b.idx == 0xFFFFFFFFu) {
+        return true;
+    }
+    if (a.k0 != b.k0) {
+        return a.k0 < b.k0;
+    }
+    if (a.k1 != b.k1) {
+        return a.k1 < b.k1;
+    }
+    let ba = a.idx * 40u;
+    let bb = b.idx * 40u;
+    for (var w: u32 = 0u; w < 40u; w = w + 1u) {
+        let wa = records[ba + w];
+        let wb = records[bb + w];
+        if (wa != wb) {
+            return wa < wb;
+        }
+    }
+    return false;
+}
+
+@compute @workgroup_size(256)
+fn init_keys(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = clamped_count(params.capacity);
+    let sort_len = active_pow2(n, params.pow2_n);
+    let i = gid.x;
+    if (i >= sort_len) {
+        return;
+    }
+    if (i < n) {
+        let h = record_hash(i);
+        keys[i] = SortKey(h.x, h.y, i, 0u);
+    } else {
+        keys[i] = SortKey(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u);
+    }
+}
+
+@compute @workgroup_size(256)
+fn local_sort_512(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let n = clamped_count(params.capacity);
+    let sort_len = active_pow2(n, params.pow2_n);
+    let base = wgid.x * 512u;
+    if (base >= sort_len) {
+        return;
+    }
+    let t = lid.x;
+    tile[t] = keys[base + t];
+    tile[t + 256u] = keys[base + t + 256u];
+    workgroupBarrier();
+
+    for (var k: u32 = 2u; k <= 512u; k = k << 1u) {
+        for (var j: u32 = k >> 1u; j > 0u; j = j >> 1u) {
+            let low_mask = j - 1u;
+            let lo = ((t & ~low_mask) << 1u) | (t & low_mask);
+            let hi = lo | j;
+            let asc = ((base + lo) & k) == 0u;
+            let a = tile[lo];
+            let b = tile[hi];
+            let do_swap = select(less_than(a, b), less_than(b, a), asc);
+            if (do_swap) {
+                tile[lo] = b;
+                tile[hi] = a;
+            }
+            workgroupBarrier();
+        }
+    }
+
+    keys[base + t] = tile[t];
+    keys[base + t + 256u] = tile[t + 256u];
+}
+
+@compute @workgroup_size(256)
+fn global_step(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = clamped_count(params.capacity);
+    let sort_len = active_pow2(n, params.pow2_n);
+    let k = params.k;
+    let j = params.j;
+    if (k > sort_len) {
+        return;
+    }
+    let t = gid.x;
+    if (t >= (sort_len >> 1u)) {
+        return;
+    }
+    let low_mask = j - 1u;
+    let lo = ((t & ~low_mask) << 1u) | (t & low_mask);
+    let hi = lo | j;
+    let asc = (lo & k) == 0u;
+    let a = keys[lo];
+    let b = keys[hi];
+    let do_swap = select(less_than(a, b), less_than(b, a), asc);
+    if (do_swap) {
+        keys[lo] = b;
+        keys[hi] = a;
+    }
+}
+
+@compute @workgroup_size(256)
+fn local_merge_512(
+    @builtin(workgroup_id) wgid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let n = clamped_count(params.capacity);
+    let sort_len = active_pow2(n, params.pow2_n);
+    let k = params.k;
+    let base = wgid.x * 512u;
+    if (k > sort_len || base >= sort_len) {
+        return;
+    }
+    let t = lid.x;
+    tile[t] = keys[base + t];
+    tile[t + 256u] = keys[base + t + 256u];
+    workgroupBarrier();
+
+    let asc = (base & k) == 0u;
+    for (var j: u32 = 256u; j > 0u; j = j >> 1u) {
+        let low_mask = j - 1u;
+        let lo = ((t & ~low_mask) << 1u) | (t & low_mask);
+        let hi = lo | j;
+        let a = tile[lo];
+        let b = tile[hi];
+        let do_swap = select(less_than(a, b), less_than(b, a), asc);
+        if (do_swap) {
+            tile[lo] = b;
+            tile[hi] = a;
+        }
+        workgroupBarrier();
+    }
+
+    keys[base + t] = tile[t];
+    keys[base + t + 256u] = tile[t + 256u];
+}
+
+@compute @workgroup_size(256)
+fn gather_records(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = clamped_count(params.capacity);
+    if (n <= 1u) {
+        return;
+    }
+    let i = gid.x;
+    if (i >= n) {
+        return;
+    }
+    let src = keys[i].idx;
+    if (src >= n) {
+        return;
+    }
+    let dst_base = i * 40u;
+    let src_base = src * 40u;
+    for (var w: u32 = 0u; w < 40u; w = w + 1u) {
+        scratch[dst_base + w] = records[src_base + w];
+    }
+}
+
+@compute @workgroup_size(256)
+fn copy_back_records(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n = clamped_count(params.capacity);
+    if (n <= 1u) {
+        return;
+    }
+    let i = gid.x;
+    if (i >= n) {
+        return;
+    }
+    let base = i * 40u;
+    for (var w: u32 = 0u; w < 40u; w = w + 1u) {
+        records[base + w] = scratch[base + w];
+    }
+}
+"#;
+
+struct CanonicalOrderPipeline {
+    init_keys: wgpu::ComputePipeline,
+    local_sort_512: wgpu::ComputePipeline,
+    global_step: wgpu::ComputePipeline,
+    local_merge_512: wgpu::ComputePipeline,
+    gather_records: wgpu::ComputePipeline,
+    copy_back_records: wgpu::ComputePipeline,
+    data_layout: wgpu::BindGroupLayout,
+    params_layout: wgpu::BindGroupLayout,
+    shared_scratch: std::sync::Mutex<Option<(u32, u64, wgpu::Buffer, wgpu::Buffer)>>,
+}
+
+impl CanonicalOrderPipeline {
+    fn new(device: &wgpu::Device) -> Self {
+        use wgpu::*;
+        let module = device.create_shader_module(ShaderModuleDescriptor {
+            label: Some("grass canonical record order"),
+            source: ShaderSource::Wgsl(CANONICAL_ORDER_WGSL.into()),
+        });
+        let sbo = |binding, read_only| BindGroupLayoutEntry {
+            binding,
+            visibility: ShaderStages::COMPUTE,
+            ty: BindingType::Buffer { ty: BufferBindingType::Storage { read_only }, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let data_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("grass canonical order data"),
+            entries: &[sbo(0, false), sbo(1, true), sbo(2, false), sbo(3, false)],
+        });
+        let params_layout = device.create_bind_group_layout(&BindGroupLayoutDescriptor {
+            label: Some("grass canonical order params"),
+            entries: &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::COMPUTE,
+                ty: BindingType::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset: true,
+                    min_binding_size: std::num::NonZeroU64::new(16),
+                },
+                count: None,
+            }],
+        });
+        let pl = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+            label: Some("grass canonical order"),
+            bind_group_layouts: &[Some(&data_layout), Some(&params_layout)],
+            immediate_size: 0,
+        });
+        let mk = |entry| device.create_compute_pipeline(&ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&pl),
+            module: &module,
+            entry_point: Some(entry),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self {
+            init_keys: mk("init_keys"),
+            local_sort_512: mk("local_sort_512"),
+            global_step: mk("global_step"),
+            local_merge_512: mk("local_merge_512"),
+            gather_records: mk("gather_records"),
+            copy_back_records: mk("copy_back_records"),
+            data_layout,
+            params_layout,
+            shared_scratch: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn scratch_buffers(&self, device: &wgpu::Device, pow2_n: u32, scratch_bytes: u64) -> (wgpu::Buffer, wgpu::Buffer) {
+        use wgpu::*;
+        let mut g = self.shared_scratch.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((n, bytes, keys, scratch)) = g.as_ref()
+            && *n >= pow2_n
+            && *bytes >= scratch_bytes
+        {
+            return (keys.clone(), scratch.clone());
+        }
+        let keys = device.create_buffer(&BufferDescriptor {
+            label: Some("grass canonical order keys"),
+            size: u64::from(pow2_n) * 16,
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        let scratch = device.create_buffer(&BufferDescriptor {
+            label: Some("grass canonical order scratch"),
+            size: scratch_bytes.max(RECORD_STRIDE),
+            usage: BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        *g = Some((pow2_n, scratch_bytes, keys.clone(), scratch.clone()));
+        (keys, scratch)
+    }
+}
+
+struct WindowCanonicalOrder {
+    pow2_n: u32,
+    steps: Vec<(u32, u32)>,
+    stride: u32,
+    data_group: wgpu::BindGroup,
+    params_group: wgpu::BindGroup,
+    _keys: wgpu::Buffer,
+    _scratch: wgpu::Buffer,
+    _params: wgpu::Buffer,
+}
+
+impl WindowCanonicalOrder {
+    fn new(
+        device: &wgpu::Device,
+        pipe: &CanonicalOrderPipeline,
+        plan: &PlacementPlan,
+        records: &wgpu::Buffer,
+        counter: &wgpu::Buffer,
+    ) -> Self {
+        use wgpu::util::DeviceExt;
+        use wgpu::*;
+        let pow2_n = canonical_sort_len(plan.capacity);
+        let steps = bitonic_schedule(pow2_n);
+        let stride = device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let mut param_bytes = vec![0u8; steps.len() * stride as usize];
+        for (idx, &(k, j)) in steps.iter().enumerate() {
+            let at = idx * stride as usize;
+            let words = [k, j, plan.capacity, pow2_n];
+            param_bytes[at..at + 16].copy_from_slice(bytemuck::cast_slice(&words));
+        }
+        let (keys, scratch) = pipe.scratch_buffers(device, pow2_n, plan.record_bytes);
+        let params = device.create_buffer_init(&util::BufferInitDescriptor {
+            label: Some("grass canonical order params"),
+            contents: &param_bytes,
+            usage: BufferUsages::UNIFORM,
+        });
+        let data_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("grass canonical order data"),
+            layout: &pipe.data_layout,
+            entries: &[
+                BindGroupEntry { binding: 0, resource: records.as_entire_binding() },
+                BindGroupEntry { binding: 1, resource: counter.as_entire_binding() },
+                BindGroupEntry { binding: 2, resource: keys.as_entire_binding() },
+                BindGroupEntry { binding: 3, resource: scratch.as_entire_binding() },
+            ],
+        });
+        let params_group = device.create_bind_group(&BindGroupDescriptor {
+            label: Some("grass canonical order params"),
+            layout: &pipe.params_layout,
+            entries: &[BindGroupEntry {
+                binding: 0,
+                resource: BindingResource::Buffer(BufferBinding {
+                    buffer: &params,
+                    offset: 0,
+                    size: std::num::NonZeroU64::new(16),
+                }),
+            }],
+        });
+        Self { pow2_n, steps, stride, data_group, params_group, _keys: keys, _scratch: scratch, _params: params }
+    }
+
+    fn record(&self, pipe: &CanonicalOrderPipeline, encoder: &mut wgpu::CommandEncoder, capacity: u32) {
+        let init_wg = self.pow2_n.div_ceil(256);
+        let block_wg = self.pow2_n / 512;
+        let copy_wg = capacity.div_ceil(256);
+        let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+            label: Some("grass canonical record order"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &self.data_group, &[]);
+        pass.set_bind_group(1, &self.params_group, &[0]);
+        pass.set_pipeline(&pipe.init_keys);
+        pass.dispatch_workgroups(init_wg, 1, 1);
+        pass.set_pipeline(&pipe.local_sort_512);
+        pass.dispatch_workgroups(block_wg, 1, 1);
+        for (idx, &(_, j)) in self.steps.iter().enumerate().skip(1) {
+            let offset = (idx as u32) * self.stride;
+            pass.set_bind_group(1, &self.params_group, &[offset]);
+            if j == 0 {
+                pass.set_pipeline(&pipe.local_merge_512);
+            } else {
+                pass.set_pipeline(&pipe.global_step);
+            }
+            pass.dispatch_workgroups(block_wg, 1, 1);
+        }
+        pass.set_bind_group(1, &self.params_group, &[0]);
+        pass.set_pipeline(&pipe.gather_records);
+        pass.dispatch_workgroups(copy_wg, 1, 1);
+        pass.set_pipeline(&pipe.copy_back_records);
+        pass.dispatch_workgroups(copy_wg, 1, 1);
+    }
+}
 pub const INPUT_SLOTS: [u32; 4] = [10, 35, 36, 41];
 pub const RECORD_STRIDE: u64 = 160;
 pub const COUNTER_WORDS: u64 = 8;
@@ -264,7 +708,7 @@ pub fn required_limits(plan: &PlacementPlan, base: wgpu::Limits) -> wgpu::Limits
 
 /// Shared immutable pipeline (one per device; all windows reuse it).
 /// grass B1: a height-mode pipeline binds t41 = the resident D16 height target (`height`).
-pub struct PlacementPipeline { pipeline: wgpu::ComputePipeline, layouts: [wgpu::BindGroupLayout; 3], samplers: Vec<(u32, wgpu::Sampler)>, args_reset: wgpu::Buffer, height: Option<wgpu::TextureView> }
+pub struct PlacementPipeline { pipeline: wgpu::ComputePipeline, layouts: [wgpu::BindGroupLayout; 3], samplers: Vec<(u32, wgpu::Sampler)>, args_reset: wgpu::Buffer, height: Option<wgpu::TextureView>, canonical_order: Option<CanonicalOrderPipeline> }
 
 /// grass B1: the s3 register's sampler binding (67 = 64 + 3).
 const S3_BINDING: u32 = 67;
@@ -312,7 +756,8 @@ impl PlacementPipeline {
         let args_reset = device.create_buffer(&BufferDescriptor { label: Some("grass args reset {11,0,0,0}"), size: 16, usage: BufferUsages::COPY_SRC, mapped_at_creation: true });
         args_reset.slice(..).get_mapped_range_mut().expect("buffer mapped at creation").copy_from_slice(bytemuck::cast_slice(&ARGS_RESET));
         args_reset.unmap();
-        Self { pipeline, layouts, samplers, args_reset, height: height.map(|(_, v)| v) }
+        let canonical_order = deterministic_order().then(|| CanonicalOrderPipeline::new(device));
+        Self { pipeline, layouts, samplers, args_reset, height: height.map(|(_, v)| v), canonical_order }
     }
 }
 
@@ -991,7 +1436,7 @@ fn records_desc(plan: &PlacementPlan) -> wgpu::BufferDescriptor<'static> {
 /// Per-window placement resources: uploaded inputs, records, counter and indirect args.
 /// The input bind group (t10/t35/t36/t41 + samplers) is made at creation, or at
 /// [`WindowPlacement::bind_ring`] when t35/t36 are the window's resident ring textures.
-pub struct WindowPlacement { pub plan: PlacementPlan, pub records: wgpu::Buffer, pub counter: wgpu::Buffer, pub args: wgpu::Buffer, cbs: Vec<wgpu::Buffer>, groups: [wgpu::BindGroup; 2], inputs_group: std::sync::OnceLock<wgpu::BindGroup>, uploaded: Vec<(u32, wgpu::TextureView)>, ring_views: std::sync::OnceLock<Vec<(u32, wgpu::TextureView)>>, ring: Vec<(u32, u32, u32)>, _textures: Vec<wgpu::Texture>, pending: std::sync::Mutex<Vec<PendingTextureCopy>>, pool: Option<Arc<GrassPool>>, records_shared: bool, /** The bytes each CB holds (its creation contents, then the last write). */ last: std::sync::Mutex<Vec<Vec<u8>>> }
+pub struct WindowPlacement { pub plan: PlacementPlan, pub records: wgpu::Buffer, pub counter: wgpu::Buffer, pub args: wgpu::Buffer, cbs: Vec<wgpu::Buffer>, groups: [wgpu::BindGroup; 2], inputs_group: std::sync::OnceLock<wgpu::BindGroup>, uploaded: Vec<(u32, wgpu::TextureView)>, ring_views: std::sync::OnceLock<Vec<(u32, wgpu::TextureView)>>, ring: Vec<(u32, u32, u32)>, _textures: Vec<wgpu::Texture>, pending: std::sync::Mutex<Vec<PendingTextureCopy>>, pool: Option<Arc<GrassPool>>, records_shared: bool, /** The bytes each CB holds (its creation contents, then the last write). */ last: std::sync::Mutex<Vec<Vec<u8>>>, canonical_order: Option<WindowCanonicalOrder> }
 impl Drop for WindowPlacement {
     /// 900: inputs and records go back to the pool.
     fn drop(&mut self) {
@@ -1066,7 +1511,8 @@ impl WindowPlacement {
         let g0: Vec<_> = CB_REGISTERS.iter().zip(&cbs).map(|(r, b)| BindGroupEntry { binding: *r, resource: b.as_entire_binding() }).collect();
         let g2 = [BindGroupEntry { binding: 0, resource: records.as_entire_binding() }, BindGroupEntry { binding: 1, resource: counter.as_entire_binding() }];
         let groups = [device.create_bind_group(&BindGroupDescriptor { label: Some("grass CBs"), layout: &pipe.layouts[0], entries: &g0 }), device.create_bind_group(&BindGroupDescriptor { label: Some("grass UAVs"), layout: &pipe.layouts[2], entries: &g2 })];
-        let w = Self { plan, records, counter, args, cbs, groups, inputs_group: std::sync::OnceLock::new(), uploaded: views, ring_views: std::sync::OnceLock::new(), ring, _textures: textures, pending: std::sync::Mutex::new(pending), pool: pool.cloned(), records_shared, last: std::sync::Mutex::new(constants.to_vec()) };
+        let canonical_order = pipe.canonical_order.as_ref().map(|co| WindowCanonicalOrder::new(device, co, &plan, &records, &counter));
+        let w = Self { plan, records, counter, args, cbs, groups, inputs_group: std::sync::OnceLock::new(), uploaded: views, ring_views: std::sync::OnceLock::new(), ring, _textures: textures, pending: std::sync::Mutex::new(pending), pool: pool.cloned(), records_shared, last: std::sync::Mutex::new(constants.to_vec()), canonical_order };
         if w.ring.is_empty() {
             let g = w.make_inputs_group(device, pipe, &[]);
             let _ = w.inputs_group.set(g);
@@ -1150,6 +1596,7 @@ impl WindowPlacement {
         for c in self.pending.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default() { c.encode(encoder); }
         encoder.clear_buffer(&self.counter, 0, None);
         encoder.copy_buffer_to_buffer(&pipe.args_reset, 0, &self.args, 0, 16);
+        let mut dispatched = false;
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("grass original placement"), timestamp_writes });
             pass.set_pipeline(&pipe.pipeline);
@@ -1160,7 +1607,11 @@ impl WindowPlacement {
                 pass.set_bind_group(1, inputs, &[]);
                 pass.set_bind_group(2, &self.groups[1], &[]);
                 pass.dispatch_workgroups(self.plan.dispatch[0], self.plan.dispatch[1], 1);
+                dispatched = true;
             }
+        }
+        if dispatched && let (Some(co_pipe), Some(co_win)) = (&pipe.canonical_order, &self.canonical_order) {
+            co_win.record(co_pipe, encoder, self.plan.capacity);
         }
         encoder.copy_buffer_to_buffer(&self.counter, 4, &self.args, 4, 4);
     }

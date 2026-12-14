@@ -108,7 +108,7 @@ impl Skill {
             Self::Maul => "Unarmed bear hit, timed Maul charge, charged damage and stun. Charge art and attack speed pending.",
             Self::FireClaws => "Unarmed wolf and bear hits with physical and fire damage. Equipment, invested synergies and hit art pending.",
             Self::Hunger => "Unarmed wolf and bear bites with reduced physical damage and life and mana recovery on surviving hits. Equipped strikes and leech art pending.",
-            Self::Fury => "Unarmed wolf strike chain with live target cycling. Equipped attacks, effective attack speed and HD rollback pending.",
+            Self::Fury => "Unarmed wolf strike chain with effective shapeshift speed, rollback timing and live target cycling. Equipped item stats pending.",
             Self::Rabies => "Unarmed wolf bite, timed poison and contagion when the installed carrier and child validate. Equipment pending.",
         }
     }
@@ -259,10 +259,44 @@ fn were_speed_on() -> bool {
 /// attack speed (19 unarmed); rate = item faster attack (diminished 120x/(x+120)) + STAT_ATTACKRATE (100 base,
 /// PlayerStats.cpp, plus the form's aurastat), clamped 15..175; anim speed = rate x base / 100.
 pub fn shapeshift_speed(frames: u32, attack_rate: i32, faster_attack: i32) -> (u32, i32) {
-    let base = (frames << 8) / UNARMED_ATTACK_SPEED;
-    let far = if faster_attack != 0 { 120 * faster_attack / (faster_attack + 120) } else { 0 };
-    let rate = (far + 100 + attack_rate).clamp(15, 175);
+    shapeshift_speed_equipped(frames, UNARMED_ATTACK_SPEED, 0, 0, attack_rate, faster_attack)
+}
+
+/// D2MOO `D2Common_11043` effective shapeshift attack speed for an equipped weapon (or unarmed at
+/// `human_frames = UNARMED_ATTACK_SPEED`, `wsm = 0`, `weapon_ias = 0`).
+/// `wsm` is weapons.txt `speed` (negative = faster).
+pub fn shapeshift_speed_equipped(
+    were_frames: u32,
+    human_frames: u32,
+    wsm: i32,
+    weapon_ias: i32,
+    attack_rate: i32,
+    faster_attack: i32,
+) -> (u32, i32) {
+    let weapon_rate = (100 + weapon_ias - wsm).clamp(15, 175) as u32;
+    let weapon_anim_speed = ((256 * weapon_rate) / 100).max(1);
+    let weapon_ticks = ((human_frames << 8) / weapon_anim_speed).max(1);
+    let base = (were_frames << 8) / weapon_ticks;
+    let total_ias = weapon_ias + faster_attack;
+    let far = if total_ias > 0 {
+        120 * total_ias / (total_ias + 120)
+    } else {
+        total_ias
+    };
+    let rate = (far + 100 - wsm + attack_rate).clamp(15, 175);
     ((rate as u32 * base) / 100, rate)
+}
+
+/// Classic `SUNIT_RewindAnimationByPercentage` first-strike tick and per-repeat tick interval
+/// at animation speed `speed` (8-bit fixed point).
+pub fn fury_rollback_ticks(action_frame: u32, rollback_pct: u32, speed: u32) -> Option<(u32, u64)> {
+    if action_frame == 0 || !(1..=100).contains(&rollback_pct) || speed == 0 {
+        return None;
+    }
+    let keep = (100 - rollback_pct) * action_frame / 100;
+    let first_tick = event_tick(action_frame, speed)?;
+    let repeat_ticks = u64::from(event_tick(action_frame.saturating_sub(keep), speed)?);
+    Some((first_tick, repeat_ticks))
 }
 
 /// The form skill's attackrate / item_fasterattackrate aurastats at the skill test level 1 (HOST POLICY level).
@@ -604,13 +638,33 @@ fn load_source(
         if record.speed != 256 || !(1..=100).contains(&rollback) || frame == 0 || tick != frame {
             return Err("Fury stock unarmed rollback timing unresolved".into());
         }
-        // SUNIT_RewindAnimationByPercentage leaves this many elapsed stock animation frames.
-        let rewind_to = (100 - rollback as u32) * frame / 100;
-        let repeat_ticks = u64::from(frame - rewind_to);
-        (
-            (classic_release(tick), format!("AnimData {key} action {frame}, first {tick} ticks, rollback {rollback}%, repeats {repeat_ticks} ticks, HD alignment unverified")),
-            Some(FurySource { repeat_ticks, mana: ManaCost::parse(row)? }),
-        )
+        let rates = form_attack_rates(transform)?;
+        if were_speed_on() {
+            let (speed, rate) = shapeshift_speed(record.frames, rates.0, rates.1);
+            let (first_tick, repeat_ticks) = fury_rollback_ticks(frame, rollback as u32, speed)
+                .ok_or("Fury shapeshift rollback timing unresolved")?;
+            let anim_ticks = ((record.frames << 8) + speed - 1) / speed;
+            classic_anim_s = Some(anim_ticks as f32 / HZ as f32);
+            (
+                (
+                    classic_release(first_tick),
+                    format!(
+                        "AnimData {key} action {frame} at D2Common_11043 shapeshift speed {speed} (rate {rate}), first {first_tick} ticks, rollback {rollback}%, repeats {repeat_ticks} ticks; HD clip over {anim_ticks}-tick animation"
+                    ),
+                ),
+                Some(FurySource { repeat_ticks, mana: ManaCost::parse(row)? }),
+            )
+        } else {
+            let (first_tick, repeat_ticks) = fury_rollback_ticks(frame, rollback as u32, record.speed)
+                .ok_or("Fury stock unarmed rollback timing unresolved")?;
+            (
+                (
+                    classic_release(first_tick),
+                    format!("AnimData {key} action {frame}, first {first_tick} ticks, rollback {rollback}%, repeats {repeat_ticks} ticks ({WERE_SPEED_OFF_ENV}=0)"),
+                ),
+                Some(FurySource { repeat_ticks, mana: ManaCost::parse(row)? }),
+            )
+        }
     } else {
         let (release, anim_s) = strike_release(read, skill, form, text(shape, "Code"), text(size, "BaseW"), form_attack_rates(transform)?)?;
         classic_anim_s = anim_s;
@@ -1424,10 +1478,39 @@ mod tests {
         assert_eq!([1, 2, 3, 4, 20].map(|level| source.fury_count(level)), [2, 3, 4, 5, 5]);
         assert_eq!(source.damage_range(20, 0, 0), [1377, 2754]);
         assert_eq!(source.hit_percent(20, 0), 575);
-        assert_eq!(source.release.0.time, 7. / 25.);
+        let (first_tick, repeat_ticks, anim_ticks) = if were_speed_on() {
+            (9., 7, Some(16))
+        } else {
+            (7., 5, None)
+        };
+        assert_eq!(source.release.0.time, first_tick / 25., "{}", source.release.1);
+        assert_eq!(source.classic_anim_s.map(|a| (a * 25.0).round() as u32), anim_ticks);
         let fury = source.fury.unwrap();
-        assert_eq!(fury.repeat_ticks, 5);
+        assert_eq!(fury.repeat_ticks, repeat_ticks);
         assert_eq!(fury.mana.cost256(20), 1024);
+    }
+
+    #[test]
+    fn fury_equipped_shapeshift_speed_and_rollback_math() {
+        // Unarmed equivalence: human_frames=19, wsm=0, weapon_ias=0 matches unarmed shapeshift_speed.
+        assert_eq!(shapeshift_speed_equipped(13, UNARMED_ATTACK_SPEED, 0, 0, 20, 0), shapeshift_speed(13, 20, 0));
+        assert_eq!(shapeshift_speed_equipped(13, UNARMED_ATTACK_SPEED, 0, 0, 20, 0), (210, 120));
+        assert_eq!(fury_rollback_ticks(7, 70, 256), Some((7, 5)));
+        assert_eq!(fury_rollback_ticks(7, 70, 210), Some((9, 7)));
+        // Fast equipped weapon (Phase Blade: wsm=-30, 40% weapon IAS, 19 human frames) speeds up Fury strikes.
+        let (fast_speed, fast_rate) = shapeshift_speed_equipped(13, 19, -30, 40, 20, 0);
+        assert!(fast_speed > 210 && fast_rate <= 175, "fast=({fast_speed}, {fast_rate})");
+        let (fast_first, fast_repeat) = fury_rollback_ticks(7, 70, fast_speed).unwrap();
+        assert!(fast_first < 9 && fast_repeat < 7, "fast ticks=({fast_first}, {fast_repeat})");
+        // Slow heavy weapon (wsm=+20, 0% IAS, 23 human frames) slows down Fury strikes.
+        let (slow_speed, slow_rate) = shapeshift_speed_equipped(13, 23, 20, 0, 20, 0);
+        assert!(slow_speed < 210 && slow_rate >= 15, "slow=({slow_speed}, {slow_rate})");
+        let (slow_first, slow_repeat) = fury_rollback_ticks(7, 70, slow_speed).unwrap();
+        assert!(slow_first > 9 && slow_repeat > 7, "slow ticks=({slow_first}, {slow_repeat})");
+        // Invalid inputs fail cleanly.
+        assert_eq!(fury_rollback_ticks(0, 70, 210), None);
+        assert_eq!(fury_rollback_ticks(7, 0, 210), None);
+        assert_eq!(fury_rollback_ticks(7, 70, 0), None);
     }
 
     #[test]
@@ -1465,6 +1548,7 @@ mod tests {
             (Skill::FireClaws, Form::Bear, 12, 20),
             (Skill::FireClaws, Form::Wolf, 9, 16),
             (Skill::FeralRage, Form::Wolf, 9, 16),
+            (Skill::Fury, Form::Wolf, 9, 16),
             (Skill::Maul, Form::Bear, 12, 20),
         ] {
             let row = find(&skills, "*Id", &skill.id().to_string()).unwrap();

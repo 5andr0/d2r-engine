@@ -492,7 +492,12 @@ impl WindowGrass {
         let att = |view, load| Some(RenderPassColorAttachment { view, depth_slice: None, resolve_target: None, ops: Operations { load, store: StoreOp::Store } });
         {
             // The uv target is loaded, as the original's visibility pass does.
-            let uv_load = if grass_uv_load() { LoadOp::Load } else { LoadOp::Clear(Color::TRANSPARENT) };
+            // Under deterministic ordering, clear uncovered texels so raw UV captures do not inherit prior frames.
+            let uv_load = if grass_uv_load() && !crate::map_grass_placement::deterministic_order() {
+                LoadOp::Load
+            } else {
+                LoadOp::Clear(Color::TRANSPARENT)
+            };
             let colors = [att(&targets.ids, LoadOp::Clear(Color { r: f64::from(reserved), g: 0.0, b: 0.0, a: 0.0 })), att(&targets.uv, uv_load)];
             let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original visibility"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }), stencil_ops: None }), ..Default::default() });
             pass.set_pipeline(&draw.vis);

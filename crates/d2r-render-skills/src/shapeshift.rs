@@ -834,12 +834,15 @@ fn unit(st: &mut State, s: &Shaped, skill_anim: &BTreeMap<u32, u8>, rewinds: &BT
     if t.casting && mode == UnitMode::Attack1 && t.rewinds_left > 0 {
         if let (Some((keep, action, frames)), Some(d)) = (t.rewind, clip_s(&form.monstats, mode.clip())) {
             let action_t = d * action as f32 / frames as f32;
-            if t.clip_t >= action_t {
-                if target == Some(false) {
-                    t.rewinds_left = 0;
-                } else {
-                    t.clip_t = d * keep as f32 / frames as f32 + (t.clip_t - action_t);
-                    t.rewinds_left -= 1;
+            let keep_t = d * keep as f32 / frames as f32;
+            if action_t > keep_t {
+                while t.rewinds_left > 0 && t.clip_t >= action_t {
+                    if target == Some(false) {
+                        t.rewinds_left = 0;
+                    } else {
+                        t.clip_t = keep_t + (t.clip_t - action_t);
+                        t.rewinds_left -= 1;
+                    }
                 }
             }
         }
@@ -1087,6 +1090,16 @@ Attack1	A1
         let two = steps_with(Some(4), 1, &|n| Some(n < 10));
         assert_eq!(two.len(), 14 + 5, "{two:?}");
         assert_eq!(&two[12..], &[7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0], "the second action frame plays on");
+        // A large frame-hitch dt spanning multiple rollback intervals consumes all covered rewinds without overshooting.
+        let mut st = State::default();
+        st.levels.insert((9, 248), 5);
+        let s = Shaped { id: 9, ground_hd: [0.0; 2], pose: OtherPlayerPose::Cast { skill: 248, serial: 99, target_hd: None, stand, rates: None }, form: t.forms[0].clone(), was_facing: None };
+        let u0 = unit(&mut st, &s, &t.skill_anim, &t.rewinds, &clip_s, 0.0, 1.0, Some(true));
+        assert_eq!((u0.mode, u0.clip_t), (UnitMode::Attack1, 0.0));
+        // Jump dt = 17.0 (past 7 -> rewind #1 to 12 -> rewind #2 to 7 -> rewind #3 to 2): 3 rewinds consumed, 1 left.
+        let u1 = unit(&mut st, &s, &t.skill_anim, &t.rewinds, &clip_s, 0.0, 17.0, Some(true));
+        assert_eq!((u1.mode, u1.clip_t), (UnitMode::Attack1, 2.0));
+        assert_eq!(st.tracks[&9].rewinds_left, 1);
     }
 
     /// The strike target search of the early stop: living server monsters within 4 subtiles (8 HD units) of the

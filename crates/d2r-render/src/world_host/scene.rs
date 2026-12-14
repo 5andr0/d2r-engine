@@ -6504,6 +6504,155 @@ impl Scene {
         }
     }
 
+    /// Deterministically prepares, uploads and binds the initial demanded terrain and Standard
+    /// windows before host frame 1 so cold benchmark captures start from an identical donor state.
+    pub(super) fn prebind_initial_windows(&mut self, src: &mut Source, rig: &super::rig::Rig) -> Result<(), Any> {
+        if src.desired.is_empty() {
+            return Ok(());
+        }
+        let near = match rig.mode {
+            super::rig::Mode::Gameplay(focus) => [focus[0], focus[2]],
+            super::rig::Mode::Fly => [rig.cam.eye[0], rig.cam.eye[2]],
+        };
+        let mut ranked: Vec<(usize, Class, u64)> = src
+            .tiles
+            .iter()
+            .enumerate()
+            .filter(|(_, tile)| src.desired.contains_key(&tile.key))
+            .map(|(i, _)| (i, Class::Visible, 0))
+            .collect();
+        crate::map_viewer::rank_visible_by_distance(&mut ranked, |i| src.tiles[i].bounds, near);
+        let mut keys: Vec<String> = ranked.iter().map(|c| src.tiles[c.0].key.clone()).collect();
+        for k in src.desired.keys() {
+            if !keys.contains(k) {
+                keys.push(k.clone());
+            }
+        }
+        let wanted: BTreeSet<String> = keys.iter().cloned().collect();
+        let t0 = Instant::now();
+        let deadline = Duration::from_secs(60);
+        let mut admitted = false;
+        self.uploads.queue().set_eager(true);
+        self.uploads.queue().set_loading(loading_flush_on());
+        let mut sender = self.on_prepared_sender();
+        loop {
+            if t0.elapsed() > deadline {
+                return Err(format!(
+                    "prebind deadline exceeded after {:.1} s (prepared {}/{}, bound {}/{}, standard {}/{})",
+                    t0.elapsed().as_secs_f64(),
+                    keys.iter().filter(|k| src.prepared.contains_key(*k)).count(),
+                    keys.len(),
+                    keys.iter().filter(|k| self.bound.contains_key(*k)).count(),
+                    keys.len(),
+                    keys.iter().filter(|k| self.bound_models.contains_key(*k)).count(),
+                    keys.len(),
+                )
+                .into());
+            }
+            let _ = self.dev.device.poll(wgpu::PollType::Poll);
+            if let Some(tx) = &self.caster_warm {
+                let arc_mode = demand_arc_caster_on();
+                for k in &keys {
+                    if let Some(r) = src.rows.get(k) {
+                        if !self.caster_warm_sent.contains(k) {
+                            let d = &r["provenance"]["bankDraws"];
+                            if d.is_array() && !self.caster_pipe.gate.has(k) {
+                                self.caster_warm_sent.insert(k.clone());
+                                let msg = if arc_mode {
+                                    (k.clone(), Arc::clone(r), Some("bankDraws"))
+                                } else {
+                                    (k.clone(), Arc::new(d.clone()), None)
+                                };
+                                let _ = tx.send(msg);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(rx) = &self.caster_warm_rx {
+                while let Ok((k, s, wms)) = rx.try_recv() {
+                    super::caster_wait::warmed(&k);
+                    self.events.push(json!({"frame":0,"event":"caster_warm","window":k,"draws":s.draws,"cull_misses":s.misses,"read_mib":s.read_bytes as f64 / 1048576.,"read_ms":s.read_ms,"warm_ms":wms,"on":"caster-prep thread"}));
+                }
+            }
+            src.poll(0, 8, &mut sender)?;
+            while let Ok((k, w, res)) = self.facts_rx.try_recv() {
+                if let Some(c) = src.prepared.get_mut(&k)
+                    && c.window == w
+                {
+                    if let Err(e) = &res {
+                        self.events.push(json!({"frame":0,"window":k,"domain":"standard","refused":e}));
+                    }
+                    c.standard = Some(res);
+                }
+            }
+            let all_prepared = keys.iter().all(|k| {
+                src.prepared
+                    .get(k)
+                    .is_some_and(|c| c.prepared.is_some() && c.standard.is_some())
+            });
+            if all_prepared && !admitted {
+                for k in &keys {
+                    if self.bound.contains_key(k) || self.uploads.is_owned(k) {
+                        continue;
+                    }
+                    if let Some(p) = src.prepared.get(k)
+                        && let Some(prepared) = p.prepared.clone()
+                    {
+                        self.uploads.begin_cached(p.window.clone(), prepared)?;
+                        self.upload_started.insert(k.clone(), Instant::now());
+                    }
+                }
+                admitted = true;
+            }
+            if admitted {
+                let mut budget = UploadBudget::priming(
+                    Duration::from_millis(PRIMING_UPLOAD_MS),
+                    1 << 30,
+                    self.limits.chunk_bytes,
+                )?;
+                self.uploads.pump_first(&mut budget, &keys)?;
+                let all_resident = keys
+                    .iter()
+                    .all(|k| self.bound.contains_key(k) || self.uploads.is_resident(k));
+                if all_resident {
+                    self.bind_resident(src, &wanted, 0)?;
+                }
+            }
+            let all_bound = admitted
+                && keys.iter().all(|k| {
+                    let terrain_done =
+                        self.bound.contains_key(k) || self.bind_refused.contains(&(2, k.clone()));
+                    let needs_standard = src.prepared.get(k).is_some_and(|c| {
+                        c.standard
+                            .as_ref()
+                            .is_some_and(|r| r.as_ref().is_ok_and(|f| !f.models.is_empty()))
+                    });
+                    let standard_done = !needs_standard
+                        || self.bound_models.contains_key(k)
+                        || self.bind_refused.contains(&(0, k.clone()));
+                    terrain_done && standard_done
+                })
+                && !self
+                    .bind_inflight
+                    .keys()
+                    .any(|(domain, k)| matches!(*domain, 0 | 2) && wanted.contains(k));
+            if all_bound {
+                let standard_n = keys.iter().filter(|k| self.bound_models.contains_key(*k)).count();
+                println!(
+                    "FRAMEBENCH prebind: {} initial windows bound (terrain={}, standard={}) in {:.1} ms before frame 1: {:?}",
+                    keys.len(),
+                    keys.iter().filter(|k| self.bound.contains_key(*k)).count(),
+                    standard_n,
+                    ms(t0.elapsed()),
+                    keys,
+                );
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     pub fn bind_resident(&mut self, src: &mut Source, wanted: &BTreeSet<String>, frame: u64) -> Result<(), Any> {
         let device = self.dev.device.clone();
         let queue = self.dev.queue.clone();

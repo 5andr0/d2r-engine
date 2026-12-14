@@ -404,6 +404,16 @@ impl WorldScene {
         if matches!(self.unit_clock, UnitClock::BenchWorld) {
             println!("FRAMEBENCH verification enabled: fixed-step units follow world time");
         }
+        if self.app.is_none()
+            && self.fixed_dt.is_some()
+            && std::env::var("D2R_BENCH_PREBIND").is_ok_and(|v| v.trim() == "1")
+        {
+            if let Some(src) = self.src.as_mut() {
+                if let Err(e) = self.scene.prebind_initial_windows(src, &self.rig) {
+                    eprintln!("FRAMEBENCH prebind failed: {e}");
+                }
+            }
+        }
     }
 
     /// mem-footprint 1212: the scene's memory status (`Scene::mem_status`: bound and pending windows, upload and
