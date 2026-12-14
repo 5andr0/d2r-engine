@@ -114,6 +114,19 @@ fn bundle_cache() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+/// Release the decompressed in-memory actor preparation bundles. Later lookups reload
+/// the compressed archive from disk on demand.
+pub fn release_memory() -> usize {
+    let mut cache = bundle_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let freed: usize = cache
+        .values()
+        .map(|st| st.entries.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>())
+        .sum();
+    cache.clear();
+    cache.shrink_to_fit();
+    freed
+}
+
 fn bundle_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()?))

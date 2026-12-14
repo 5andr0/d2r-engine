@@ -44,7 +44,7 @@ impl SourceMetadata {
                 check(field.bytes[0] <= 1, format!("source {} {member}: bool representation", object.uid_string()))?;
                 u32::from(field.bytes[0])
             } else { u32::from_le_bytes(field.bytes[..4].try_into().unwrap()) };
-            (Presence::ExplicitSourceValue { index, bytes: field.bytes.clone() }, value)
+            (Presence::ExplicitSourceValue { index, bytes: field.bytes.to_vec() }, value)
         } else {
             (Presence::CharacterizedOmission(rule), 0)
         };

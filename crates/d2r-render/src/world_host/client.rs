@@ -309,6 +309,8 @@ pub struct WorldScene {
     /// The live output resize ([`super::resize`]): the wanted extent and its
     /// generation, the scene's preparation state, and a prepared candidate waiting for a quiet queue.
     resize: Resize,
+    /// True once cold startup/build caches have been released after the world settled.
+    cold_caches_released: bool,
 }
 
 #[derive(Default)]
@@ -421,6 +423,37 @@ impl WorldScene {
     pub fn mem_status(&self) -> String {
         self.src.as_ref().map_or_else(|| "no source".to_string(), |s| self.scene.mem_status(s))
     }
+    /// Release startup/build-time CPU caches (decompressed shader pair & actor bundles,
+    /// PopcornFX uber containers, cold CASC read entries, uncompressed grass templates, WGSL memo)
+    /// and reclaim retired/abandoned allocator pages. Released caches reload lazily on demand.
+    /// Off: `D2R_COLD_CACHE_RELEASE=0`.
+    pub fn release_cold_caches() {
+        if std::env::var("D2R_COLD_CACHE_RELEASE").is_ok_and(|v| v.trim() == "0") {
+            return;
+        }
+        let pairs = crate::map_particles::pair_cache::release_memory();
+        let actor = crate::actor_prepare_cache::release_memory();
+        let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
+        let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
+        let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
+        let srccache = d2r_map::generation::window_packets::source_cache_release_now();
+        let shaders = crate::shader_checks::clear_memo();
+        crate::workers::collect_all_and_trim();
+        let total_mib = (pairs + actor + direct + gamefiles + grass + srccache) as f64 / (1u64 << 20) as f64;
+        if total_mib >= 1.0 || shaders > 0 {
+            println!(
+                "world cold cache release: {:.1} MiB (pairs {:.1}, actor {:.1}, direct {:.1}, gamefiles {:.1}, grass {:.1}, srccache {:.1}; shader memo {shaders})",
+                total_mib,
+                pairs as f64 / (1u64 << 20) as f64,
+                actor as f64 / (1u64 << 20) as f64,
+                direct as f64 / (1u64 << 20) as f64,
+                gamefiles as f64 / (1u64 << 20) as f64,
+                grass as f64 / (1u64 << 20) as f64,
+                srccache as f64 / (1u64 << 20) as f64,
+            );
+        }
+    }
+
     /// Opens the device, the generated level and the scene (viewer main.rs `run`, generated seed path).
     ///
     /// world level lifecycle (monster): one world per process at a time. A second open while a world is open
@@ -929,6 +962,7 @@ impl WorldScene {
             revealed_missiles: Default::default(),
             other_casts: Default::default(),
             resize: Resize::default(), // (fullscreen B)
+            cold_caches_released: false,
         })
     }
 
@@ -1082,6 +1116,7 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::castapi::storm_server::reset();
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
+    WorldScene::release_cold_caches();
     hair
 }
 
@@ -2081,6 +2116,14 @@ impl WorldFrameHost for WorldScene {
         let harrogath_scene = scene_sample.map(|sample| crate::world_frame::HarrogathScene {
             sample, body_owner: submitted_owner,
         });
+        if !self.cold_caches_released
+            && self.player_ready()
+            && st.missing == 0
+            && crate::map_particles::castspawn::wait().is_none()
+        {
+            self.cold_caches_released = true;
+            Self::release_cold_caches();
+        }
         Ok(WorldFrame { frame: self.frame, settlement_sample, harrogath_scene, presented, visible: st.visible, missing: st.missing })
     }
 

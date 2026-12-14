@@ -403,13 +403,7 @@ fn vectorfield_missing_foreign_partial_and_clock_refusals() {
     .unwrap();
     let data = binding.link("Sampler").unwrap();
     let obj = &mut invalid.objects[data as usize - 1];
-    obj.fields.push(crate::pvm::asset::Field {
-        name: "InitialSeed",
-        kind: "uint",
-        bytes: vec![0],
-        string: String::new(),
-        strings: vec![],
-    });
+    obj.fields.push(crate::pvm::asset::Field::new("InitialSeed", "uint", &[0], "", Vec::new()));
     assert!(definition(obj).is_err());
     println!(
         "VECTOR real absent/foreign/partial current parents and conflicting APP clock origins refused PASS"

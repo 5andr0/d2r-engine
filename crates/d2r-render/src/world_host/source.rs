@@ -335,33 +335,38 @@ impl Source {
         let (htx, height_rx) = mpsc::channel();
         let hybrid = super::generated::hybrid_runtime().is_some();
         population.spawn("source floor and footprint", move |permit| {
-            while let Ok((window, src)) = hrx.recv() {
-                if !permit.active() { break; }
-                let r = (|| -> Result<Arc<HeightField>, String> {
-                    let m = src.packet(0).map_err(|e| e.to_string())?.terrain();
-                    let mut vb = vec![0u8; m.vertices().len() as usize];
-                    m.vertices().read_exact_at(0, &mut vb).map_err(|e| e.to_string())?;
-                    let mut ib = vec![0u8; m.indices().len() as usize];
-                    m.indices().read_exact_at(0, &mut ib).map_err(|e| e.to_string())?;
-                    if m.stride() != 28 {
-                        return Err("terrain stride is not raw28".into());
+            'outer: while let Ok(first) = hrx.recv() {
+                let mut item = Some(first);
+                while let Some((window, src)) = item.take() {
+                    if !permit.active() { break 'outer; }
+                    let r = (|| -> Result<Arc<HeightField>, String> {
+                        let m = src.packet(0).map_err(|e| e.to_string())?.terrain();
+                        let mut vb = vec![0u8; m.vertices().len() as usize];
+                        m.vertices().read_exact_at(0, &mut vb).map_err(|e| e.to_string())?;
+                        let mut ib = vec![0u8; m.indices().len() as usize];
+                        m.indices().read_exact_at(0, &mut ib).map_err(|e| e.to_string())?;
+                        if m.stride() != 28 {
+                            return Err("terrain stride is not raw28".into());
+                        }
+                        Ok(Arc::new(HeightField::from_raw28(&vb, &ib)?))
+                    })();
+                    let layers = r.as_ref().ok().and_then(|h| {
+                        if hybrid {
+                            super::height_layers::prepare_window_layers(&window.key, h.bounds, &src)
+                        } else {
+                            permit.publish(|| super::height_layers::note_window_layers(&window.key, h.bounds, &src));
+                            None
+                        }
+                    });
+                    if !permit.active() { break 'outer; }
+                    let footprint = r.as_ref().ok().and_then(|h| crate::footprint::layers::prepare_owned(&window.key, h.bounds, &src));
+                    drop(src);
+                    if permit.publish(|| htx.send((window, r, layers, footprint)).is_ok()) != Some(true) {
+                        break 'outer;
                     }
-                    Ok(Arc::new(HeightField::from_raw28(&vb, &ib)?))
-                })();
-                let layers = r.as_ref().ok().and_then(|h| {
-                    if hybrid {
-                        super::height_layers::prepare_window_layers(&window.key, h.bounds, &src)
-                    } else {
-                        permit.publish(|| super::height_layers::note_window_layers(&window.key, h.bounds, &src));
-                        None
-                    }
-                });
-                if !permit.active() { break; }
-                let footprint = r.as_ref().ok().and_then(|h| crate::footprint::layers::prepare_owned(&window.key, h.bounds, &src));
-                drop(src);
-                if permit.publish(|| htx.send((window, r, layers, footprint)).is_ok()) != Some(true) {
-                    break;
+                    item = hrx.try_recv().ok();
                 }
+                crate::workers::collect_current_thread();
             }
         })?;
         let (drop_tx, drop_rx) = population.channel::<Box<dyn std::any::Any + Send>>()?;
@@ -369,6 +374,9 @@ impl Source {
             let Some(pass) = SplitMemoRelease::from_env() else {
                 while let Ok(c) = drop_rx.recv() {
                     drop(c);
+                    drop_rx.try_iter().for_each(drop);
+                    crate::workers::collect_current_thread();
+                    crate::workers::trim_abandoned_and_purge();
                 }
                 return;
             };
@@ -387,7 +395,10 @@ impl Source {
                         drop_rx.try_iter().take(31).for_each(drop);
                         retries = &[100, 500, 2000];
                     }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        crate::workers::collect_current_thread();
+                        crate::workers::trim_abandoned_and_purge();
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 if !pass.after_release() {
@@ -395,6 +406,7 @@ impl Source {
                 }
             }
             pass.after_release();
+            crate::workers::collect_current_thread();
         })?;
         Ok((tiles, height_tx, height_rx, drop_tx))
     }

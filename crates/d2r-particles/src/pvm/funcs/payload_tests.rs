@@ -16,22 +16,10 @@ fn call(slot: u32, args: &[u32], ret: u32) -> Ins {
     }
 }
 fn field(name: &'static str, kind: &'static str, v: &[u32]) -> Field {
-    Field {
-        name,
-        kind,
-        bytes: v.iter().flat_map(|x| x.to_le_bytes()).collect(),
-        string: String::new(),
-        strings: vec![],
-    }
+    Field::new(name, kind, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), "", Vec::new())
 }
 fn named(name: &'static str, text: &str) -> Field {
-    Field {
-        name,
-        kind: "string",
-        bytes: 1u32.to_le_bytes().to_vec(),
-        string: text.into(),
-        strings: vec![],
-    }
+    Field::new(name, "string", &1u32.to_le_bytes(), text, Vec::new())
 }
 fn program(amount: f32, bad: bool) -> Arc<EffectProgram> {
     let mut constants = vec![0u8; 320];
@@ -554,7 +542,7 @@ fn payload_zero_missing_cache_alias_and_authentic_field_association() {
         .iter_mut()
         .find(|f| f.name == "PayloadKind")
         .unwrap()
-        .bytes = 1u32.to_le_bytes().to_vec();
+        .bytes = 1u32.to_le_bytes().as_slice().into();
     assert!(declaration(&wrong, &wrong.layers[0], "__e_SourcePayload", 1).is_err());
     println!(
         "PAYLOAD zero cache key/no value, missing cache no outwrite, distinct-descriptor equality, post-mutation counter consumption, authentic Unholy196/198 and pre-admission wrongkind refusal PASS"

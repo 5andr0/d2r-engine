@@ -247,7 +247,7 @@ pub fn grass_direct_on() -> bool {
 
 pub type DirectGrassParts = (Arc<[u8]>, Arc<[u8]>, Arc<[u8]>);
 
-static DIRECT_GRASS_CACHE: std::sync::OnceLock<std::result::Result<DirectGrassParts, String>> = std::sync::OnceLock::new();
+static DIRECT_GRASS_CACHE: Mutex<Option<std::result::Result<DirectGrassParts, String>>> = Mutex::new(None);
 static DIRECT_BIOME_GRASS_CACHE: std::sync::OnceLock<
     Mutex<std::collections::HashMap<String, std::result::Result<DirectGrassParts, String>>>,
 > = std::sync::OnceLock::new();
@@ -257,8 +257,43 @@ fn direct_grass_parts() -> Option<Result<DirectGrassParts>> {
         return None;
     }
     let gf = d2r_assets::gamefiles::active()?;
-    let res = DIRECT_GRASS_CACHE.get_or_init(|| build_direct_parts(gf));
+    if let Some(hit) = DIRECT_GRASS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Some(hit.clone().map_err(super::WindowError));
+    }
+    let built = build_direct_parts(gf);
+    let mut guard = DIRECT_GRASS_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let res = guard.get_or_insert(built);
     Some(res.clone().map_err(super::WindowError))
+}
+
+/// Release cached uncompressed grass runtime templates (~53 MiB per biome) once initial
+/// window loading settles or on act switches. Rebuilds lazily from CASC (~20 ms) on demand.
+pub fn release_idle_caches() -> usize {
+    let mut freed = 0usize;
+    if let Some(Ok((c, t, w))) = DIRECT_GRASS_CACHE.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        freed += c.len() + t.len() + w.len();
+    }
+    if let Some(cache) = DIRECT_BIOME_GRASS_CACHE.get() {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for v in g.values() {
+            if let Ok((c, t, w)) = v {
+                freed += c.len() + t.len() + w.len();
+            }
+        }
+        g.clear();
+        g.shrink_to_fit();
+    }
+    if let Some(cache) = BIOME_GRASS.get() {
+        let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
+        for v in g.values() {
+            if let Ok(t) = v {
+                freed += t.codes.len() + t.tail.len() + t.wind.len();
+            }
+        }
+        g.clear();
+        g.shrink_to_fit();
+    }
+    freed
 }
 
 /// Build or reuse cached in-memory `(codes, tail, wind)` for any biome `stem` (e.g. `act2_desert`,

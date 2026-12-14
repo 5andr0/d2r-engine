@@ -382,7 +382,7 @@ fn field3(o: &Object, name: &str, dst: &mut [f32; 3]) {
 fn sampler(model: &Model, s: &Object) -> Sampler {
     let name = s.string("SamplerName").to_owned();
     let Some(d) = s.link("Sampler").and_then(|u| model.object(u)) else { return Sampler { name, kind: SamplerKind::None } };
-    let kind = match d.kind.as_str() {
+    let kind = match d.kind.as_ref() {
         "CParticleNodeSamplerData_Curve" | "CSamplerCurve" => {
             let mut c = Curve { times: d.floats("Times"), values: d.floats("FloatValues"), tangents: d.floats("FloatTangents"), ..Default::default() };
             let vt = d.uint("ValueType").unwrap_or(0);
@@ -775,7 +775,7 @@ impl EffectProgram {
     }
     pub fn bind(bytes: &[u8]) -> Result<EffectProgram> {
         let bind_samplers = std::env::var_os("D2R_PVM_SAMPLER").is_none_or(|s| s != "0");
-        let model = Model::read(bytes)?;
+        let mut model = Model::read(bytes)?;
         if model.version != (2, 9, 5) || model.revision != 8000 {
             return fail("D2R adapter only validated for 2.9.5 revision 8000");
         }
@@ -926,30 +926,30 @@ impl EffectProgram {
                 let has_cache_f4 = a.field("AttrDefaultValueF4").is_some_and(|f| f.bytes.len() >= 16);
                 // The effect's own declaration default, when it has one of the bound type.
                 let decl_first = decl_first_on
-                    .then(|| decl_defaults_map.get(&name.string))
+                    .then(|| decl_defaults_map.get(name.string.as_str()))
                     .flatten()
                     .filter(|&&(dty, _)| dty == b.native_type && ty == Some(b.native_type))
                     .map(|&(_, v)| v);
                 if let Some(raw) = a.field("AttrDefaultValueI4") {
                     let cached = cached_i4_default(a, b.native_type, &raw.bytes, &model.objects, bool_defaults)?;
                     let v = decl_first.unwrap_or(cached);
-                    match dest.iter_mut().find(|d| d.0 == name.string) {
+                    match dest.iter_mut().find(|d| d.0 == name.string.as_str()) {
                         Some(d) => d.1 = v,
-                        None => dest.push((name.string.clone(), v)),
+                        None => dest.push((name.string.as_str().to_owned(), v)),
                     }
                 } else if has_cache_f4 && let Some(v) = decl_first {
-                    match dest.iter_mut().find(|d| d.0 == name.string) {
+                    match dest.iter_mut().find(|d| d.0 == name.string.as_str()) {
                         Some(d) => d.1 = v,
-                        None => dest.push((name.string.clone(), v)),
+                        None => dest.push((name.string.as_str().to_owned(), v)),
                     }
                 } else if !has_cache_f4
                     && ty == Some(b.native_type)
-                    && let Some(&(dty, v)) = decl_defaults_map.get(&name.string)
+                    && let Some(&(dty, v)) = decl_defaults_map.get(name.string.as_str())
                     && dty == b.native_type
                 {
-                    match dest.iter_mut().find(|d| d.0 == name.string) {
+                    match dest.iter_mut().find(|d| d.0 == name.string.as_str()) {
                         Some(d) => d.1 = v,
-                        None => dest.push((name.string.clone(), v)),
+                        None => dest.push((name.string.as_str().to_owned(), v)),
                     }
                 }
             }
@@ -1016,6 +1016,20 @@ impl EffectProgram {
                 }
             }
         }
+        model.strip_decoded_blobs();
+        for lp in &mut layers {
+            lp.attribute_defaults.shrink_to_fit();
+            lp.renderers.shrink_to_fit();
+            lp.samplers.shrink_to_fit();
+            for p in [&mut lp.init, &mut lp.physics, &mut lp.time_fixed, &mut lp.time_varying] {
+                p.instructions.shrink_to_fit();
+                p.constants.shrink_to_fit();
+                p.externals.shrink_to_fit();
+                p.functions.shrink_to_fit();
+            }
+        }
+        layers.shrink_to_fit();
+        routes.shrink_to_fit();
         Ok(EffectProgram { layers, routes, child_rsm: if rsm_bad { None } else { rsm }, max_tick_delta: mtd, max_tick_count: mtc, unresolved_functions: unresolved, reference_stubs: stubs, probe_host_functions: probe_host, model })
     }
     /// `isKickTarget`
@@ -1052,13 +1066,7 @@ mod cached_i4_tests {
     use super::*;
 
     fn field(name: &'static str, kind: &'static str, bytes: &[u8], text: &str) -> Field {
-        Field {
-            name,
-            kind,
-            bytes: bytes.to_vec(),
-            string: text.into(),
-            strings: Vec::new(),
-        }
+        Field::new(name, kind, bytes, text, Vec::new())
     }
 
     fn attr(ty: u32) -> Object {
@@ -1125,7 +1133,7 @@ mod cached_i4_tests {
             assert!(cached_i4_default(&attr(1), 1, &word.to_le_bytes(), &decl, true).is_err());
         }
         let mut wrong_type = declaration(1);
-        wrong_type.fields[1].bytes = 25i32.to_le_bytes().to_vec();
+        wrong_type.fields[1].bytes = 25i32.to_le_bytes().as_slice().into();
         let mut wrong_name = declaration(1);
         wrong_name.fields[0].string = "Other".into();
         for bad in [

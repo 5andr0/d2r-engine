@@ -8,13 +8,7 @@ use crate::pvm::{
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 fn field(name: &'static str, kind: &'static str, values: &[u32]) -> Field {
-    Field {
-        name,
-        kind,
-        bytes: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        string: String::new(),
-        strings: Vec::new(),
-    }
+    Field::new(name, kind, &values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), "", Vec::new())
 }
 fn call(index: u32, args: &[u32], ret: u32) -> Ins {
     Ins {
@@ -670,7 +664,7 @@ fn life_mixed_shared_registry_scalar_zero_and_whole_layout_refusal() {
         .iter_mut()
         .find(|f| f.name == "FieldStorageSize")
         .unwrap()
-        .bytes = 5u32.to_le_bytes().to_vec();
+        .bytes = 5u32.to_le_bytes().as_slice().into();
     let bad=Arc::new(bad);
     assert!(
         definition(&bad, &bad.layers[0], 64)
@@ -861,7 +855,7 @@ fn lifetime_source_constant_infinity_partition_and_unknown_refusal() {
     // lifetime/partition route; authentic source DATA above fixes the real leaf.
     let mut p=(*program(false,false)).clone();
     p.layers[0].init.constants[..4].copy_from_slice(&f32::INFINITY.to_le_bytes());
-    p.model.objects[2].fields.iter_mut().find(|f|f.name=="FieldFlags").unwrap().bytes=5u32.to_le_bytes().to_vec();
+    p.model.objects[2].fields.iter_mut().find(|f|f.name=="FieldFlags").unwrap().bytes=5u32.to_le_bytes().as_slice().into();
     p.model.objects[2].fields.push(field("FieldConstantSlot","int",&[0]));
     let mut data=vec![2];data.extend([f32::INFINITY.to_bits();8]);
     p.model.objects[0].fields.push(field("ConstantData","uint4[]",&data));

@@ -46,8 +46,56 @@ pub struct LayerMap {
     pub biome: String,
     /// Ring texels per axis (2304, or the switched size `terrain_cache::ring_texels`).
     n: usize,
-    /// Per ring row: runs `(first column << 4) | layer`.
-    rows: Vec<Box<[u32]>>,
+    /// Flat RLE byte stream across all `n` rows:
+    /// - Short run (1..=8): `((len - 1) << 4) | layer` (bit 7 clear).
+    /// - Long run (9..=2048): `[0x80 | (((len - 1) >> 8) << 4) | layer, (len - 1) & 0xFF]`.
+    runs: Box<[u8]>,
+    /// Byte offset in `runs` where each row begins (`len == n + 1`).
+    row_starts: Box<[u32]>,
+}
+
+fn push_rle_run(out: &mut Vec<u8>, layer: u8, mut count: usize) {
+    let layer = layer & 15;
+    while count > 0 {
+        let chunk = count.min(2048);
+        let enc = chunk - 1;
+        if chunk <= 8 {
+            out.push(((enc as u8) << 4) | layer);
+        } else {
+            out.push(0x80 | (((enc >> 8) as u8) << 4) | layer);
+            out.push((enc & 0xFF) as u8);
+        }
+        count -= chunk;
+    }
+}
+
+fn encode_u5_row(row_bytes: &[u8], n: usize, float: bool, out: &mut Vec<u8>) {
+    if n == 0 {
+        return;
+    }
+    let layer_at = |x: usize| -> u8 {
+        if float {
+            let o = x * 16 + 8;
+            let b = f32::from_le_bytes([row_bytes[o], row_bytes[o + 1], row_bytes[o + 2], row_bytes[o + 3]]);
+            // HLSL `ftou`: truncation, negatives / NaN to 0.
+            ((((b * 255.0).max(0.0) as u32) >> 4) & 15) as u8
+        } else {
+            row_bytes[x * 4 + 2] >> 4
+        }
+    };
+    let mut cur = layer_at(0);
+    let mut run_len = 1usize;
+    for x in 1..n {
+        let l = layer_at(x);
+        if l == cur {
+            run_len += 1;
+        } else {
+            push_rle_run(out, cur, run_len);
+            cur = l;
+            run_len = 1;
+        }
+    }
+    push_rle_run(out, cur, run_len);
 }
 
 impl LayerMap {
@@ -55,47 +103,52 @@ impl LayerMap {
     pub fn from_u5(bounds: [f32; 4], biome: String, texels: &[u8], float: bool) -> Result<Self, String> {
         let bpt = if float { 16 } else { 4 };
         let n = ring_texels_of(texels.len() / bpt);
-        if texels.len() < n * n * bpt {
-            return Err(format!("u5 has {} bytes, want {}", texels.len(), n * n * bpt));
+        let row_bytes = n * bpt;
+        if texels.len() < n * row_bytes {
+            return Err(format!("u5 has {} bytes, want {}", texels.len(), n * row_bytes));
         }
-        let layer = |i: usize| -> u32 {
-            if float {
-                let o = i * 16 + 8;
-                let b = f32::from_le_bytes([texels[o], texels[o + 1], texels[o + 2], texels[o + 3]]);
-                // HLSL `ftou`: truncation, negatives / NaN to 0.
-                ((b * 255.0).max(0.0) as u32) >> 4
-            } else {
-                u32::from(texels[i * 4 + 2]) >> 4
-            }
-        };
-        let mut rows = Vec::with_capacity(n);
-        let mut run = Vec::new();
+        let mut runs = Vec::new();
+        let mut row_starts = Vec::with_capacity(n + 1);
+        row_starts.push(0u32);
         for y in 0..n {
-            run.clear();
-            let mut last = u32::MAX;
-            for x in 0..n {
-                let l = layer(y * n + x);
-                if l != last {
-                    run.push((x as u32) << 4 | (l & 15));
-                    last = l;
-                }
-            }
-            rows.push(run.clone().into_boxed_slice());
+            let start = y * row_bytes;
+            encode_u5_row(&texels[start..start + row_bytes], n, float, &mut runs);
+            row_starts.push(u32::try_from(runs.len()).map_err(|_| "layer map RLE overflow".to_string())?);
         }
-        Ok(Self { bounds, biome, n, rows })
+        Ok(Self { bounds, biome, n, runs: runs.into_boxed_slice(), row_starts: row_starts.into_boxed_slice() })
     }
 
     /// Bytes held by the runs.
     pub fn bytes(&self) -> usize {
-        self.rows.iter().map(|r| r.len() * 4).sum::<usize>() + self.rows.len() * 16
+        self.runs.len() + self.row_starts.len() * 4
     }
 
     /// The texel `(column, row)` and layer index the query reads for a unit at `at` (HD x, y, z).
     pub fn query(&self, at: [f32; 3]) -> ([usize; 2], u32) {
         let t = texel_n(at, d2r_map::generation::game_ring::ring_anchor(), self.n);
-        let row = &self.rows[t[1]];
-        let i = row.partition_point(|r| (r >> 4) as usize <= t[0]).saturating_sub(1);
-        (t, row.get(i).map_or(0, |r| u32::from(r & 15)))
+        let start = self.row_starts[t[1]] as usize;
+        let end = self.row_starts[t[1] + 1] as usize;
+        let slice = &self.runs[start..end];
+        let mut i = 0usize;
+        let mut col = 0usize;
+        let target = t[0];
+        while i < slice.len() {
+            let b0 = slice[i];
+            let layer = u32::from(b0 & 15);
+            let len = if b0 & 0x80 == 0 {
+                i += 1;
+                usize::from(b0 >> 4) + 1
+            } else {
+                let b1 = slice[i + 1];
+                i += 2;
+                ((usize::from((b0 >> 4) & 7) << 8) | usize::from(b1)) + 1
+            };
+            col += len;
+            if target < col {
+                return (t, layer);
+            }
+        }
+        (t, 0)
     }
 
     /// How deep (x, z) lies inside the bounds (negative: outside).
@@ -162,9 +215,22 @@ pub fn decode_window(bounds: [f32; 4], biome: String, src: &d2r_map::renderer_pr
         f => return Err(format!("terrain ring t36 format {f:?}")),
     };
     let mip0 = tex.subresources().first().ok_or("terrain ring t36 has no mip 0")?;
-    let mut bytes = vec![0u8; mip0.len() as usize];
-    mip0.read_exact_at(0, &mut bytes).map_err(|e| e.to_string())?;
-    LayerMap::from_u5(bounds, biome, &bytes, float)
+    let width = d.width as usize;
+    let bpt = if float { 16 } else { 4 };
+    let row_bytes = width * bpt;
+    if (mip0.len() as usize) < width * row_bytes {
+        return Err(format!("u5 has {} bytes, want {}", mip0.len(), width * row_bytes));
+    }
+    let mut row_buf = vec![0u8; row_bytes];
+    let mut runs = Vec::new();
+    let mut row_starts = Vec::with_capacity(width + 1);
+    row_starts.push(0u32);
+    for y in 0..width {
+        mip0.read_exact_at((y * row_bytes) as u64, &mut row_buf).map_err(|e| e.to_string())?;
+        encode_u5_row(&row_buf, width, float, &mut runs);
+        row_starts.push(u32::try_from(runs.len()).map_err(|_| "layer map RLE overflow".to_string())?);
+    }
+    Ok(LayerMap { bounds, biome, n: width, runs: runs.into_boxed_slice(), row_starts: row_starts.into_boxed_slice() })
 }
 
 /// source.rs HOOK (floor worker, after the window's height field): decode its layer map into the pending store.
@@ -338,6 +404,30 @@ mod tests {
         assert_eq!(texel_with([205.0, 0.0, 5.0], [31, 18]), texel_with([205.0, 0.0, 5.0], [13, 0]));
         // wrap: x 190 reads the ring column of x 10.
         assert_eq!(texel([190.0, 0.0, 0.0]), texel([10.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn packed_rle_roundtrips_short_long_and_split_runs() {
+        let n = 2304usize;
+        let expected_layer = |x: usize, y: usize| -> u8 {
+            match y % 4 {
+                0 => 7, // full-row >2048 constant run (tests chunk splitting)
+                1 => (x % 16) as u8, // 1-texel alternating short runs
+                2 => if x < 8 { 1 } else if x < 9 { 2 } else if x < 2057 { 3 } else { 15 },
+                _ => ((x / 5) % 16) as u8, // 5-texel short runs
+            }
+        };
+        let m = LayerMap::from_u5([0.0, 0.0, 180.0, 180.0], "act1_outdoors".into(), &ring(expected_layer), false).unwrap();
+        let anchor = d2r_map::generation::game_ring::ring_anchor();
+        for y in 0..8usize {
+            for x in [0, 1, 7, 8, 9, 100, 1151, 1152, 2047, 2048, 2056, 2057, 2303] {
+                let wx = (x as f32 + 0.5) / n as f32 * RING_SPAN + anchor[0] as f32 * 10.0;
+                let wz = (y as f32 + 0.5) / n as f32 * RING_SPAN + anchor[1] as f32 * 10.0;
+                let (t, got) = m.query([wx, 0.0, wz]);
+                assert_eq!(t, [x, y]);
+                assert_eq!(got, u32::from(expected_layer(x, y)), "mismatch at ({x}, {y})");
+            }
+        }
     }
 
     /// Pending maps go live with their floor field and leave with it; the deepest window answers.

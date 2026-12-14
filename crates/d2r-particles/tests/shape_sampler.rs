@@ -32,7 +32,7 @@ fn shapes(bytes: &[u8]) -> Vec<Vec<(String, String)>> {
                         "uint" => format!("{}", u32::from_le_bytes(f.bytes[..4].try_into().unwrap())),
                         "bool" => format!("{}", f.bytes[0] != 0),
                         "float3" => format!("{:?}", (0..3).map(|i| f32::from_le_bytes(f.bytes[i * 4..i * 4 + 4].try_into().unwrap())).collect::<Vec<_>>()),
-                        "string" => f.string.clone(),
+                        "string" => f.string.as_str().to_owned(),
                         _ => format!("{:02x?}", f.bytes),
                     };
                     (f.name.to_owned(), v)

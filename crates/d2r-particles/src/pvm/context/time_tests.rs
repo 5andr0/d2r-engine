@@ -75,8 +75,9 @@ fn grown_diagnostic_program(mask: u32) -> Arc<EffectProgram> {
     p.layers[1].external_count = 2;
     p.layers[1].life_ratio_slot = Some(0);
     p.layers[1].inv_life_slot = Some(1);
-    let field = |name, kind, words: &[u32]| Field { name, kind,
-        bytes: words.iter().flat_map(|v| v.to_le_bytes()).collect(), string: String::new(), strings: Vec::new() };
+    let field = |name, kind, words: &[u32]| Field::new(
+        name, kind, &words.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>(), "", Vec::new(),
+    );
     for (i, layer) in p.layers.iter_mut().enumerate() {
         let uid = 1 + i as u32 * 2;
         layer.source_uid = format!("${uid:08X}");

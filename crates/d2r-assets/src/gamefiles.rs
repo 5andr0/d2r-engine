@@ -27,9 +27,9 @@ pub const ENV: &str = "D2R_GAME_FILES";
 /// from the CASC storage in memory with a bounded LRU cache). Set `D2R_GAME_FILES_MIRROR=1` to
 /// restore disk mirror extraction (`D2R_GAME_FILES_OFFLINE=1` also uses the mirror).
 pub const MIRROR_ENV: &str = "D2R_GAME_FILES_MIRROR";
-/// Bounded in-memory LRU cache cap in MiB for direct CASC reads (default 128 MiB; 0 disables).
+/// Bounded in-memory LRU cache cap in MiB for direct CASC reads (default 64 MiB; 0 disables).
 pub const MEM_CACHE_MIB_ENV: &str = "D2R_GAME_FILES_MEM_MIB";
-const DEFAULT_MEM_CACHE_MIB: usize = 256;
+const DEFAULT_MEM_CACHE_MIB: usize = 64;
 /// Single files larger than this (e.g. 76 MiB shader containers) bypass the in-memory cache so
 /// they do not evict hot tables, models, textures, and audio.
 const MAX_MEM_CACHE_ENTRY_BYTES: usize = 16 << 20;
@@ -129,6 +129,37 @@ impl MemCache {
         self.clock = self.clock.wrapping_add(1);
         self.bytes += len;
         self.entries.insert(key, (self.clock, bytes));
+    }
+
+    fn trim_to(&mut self, target: usize) -> usize {
+        let before = self.bytes;
+        if self.bytes <= target {
+            return 0;
+        }
+        if target == 0 {
+            self.evictions += self.entries.len() as u64;
+            self.entries.clear();
+            self.entries.shrink_to_fit();
+            self.bytes = 0;
+            return before;
+        }
+        let mut order: Vec<(u64, String)> = self
+            .entries
+            .iter()
+            .map(|(k, (stamp, _))| (*stamp, k.clone()))
+            .collect();
+        order.sort_unstable_by_key(|(stamp, _)| *stamp);
+        for (_, k) in order {
+            if self.bytes <= target {
+                break;
+            }
+            if let Some((_, evicted)) = self.entries.remove(&k) {
+                self.bytes = self.bytes.saturating_sub(evicted.len());
+                self.evictions += 1;
+            }
+        }
+        self.entries.shrink_to_fit();
+        before.saturating_sub(self.bytes)
     }
 }
 
@@ -720,6 +751,16 @@ impl GameFiles {
         let (bytes, _) = crate::mod_hooks::apply_global_asset_hooks(rel, bytes);
         Ok(bytes)
     }
+
+    /// Evict oldest entries from the in-memory CASC read cache down to `target_bytes`.
+    pub fn trim_mem_cache(&self, target_bytes: usize) -> usize {
+        self.mem.lock().unwrap_or_else(|e| e.into_inner()).trim_to(target_bytes)
+    }
+}
+
+/// Evict oldest entries from the active `GameFiles` in-memory CASC cache down to `target_bytes`.
+pub fn trim_mem_cache(target_bytes: usize) -> usize {
+    active().map_or(0, |g| g.trim_mem_cache(target_bytes))
 }
 
 /// Ordered extraction roots: the mirror alone when GameFiles is active, else the legacy roots
@@ -955,6 +996,14 @@ mod mem_cache_tests {
         c.insert("huge".into(), Arc::from(&[9u8; 64][..]));
         assert!(c.get("huge").is_none());
         assert_eq!(c.bytes, before);
+        // Trimming down to 40 bytes evicts the older entry and keeps the newest.
+        let freed = c.trim_to(40);
+        assert_eq!(freed, 40);
+        assert_eq!(c.bytes, 40);
+        assert!(c.get("a").is_none());
+        assert!(c.get("c").is_some());
+        assert_eq!(c.trim_to(0), 40);
+        assert_eq!(c.bytes, 0);
     }
 
     #[test]

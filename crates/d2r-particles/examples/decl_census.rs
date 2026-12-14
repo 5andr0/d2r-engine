@@ -32,7 +32,7 @@ fn main() {
         for o in model.objects.iter().filter(|o| o.kind == "CLayerCompileCache") {
             for uid in o.links("Attribs") {
                 let Some(a) = model.object(uid) else { continue };
-                let Some(name) = a.field("AttrName").map(|f| f.string.clone()) else { continue };
+                let Some(name) = a.field("AttrName").map(|f| f.string.as_str().to_owned()) else { continue };
                 let Some(cache) = a.field("AttrDefaultValueF4").or_else(|| a.field("AttrDefaultValueI4")).filter(|f| f.bytes.len() >= 16) else { continue };
                 let Some(d) = decl.get(&name) else { continue };
                 let c = w16(&cache.bytes);

@@ -90,8 +90,48 @@ fn make_pool(n: usize, name: &str) -> Pool {
     Pool { threads, busy: Mutex::new(()), posted: AtomicBool::new(false) }
 }
 
+static POOL: OnceLock<Pool> = OnceLock::new();
+static STAGE_POOL: OnceLock<Pool> = OnceLock::new();
+static THREAD_COLLECT: OnceLock<fn()> = OnceLock::new();
+static FULL_TRIM: OnceLock<fn()> = OnceLock::new();
+
+/// Register allocator hooks from the host binary (`collect_current_thread` for per-thread
+/// heap collection, `full_trim` for adopting abandoned segments and purging empty arena chunks).
+pub fn register_allocator_hooks(thread_collect: fn(), full_trim: fn()) {
+    let _ = THREAD_COLLECT.set(thread_collect);
+    let _ = FULL_TRIM.set(full_trim);
+}
+
+/// Reclaim retired pages and cross-thread frees on the calling thread's allocator heap.
+pub fn collect_current_thread() {
+    if let Some(&f) = THREAD_COLLECT.get() {
+        f();
+    }
+}
+
+/// Adopt abandoned segments and purge empty arena chunks via the host's trim hook.
+pub fn trim_abandoned_and_purge() {
+    if let Some(&trim) = FULL_TRIM.get() {
+        trim();
+    }
+}
+
+/// Collect thread-local allocator heaps on the calling thread and every initialized worker pool,
+/// then adopt abandoned segments and purge empty arena chunks.
+pub fn collect_all_and_trim() {
+    if let Some(&f) = THREAD_COLLECT.get() {
+        f();
+        if let Some(p) = POOL.get() {
+            let _ = broadcast_in(p, p.threads.len() + 1, &|_| f());
+        }
+        if let Some(p) = STAGE_POOL.get() {
+            let _ = broadcast_in(p, p.threads.len() + 1, &|_| f());
+        }
+    }
+    trim_abandoned_and_purge();
+}
+
 fn pool() -> &'static Pool {
-    static POOL: OnceLock<Pool> = OnceLock::new();
     POOL.get_or_init(|| make_pool(std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, POOL_THREADS), "perf worker"))
 }
 
@@ -103,8 +143,7 @@ pub const STAGE_THREADS: usize = 3;
 /// one pool, whichever batch came second ran all its items inline (hold h1, Sorceress 1080p: the Hydra
 /// preskin on the pool moved `units_hydra` from 13.5 to 4.9 ms but `cast_step` from 1.7 to 7.1 ms).
 fn stage_pool() -> &'static Pool {
-    static POOL: OnceLock<Pool> = OnceLock::new();
-    POOL.get_or_init(|| make_pool(std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STAGE_THREADS), "stage worker"))
+    STAGE_POOL.get_or_init(|| make_pool(std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STAGE_THREADS), "stage worker"))
 }
 
 /// Pool threads available to one [`steal_stage`] batch (the caller adds one more share).
@@ -154,11 +193,14 @@ pub fn capacity() -> usize {
 /// the pool's capacity, run on the calling thread; the others run on the persistent pool threads.
 /// The order between shares is unspecified (they must be independent, as in the scoped version).
 pub fn broadcast(n: usize, share: &(dyn Fn(usize) + Sync)) -> Broadcast {
+    broadcast_in(pool(), n, share)
+}
+
+fn broadcast_in(p: &Pool, n: usize, share: &(dyn Fn(usize) + Sync)) -> Broadcast {
     let mut out = Broadcast::default();
     if n == 0 {
         return out;
     }
-    let p = pool();
     let Some(_busy) = p.busy.try_lock().ok().filter(|_| !p.posted.load(Ordering::Acquire)) else {
         // Nested or concurrent use, or posted work running: run inline (same results, no parallelism).
         for i in 0..n {

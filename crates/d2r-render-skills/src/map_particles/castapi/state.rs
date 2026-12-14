@@ -2558,7 +2558,7 @@ Normal	1	{div}
                 .unwrap();
             let dump = |o: &d2r_particles::pvm::asset::Object| -> String {
                 o.fields.iter().map(|f| {
-                    let v = if !f.string.is_empty() { f.string.clone() } else if !f.strings.is_empty() { format!("{:?}", f.strings) } else if f.kind.ends_with("[]") { format!("{:?}", o.uints(f.name)) } else { format!("{:02x?}", &f.bytes[..f.bytes.len().min(16)]) };
+                    let v = if !f.string.is_empty() { f.string.as_str().to_owned() } else if !f.strings.is_empty() { format!("{:?}", f.strings) } else if f.kind.ends_with("[]") { format!("{:?}", o.uints(f.name)) } else { format!("{:02x?}", &f.bytes[..f.bytes.len().min(16)]) };
                     format!("{}:{}={}", f.name, f.kind, v)
                 }).collect::<Vec<_>>().join(" ")
             };
@@ -2610,11 +2610,11 @@ Normal	1	{div}
                     let model = d2r_particles::pvm::asset::Model::read(&bytes).unwrap();
                     let mut kinds = BTreeMap::<String, usize>::new();
                     for o in &model.objects {
-                        *kinds.entry(o.kind.clone()).or_default() += 1;
+                        *kinds.entry(o.kind.as_ref().to_owned()).or_default() += 1;
                     }
                     eprintln!("SHATTER	{rel}	kinds {kinds:?}");
                     for o in model.objects.iter().filter(|o| o.kind == "CLayerGraphCompileCache" || o.kind == "CParticleEffect") {
-                        let f: Vec<String> = o.fields.iter().map(|f| format!("{}:{}={}", f.name, f.kind, if !f.string.is_empty() { f.string.clone() } else { format!("{:?}", o.uints(f.name)) })).collect();
+                        let f: Vec<String> = o.fields.iter().map(|f| format!("{}:{}={}", f.name, f.kind, if !f.string.is_empty() { f.string.as_str().to_owned() } else { format!("{:?}", o.uints(f.name)) })).collect();
                         eprintln!("SHATTER	{rel}	{} {}", o.kind, f.join(" "));
                     }
                     for o in model.objects.iter().filter(|o| o.kind == "CLayerGraphCompileCache_LayerSlot") {

@@ -2,24 +2,302 @@
 //! Same field-id/size rules as the frozen reader (`pkb_reader.cpp`) and `crate::pkb`.
 use super::schema29;
 use crate::{Error, Result, fail};
+use std::borrow::{Borrow, Cow};
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+/// Inline-first byte storage for PKB field payloads: scalars up to 16 bytes (including all
+/// `bool`/`int`/`uint`/`float`/`link`/`*2..*4`) stay inline with zero heap allocation.
+#[derive(Clone)]
+pub enum FieldBytes {
+    Inline { len: u8, data: [u8; 16] },
+    Heap(Box<[u8]>),
+}
+
+impl FieldBytes {
+    #[inline]
+    pub fn from_slice(bytes: &[u8]) -> Self {
+        if bytes.len() <= 16 {
+            let mut data = [0u8; 16];
+            data[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline { len: bytes.len() as u8, data }
+        } else {
+            Self::Heap(bytes.into())
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, data } => &data[..*len as usize],
+            Self::Heap(b) => b,
+        }
+    }
+
+    pub fn push(&mut self, byte: u8) {
+        let mut v = self.as_slice().to_vec();
+        v.push(byte);
+        *self = Self::from_slice(&v);
+    }
+
+    pub fn pop(&mut self) -> Option<u8> {
+        let s = self.as_slice();
+        let last = *s.last()?;
+        *self = Self::from_slice(&s[..s.len() - 1]);
+        Some(last)
+    }
+}
+
+impl Default for FieldBytes {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline { len: 0, data: [0; 16] }
+    }
+}
+
+impl Deref for FieldBytes {
+    type Target = [u8];
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for FieldBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl Borrow<[u8]> for FieldBytes {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl fmt::Debug for FieldBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl PartialEq for FieldBytes {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for FieldBytes {}
+
+impl PartialEq<[u8]> for FieldBytes {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl<const N: usize> PartialEq<[u8; N]> for FieldBytes {
+    #[inline]
+    fn eq(&self, other: &[u8; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<Vec<u8>> for FieldBytes {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<&[u8]> for FieldBytes {
+    #[inline]
+    fn from(bytes: &[u8]) -> Self {
+        Self::from_slice(bytes)
+    }
+}
+
+impl From<Vec<u8>> for FieldBytes {
+    #[inline]
+    fn from(bytes: Vec<u8>) -> Self {
+        if bytes.len() <= 16 {
+            Self::from_slice(&bytes)
+        } else {
+            Self::Heap(bytes.into_boxed_slice())
+        }
+    }
+}
+
+/// Shared string field storage (`None` for empty strings; shares the PKB string table `Arc<str>`).
+#[derive(Clone, Default)]
+pub struct FieldString(Option<Arc<str>>);
+
+impl FieldString {
+    #[inline]
+    pub fn from_arc(text: Option<Arc<str>>) -> Self {
+        Self(text.filter(|s| !s.is_empty()))
+    }
+
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        self.0.as_deref().unwrap_or("")
+    }
+}
+
+impl Deref for FieldString {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for FieldString {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl Borrow<str> for FieldString {
+    #[inline]
+    fn borrow(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Display for FieldString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl fmt::Debug for FieldString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq for FieldString {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+impl Eq for FieldString {}
+
+impl PartialEq<str> for FieldString {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for FieldString {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for FieldString {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<&str> for FieldString {
+    fn from(s: &str) -> Self {
+        if s.is_empty() { Self(None) } else { Self(Some(Arc::from(s))) }
+    }
+}
+
+impl From<String> for FieldString {
+    fn from(s: String) -> Self {
+        if s.is_empty() { Self(None) } else { Self(Some(Arc::from(s))) }
+    }
+}
+
+/// Compact string-list field storage (`None` when empty so non-list fields pay 8 bytes and zero heap allocs).
+#[derive(Clone, Default)]
+pub struct FieldStrings(Option<Box<Box<[String]>>>);
+
+impl FieldStrings {
+    #[inline]
+    pub fn as_slice(&self) -> &[String] {
+        self.0.as_deref().map_or(&[], |b| b.as_ref())
+    }
+}
+
+impl Deref for FieldStrings {
+    type Target = [String];
+    #[inline]
+    fn deref(&self) -> &[String] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[String]> for FieldStrings {
+    #[inline]
+    fn as_ref(&self) -> &[String] {
+        self.as_slice()
+    }
+}
+
+impl fmt::Debug for FieldStrings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl PartialEq for FieldStrings {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+impl Eq for FieldStrings {}
+
+impl From<Vec<String>> for FieldStrings {
+    fn from(v: Vec<String>) -> Self {
+        if v.is_empty() { Self(None) } else { Self(Some(Box::new(v.into_boxed_slice()))) }
+    }
+}
 
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Field {
     pub name: &'static str,
     pub kind: &'static str,
-    pub bytes: Vec<u8>,
-    /// Resolved `string`/`string_unicode` value.
-    pub string: String,
-    /// Resolved `string[]` values.
-    pub strings: Vec<String>,
+    pub bytes: FieldBytes,
+    pub string: FieldString,
+    pub strings: FieldStrings,
 }
+
+const _: () = assert!(std::mem::size_of::<Field>() == 80);
+
+impl Field {
+    pub fn new(name: &'static str, kind: &'static str, bytes: &[u8], string: &str, strings: Vec<String>) -> Self {
+        Self {
+            name,
+            kind,
+            bytes: FieldBytes::from_slice(bytes),
+            string: FieldString::from(string),
+            strings: FieldStrings::from(strings),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Object {
     /// 1-based object index (the link value).
     pub uid: u32,
-    pub kind: String,
+    pub kind: Cow<'static, str>,
     pub fields: Vec<Field>,
 }
 #[derive(Debug, Clone)]
@@ -117,7 +395,7 @@ impl Model {
         }
         let string_count = u32le(bytes, string_offset)? as usize;
         let mut offset = string_offset + 4;
-        let mut strings = Vec::with_capacity(string_count);
+        let mut strings: Vec<Option<Arc<str>>> = Vec::with_capacity(string_count);
         for _ in 0..string_count {
             let first = *bytes.get(offset).ok_or_else(|| Error("PKB string truncated".into()))?;
             offset += 1;
@@ -129,14 +407,33 @@ impl Model {
                 ((first as usize & 127) << 8) | second as usize
             };
             let s = bytes.get(offset..offset + size).ok_or_else(|| Error("PKB string bytes truncated".into()))?;
-            strings.push(String::from_utf8_lossy(s).into_owned());
+            if s.is_empty() {
+                strings.push(None);
+            } else {
+                strings.push(Some(Arc::from(String::from_utf8_lossy(s).as_ref())));
+            }
             offset += size;
         }
-        let mut types = Vec::with_capacity(type_count);
+        let mut types: Vec<Cow<'static, str>> = Vec::with_capacity(type_count);
         for i in 0..type_count {
-            types.push(strings.get(u32le(bytes, 28 + i * 8)? as usize).cloned().ok_or_else(|| Error("PKB type string".into()))?);
+            let sid = u32le(bytes, 28 + i * 8)? as usize;
+            let s = strings.get(sid).ok_or_else(|| Error("PKB type string".into()))?;
+            types.push(schema29::intern_kind(s.as_deref().unwrap_or("")));
         }
-        let text = |w: u32| -> String { if w == u32::MAX { String::new() } else { strings.get(w as usize).cloned().unwrap_or_default() } };
+        let text_arc = |w: u32| -> Option<Arc<str>> {
+            if w == u32::MAX {
+                None
+            } else {
+                strings.get(w as usize).and_then(|s| s.as_ref().map(Arc::clone))
+            }
+        };
+        let text_owned = |w: u32| -> String {
+            if w == u32::MAX {
+                String::new()
+            } else {
+                strings.get(w as usize).and_then(|s| s.as_deref()).unwrap_or("").to_owned()
+            }
+        };
         offset = object_start;
         let mut objects = Vec::with_capacity(count);
         for index in 0..count {
@@ -168,15 +465,19 @@ impl Model {
                     cursor += 2;
                     let &(name, fkind) = schema.get(id).ok_or_else(|| Error(format!("PKB field id {id} out of schema {kind}")))?;
                     let size = field_size(fkind, body, cursor)?;
-                    let data = body.get(cursor..cursor + size).ok_or_else(|| Error("PKB field truncated".into()))?.to_vec();
-                    let mut f = Field { name, kind: fkind, bytes: data, string: String::new(), strings: Vec::new() };
-                    if fkind == "string" || fkind == "string_unicode" {
-                        f.string = text(u32le(&f.bytes, 0)?);
-                    } else if fkind == "string[]" || fkind == "string_unicode[]" {
-                        let n = u32le(&f.bytes, 0)? as usize;
-                        f.strings = (0..n).map(|e| u32le(&f.bytes, 4 + e * 4).map(text)).collect::<Result<_>>()?;
-                    }
-                    fields.push(f);
+                    let slice = body.get(cursor..cursor + size).ok_or_else(|| Error("PKB field truncated".into()))?;
+                    let string = if fkind == "string" || fkind == "string_unicode" {
+                        FieldString::from_arc(text_arc(u32le(slice, 0)?))
+                    } else {
+                        FieldString::default()
+                    };
+                    let strings = if fkind == "string[]" || fkind == "string_unicode[]" {
+                        let n = u32le(slice, 0)? as usize;
+                        FieldStrings::from((0..n).map(|e| u32le(slice, 4 + e * 4).map(text_owned)).collect::<Result<Vec<_>>>()?)
+                    } else {
+                        FieldStrings::default()
+                    };
+                    fields.push(Field { name, kind: fkind, bytes: FieldBytes::from_slice(slice), string, strings });
                     cursor += size;
                 }
                 if cursor != body.len() {
@@ -187,6 +488,20 @@ impl Model {
             offset = end;
         }
         Ok(Model { version: (bytes[4], bytes[5], bytes[6]), revision: u32le(bytes, 8)?, objects })
+    }
+    /// Drop compiled bytecode/external symbol arrays from `CCompilerBlobCache` objects and parsed
+    /// particle-input fields from `CLayerCompileCacheRendererParticleInput` objects once
+    /// `EffectProgram::bind` has decoded them into `LayerProgram`. Preserves object indices, kinds,
+    /// and `ClassName`/`Identifier` on backend caches.
+    pub(crate) fn strip_decoded_blobs(&mut self) {
+        for obj in &mut self.objects {
+            if obj.kind == "CCompilerBlobCache" {
+                obj.fields.retain(|f| matches!(f.name, "ClassName" | "Identifier"));
+                obj.fields.shrink_to_fit();
+            } else if obj.kind == "CLayerCompileCacheRendererParticleInput" {
+                obj.fields = Vec::new();
+            }
+        }
     }
     /// `findObjectByUid`: 0 and 0xFFFFFFFF are null.
     pub fn object(&self, uid: u32) -> Option<&Object> {
@@ -200,14 +515,15 @@ fn scalar<const N: usize>(b: &[u8]) -> Option<[u8; N]> {
     b.get(..N).map(|s| s.try_into().unwrap())
 }
 fn array_words(f: &Field) -> Vec<u32> {
-    if f.bytes.len() < 4 {
+    let bytes = f.bytes.as_slice();
+    if bytes.len() < 4 {
         return Vec::new();
     }
-    let n = u32::from_le_bytes(f.bytes[..4].try_into().unwrap()) as usize;
-    if n == 0 || 4 + n * 4 > f.bytes.len() {
+    let n = u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize;
+    if n == 0 || 4 + n * 4 > bytes.len() {
         return Vec::new();
     }
-    (0..n).map(|i| u32::from_le_bytes(f.bytes[4 + i * 4..8 + i * 4].try_into().unwrap())).collect()
+    (0..n).map(|i| u32::from_le_bytes(bytes[4 + i * 4..8 + i * 4].try_into().unwrap())).collect()
 }
 /// The frozen `object_accessors.cpp` helpers (type-checked, optional).
 impl Object {
@@ -272,6 +588,50 @@ mod exact_fields_tests {
         assert!(!super::exact_fields_from(Some("0")));
     }
 
+    #[test]
+    fn compact_field_size_and_blob_strip() {
+        assert_eq!(std::mem::size_of::<super::Field>(), 80);
+        let inline = super::Field::new("Identifier", "uint", &5u32.to_le_bytes(), "", Vec::new());
+        assert_eq!(inline.name, "Identifier");
+        assert_eq!(inline.kind, "uint");
+        assert_eq!(inline.bytes.as_slice(), &5u32.to_le_bytes());
+        assert!(matches!(inline.bytes, super::FieldBytes::Inline { .. }));
+
+        let mut model = super::Model {
+            version: (2, 9, 5),
+            revision: 0,
+            objects: vec![
+                super::Object {
+                    uid: 1,
+                    kind: std::borrow::Cow::Borrowed("CCompilerBlobCache"),
+                    fields: vec![
+                        super::Field::new("ClassName", "string", &0u32.to_le_bytes(), "CCompilerBlobCache", Vec::new()),
+                        super::Field::new("Identifier", "uint", &5u32.to_le_bytes(), "", Vec::new()),
+                        super::Field::new("Blob", "unknown[]", &[0u8; 256], "", Vec::new()),
+                        super::Field::new("RuntimeExternalNames", "string[]", &0u32.to_le_bytes(), "", vec!["a".into()]),
+                    ],
+                },
+                super::Object {
+                    uid: 2,
+                    kind: std::borrow::Cow::Borrowed("CLayerCompileCacheRendererParticleInput"),
+                    fields: vec![
+                        super::Field::new("Semantic", "uint", &1u32.to_le_bytes(), "", Vec::new()),
+                    ],
+                },
+            ],
+        };
+        model.strip_decoded_blobs();
+        let obj = &model.objects[0];
+        assert_eq!(obj.uint("Identifier"), Some(5));
+        assert_eq!(obj.string("ClassName"), "CCompilerBlobCache");
+        assert!(obj.field("Blob").is_none());
+        assert!(obj.field("RuntimeExternalNames").is_none());
+        assert_eq!(obj.fields.capacity(), obj.fields.len());
+        assert_eq!(model.objects[1].kind, "CLayerCompileCacheRendererParticleInput");
+        assert!(model.objects[1].fields.is_empty());
+        assert_eq!(model.objects[1].fields.capacity(), 0);
+    }
+
     /// On the installed game files (`D2R_GAME_FILES`), every original `.particles` program: with the switch in its
     /// default every object's field list is exactly as long as its fields, and the fields are those of the growing
     /// path (same names, kinds and bytes; the reader is the same loop).
@@ -312,16 +672,17 @@ mod exact_fields_tests {
 #[cfg(test)]
 mod uid_tests {
     use super::Object;
+    use std::borrow::Cow;
 
     #[test]
     fn uid_is_matches_exactly_the_uid_string() {
         for uid in [0u32, 1, 9, 0xA, 0xABCDEF, 0x1234_5678, 0x9ABC_DEF0, u32::MAX] {
-            let o = Object { uid, kind: String::new(), fields: vec![] };
+            let o = Object { uid, kind: Cow::Borrowed(""), fields: vec![] };
             let s = o.uid_string();
             assert!(o.uid_is(&s), "{s}");
             assert!(!o.uid_is(&s.to_lowercase()) || s == s.to_lowercase());
             assert!(!o.uid_is(&s[1..]) && !o.uid_is(&format!("{s}0")) && !o.uid_is(""));
-            assert!(!Object { uid: uid ^ 0x10, kind: String::new(), fields: vec![] }.uid_is(&s));
+            assert!(!Object { uid: uid ^ 0x10, kind: Cow::Borrowed(""), fields: vec![] }.uid_is(&s));
         }
     }
 }

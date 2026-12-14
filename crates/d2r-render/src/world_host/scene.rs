@@ -3604,6 +3604,10 @@ impl Scene {
         if let Some(line) = d2r_map::generation::window_packets::source_cache_idle_tick(settled) {
             println!("906 SRCCACHE frame {frame}: {line}");
             self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
+            let _ = std::thread::Builder::new().name("srccache-trim".into()).spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(200));
+                crate::workers::trim_abandoned_and_purge();
+            });
         }
         { let _h = d2r_assets::hitch::span("upload pump_first"); self.uploads.pump_first(&mut budget, &first)?; } // Span
         if loading {

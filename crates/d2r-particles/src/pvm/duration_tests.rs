@@ -14,13 +14,13 @@ fn field(
     words: &[u32],
     string: &str,
 ) -> super::super::asset::Field {
-    super::super::asset::Field {
+    super::super::asset::Field::new(
         name,
         kind,
-        bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        string: string.into(),
-        strings: Vec::new(),
-    }
+        &words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+        string,
+        Vec::new(),
+    )
 }
 fn fixture(times: &[f32]) -> Arc<EffectProgram> {
     // Genuine existing sampler/build_layer construction from controlled owned
@@ -658,7 +658,7 @@ fn env_weather_camp_particles_audit() {
             }
             if let Some(df) = def_field {
                 if df.bytes.iter().any(|&b| b != 0) {
-                    decls.insert(format!("__a_{name}"), (ty, df.name.to_string(), df.bytes.clone()));
+                    decls.insert(format!("__a_{name}"), (ty, df.name.to_string(), df.bytes.to_vec()));
                 }
             }
         }
@@ -670,15 +670,15 @@ fn env_weather_camp_particles_audit() {
                 if lp.binding(&nf.string).is_none() {
                     continue;
                 }
-                if let Some((dty, dfname, dbytes)) = decls.get(&nf.string) {
-                    let bound_v = lp.attribute_defaults.iter().find(|d| d.0 == nf.string).map(|d| d.1).unwrap_or([0; 4]);
+                if let Some((dty, dfname, dbytes)) = decls.get(nf.string.as_str()) {
+                    let bound_v = lp.attribute_defaults.iter().find(|d| d.0 == nf.string.as_str()).map(|d| d.1).unwrap_or([0; 4]);
                     if bound_v == [0; 4] {
-                        let has_f4 = a.field("AttrDefaultValueF4").map(|f| f.bytes.clone());
-                        let has_i4 = a.field("AttrDefaultValueI4").map(|f| f.bytes.clone());
+                        let has_f4 = a.field("AttrDefaultValueF4").map(|f| f.bytes.to_vec());
+                        let has_i4 = a.field("AttrDefaultValueI4").map(|f| f.bytes.to_vec());
                         if has_f4.as_ref().is_some_and(|b| b.len() >= 16 && b.iter().all(|&x| x == 0)) {
-                            cache_zero_overrode_decl.push((rel.clone(), lp.id, nf.string.clone(), *dty, dfname.clone(), dbytes.clone()));
+                            cache_zero_overrode_decl.push((rel.clone(), lp.id, nf.string.as_str().to_owned(), *dty, dfname.clone(), dbytes.clone()));
                         } else {
-                            dropped_defaults.push((rel.clone(), lp.id, nf.string.clone(), *dty, dfname.clone(), has_f4.is_some(), has_i4.is_some()));
+                            dropped_defaults.push((rel.clone(), lp.id, nf.string.as_str().to_owned(), *dty, dfname.clone(), has_f4.is_some(), has_i4.is_some()));
                         }
                     }
                 }

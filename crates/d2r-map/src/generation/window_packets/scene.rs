@@ -967,12 +967,45 @@ mod srccache {
             census()
         ))
     }
+    /// Immediately release all live source-cache entries (raw, textures, models) synchronously.
+    /// Used when cold startup caches are cleared after world load or on world close.
+    pub fn release_now() -> usize {
+        if !on() {
+            return 0;
+        }
+        let live: i64 = (0..3).map(|k| LIVE[2 * k + 1].load(Relaxed)).sum();
+        if live == 0 {
+            return 0;
+        }
+        let mut sum = [(0i64, 0i64); 3];
+        let mut sink: Vec<Box<dyn Send>> = Vec::new();
+        for c in &caches() {
+            for (s, (b, n)) in sum.iter_mut().zip(c.release(&mut sink)) {
+                s.0 += b;
+                s.1 += n;
+            }
+        }
+        let freed: i64 = sum.iter().map(|s| s.0).sum();
+        for (k, (b, n)) in sum.iter().enumerate() {
+            count(k, -b, -n);
+        }
+        if freed > 0 {
+            RELEASES[0].fetch_add(1, Relaxed);
+            RELEASES[1].fetch_add(freed, Relaxed);
+        }
+        drop(sink);
+        freed.max(0) as usize
+    }
 }
 
 /// Call once per frame with `settled` = every wanted window is bound (see
 /// `srccache`); returns the console line of a release.
 pub fn source_cache_idle_tick(settled: bool) -> Option<String> {
     srccache::idle_tick(settled)
+}
+/// Immediately release all cached source textures/models/raw bytes (reloaded lazily on demand).
+pub fn source_cache_release_now() -> usize {
+    srccache::release_now()
 }
 /// Live catalogue cache bytes, evictions, releases and re-reads (one line, for status output).
 pub fn source_cache_census() -> String {

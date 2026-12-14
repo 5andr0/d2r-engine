@@ -100,7 +100,7 @@ fn main() {
                 }
                 let fields: Vec<String> = o.fields.iter().map(|f| {
                     let v = if !f.string.is_empty() {
-                        f.string.clone()
+                        f.string.as_str().to_owned()
                     } else if f.kind.starts_with("float") {
                         format!("{:?}", f.bytes.chunks(4).map(|c| f32::from_le_bytes(c.try_into().unwrap_or([0; 4]))).collect::<Vec<_>>())
                     } else if f.kind.starts_with("int") || f.kind.starts_with("uint") || f.kind == "link" {

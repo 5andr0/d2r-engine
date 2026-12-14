@@ -269,7 +269,7 @@ pub mod texmeta {
 /// shared across parallel binding threads.
 pub struct DirectSession {
     legacy: PathBuf,
-    uber: Uber,
+    uber: Mutex<Option<Arc<Uber>>>,
     files: Mutex<HashMap<String, Arc<[u8]>>>,
     models: Mutex<HashMap<String, Arc<Vec<mesh::Part>>>>,
     tangents: Mutex<HashMap<String, Arc<Vec<Vec<u8>>>>>,
@@ -290,21 +290,67 @@ static SHARED_SESSION: Mutex<Option<(bool, PathBuf, Arc<DirectSession>)>> = Mute
 static SHARED_SESSION_INIT: Mutex<()> = Mutex::new(());
 
 impl DirectSession {
-    pub fn new(legacy: &Path) -> Result<Self> {
+    fn load_uber(legacy: &Path) -> Result<Arc<Uber>> {
         let read = |rel: &str| -> Result<Arc<[u8]>> {
             d2r_assets::gamefiles::read_under(legacy, rel)
                 .map(Arc::from)
                 .map_err(|e| bad(format!("{rel}: {e}")))
         };
-        let uber = Uber::new_parallel(&read)?;
+        Uber::new_parallel(&read).map(Arc::new)
+    }
+
+    pub fn new(legacy: &Path) -> Result<Self> {
+        let uber = Self::load_uber(legacy)?;
         Ok(Self {
             legacy: legacy.to_path_buf(),
-            uber,
+            uber: Mutex::new(Some(uber)),
             files: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             tangents: Mutex::new(HashMap::new()),
             tex_meta: Mutex::new(HashMap::new()),
         })
+    }
+
+    fn uber(&self) -> Result<Arc<Uber>> {
+        if let Some(u) = lock(&self.uber).as_ref() {
+            return Ok(Arc::clone(u));
+        }
+        let built = Self::load_uber(&self.legacy)?;
+        let mut g = lock(&self.uber);
+        Ok(Arc::clone(g.get_or_insert(built)))
+    }
+
+    /// Release the PopcornFX uber shader containers (~115 MiB) and cached model/file/tangent
+    /// buffers once startup particle binding finishes, keeping only lightweight `tex_meta` facts.
+    /// Any later late-FX bind transparently reloads `uber` and needed files on demand.
+    pub fn release_idle(&self) -> usize {
+        let mut freed = 0usize;
+        if lock(&self.uber).take().is_some() {
+            freed += 115 << 20;
+        }
+        {
+            let mut f = lock(&self.files);
+            freed += f.values().map(|v| v.len()).sum::<usize>();
+            f.clear();
+            f.shrink_to_fit();
+        }
+        {
+            let mut m = lock(&self.models);
+            m.clear();
+            m.shrink_to_fit();
+        }
+        {
+            let mut t = lock(&self.tangents);
+            t.clear();
+            t.shrink_to_fit();
+        }
+        freed
+    }
+
+    /// Release idle caches on the process-wide shared `DirectSession`, if initialized.
+    pub fn release_shared_idle() -> usize {
+        let session = lock(&SHARED_SESSION).as_ref().map(|(_, _, s)| Arc::clone(s));
+        session.map_or(0, |s| s.release_idle())
     }
 
     /// Process-wide shared `DirectSession` (`Uber` `.bin` shaders read & parsed once on 4 threads
@@ -771,7 +817,8 @@ pub fn bind_direct_effect_in(
                     features.insert("UV_MODE".into(), "2".into());
                 }
             }
-            let shaders = s.uber.select(&features, atlas.is_some())?;
+            let uber = s.uber()?;
+            let shaders = uber.select(&features, atlas.is_some())?;
             let mut ps = [0u32; 28];
             ps[1] = if additive { (blend == 0) as u32 } else { 3 };
             if let Some(m) = source_mode {
@@ -1000,9 +1047,10 @@ pub fn bind_direct_effect_in(
             }
             if r.convert.displacement {
                 need(r.atlas.is_none(), "vertex displacement on an atlas record")?;
-                let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
+                let uber = s.uber()?;
+                let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
                 f.insert("VERTEX_DISPLACEMENT".into(), "1".into());
-                let sel = s.uber.select(&f, false)?;
+                let sel = uber.select(&f, false)?;
                 shaders[0].0 = sel[0].0.clone();
                 shaders[0].1 = sel[0].1.clone();
                 shaders[1].1 = sel[1].1.clone();
@@ -1024,9 +1072,10 @@ pub fn bind_direct_effect_in(
                         }
                     }
                     files.insert("vertex-colors.d12".into(), Arc::from(v));
-                    let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
+                    let uber = s.uber()?;
+                    let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
                     f.insert("VERTEX_ALPHA".into(), "1".into());
-                    let sel = s.uber.select(&f, false)?;
+                    let sel = uber.select(&f, false)?;
                     shaders[0] = sel[0].clone();
                 }
             }
@@ -1113,17 +1162,18 @@ pub fn bind_direct_effect_in(
                     }
                     f.insert("POPCORN_LIGHTING".into(), "1".into());
                 }
+                let uber = s.uber()?;
                 let soft_bb = opt.soft_billboards && spec.soft_ps && !lit_plain_billboard && r.props.num("SoftParticles") != 0;
                 let soft_sel = if soft_bb {
                     let mut fs = f.clone();
                     fs.insert("SOFT_PARTICLES".into(), "1".into());
-                    s.uber.select(&fs, true).ok()
+                    uber.select(&fs, true).ok()
                 } else {
                     None
                 };
                 let sel = match soft_sel {
                     Some(sel) => sel,
-                    None => s.uber.select(&f, true)?,
+                    None => uber.select(&f, true)?,
                 };
                 let mut v = b"D2NVB101".to_vec();
                 v.extend_from_slice(&(frames as u32).to_le_bytes());
@@ -1137,6 +1187,7 @@ pub fn bind_direct_effect_in(
                 }
             }
             if r.ribbon.is_some() {
+                let uber = s.uber()?;
                 let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
                 let soft_ribbon = soft_ribbon_on() && r.props.num("SoftParticles") != 0;
                 let mut soft_put = false;
@@ -1144,9 +1195,9 @@ pub fn bind_direct_effect_in(
                     if soft {
                         let mut f = f.clone();
                         f.insert("SOFT_PARTICLES".into(), "1".into());
-                        s.uber.select(&f, true)
+                        uber.select(&f, true)
                     } else {
-                        s.uber.select(f, true)
+                        uber.select(f, true)
                     }
                 };
                 let make_ribbon = |soft: bool| enchant::ribbon_source(&|n| r.props.num(n), r.additive, lit, frames, &|f| select_variant(f, soft));
@@ -1184,9 +1235,10 @@ pub fn bind_direct_effect_in(
             let mut ps_blob = shaders[1].0.clone();
             let additive = r.additive || r.default_pair;
             if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && r.ribbon.is_none() && !r.default_pair {
-                let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
+                let uber = s.uber()?;
+                let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
                 f.insert("SOFT_PARTICLES".into(), "1".into());
-                let sel = s.uber.select(&f, r.atlas.is_some())?;
+                let sel = uber.select(&f, r.atlas.is_some())?;
                 need(sel[0].1.sha256 == shaders[0].1.sha256, "soft PS: VS must stay the packaged original VS")?;
                 ps_blob = sel[1].0.clone();
                 shaders[1].1 = sel[1].1.clone();
@@ -1195,9 +1247,10 @@ pub fn bind_direct_effect_in(
             } else if lit {
                 need(!(r.quad && r.convert.mode == 1) || (arach_spurt && source_fastlit), "lit billboarding mode 1 quad: bent normals not ported (UNRESOLVED)")?;
                 if !lit_plain_billboard {
-                    let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
+                    let uber = s.uber()?;
+                    let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
                     f.insert("POPCORN_LIGHTING".into(), "1".into());
-                    let sel = s.uber.select(&f, r.atlas.is_some())?;
+                    let sel = uber.select(&f, r.atlas.is_some())?;
                     shaders[0] = sel[0].clone();
                     ps_blob = sel[1].0.clone();
                     shaders[1].1 = sel[1].1.clone();

@@ -16,7 +16,7 @@ fn main() {
     let model = Model::read(&std::fs::read(&path).unwrap()).unwrap();
     let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
     for o in &model.objects {
-        *kinds.entry(o.kind.as_str()).or_default() += 1;
+        *kinds.entry(o.kind.as_ref()).or_default() += 1;
     }
     println!("objects {} kinds {kinds:?}", model.objects.len());
     for o in &model.objects {
@@ -33,7 +33,7 @@ fn main() {
         }
         for uid in o.links("Attribs") {
             let Some(a) = model.object(uid) else { continue };
-            let name = a.field("AttrName").map(|f| f.string.clone()).unwrap_or_default();
+            let name = a.field("AttrName").map(|f| f.string.as_str().to_owned()).unwrap_or_default();
             let ty = a.field("AttrType").map(|f| words(&f.bytes)).unwrap_or_default();
             let defs: Vec<String> = a.fields.iter().filter(|f| f.name.starts_with("AttrDefault")).map(|f| format!("{}={}", f.name, words(&f.bytes))).collect();
             println!("layer {} attr {name} type {ty} | {}", o.uid, defs.join(" "));

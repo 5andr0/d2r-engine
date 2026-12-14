@@ -18,34 +18,38 @@ pub fn unchecked() -> bool {
     })
 }
 
-/// The WGSL modules one device has made, by their text. The world that follows the
-/// character select stage on the same device builds the same grass, clutter, terrain and host modules again; each
-/// build parsed and validated its text again. A module is immutable, so the second scene takes the first one's.
-/// The memo holds the modules of one device; a call with another device starts it again. Index: runtime checks
-/// off (1), depth vertex contract (2). `D2R_SHADER_MODULE_MEMO=0`: every module made anew, as before.
+/// The WGSL modules one device has made, keyed by SHA-256 of their source text so full WGSL
+/// source strings are not retained in memory. The memo holds the modules of one device; a call
+/// with another device starts it again. Index: runtime checks off (1), depth vertex contract (2).
+/// `D2R_SHADER_MODULE_MEMO=0`: every module made anew, as before.
 struct Memo {
     device: wgpu::Device,
-    modules: [std::collections::HashMap<String, wgpu::ShaderModule>; 4],
+    modules: [std::collections::HashMap<[u8; 32], wgpu::ShaderModule>; 4],
 }
 static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
 static MEMO_COUNTS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn wgsl_key(text: &str) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(text.as_bytes()).into()
+}
 
 fn memo_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_SHADER_MODULE_MEMO").map_or(true, |v| v.trim() != "0"))
 }
 
-fn memo_get(device: &wgpu::Device, kind: usize, text: &str) -> Option<wgpu::ShaderModule> {
+fn memo_get(device: &wgpu::Device, kind: usize, key: &[u8; 32]) -> Option<wgpu::ShaderModule> {
     if !memo_on() {
         return None;
     }
     let slot = MEMO.lock().ok()?;
-    let found = slot.as_ref().filter(|m| m.device == *device)?.modules[kind].get(text).cloned();
+    let found = slot.as_ref().filter(|m| m.device == *device)?.modules[kind].get(key).cloned();
     MEMO_COUNTS[found.is_some() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     found
 }
 
-fn memo_put(device: &wgpu::Device, kind: usize, text: String, module: &wgpu::ShaderModule) {
+fn memo_put(device: &wgpu::Device, kind: usize, key: [u8; 32], module: &wgpu::ShaderModule) {
     if !memo_on() {
         return;
     }
@@ -54,8 +58,15 @@ fn memo_put(device: &wgpu::Device, kind: usize, text: String, module: &wgpu::Sha
         *slot = Some(Memo { device: device.clone(), modules: Default::default() });
     }
     if let Some(m) = slot.as_mut() {
-        m.modules[kind].insert(text, module.clone());
+        m.modules[kind].insert(key, module.clone());
     }
+}
+
+/// Drop cached WGSL shader module handles once startup pipeline compilation settles.
+pub fn clear_memo() -> usize {
+    let Ok(mut slot) = MEMO.lock() else { return 0 };
+    let Some(m) = slot.take() else { return 0 };
+    m.modules.iter().map(std::collections::HashMap::len).sum()
 }
 
 /// WGSL modules made anew and taken from the memo so far in this process.
@@ -68,13 +79,15 @@ pub fn memo_counts() -> (u64, u64) {
 pub fn module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
     if let wgpu::ShaderSource::Wgsl(text) = &desc.source {
         let kind = unchecked() as usize;
-        if let Some(module) = memo_get(device, kind, text) {
-            return module;
+        let key = memo_on().then(|| wgsl_key(text));
+        if let Some(k) = key.as_ref() {
+            if let Some(module) = memo_get(device, kind, k) {
+                return module;
+            }
         }
-        let text = memo_on().then(|| text.to_string());
         let module = module_new(device, desc);
-        if let Some(text) = text {
-            memo_put(device, kind, text, &module);
+        if let Some(k) = key {
+            memo_put(device, kind, k, &module);
         }
         return module;
     }
@@ -132,8 +145,11 @@ pub fn invariant_vertex_position(module: &mut naga::Module) -> Result<(), &'stat
 /// for IR stages. Fragment shaders still use their normal submission path.
 pub fn depth_vertex_wgsl(device: &wgpu::Device, label: &str, text: &str) -> Result<wgpu::ShaderModule, String> {
     let kind = 2 + unchecked() as usize; // loadperf (module memo)
-    if let Some(module) = memo_get(device, kind, text) {
-        return Ok(module);
+    let key = memo_on().then(|| wgsl_key(text));
+    if let Some(k) = key.as_ref() {
+        if let Some(module) = memo_get(device, kind, k) {
+            return Ok(module);
+        }
     }
     let mut ir = naga::front::wgsl::parse_str(text).map_err(|e| e.emit_to_string(text))?;
     invariant_vertex_position(&mut ir).map_err(|e| format!("{label}: {e}"))?;
@@ -141,7 +157,9 @@ pub fn depth_vertex_wgsl(device: &wgpu::Device, label: &str, text: &str) -> Resu
         label: Some(label),
         source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
     });
-    memo_put(device, kind, text.to_string(), &module);
+    if let Some(k) = key {
+        memo_put(device, kind, k, &module);
+    }
     Ok(module)
 }
 

@@ -515,17 +515,24 @@ pub fn uncovered_area(tiles: &[[f32; 4]], fp: [f32; 4]) -> f32 {
 }
 
 // ------------------------------------------------------------ floor ---------
-/// One window's floor: the original terrain triangles bucketed on a grid.
+/// One window's floor: the original terrain triangles bucketed on a flat CSR grid.
 pub struct HeightField {
     pub bounds: [f32; 4],
     pub y_range: [f32; 2],
-    tris: Vec<[[f32; 3]; 3]>,
+    tris: Box<[[[f32; 3]; 3]]>,
     cell: f32,
     nx: usize,
     nz: usize,
-    buckets: Vec<Vec<u32>>,
+    bucket_offsets: Box<[u32]>,
+    bucket_tris: Box<[u32]>,
 }
 impl HeightField {
+    #[inline]
+    fn bucket(&self, idx: usize) -> &[u32] {
+        let start = self.bucket_offsets[idx] as usize;
+        let end = self.bucket_offsets[idx + 1] as usize;
+        &self.bucket_tris[start..end]
+    }
     /// From raw28 vertices (position xyzw at byte 0) and u32 patch-list indices.
     pub fn from_raw28(vertices: &[u8], indices: &[u8]) -> Result<Self, String> {
         if vertices.len() % 28 != 0 || indices.len() % 12 != 0 || indices.is_empty() {
@@ -559,21 +566,54 @@ impl HeightField {
         let cell = 4f32;
         let nx = (((b[2] - b[0]) / cell).ceil() as usize).max(1);
         let nz = (((b[3] - b[1]) / cell).ceil() as usize).max(1);
-        let mut buckets = vec![Vec::new(); nx * nz];
+        let grid_len = nx * nz;
+        let mut counts = vec![0u32; grid_len];
+        let cx_of = |x: f32| (((x - b[0]) / cell).floor().max(0.) as usize).min(nx - 1);
+        let cz_of = |z: f32| (((z - b[1]) / cell).floor().max(0.) as usize).min(nz - 1);
+        for t in &tris {
+            let x0 = t.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let x1 = t.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            let z0 = t.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
+            let z1 = t.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
+            for zz in cz_of(z0)..=cz_of(z1) {
+                for xx in cx_of(x0)..=cx_of(x1) {
+                    counts[zz * nx + xx] += 1;
+                }
+            }
+        }
+        let mut bucket_offsets = Vec::with_capacity(grid_len + 1);
+        let mut total = 0u32;
+        bucket_offsets.push(0);
+        for &c in &counts {
+            total = total.checked_add(c).ok_or("height field bucket overflow")?;
+            bucket_offsets.push(total);
+        }
+        let mut cursor = bucket_offsets[..grid_len].to_vec();
+        let mut bucket_tris = vec![0u32; total as usize];
         for (i, t) in tris.iter().enumerate() {
             let x0 = t.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
             let x1 = t.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
             let z0 = t.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
             let z1 = t.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
-            let cx = |x: f32| (((x - b[0]) / cell).floor().max(0.) as usize).min(nx - 1);
-            let cz = |z: f32| (((z - b[1]) / cell).floor().max(0.) as usize).min(nz - 1);
-            for zz in cz(z0)..=cz(z1) {
-                for xx in cx(x0)..=cx(x1) {
-                    buckets[zz * nx + xx].push(i as u32);
+            for zz in cz_of(z0)..=cz_of(z1) {
+                for xx in cx_of(x0)..=cx_of(x1) {
+                    let cell_idx = zz * nx + xx;
+                    let slot = cursor[cell_idx] as usize;
+                    bucket_tris[slot] = i as u32;
+                    cursor[cell_idx] += 1;
                 }
             }
         }
-        Ok(Self { bounds: b, y_range: yr, tris, cell, nx, nz, buckets })
+        Ok(Self {
+            bounds: b,
+            y_range: yr,
+            tris: tris.into_boxed_slice(),
+            cell,
+            nx,
+            nz,
+            bucket_offsets: bucket_offsets.into_boxed_slice(),
+            bucket_tris: bucket_tris.into_boxed_slice(),
+        })
     }
     /// Highest terrain surface at (x, z) (barycentric on every covering triangle).
     pub fn sample(&self, x: f32, z: f32) -> Option<f32> {
@@ -584,7 +624,7 @@ impl HeightField {
         let cx = (((x - b[0]) / self.cell) as usize).min(self.nx - 1);
         let cz = (((z - b[1]) / self.cell) as usize).min(self.nz - 1);
         let mut best: Option<f32> = None;
-        for &i in &self.buckets[cz * self.nx + cx] {
+        for &i in self.bucket(cz * self.nx + cx) {
             let [a, bb, c] = self.tris[i as usize];
             let d = (bb[2] - c[2]) * (a[0] - c[0]) + (c[0] - bb[0]) * (a[2] - c[2]);
             if d.abs() < 1e-9 {
@@ -622,7 +662,7 @@ impl HeightField {
         let mut best: Option<f32> = None;
         let e = -1e-4;
         loop {
-            for &i in &self.buckets[cz * self.nx + cx] {
+            for &i in self.bucket(cz * self.nx + cx) {
                 let [a, bb, c] = self.tris[i as usize].map(|p| [p[0] - shear * p[1], p[1], p[2] - shear * p[1]]);
                 let d = (bb[2] - c[2]) * (a[0] - c[0]) + (c[0] - bb[0]) * (a[2] - c[2]);
                 if d.abs() < 1e-9 {
@@ -665,7 +705,7 @@ impl HeightField {
         let cx = (((x - b[0]) / self.cell) as usize).min(self.nx - 1);
         let cz = (((z - b[1]) / self.cell) as usize).min(self.nz - 1);
         let mut triangle = None;
-        for &i in &self.buckets[cz * self.nx + cx] {
+        for &i in self.bucket(cz * self.nx + cx) {
             let [a, bb, c] = self.tris[i as usize];
             let d = (bb[2] - c[2]) * (a[0] - c[0]) + (c[0] - bb[0]) * (a[2] - c[2]);
             if d.abs() < 1e-9 {
@@ -789,7 +829,7 @@ impl HeightField {
         let cz1 = cell_of(za.max(zb) + eps, self.bounds[1], self.nz);
         let mut best: Option<(f32, usize)> = None;
         let mut test_cell = |cx: usize, cz: usize| {
-            for &idx in &self.buckets[cz * self.nx + cx] {
+            for &idx in self.bucket(cz * self.nx + cx) {
                 let i = idx as usize;
                 if let Some(t) = Self::ray_tri_hit(near, ray, self.tris[i]) {
                     best = match best {

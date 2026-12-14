@@ -461,8 +461,8 @@ pub fn set_ab(off: bool) {
 pub struct GroupedRoots {
     groups: Vec<Arc<[u8]>>,
     of_draw: Vec<usize>,
-    root0: Vec<Vec<u8>>,
-    originals: Vec<Arc<[u8]>>,
+    root0: Vec<[u8; 1536]>,
+    orig_root0: Vec<[u8; 1536]>,
     audit: usize,
     /// 906 (opt-in free camera): view rotation the per-draw root 0 rows belong to.
     /// Root 0 = normal rows (inverse-transpose world x view rotation): rotation only.
@@ -473,6 +473,8 @@ pub struct GroupedRoots {
     key: Option<[f32; 3]>,
     /// Reusable output buffer for `grouped_frame_audited` (zero per-frame alloc).
     out_scratch: Vec<u8>,
+    /// Reusable 43 KiB bank buffer for per-frame audit reconstruction.
+    audit_bank: Vec<u8>,
 }
 
 /// Rotate foliage root audit to 1 draw of 1 drawn foliage window per frame
@@ -511,10 +513,14 @@ impl GroupedRoots {
     }
     fn admit_frozen(candidate: &Candidate, rows: &SetterRows, frames: [&AuthoredFrame; 2]) -> Result<Self> {
         let mut keys: std::collections::BTreeMap<Vec<u8>, usize> = Default::default();
-        let (mut groups, mut of_draw, mut root0, mut originals) = (vec![], vec![], vec![], vec![]);
-        let mut group_out: Vec<Vec<u8>> = vec![];
+        let draw_count = candidate.draws().len();
+        let mut groups = Vec::new();
+        let mut of_draw = Vec::with_capacity(draw_count);
+        let mut root0: Vec<[u8; 1536]> = Vec::with_capacity(draw_count);
+        let mut orig_root0: Vec<[u8; 1536]> = Vec::with_capacity(draw_count);
+        let mut group_out: Vec<Vec<u8>> = Vec::new();
+        let mut bank = vec![0u8; 43008];
         for d in candidate.draws() {
-            let mut bank = vec![0u8; 43008];
             d.bank.read_exact_at(0, &mut bank).map_err(bad)?;
             let (a, b) = (setter(&bank, frames[0], rows)?, setter(&bank, frames[1], rows)?);
             for r in 0..28 {
@@ -528,7 +534,7 @@ impl GroupedRoots {
             let key: Vec<u8> = GROUP_ROOTS.iter().flat_map(|r| root(&bank, *r).to_vec()).collect();
             let out: Vec<u8> = GROUP_ROOTS.iter().flat_map(|r| root(&a, *r).to_vec()).collect();
             let g = *keys.entry(key).or_insert_with(|| {
-                groups.push(Arc::<[u8]>::from(bank.clone()));
+                groups.push(Arc::<[u8]>::from(bank.as_slice()));
                 group_out.push(out.clone());
                 groups.len() - 1
             });
@@ -536,10 +542,28 @@ impl GroupedRoots {
                 return Err(bad("foliage frame roots differ inside a source-root group"));
             }
             of_draw.push(g);
-            root0.push(root(&a, 0).to_vec());
-            originals.push(Arc::<[u8]>::from(bank));
+            root0.push(root(&a, 0).try_into().unwrap());
+            orig_root0.push(root(&bank, 0).try_into().unwrap());
         }
-        Ok(Self { groups, of_draw, root0, originals, audit: 0, rotation: crate::map_standard::view_rotation_key(&frames[0].view), free: false, key: None, out_scratch: Vec::new() })
+        groups.shrink_to_fit();
+        Ok(Self {
+            groups,
+            of_draw,
+            root0,
+            orig_root0,
+            audit: 0,
+            rotation: crate::map_standard::view_rotation_key(&frames[0].view),
+            free: false,
+            key: None,
+            out_scratch: Vec::new(),
+            audit_bank: Vec::new(),
+        })
+    }
+    fn fill_audit_bank(&mut self, draw: usize) {
+        let group = &self.groups[self.of_draw[draw]];
+        self.audit_bank.clear();
+        self.audit_bank.extend_from_slice(group);
+        self.audit_bank[..1536].copy_from_slice(&self.orig_root0[draw]);
     }
     pub fn group_count(&self) -> usize {
         self.groups.len()
@@ -550,7 +574,11 @@ impl GroupedRoots {
     }
     /// Admitted root 0 of every draw, draw order (written once at bind).
     pub fn root0_bytes(&self) -> Vec<u8> {
-        self.root0.concat()
+        let mut out = Vec::with_capacity(self.root0.len() * 1536);
+        for r in &self.root0 {
+            out.extend_from_slice(r);
+        }
+        out
     }
     /// This frame's group roots (group-major, `SETTER_ROOTS[1..]` order): one
     /// canonical setter run per group, plus four draws per frame re-audited
@@ -564,9 +592,10 @@ impl GroupedRoots {
         }
         // Setter arithmetic for root 0 only (exact; grouped_frame audits 4 draws per frame).
         let _ = rows;
-        for (i, o) in self.originals.iter().enumerate() {
+        for (i, o) in self.orig_root0.iter().enumerate() {
             let t = crate::standard_rock_component::source_bank_normal_transpose(o)?;
-            self.root0[i] = crate::standard_rock_component::source_bank_root0(root(o, 0), &t, &frame.view)?;
+            let next = crate::standard_rock_component::source_bank_root0(o, &t, &frame.view)?;
+            self.root0[i].copy_from_slice(&next);
         }
         self.rotation = key;
         Ok(true)
@@ -587,8 +616,7 @@ impl GroupedRoots {
         if self.out_scratch.len() != need {
             self.out_scratch.resize(need, 0);
         }
-        let out = &mut self.out_scratch;
-        for (g, dst) in self.groups.iter().zip(out.chunks_mut(k * 1536)) {
+        for (g, dst) in self.groups.iter().zip(self.out_scratch.chunks_mut(k * 1536)) {
             let b = setter_keyed(g, frame, rows, self.key)?;
             for (j, r) in f::SETTER_ROOTS[1..].iter().enumerate() {
                 dst[j * 1536..(j + 1) * 1536].copy_from_slice(root(&b, *r));
@@ -598,13 +626,14 @@ impl GroupedRoots {
         for _ in 0..audit_draws.min(n) {
             let i = self.audit % n;
             self.audit += 1;
-            let full = setter_keyed(&self.originals[i], frame, rows, self.key)?;
-            if self.root0[i] != *root(&full, 0) {
+            self.fill_audit_bank(i);
+            let full = setter_keyed(&self.audit_bank, frame, rows, self.key)?;
+            if self.root0[i].as_slice() != root(&full, 0) {
                 return Err(bad(format!("foliage root audit: draw {i} root 0 differs from the full canonical setter")));
             }
             let at = self.of_draw[i] * k * 1536;
             for (j, r) in f::SETTER_ROOTS[1..].iter().enumerate() {
-                if out[at + j * 1536..at + (j + 1) * 1536] != *root(&full, *r) {
+                if self.out_scratch[at + j * 1536..at + (j + 1) * 1536] != *root(&full, *r) {
                     return Err(bad(format!("foliage root audit: draw {i} root {r} differs from the full canonical setter")));
                 }
             }
@@ -629,7 +658,8 @@ impl GroupedRoots {
         for _ in 0..4.min(n) {
             let i = self.audit % n;
             self.audit += 1;
-            let full = setter_keyed(&self.originals[i], frame, rows, self.key)?;
+            self.fill_audit_bank(i);
+            let full = setter_keyed(&self.audit_bank, frame, rows, self.key)?;
             for (k, r) in f::SETTER_ROOTS.iter().enumerate() {
                 let at = i * f::FRAME_ROOT_BYTES + k * 1536;
                 if roots[at..at + 1536] != *root(&full, *r) {
@@ -802,6 +832,38 @@ mod unit_light_grid_tests {
         assert_eq!(full[2] + (64 * ml::MAX_SPOTS) as u64, ml::T8_BYTES);
         // A larger t8 than the admission can fill is refused by the bind (one source of truth).
         assert!(!g::shared_light_extents_ok([4, 1024, ml::T8_BYTES + 16], sealed));
+    }
+    #[test]
+    fn grouped_roots_audit_bank_reconstructs_root0_and_group_roots() {
+        let mut group0 = vec![0x11u8; 43008];
+        for r in GROUP_ROOTS {
+            group0[r * 1536..(r + 1) * 1536].fill(0x20 + r as u8);
+        }
+        let mut orig0 = [0xAAu8; 1536];
+        orig0[0..4].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut orig1 = [0xBBu8; 1536];
+        orig1[0..4].copy_from_slice(&2.0f32.to_le_bytes());
+        let mut gr = GroupedRoots {
+            groups: vec![Arc::from(group0.as_slice())],
+            of_draw: vec![0, 0],
+            root0: vec![orig0, orig1],
+            orig_root0: vec![orig0, orig1],
+            audit: 0,
+            rotation: [0; 9],
+            free: false,
+            key: None,
+            out_scratch: Vec::new(),
+            audit_bank: Vec::new(),
+        };
+        assert_eq!(gr.root0_bytes().len(), 3072);
+        assert_eq!(&gr.root0_bytes()[..1536], &orig0);
+        assert_eq!(&gr.root0_bytes()[1536..], &orig1);
+        gr.fill_audit_bank(1);
+        assert_eq!(gr.audit_bank.len(), 43008);
+        assert_eq!(&gr.audit_bank[..1536], &orig1);
+        for r in GROUP_ROOTS {
+            assert_eq!(root(&gr.audit_bank, r), root(&group0, r));
+        }
     }
     /// foliage20 1124: the stride-20 pair (VS key 0, VS20) and the raw24 pair (VS key 1) seal
     /// over the same shared unit-light grid with the same PS, and refuse the same broken grid,

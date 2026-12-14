@@ -33,6 +33,38 @@ pub(crate) fn schema(name: &str) -> Option<&'static [(&'static str, &'static str
         _ => return None,
     })
 }
+
+#[rustfmt::skip]
+pub(crate) fn intern_kind(name: &str) -> std::borrow::Cow<'static, str> {
+    use std::borrow::Cow;
+    match name {
+        "CCompilerBlobCache" => Cow::Borrowed("CCompilerBlobCache"),
+        "CLayerCompileCache" => Cow::Borrowed("CLayerCompileCache"),
+        "CLayerCompileCacheAttrib" => Cow::Borrowed("CLayerCompileCacheAttrib"),
+        "CLayerCompileCacheEvent" => Cow::Borrowed("CLayerCompileCacheEvent"),
+        "CLayerCompileCacheEventPayload" => Cow::Borrowed("CLayerCompileCacheEventPayload"),
+        "CLayerCompileCacheField" => Cow::Borrowed("CLayerCompileCacheField"),
+        "CLayerCompileCacheRenderer" => Cow::Borrowed("CLayerCompileCacheRenderer"),
+        "CLayerCompileCacheRendererParticleInput" => Cow::Borrowed("CLayerCompileCacheRendererParticleInput"),
+        "CLayerCompileCacheRendererProperty" => Cow::Borrowed("CLayerCompileCacheRendererProperty"),
+        "CLayerCompileCacheSampler" => Cow::Borrowed("CLayerCompileCacheSampler"),
+        "CLayerGraphCompileCache" => Cow::Borrowed("CLayerGraphCompileCache"),
+        "CLayerGraphCompileCache_EntrySlot" => Cow::Borrowed("CLayerGraphCompileCache_EntrySlot"),
+        "CLayerGraphCompileCache_EventSlot" => Cow::Borrowed("CLayerGraphCompileCache_EventSlot"),
+        "CLayerGraphCompileCache_LayerSlot" => Cow::Borrowed("CLayerGraphCompileCache_LayerSlot"),
+        "CParticleAttributeDeclaration" => Cow::Borrowed("CParticleAttributeDeclaration"),
+        "CParticleAttributeList" => Cow::Borrowed("CParticleAttributeList"),
+        "CParticleEffect" => Cow::Borrowed("CParticleEffect"),
+        "CParticleNodePinIn" => Cow::Borrowed("CParticleNodePinIn"),
+        "CParticleNodePinOut" => Cow::Borrowed("CParticleNodePinOut"),
+        "CParticleNodeSamplerData_Curve" => Cow::Borrowed("CParticleNodeSamplerData_Curve"),
+        "CParticleNodeSamplerData_EventStream" => Cow::Borrowed("CParticleNodeSamplerData_EventStream"),
+        "CParticleNodeSamplerData_Shape" => Cow::Borrowed("CParticleNodeSamplerData_Shape"),
+        "CParticleNodeSamplerData_Text" => Cow::Borrowed("CParticleNodeSamplerData_Text"),
+        "CParticleNodeSamplerData_Turbulence" => Cow::Borrowed("CParticleNodeSamplerData_Turbulence"),
+        _ => Cow::Owned(name.to_owned()),
+    }
+}
 /// D2R_SOURCE_TURBULENCE registration (always selected by the live_particles flag set).
 #[rustfmt::skip]
 pub(crate) const D2R_TURBULENCE: &[(&str, &str)] = &[("CustomName", "string_localized"), ("Description", "string_localized"), ("Active", "bool"), ("ExecStage", "uint"), ("ExecFrequency", "uint"), ("InputPins", "link[]"), ("OutputPins", "link[]"), ("WorkspacePosition", "int2"), ("WorkspaceRollupState", "int"), ("NeverOptimize", "bool"), ("GlobalScale", "float"), ("Strength", "float"), ("DataSource", "uint"), ("VectorFieldResource", "string"), ("WrapSide", "bool"), ("WrapVertical", "bool"), ("WrapDepth", "bool"), ("WrapTime", "bool"), ("Filtering", "int"), ("Wavelength", "float"), ("Octaves", "uint"), ("Lacunarity", "float"), ("Gain", "float"), ("Interpolator", "int"), ("TimeScale", "float"), ("TimeBase", "float"), ("TimeRandomVariation", "float"), ("FlowFactor", "float"), ("DivergenceFactor", "float"), ("InitialSeed", "uint"), ("FastFakeFlow", "bool"), ("GainMultiplier", "float")];

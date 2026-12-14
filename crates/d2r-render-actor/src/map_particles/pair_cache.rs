@@ -1094,6 +1094,38 @@ pub fn flush_after_catalogue() {
     }
 }
 
+/// Release the decompressed in-memory pair bundle (~220+ MiB) once pending writes are flushed.
+/// Later lookups transparently reload the compressed archive from disk on demand.
+pub fn release_memory() -> usize {
+    if !bundle_on() {
+        return 0;
+    }
+    if let Some(d) = dir() {
+        join_prewarm(&d);
+    }
+    let needs_flush = BUNDLE.read().unwrap_or_else(|p| p.into_inner()).as_ref().is_some_and(|s| s.dirty || s.rewrite_due());
+    if needs_flush {
+        flush_bundle();
+    }
+    let mut g = BUNDLE.write().unwrap_or_else(|p| p.into_inner());
+    let can_drop = g.as_ref().is_some_and(|s| !s.dirty && !s.rewrite_due());
+    if !can_drop {
+        return 0;
+    }
+    let Some(state) = g.take() else { return 0 };
+    let mut freed = state.entries.values().map(Vec::len).sum::<usize>();
+    if let Some(lz) = &state.lazy {
+        freed += lz.plain.len();
+        for slot in &lz.pool_built {
+            if let Some(Some(buf)) = slot.get() {
+                freed += buf.len();
+            }
+        }
+    }
+    drop(state);
+    freed
+}
+
 /// What a flush writes: `entries` plus the archive entries nobody replaced, rebuilt here
 /// in the flush thread, not at load; and the keys to mark validated (only keys still written).
 /// A flush is a cache write; it re-checks no digest (the 1209 re-check of entries
