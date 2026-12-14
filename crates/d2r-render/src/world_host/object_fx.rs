@@ -403,7 +403,8 @@ impl Preparer for ObjectFxPrep {
         let omit = if !self.shrines && std::env::var("D2R_OBJFX_OMIT_UNPORTED").is_ok_and(|v| v.trim() == "0") { " objfx-omit-off" } else { "" };
         let std_alb = if !self.shrines && !standard_mesh_albedo_on() { " objfx-stdalb-off" } else { "" };
         let trans = if !object_transition_enabled() { " objfx-trans-off" } else { "" };
-        format!("{}{}{}{files}{host}{pair}{omit}{std_alb}{trans}", d2r_particles::pvm::bind::shape_frame_tag(), d2r_particles::pvm::bind::decl_first_tag(), crate::prepared::packaging::pack_rev_tag()).into_bytes() // Native vector field / soft ribbon pair (empty when both are off)
+        let soft_bb = crate::map_particles::castapi::druid::soft_billboard_params();
+        format!("{}{}{}{files}{host}{pair}{omit}{std_alb}{trans}{soft_bb}", d2r_particles::pvm::bind::shape_frame_tag(), d2r_particles::pvm::bind::decl_first_tag(), crate::prepared::packaging::pack_rev_tag()).into_bytes() // Native vector field / soft ribbon pair (empty when both are off)
     }
     fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
         use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
@@ -414,6 +415,7 @@ impl Preparer for ObjectFxPrep {
         // meshes tinted via `packaging::water_tint` while omitting `Diablo_Liquid.pkma` splashes.
         let base_options = packaging::PackOptions {
             soft_all_records: true,
+            soft_billboards: crate::map_particles::castapi::druid::soft_billboard_on(),
             painted_meshes: true,
             axial_quads: true,
             omit_standard_mesh: omit_unported,
@@ -656,7 +658,13 @@ fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<S
         Ok(s) => s,
         Err(e) => return vec![format!("clientportal object effects WITHHELD (direct session: {})", e.0)],
     };
-    let base_options = packaging::PackOptions { soft_all_records: true, painted_meshes: true, axial_quads: true, ..Default::default() };
+    let base_options = packaging::PackOptions {
+        soft_all_records: true,
+        soft_billboards: crate::map_particles::castapi::druid::soft_billboard_on(),
+        painted_meshes: true,
+        axial_quads: true,
+        ..Default::default()
+    };
     let omit_unported_env = std::env::var("D2R_OBJFX_OMIT_UNPORTED").map_or(true, |v| v.trim() != "0");
     let use_object_host = object_host_enabled();
     let jobs: Vec<(&'static str, &'static str, i32)> = PROGRAMS
@@ -3335,5 +3343,59 @@ mod tests {
             ]
         });
         assert_eq!(definition_vfx(&hadriel).0, q_hadriel, "Hadriel (doNotInheritRotation=true) must preserve rotationOverride");
+    }
+
+    #[test]
+    fn object_fx_prep_params_track_soft_billboard_setting() {
+        let prep = ObjectFxPrep { shrines: false, lit: true };
+        let params = String::from_utf8(prep.params()).expect("utf-8 params");
+        let expected = crate::map_particles::castapi::druid::soft_billboard_params();
+        if expected.is_empty() {
+            assert!(!params.contains("soft-billboard"), "unexpected soft-billboard tag: {params}");
+        } else {
+            assert!(params.contains(expected), "missing soft-billboard tag in params: {params}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn town_portal_glow_billboard_selects_soft_shader_variant() {
+        use crate::prepared::packaging::direct::{DirectSession, bind_direct_effect_in};
+        use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
+        let session = DirectSession::shared(Path::new(".local/extracted")).expect("direct session");
+        let spec = packaging::EffectSpec {
+            key: "town-portal-soft-check".into(),
+            source: "data/hd/vfx/particles/objects/vfx_only/town_portal/vfx_town_portal_NewStuff.particles".into(),
+            frames: 1,
+            sim: InstanceConfig {
+                seed: SeedPolicy::Native { root_word: 0 },
+                slot_rule: SlotRule::ReferenceAddsSlot,
+                owner_q: Some(PACK_Q),
+                object_state: Some(1),
+                ..Default::default()
+            },
+            soft_ps: true,
+            atlas_screen_aligned: false,
+            lit: false,
+            withhold_capsule_quads: false,
+        };
+        let hard_opt = packaging::PackOptions {
+            soft_all_records: true,
+            soft_billboards: false,
+            painted_meshes: true,
+            axial_quads: true,
+            ..Default::default()
+        };
+        let soft_opt = packaging::PackOptions { soft_billboards: true, ..hard_opt.clone() };
+        let hard = bind_direct_effect_in(&session, &spec, &hard_opt, None, "objfx").expect("hard bind");
+        let soft = bind_direct_effect_in(&session, &spec, &soft_opt, None, "objfx").expect("soft bind");
+        assert_eq!(hard.records.len(), soft.records.len(), "same record count");
+        let mut changed_soft_billboards = 0usize;
+        for (h, s) in hard.records.iter().zip(soft.records.iter()) {
+            if s.files.contains_key("billboard-source.d12") && s.soft_distance().is_some() && h.ps.2 != s.ps.2 {
+                changed_soft_billboards += 1;
+            }
+        }
+        assert!(changed_soft_billboards > 0, "expected town portal soft billboard records to switch to SOFT_PARTICLES=1 PS");
     }
 }
