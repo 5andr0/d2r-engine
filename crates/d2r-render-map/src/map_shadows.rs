@@ -1558,20 +1558,88 @@ fn read(v: &src::ByteView) -> Result<Vec<u8>> {
 pub fn decode_position(v: &[u8]) -> [f32; 3] {
     d2r_map::caster_bounds::raw20_position(v)
 }
-/// World AABB of every admitted model's decoded raw20 positions (CPU only;
-/// 878c runs it on the facts worker so the frame-thread bind does no decode).
-pub fn caster_bounds(source: &RendererPrepared, facts: &StandardSourceFacts) -> Result<Vec<[[f32; 3]; 2]>> {
-    source.check().map_err(bad)?;
-    let packet = source.packet(0).map_err(bad)?;
+/// Reuse decoded positions within a window and oriented AABBs across windows for identical
+/// `(vertex_identity, linear_3x3)` placements. Off: `D2R_CASTER_BOUNDS_CACHE=0`.
+pub fn caster_bounds_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_CASTER_BOUNDS_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+const ORIENTED_AABB_CACHE_CAP: usize = 32_768;
+
+type OrientedAabbKey = ([u8; 32], [u32; 9]);
+
+fn oriented_aabb_cache() -> &'static std::sync::RwLock<std::collections::HashMap<OrientedAabbKey, [[f32; 3]; 2]>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<std::collections::HashMap<OrientedAabbKey, [[f32; 3]; 2]>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()))
+}
+
+fn caster_bounds_uncached(packet: &src::Packet, facts: &StandardSourceFacts) -> Result<Vec<[[f32; 3]; 2]>> {
     let mut out = Vec::with_capacity(facts.models.len());
     for m in &facts.models {
         let mesh = &packet.models()[m.mesh - 1];
         let verts = read(mesh.vertices())?;
-        // parts B1.2b: the shared arithmetic (thin bank records carry the same AABB).
         let world = d2r_map::caster_bounds::root0_world(&m.root0).map_err(bad)?;
         out.push(d2r_map::caster_bounds::raw20_world_aabb(&verts, &world).map_err(bad)?);
     }
     Ok(out)
+}
+
+fn caster_bounds_cached(packet: &src::Packet, facts: &StandardSourceFacts) -> Result<Vec<[[f32; 3]; 2]>> {
+    let mut out = Vec::with_capacity(facts.models.len());
+    let mut local_oriented: std::collections::HashMap<OrientedAabbKey, [[f32; 3]; 2]> = std::collections::HashMap::new();
+    let mut local_positions: std::collections::HashMap<[u8; 32], Vec<[f32; 3]>> = std::collections::HashMap::new();
+    let mut new_oriented: Vec<(OrientedAabbKey, [[f32; 3]; 2])> = Vec::new();
+    let global = oriented_aabb_cache();
+    for m in &facts.models {
+        let mesh = &packet.models()[m.mesh - 1];
+        let world = d2r_map::caster_bounds::root0_world(&m.root0).map_err(bad)?;
+        let (linear, linear_bits, translation) = d2r_map::caster_bounds::split_world_linear(&world);
+        let vert_id = mesh.vertices().upload_identity().map_err(bad)?;
+        let key = (vert_id, linear_bits);
+        let oriented = if let Some(&bounds) = local_oriented.get(&key) {
+            bounds
+        } else if let Some(&bounds) = global.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            local_oriented.insert(key, bounds);
+            bounds
+        } else {
+            let positions = match local_positions.entry(vert_id) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let verts = read(mesh.vertices())?;
+                    let decoded = d2r_map::caster_bounds::decode_raw20_positions(&verts).map_err(bad)?;
+                    e.insert(decoded)
+                }
+            };
+            let bounds = d2r_map::caster_bounds::linear3x3_aabb(positions, &linear).map_err(bad)?;
+            local_oriented.insert(key, bounds);
+            new_oriented.push((key, bounds));
+            bounds
+        };
+        out.push(d2r_map::caster_bounds::translate_aabb(oriented, translation).map_err(bad)?);
+    }
+    if !new_oriented.is_empty() {
+        let mut cache = global.write().unwrap_or_else(|e| e.into_inner());
+        if cache.len() + new_oriented.len() > ORIENTED_AABB_CACHE_CAP {
+            cache.clear();
+        }
+        for (key, bounds) in new_oriented {
+            cache.insert(key, bounds);
+        }
+    }
+    Ok(out)
+}
+
+/// World AABB of every admitted model's decoded raw20 positions (CPU only;
+/// runs on the facts worker pool so the frame-thread bind does no decode).
+pub fn caster_bounds(source: &RendererPrepared, facts: &StandardSourceFacts) -> Result<Vec<[[f32; 3]; 2]>> {
+    source.check().map_err(bad)?;
+    let packet = source.packet(0).map_err(bad)?;
+    if caster_bounds_cache_on() {
+        caster_bounds_cached(packet, facts)
+    } else {
+        caster_bounds_uncached(packet, facts)
+    }
 }
 impl CasterWindow {
     pub fn bind(device: &wgpu::Device, queue: &wgpu::Queue, pipe: &CasterPipeline, uploaded: &gpu::UploadedWindow, window: &Window, source: &RendererPrepared, facts: &StandardSourceFacts) -> Result<Self> {
@@ -2287,5 +2355,45 @@ fn caster_dyn_bg_gate_and_offset_alignment() {
     // Dynamic uniform offsets must satisfy WebGPU/DX12 256-byte alignment for both roots0 (i * 1536) and view_cb (slot * 1536).
     for i in 0u32..8 {
         assert_eq!((i * 1536) % 256, 0);
+    }
+}
+
+#[test]
+fn oriented_aabb_cache_reuses_entries_and_matches_direct_decode() {
+    let mut verts = Vec::with_capacity(d2r_map::caster_bounds::RAW20_STRIDE * 256);
+    for i in 0i16..256 {
+        let mut row = [0u8; d2r_map::caster_bounds::RAW20_STRIDE];
+        row[0..2].copy_from_slice(&(i.wrapping_mul(97)).to_le_bytes());
+        row[2..4].copy_from_slice(&(i.wrapping_mul(-53)).to_le_bytes());
+        row[4..6].copy_from_slice(&(i.wrapping_mul(31)).to_le_bytes());
+        row[6..8].copy_from_slice(&(4096i16).to_le_bytes());
+        verts.extend_from_slice(&row);
+    }
+    let decoded = d2r_map::caster_bounds::decode_raw20_positions(&verts).unwrap();
+    let base_world: [f32; 16] = [
+        0., 0., 1., 0.,
+        0., 1., 0., 0.,
+        -1., 0., 0., 0.,
+        0., 0., 0., 1.,
+    ];
+    let (linear, bits, _) = d2r_map::caster_bounds::split_world_linear(&base_world);
+    let oriented = d2r_map::caster_bounds::linear3x3_aabb(&decoded, &linear).unwrap();
+    let vert_id = [0xA5u8; 32];
+    {
+        let mut cache = oriented_aabb_cache().write().unwrap_or_else(|e| e.into_inner());
+        cache.insert((vert_id, bits), oriented);
+    }
+    for n in 0..32 {
+        let mut world = base_world;
+        world[12] = n as f32 * 12.5 - 200.0;
+        world[13] = (n % 5) as f32 * 1.25;
+        world[14] = n as f32 * -7.75 + 50.0;
+        let cached = {
+            let cache = oriented_aabb_cache().read().unwrap_or_else(|e| e.into_inner());
+            let b = *cache.get(&(vert_id, bits)).expect("cached oriented AABB");
+            d2r_map::caster_bounds::translate_aabb(b, [world[12], world[13], world[14]]).unwrap()
+        };
+        let direct = d2r_map::caster_bounds::raw20_world_aabb(&verts, &world).unwrap();
+        assert_eq!(cached, direct);
     }
 }

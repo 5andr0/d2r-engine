@@ -249,6 +249,19 @@ impl TerrainReceiver {
     /// use the same material arrays and the terrain pass's actual depth convention.
     pub fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, terrain: &TerrainPipeline,
         shadow: Option<&ShadowTargets>) -> Result<&dr::TerrainDecalPipeline, String> {
+        self.prepare_rewritten(device, queue, terrain, shadow, Ok)
+    }
+
+    /// As [`Self::prepare`], allowing a caller whose terrain pipeline specializes the ring period
+    /// (such as the Bestiary Stone floor) to rewrite the decal pixel WGSL before pipeline creation.
+    pub fn prepare_rewritten(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        terrain: &TerrainPipeline,
+        shadow: Option<&ShadowTargets>,
+        rewrite: impl FnOnce(String) -> Result<String, String>,
+    ) -> Result<&dr::TerrainDecalPipeline, String> {
         let shared = self.arrays.is_some();
         let arrays = self.arrays.get_or_insert_with(|| DecalArrays::new(device));
         for (ns, slot, path) in &self.frame.materials.requested {
@@ -277,7 +290,8 @@ impl TerrainReceiver {
         let arrays = self.arrays.as_ref().expect("decal arrays created above");
         let p = &mut self.pipelines[usize::from(shadow.is_some())];
         if p.is_none() {
-            let ps = dr::TerrainDecalProgram::prepare(&self.root, shadow.is_some()).map_err(|e| e.to_string())?;
+            let mut ps = dr::TerrainDecalProgram::prepare(&self.root, shadow.is_some()).map_err(|e| e.to_string())?;
+            ps.pixel_wgsl = rewrite(ps.pixel_wgsl)?;
             *p = Some(dr::TerrainDecalPipeline::new_order(device, terrain, &ps, shadow, arrays).map_err(|e| e.to_string())?);
         }
         Ok(p.as_ref().unwrap())
