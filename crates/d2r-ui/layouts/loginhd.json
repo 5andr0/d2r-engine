@@ -122,6 +122,17 @@
             },
         },
         {
+            "type": "ButtonWidget", "name": "RegisterInBrowserButton",
+            "fields": {
+                "rect": { "x": 8, "y": 400 },
+                "filename": "Panel\\Modals\\ModalButton",
+                "hoveredFrame": 3,
+                "textString": "Register in Browser",
+                "textColor": "$LightButtonTextColor",
+                "text/style": "$StyleFEMultiLineButtonText",
+            },
+        },
+        {
             "type": "TextBoxWidget", "name": "Message",
             "fields": {
                 "rect": { "x": -800, "y": 600, "width": 1600, "height": 170 },

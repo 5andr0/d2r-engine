@@ -881,6 +881,21 @@
                         "textColor": "$LightButtonTextColor",
                         "text/style": "$StyleFEMultiLineButtonText"
                     }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": "Cancel",
+                    "fields": {
+                        "rect": {
+                            "x": 8,
+                            "y": 520
+                        },
+                        "filename": "Panel\\Modals\\ModalButton",
+                        "hoveredFrame": 3,
+                        "textString": "@strCancel",
+                        "textColor": "$LightButtonTextColor",
+                        "text/style": "$StyleFEButtonText"
+                    }
                 }
             ]
         },

@@ -54,6 +54,8 @@ pub enum LoginEvent {
     /// Account Settings (`account`), the 1.14d login menu's button (Redivivus
     /// `MainMenus.cpp`, form 0x26 `gpCtlBNetPasswordChangeButton`)
     AccountSettings,
+    /// Open the configured external HTTPS registration page in the system browser
+    RegisterInBrowser,
     /// Esc
     Quit,
 }
@@ -73,6 +75,8 @@ pub struct Login {
     pub save_password: bool,
     /// a request is under way: the buttons and Enter wait
     pub busy: bool,
+    /// show the "Register in Browser" button beside Account Settings
+    pub has_registration_url: bool,
     pub message: Option<Message>,
 }
 
@@ -84,6 +88,7 @@ impl std::fmt::Debug for Login {
             .field("focus", &self.focus)
             .field("save_password", &self.save_password)
             .field("busy", &self.busy)
+            .field("has_registration_url", &self.has_registration_url)
             .field("message", &self.message)
             .finish()
     }
@@ -91,7 +96,15 @@ impl std::fmt::Debug for Login {
 
 impl Default for Login {
     fn default() -> Self {
-        Self { account: TextInput::new(15, false), password: TextInput::new(63, true), focus: Field::Account, save_password: false, busy: false, message: None }
+        Self {
+            account: TextInput::new(15, false),
+            password: TextInput::new(63, true),
+            focus: Field::Account,
+            save_password: false,
+            busy: false,
+            has_registration_url: false,
+            message: None,
+        }
     }
 }
 
@@ -106,6 +119,18 @@ impl Login {
         }
         l.focus = if l.account.is_empty() { Field::Account } else { Field::Password };
         l
+    }
+
+    /// Enable or disable the "Register in Browser" button on this screen.
+    pub fn with_registration_url(mut self, enabled: bool) -> Self {
+        self.has_registration_url = enabled;
+        self
+    }
+
+    /// Horizontal offset applied to `AccountSettingsButton` so row 2 aligns with row 1 when
+    /// `RegisterInBrowserButton` is shown beside it.
+    pub fn account_settings_offset(&self) -> [f32; 2] {
+        if self.has_registration_url { [-274., 0.] } else { [0., 0.] }
     }
 
     pub fn password_len(&self) -> usize {
@@ -199,8 +224,13 @@ impl Login {
                 }
                 // Account Settings
                 "AccountSettingsButton" => {
-                    if tree::button(ui, "frontend/login", n, [0., 0.], !self.busy) {
+                    if tree::button(ui, "frontend/login", n, self.account_settings_offset(), !self.busy) {
                         out = Some(LoginEvent::AccountSettings);
+                    }
+                }
+                "RegisterInBrowserButton" => {
+                    if self.has_registration_url && tree::button(ui, "frontend/login", n, [0., 0.], !self.busy) {
+                        out = Some(LoginEvent::RegisterInBrowser);
                     }
                 }
                 "Message" => self.draw_message(ui, n),
@@ -379,5 +409,111 @@ mod tests {
         assert_eq!((l.focus, l.save_password), (Field::Password, false));
         let l = Login::new("", None);
         assert_eq!(l.focus, Field::Account);
+    }
+
+    #[test]
+    fn register_in_browser_button_renders_without_overlap_and_emits_event() {
+        use crate::draw::Tex;
+        use crate::frontend::testing;
+        use crate::ui::UiState;
+
+        fn overlaps(a: Rect, b: Rect) -> bool {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        }
+
+        let (assets, mut fonts) = testing::installed();
+        let t = layout(&assets).expect("login layout");
+
+        for (w, h) in [(1920, 1080), (1280, 720)] {
+            let mut st = UiState::default();
+            let mut disabled = Login::default();
+            assert!(!disabled.has_registration_url);
+            assert_eq!(disabled.account_settings_offset(), [0., 0.]);
+
+            let mut enabled = Login::default().with_registration_url(true);
+            assert!(enabled.has_registration_url);
+
+            let rect_of = |name: &str, offset: [f32; 2], st: &mut UiState, fonts: &mut crate::text::Fonts| {
+                let mut r = Rect::new(0., 0., 0., 0.);
+                testing::frames(&assets, fonts, st, &[testing::idle()], w, h, |ui, _| {
+                    r = tree::rect(ui, t.get(name).expect(name), offset);
+                });
+                r
+            };
+
+            let login_r = rect_of("LogInButton", [0., 0.], &mut st, &mut fonts);
+            let create_r = rect_of("CreateAccountButton", [0., 0.], &mut st, &mut fonts);
+            let settings_default_r = rect_of("AccountSettingsButton", [0., 0.], &mut st, &mut fonts);
+            let settings_shifted_r = rect_of("AccountSettingsButton", enabled.account_settings_offset(), &mut st, &mut fonts);
+            let reg_r = rect_of("RegisterInBrowserButton", [0., 0.], &mut st, &mut fonts);
+            let msg_r = rect_of("Message", [0., 0.], &mut st, &mut fonts);
+
+            // Row 2 aligns symmetrically with Row 1 and never overlaps other widgets.
+            assert!((settings_shifted_r.x - login_r.x).abs() < 1.0, "{settings_shifted_r:?} vs {login_r:?}");
+            assert!((reg_r.x - create_r.x).abs() < 1.0, "{reg_r:?} vs {create_r:?}");
+            assert!((settings_shifted_r.x - settings_default_r.x).abs() > 10.0);
+            for other in [login_r, create_r, settings_shifted_r, msg_r] {
+                assert!(!overlaps(reg_r, other), "RegisterInBrowserButton {reg_r:?} overlaps {other:?} at {w}x{h}");
+            }
+            assert!(!overlaps(settings_shifted_r, msg_r));
+
+            let reg_center = [reg_r.x + reg_r.w * 0.5, reg_r.y + reg_r.h * 0.5];
+            let settings_center = [settings_shifted_r.x + settings_shifted_r.w * 0.5, settings_shifted_r.y + settings_shifted_r.h * 0.5];
+
+            // Disabled omits the button and ignores clicks on its rect.
+            let mut events = Vec::new();
+            testing::frames(&assets, &mut fonts, &mut st, &testing::click(reg_center), w, h, |ui, _| {
+                events.extend(disabled.draw(ui, &t, &[]));
+            });
+            assert!(events.is_empty(), "disabled must omit RegisterInBrowserButton: {events:?}");
+
+            // Enabled emits RegisterInBrowser even when credentials are empty, and AccountSettings at its shifted rect.
+            testing::frames(&assets, &mut fonts, &mut st, &testing::click(reg_center), w, h, |ui, _| {
+                events.extend(enabled.draw(ui, &t, &[]));
+            });
+            assert_eq!(events, [LoginEvent::RegisterInBrowser]);
+            events.clear();
+
+            testing::frames(&assets, &mut fonts, &mut st, &testing::click(settings_center), w, h, |ui, _| {
+                events.extend(enabled.draw(ui, &t, &[]));
+            });
+            assert_eq!(events, [LoginEvent::AccountSettings]);
+            events.clear();
+
+            // While busy, clicks are ignored.
+            enabled.busy = true;
+            testing::frames(&assets, &mut fonts, &mut st, &testing::click(reg_center), w, h, |ui, _| {
+                events.extend(enabled.draw(ui, &t, &[]));
+            });
+            assert!(events.is_empty(), "busy must ignore RegisterInBrowserButton: {events:?}");
+            enabled.busy = false;
+
+            // Verify rendered glyphs inside RegisterInBrowserButton fit within its horizontal bounds.
+            let list = testing::frames(&assets, &mut fonts, &mut st, &[testing::idle()], w, h, |ui, _| {
+                enabled.draw(ui, &t, &[]);
+            });
+            let mut glyph_count = 0usize;
+            for q in &list.quads {
+                if !matches!(q.tex, Tex::Glyphs) {
+                    continue;
+                }
+                let [qx, qy, qw, qh] = q.dst;
+                let cy = qy + qh * 0.5;
+                let cx = qx + qw * 0.5;
+                if cy >= reg_r.y && cy <= reg_r.y + reg_r.h && cx >= reg_r.x - 20.0 && cx <= reg_r.x + reg_r.w + 20.0 {
+                    glyph_count += 1;
+                    assert!(
+                        qx >= reg_r.x + 2.0 && qx + qw <= reg_r.x + reg_r.w - 2.0,
+                        "RegisterInBrowserButton glyph [{qx}, {}] overflows button {reg_r:?} at {w}x{h}",
+                        qx + qw,
+                    );
+                }
+            }
+            assert!(glyph_count >= 15, "expected Register in Browser glyphs inside button, got {glyph_count}");
+
+            if (w, h) == (1920, 1080) {
+                let _ = testing::dump("login-register-in-browser.png", &list, &fonts, w, h);
+            }
+        }
     }
 }

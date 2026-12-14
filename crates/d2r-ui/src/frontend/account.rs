@@ -42,6 +42,7 @@ use crate::ui::Ui;
 
 pub const FILE: &str = "account_hd.json";
 const TEXT: &str = include_str!("../../layouts/accounthd.json");
+const REQUIRED_EMAIL_DESCRIPTION: &str = "This realm requires registering an e-mail address with your account before you can sign in. Enter and verify your e-mail address below, or select Cancel to return to sign-in.";
 
 /// The authored layout (module note) with the installed profile's variables resolved.
 pub fn layout(assets: &Assets) -> Result<Tree, String> {
@@ -133,6 +134,8 @@ pub struct Account {
     pub focus: usize,
     /// a request is under way: the buttons and Enter wait
     pub busy: bool,
+    /// enforce e-mail registration on `Form::BindEmail` by omitting "DON'T REGISTER" and refusing skip
+    pub require_email: bool,
     pub message: Option<Message>,
     popup: Option<(Modal, Then)>,
 }
@@ -145,6 +148,7 @@ impl std::fmt::Debug for Account {
             .field("inputs", &shown)
             .field("focus", &self.focus)
             .field("busy", &self.busy)
+            .field("require_email", &self.require_email)
             .field("message", &self.message)
             .field("popup", &self.popup.as_ref().map(|(m, _)| m.prompt.clone()))
             .finish()
@@ -155,13 +159,19 @@ impl Account {
     /// No layout (hosts' tests without the game archives): the forms have no boxes and draw nothing.
     pub fn empty() -> Self {
         let none = || Tree { file: String::new(), nodes: Vec::new() };
-        Self { tree: none(), confirm: none(), form: Form::Menu, inputs: Vec::new(), focus: 0, busy: false, message: None, popup: None }
+        Self { tree: none(), confirm: none(), form: Form::Menu, inputs: Vec::new(), focus: 0, busy: false, require_email: false, message: None, popup: None }
     }
 
     pub fn new(assets: &Assets, form: Form, account: &str) -> Result<Self, String> {
-        let mut a = Self { tree: layout(assets)?, confirm: Tree::load(assets, modal::CONFIRM_FILE)?, form, inputs: Vec::new(), focus: 0, busy: false, message: None, popup: None };
+        let mut a = Self { tree: layout(assets)?, confirm: Tree::load(assets, modal::CONFIRM_FILE)?, form, inputs: Vec::new(), focus: 0, busy: false, require_email: false, message: None, popup: None };
         a.open(form, account);
         Ok(a)
+    }
+
+    /// Enforce or allow skipping e-mail registration on `Form::BindEmail`.
+    pub fn with_require_email(mut self, required: bool) -> Self {
+        self.require_email = required;
+        self
     }
 
     /// Switches to `form` with fresh boxes; the account name goes into the first box of the forms that ask for it,
@@ -269,13 +279,14 @@ impl Account {
         }
     }
 
-    /// Cancel (DON'T REGISTER on the address request).
+    /// Cancel (DON'T REGISTER on the address request, or abort sign-in when `require_email` is set).
     pub fn cancel(&mut self) -> Option<AccountEvent> {
         if self.busy {
             return None;
         }
         match self.form {
             Form::Menu => Some(AccountEvent::Close),
+            Form::BindEmail if self.require_email => Some(AccountEvent::Close),
             Form::BindEmail => {
                 self.popup = Some((Modal::new("@strAccountBindAreYouSureDontBind", "@strContinue", Some("@strCancel")), Then::Skip));
                 None
@@ -305,7 +316,7 @@ impl Account {
         let (_, then) = self.popup.take()?;
         match (then, confirm) {
             (Then::Close, _) => Some(AccountEvent::Close),
-            (Then::Skip, true) => Some(AccountEvent::Submit(Request::Skip)),
+            (Then::Skip, true) if !self.require_email => Some(AccountEvent::Submit(Request::Skip)),
             _ => None,
         }
     }
@@ -376,8 +387,17 @@ impl Account {
                         out = self.submit().or(out);
                     }
                 }
-                "Cancel" | "DontRegister" => {
-                    if tree::button(ui, "frontend/account", n, [0., 0.], open && !self.busy) {
+                "Cancel" => {
+                    if (self.form != Form::BindEmail || self.require_email)
+                        && tree::button(ui, "frontend/account", n, [0., 0.], open && !self.busy)
+                    {
+                        out = self.cancel().or(out);
+                    }
+                }
+                "DontRegister" => {
+                    if !(self.form == Form::BindEmail && self.require_email)
+                        && tree::button(ui, "frontend/account", n, [0., 0.], open && !self.busy)
+                    {
                         out = self.cancel().or(out);
                     }
                 }
@@ -410,7 +430,11 @@ impl Account {
                 }
                 // long texts wrap in their boxes; the menu's help texts start right of their buttons
                 name if name == "Description" || name.starts_with("Help") => {
-                    let text = n.str("text").map(|t| ui.assets.text(t)).unwrap_or_default();
+                    let text = if name == "Description" && self.form == Form::BindEmail && self.require_email {
+                        REQUIRED_EMAIL_DESCRIPTION.to_string()
+                    } else {
+                        n.str("text").map(|t| ui.assets.text(t)).unwrap_or_default()
+                    };
                     let mut style = n.style("style");
                     if name.starts_with("Help") {
                         style = style.align(crate::text::HAlign::Left, crate::text::VAlign::Center);
@@ -553,5 +577,80 @@ mod tests {
             });
             let _ = testing::dump(&format!("account-{}.png", f.group()), &list, &fonts, w, h);
         }
+    }
+
+    #[test]
+    fn bind_email_require_email_omits_dont_register_and_refuses_skip() {
+        use crate::draw::Rect;
+        use crate::frontend::testing;
+        use crate::ui::UiState;
+
+        fn overlaps(a: Rect, b: Rect) -> bool {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        }
+
+        let (assets, mut fonts) = testing::installed();
+        let t = layout(&assets).expect("account layout");
+        let bind_group = t.index("BindEmail").expect("BindEmail");
+        let reg_node = &t.nodes[t.index_in(bind_group, "Register").expect("Register")];
+        let cancel_node = &t.nodes[t.index_in(bind_group, "Cancel").expect("Cancel")];
+        let msg_node = t.get("Message").expect("Message");
+
+        // Default (require_email = false) keeps DON'T REGISTER and confirmation modal.
+        let mut optional = Account::new(&assets, Form::BindEmail, "").expect("bind email");
+        assert!(!optional.require_email);
+        assert_eq!(optional.cancel(), None);
+        assert_eq!(optional.popup_prompt(), Some("@strAccountBindAreYouSureDontBind"));
+        assert_eq!(optional.press_popup(true), Some(AccountEvent::Submit(Request::Skip)));
+
+        // Enforced (require_email = true) omits DON'T REGISTER, refuses skip, and lets Cancel/Escape close cleanly.
+        let mut required = Account::new(&assets, Form::BindEmail, "")
+            .expect("bind email")
+            .with_require_email(true);
+        assert!(required.require_email);
+        assert_eq!(required.cancel(), Some(AccountEvent::Close));
+        assert_eq!(required.popup_prompt(), None);
+        assert_eq!(required.key(TextKey::Escape), Some(AccountEvent::Close));
+        assert_eq!(required.popup_prompt(), None);
+
+        // Even if a skip popup were ever constructed, press_popup refuses Request::Skip.
+        required.popup = Some((Modal::new("@strAccountBindAreYouSureDontBind", "@strContinue", Some("@strCancel")), Then::Skip));
+        assert_eq!(required.press_popup(true), None);
+
+        // Valid email registration still submits Request::Register.
+        required.set_text(0, "player@example.invalid");
+        required.set_text(1, "player@example.invalid");
+        assert_eq!(
+            required.submit(),
+            Some(AccountEvent::Submit(Request::Register("player@example.invalid".into()))),
+        );
+
+        let (w, h) = (1920, 1080);
+        let mut st = UiState::default();
+        let (mut reg_r, mut cancel_r, mut msg_r) = (
+            Rect::new(0., 0., 0., 0.),
+            Rect::new(0., 0., 0., 0.),
+            Rect::new(0., 0., 0., 0.),
+        );
+        let list = testing::frames(&assets, &mut fonts, &mut st, &[testing::idle()], w, h, |ui, _| {
+            reg_r = tree::rect(ui, reg_node, [0., 0.]);
+            cancel_r = tree::rect(ui, cancel_node, [0., 0.]);
+            msg_r = tree::rect(ui, msg_node, [0., 0.]);
+            required.draw(ui, &[]);
+        });
+        assert!(!overlaps(reg_r, cancel_r));
+        assert!(!overlaps(reg_r, msg_r));
+        assert!(!overlaps(cancel_r, msg_r));
+
+        // Clicking Cancel on the rendered BindEmail form closes cleanly without opening a skip modal.
+        let cancel_center = [cancel_r.x + cancel_r.w * 0.5, cancel_r.y + cancel_r.h * 0.5];
+        let mut events = Vec::new();
+        testing::frames(&assets, &mut fonts, &mut st, &testing::click(cancel_center), w, h, |ui, _| {
+            events.extend(required.draw(ui, &[]));
+        });
+        assert_eq!(events, [AccountEvent::Close]);
+        assert_eq!(required.popup_prompt(), None);
+
+        let _ = testing::dump("account-bind-email-required.png", &list, &fonts, w, h);
     }
 }
