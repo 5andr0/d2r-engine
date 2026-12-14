@@ -275,4 +275,33 @@ mod tests {
         assert!(step(&mut p, None, false).is_empty());
         assert!(step(&mut p, Some(Ground::Destination(NEXT)), true).is_empty());
     }
+
+    #[test]
+    fn full_valuable_drop_flight_burst_landing_pillar_and_pickup_teardown() {
+        let mut p = Pillars::default();
+        p.select([7].into_iter());
+        p.arriving([7].into_iter());
+
+        // Fresh drop in flight: destination is known, item has not landed yet.
+        assert_eq!(step(&mut p, Some(Ground::Destination(FIRST)), true), [Change::Start(7, FIRST)]);
+        p.bursts.0.get_mut(&7).unwrap().serial = Some(42);
+        assert_eq!(p.changes(|_| None, |_| true), (vec![], vec![]));
+
+        // Still airborne on subsequent frame: burst stays live without replaying, pillar remains absent.
+        assert!(step(&mut p, Some(Ground::Destination(FIRST)), true).is_empty());
+        assert_eq!(p.changes(|_| None, |_| true), (vec![], vec![]));
+
+        // Landing: pillar spawns at the same floor anchor while burst continues undisturbed.
+        assert!(step(&mut p, Some(Ground::Destination(FIRST)), true).is_empty());
+        assert_eq!(p.changes(|_| Some(FIRST), |_| true), (vec![], vec![(7, FIRST)]));
+        p.live.insert(7, (FIRST, 100));
+        assert_eq!(p.burst_serial(7), Some(42));
+
+        // Pickup while selection still holds key: both burst and pillar are retired cleanly.
+        assert_eq!(step(&mut p, None, true), [Change::Stop(42)]);
+        assert_eq!(p.changes(|_| None, |_| true), (vec![100], vec![]));
+        assert_eq!(p.burst_serial(7), None);
+        assert!(p.bursts.is_empty());
+        assert!(p.live.is_empty());
+    }
 }

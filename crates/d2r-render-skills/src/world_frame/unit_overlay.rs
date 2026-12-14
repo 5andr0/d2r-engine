@@ -335,10 +335,10 @@ pub fn mana_shrine_context_on() -> bool {
 pub const VALKYRIE_START_PROGRAM: &str = "data/hd/vfx/particles/overlays/common/valkyriestart/ValkrieStart_overlay.particles";
 
 /// `ValkrieStart_overlay` binds `view.direction`, `view.axisForward`, `view.axisUp` and `view.position`
-/// (installed program symbols). Under the map view its forward points toward the eye, so the column lies deeper along
-/// the camera forward at the same orthographic screen place and the ground's depth test cuts it on a horizontal row
-/// above the anchor (drop259 movie frames 57-69: row 404, the item at row 473). The optical view is the original
-/// particle camera (as the gleam, shrines and druid morph); no source value changes. Off: `D2R_VALKYRIE_START_OPTICAL=0`.
+/// (installed program symbols). Under the map view its forward points toward the eye, so layer L6 sits 6 HD behind
+/// the anchor instead of 6 HD toward the camera (12 HD deeper in view Z) and the ground's depth test cuts the column
+/// on a horizontal row ~70 px above the settled item anchor. The optical view is the original particle camera (as
+/// the gleam, shrines and druid morph); no source value changes. Off: `D2R_VALKYRIE_START_OPTICAL=0`.
 pub fn valkyrie_start_optical_on() -> bool {
     std::env::var("D2R_VALKYRIE_START_OPTICAL").map_or(true, |v| v.trim() != "0")
 }
@@ -522,10 +522,11 @@ mod valkyrie_start_view_tests {
             .collect()
     }
 
-    /// clip discriminating control on the installed overlay 165 program: the same seeded instance under the
-    /// stock map view and under the optical view. Hypothesis (falsified if this fails): at least one layer keeps its
-    /// pixels and lies deeper under the map view, and its floor cut row (camera-facing record) sits above the anchor
-    /// row (measured drop259: +69 px). Rows `VALK` go to stdout for the root record.
+    /// Discriminating control on the installed overlay 165 program: the same seeded instance under the stock map view
+    /// and under the optical view. Verifies that at least one layer keeps its live population and vertical screen row
+    /// (allowing horizontal mirror across the anchor column when `cross(view.axisForward, view.axisUp)` flips sign),
+    /// lies deeper under the map view so the floor depth test cuts it above the anchor, and moves in front of the
+    /// floor under the optical view so its floor-cut row falls below the anchor.
     #[test]
     #[ignore = "requires installed game files (D2R_GAME_FILES)"]
     fn valkyrie_start_column_depth_under_both_views() {
@@ -539,7 +540,8 @@ mod valkyrie_start_view_tests {
         let prog = std::sync::Arc::new(EffectProgram::bind(&read(&program).unwrap()).unwrap());
         let plans = capture::plan(&prog).unwrap();
         let rig = Rig::new();
-        let anchor_row = rig.screen([0.; 3])[1];
+        let anchor_screen = rig.screen([0.; 3]);
+        let (anchor_col, anchor_row) = (anchor_screen[0], anchor_screen[1]);
         // frames sampled every 6 ticks of the 63-tick one-shot; per view: [sample][layer][particle]
         let mut pos = Vec::new();
         let mut axis = Vec::new();
@@ -575,17 +577,22 @@ mod valkyrie_start_view_tests {
                     "VALK\tsample {s}\tL{l}\tlive {} / {}\tmap px ({:.1}, {:.1}) depth {:.3}\toptical px ({:.1}, {:.1}) depth {:.3}\thighest cut above anchor map {:+.1} px optical {:+.1} px\tAxis0 map {am:?} optical {ao:?}",
                     lm.len(), lo.len(), sm[0], sm[1], sm[2], so[0], so[1], so[2], anchor_row - cut(lm), anchor_row - cut(lo)
                 );
-                // Same population, same pixels, deeper under the map view.
-                let same = lm.len() == lo.len() && !lm.is_empty() && lm.iter().zip(lo).all(|(a, b)| {
+                // Same population and vertical row, with equal or anchor-mirrored horizontal offset
+                // (reversing view.axisForward flips cross(axisForward, axisUp)), deeper under the map view.
+                let same_band = lm.len() == lo.len() && !lm.is_empty() && lm.iter().zip(lo).all(|(a, b)| {
                     let (x, y) = (rig.screen(*a), rig.screen(*b));
-                    (x[0] - y[0]).abs() < 0.5 && (x[1] - y[1]).abs() < 0.5
+                    let x_same = (x[0] - y[0]).abs() < 0.5;
+                    let x_mirrored = ((x[0] - anchor_col) + (y[0] - anchor_col)).abs() < 0.5;
+                    (x_same || x_mirrored) && (x[1] - y[1]).abs() < 0.5
                 });
-                if same && sm[2] - so[2] > 0.25 && anchor_row - cut(lm) > 0. {
-                    pushed.push((s, l, sm[2] - so[2], anchor_row - cut(lm), anchor_row - cut(lo)));
+                let map_cut_above = anchor_row - cut(lm);
+                let optical_cut_above = anchor_row - cut(lo);
+                if same_band && sm[2] - so[2] > 0.25 && map_cut_above > 0. && optical_cut_above < 0. {
+                    pushed.push((s, l, sm[2] - so[2], map_cut_above, optical_cut_above));
                 }
             }
         }
         println!("VALK pushed (sample, layer, extra map depth HD, map cut px, optical cut px): {pushed:?}");
-        assert!(!pushed.is_empty(), "no overlay 165 layer is pushed deeper at the same pixels under the map view: hypothesis falsified");
+        assert!(!pushed.is_empty(), "expected an overlay 165 layer pushed behind the floor under the map view and cleared under the optical view");
     }
 }
