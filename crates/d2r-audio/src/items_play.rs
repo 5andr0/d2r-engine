@@ -229,7 +229,7 @@ impl ItemPlayer {
             fade_out_ticks: row.fade_out,
             looped: row.looped,
             loop_start: 0,
-            is_2d: matches!(at, CueAt::Ui | CueAt::Hero) || row.is_2d,
+            is_2d: at == CueAt::Ui || row.is_2d,
             bus: self.bus_for(&row.channel),
         };
         let priority = if at == CueAt::Hero { row.priority + crate::mix::LOCAL_PLAYER_PRIORITY_BONUS } else { row.priority };

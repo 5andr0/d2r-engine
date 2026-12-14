@@ -273,7 +273,8 @@ pub enum CueAt {
     Item,
     /// 2D (no unit).
     Ui,
-    /// A sound of the local player's own unit, centred (2D) as [`CueAt::Ui`], at sounds.txt
+    /// A sound of the local player's own unit: centred (no 3D matrix), counted against the row's
+    /// own `Is2D` voice-cap class (so 3D rows do not saturate the 4-slot 2D UI cap), at sounds.txt
     /// `Priority` + [`crate::mix::LOCAL_PLAYER_PRIORITY_BONUS`] (1.14d `SOUND_PlaySound`).
     Hero,
 }

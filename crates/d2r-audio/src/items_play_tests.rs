@@ -154,3 +154,67 @@ fn items_play_installed() {
     let pcm = mixer.lock().unwrap().pull(4800).unwrap();
     assert!(pcm.iter().any(|s| s.abs() > 1e-4), "installed item voices render silence");
 }
+
+/// A local-hero 3D row (`Is2D = 0`, e.g. bow release, hero death, weapon swing) played via
+/// [`CueAt::Hero`] uses the 3D voice cap with `Priority + LOCAL_PLAYER_PRIORITY_BONUS` and plays
+/// centred (`matrix == None`), so a full 4-slot 2D UI cap cannot refuse or steal it and it beats
+/// equal-priority monster voices in a full 3D cap.
+#[test]
+fn hero_cue_uses_row_voice_cap_and_beats_full_3d_monster_cap() {
+    let head = "Sound|*Index|Redirect|Channel|FileName|IsMusic|Volume Min|Volume Max|Pitch Min|Pitch Max|Group Size|Group Weight|Loop|Fade In|Fade Out|Stream|Is2D|Priority";
+    let rows = [
+        "ui_click|0||sfx/ui|item\\click.wav|0|255|255|0|0|0|0|0|0|0|0|1|255",
+        "monster_swing|1||sfx/combat|item\\mswing.wav|0|255|255|0|0|0|0|0|0|0|0|0|80",
+        "hero_action|2||sfx/combat|item\\haction.wav|0|255|255|0|0|0|0|0|0|0|0|0|80",
+        "hero_levelup|3||sfx/ui|item\\lvlup.wav|0|255|255|0|0|0|0|0|0|0|0|1|100",
+    ];
+    let t = tsv(&format!("{head}\n{}", rows.join("\n")));
+    let channels = serde_json::json!({"channels": [
+        {"id": "sfx", "volume": 1.0, "parentid": ""},
+        {"id": "sfx/ui", "volume": 0.5, "parentid": "sfx", "nodes": []},
+        {"id": "sfx/combat", "volume": 0.5, "parentid": "sfx", "nodes": []}
+    ]});
+    let bank = Bank::from_tables(&t, &channels).unwrap();
+    let empty = tsv("name|code|dropsound|dropsfxframe|usesound|useable");
+    let u = tsv("index|*ID|code|dropsound|dropsfxframe|usesound");
+    let tables = ItemTables::from_tables(&empty, &empty, &empty, &u, &u).unwrap();
+    let read: Reader = Box::new(|_| Ok(wave(2000)));
+    let mut raw = Mixer::new(48_000, [4, 4]);
+    raw.steal = true;
+    let mixer: Shared = Arc::new(Mutex::new(raw));
+    let mut p = ItemPlayer::from_parts(tables, bank, read, Some(mixer.clone()));
+
+    // Fill the entire 4-slot 2D UI cap with priority-255 clicks.
+    let mut ui_voices = Vec::new();
+    for _ in 0..4 {
+        let Played::Started { voice, .. } = p.play("ui_click", CueAt::Ui) else {
+            panic!("UI click should start");
+        };
+        ui_voices.push(voice);
+    }
+    // Fill the entire 4-slot 3D cap with priority-80 monster voices.
+    let mut mon_voices = Vec::new();
+    for _ in 0..4 {
+        let Played::Started { voice, .. } = p.play("monster_swing", CueAt::Item) else {
+            panic!("monster swing should start");
+        };
+        mon_voices.push(voice);
+    }
+
+    // Local hero 3D cue (Priority 80 + 0x50 = 160) must NOT be blocked by the full prio-255 2D UI cap;
+    // it enters the 3D cap, steals one prio-80 monster voice, plays centred, and preserves all UI voices.
+    let Played::Started { voice: hero_v, at, .. } = p.play("hero_action", CueAt::Hero) else {
+        panic!("local hero 3D cue must start even when 2D UI cap is saturated with prio-255 voices");
+    };
+    assert_eq!(at, CueAt::Hero);
+    {
+        let m = mixer.lock().unwrap();
+        assert!(m.playing(hero_v), "hero voice must be playing");
+        assert!(m.matrix_of(hero_v).flatten().is_none(), "hero voice stays centred (no 3D matrix)");
+        assert!(ui_voices.iter().all(|&v| m.playing(v)), "UI voices must remain intact");
+        assert_eq!(mon_voices.iter().filter(|&&v| m.playing(v)).count(), 3, "one prio-80 monster voice stolen");
+        assert_eq!(m.stats.stolen, 1);
+    }
+    let pcm = mixer.lock().unwrap().pull(256).unwrap();
+    assert!(pcm.iter().any(|s| s.abs() > 1e-4), "hero cue renders non-zero PCM");
+}
