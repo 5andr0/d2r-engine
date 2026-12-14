@@ -1,0 +1,1487 @@
+//! The character (stats) panel drawn from its installed HD layout, shared by offline and online games.
+//!
+//! SOURCE (installed `data/global/ui/layouts/characterstatspanelhd.json`, read through [`Assets::layout`] and
+//! `_profilehd.json`):
+//! - root `CharacterStatsPanel`: `rect` `$LeftPanelRect`, `anchor` `$LeftPanelAnchor`, `defaultTextColor`,
+//!   `statPointsRemainingActiveFontColor`, `statPointsRemainingInactiveFontColor`.
+//! - children in drawing order: a `ClickCatcherWidget`, `ImageWidget`s (`Background`, `LeftHinge`), `TextBoxWidget`s
+//!   (static `@` labels and empty value boxes), the `ProgressBarWidget` `XpProgress` (`ExpBarFill`), nested `Widget`
+//!   groups (`LeftSkillStats` / `RightSkillStats` > `Damage` / `Rating`), `FocusableWidget` `Tooltip` children with
+//!   `fitToParent`, the `ButtonWidget`s `AdvancedStats` and `CloseButton`, and four
+//!   `CharacterStatLevelUpButtonWidget`s with `statsIndex` 0..3 under `LevelUpInfo`.
+//! - Every placement, sprite, frame, style, string key, sound and click message comes from the layout. Nothing in
+//!   this module holds panel geometry or artwork; a changed installed layout moves the panel with it.
+//! - Strings (installed `data/local/lng/strings/ui.json`): `LevelAndClassDescription` "Level %d %s", `panelexp`
+//!   "Experience: %u / %u", `CharacterSheetResistanceStat` "%d%%", `CharacterSheetStatPointsRemainingSingular` /
+//!   `...Plural`, `strchrskm` "Damage", `strchratr` "%s\nAttack Rating", `CharacterSheetBlankValue` "--".
+//!
+//! STATIC / HYPOTHESIS:
+//! - Child rects are relative to their parent widget (the nested `Damage` / `Rating` groups only line up with the
+//!   artwork that way); `fitToParent` gives a child its parent's rect.
+//! - Value boxes the layout leaves empty are filled by name: `CharacterName`, `FullClassInfo`
+//!   (`LevelAndClassDescription`), `CombinedXP` (`panelexp`: experience / next level total), the four `*Stat` boxes,
+//!   `Current*` / `Max*`, `ArmorClass`, the four resistance boxes (`CharacterSheetResistanceStat`) and
+//!   `CombinedPointsInfo`. The string chosen for each box is matched by name and format, not traced.
+//! - `XpProgress` fills by the progress inside the current level (`ExpBarFill` cut to that fraction).
+//! - Skill rows: one damage range (`min-max`) or rating uses `AttackDamageStat` / `AttackRatingStat`; two values (two
+//!   weapons, or a weapon hit and attached elemental damage: [`attack::DamageLines`]) use the `...Top` / `...Bottom`
+//!   pair. Titles: the damage title is the skill name over `strchrskm`, the rating title is `strchratr` with the skill
+//!   name ("ATTACK\nAttack Rating" for the Attack skill: the installed format repeats the word, as retail does). The
+//!   name is the caption upper-cased by [`sheet_caption`]. A row the skill does not draw ([`SkillStats::damage_row`] /
+//!   [`SkillStats::rating_row`] `Some(false)`; classic `descdam` / `descatt` gates, [`attack`]) hides its value
+//!   boxes; the damage title keeps only the name (classic draws `strchrskm` only with the row) and the rating title
+//!   and its `Tooltip` are hidden. An unknown gate (`None`) draws the row, blank when no value is known.
+//! - A Paladin with Blessed Hammer / Holy Shield shows "B. HAMMER\nDamage", "HOLY SHIELD" alone (`descdam` 0) and an
+//!   empty left rating box (Blessed Hammer `descatt` 0). Hiding the rating `Tooltip` and the upper-cased name in the
+//!   rating title are HYPOTHESIS.
+//! - Level-up buttons show while unspent stat points are known to be above zero; `CombinedPointsInfo` uses the active
+//!   colour above zero and the inactive colour at zero.
+//! - A value the product does not know is drawn as `CharacterSheetBlankValue`, never estimated.
+//! - Resistance boxes: signed values ("-100%") from [`resistance`] (legacy rule: penalty, cap, floor); a missing total
+//!   stays blank.
+//!
+//! The supplied retail Character/Sigon frame draws raised primary attributes blue. Use the installed profile's
+//! blue only with both a base and a higher effective total.
+//!
+//! UNRESOLVED: `truncateWithEllipsis`; other conditional value colours; the Advanced Stats panel the
+//! `ToggleAdvancedStats` message opens; the controller layout (`controller/characterstatspanelhd.json`) is not read
+//! (mouse panel only).
+use std::collections::BTreeMap;
+
+use serde_json::Value;
+
+use crate::assets::Assets;
+use crate::draw::Rect;
+use crate::jsonc::{self, LRect, Profile};
+use crate::layout::WidgetNode;
+use crate::style::{layout_text, style_of};
+use crate::text::{Style, VAlign};
+use crate::ui::{Frames, Id, Ui, id};
+
+pub mod attack;
+pub mod resistance;
+pub mod resistance_sources;
+
+pub const LAYOUT: &str = "characterstatspanelhd.json";
+/// Click message of the close button (SOURCE); the panel also closes itself.
+pub const CLOSE_MESSAGE: &str = "CharacterStatsPanelMessage:Close";
+pub const ADVANCED_MESSAGE: &str = "CharacterStatsPanelMessage:ToggleAdvancedStats";
+const BLANK: &str = "@CharacterSheetBlankValue";
+
+/// Attach each stat value box's sibling title tooltip from the installed layout so hovering
+/// the numeric value boxes (Strength, Dexterity, Vitality, Energy, Defense, Life, Mana, Stamina, Resistances,
+/// Left/Right Skill Damage & Attack Rating) displays the installed stat description tooltip too
+/// (`D2R_CHARSHEET_VALUE_TIPS=0` restores title-only tooltips).
+pub fn charsheet_value_tips_on() -> bool {
+    std::env::var("D2R_CHARSHEET_VALUE_TIPS").map_or(true, |v| v.trim() != "0")
+}
+
+/// The "Base Value: %d" tooltip on an attribute raised by items
+/// (`D2R_CHARSHEET_BASE_VALUE_TIP=0` restores the description tooltip there).
+pub fn charsheet_base_value_tip_on() -> bool {
+    std::env::var("D2R_CHARSHEET_BASE_VALUE_TIP").map_or(true, |v| v.trim() != "0")
+}
+
+/// Color Character Sheet resistances Gold at/above cap (`min(75 + max_bonus, 95)`),
+/// Red when negative (`< 0`), and White otherwise (`D2R_CHARSHEET_RESIST_COLOR=0` restores plain white).
+pub fn charsheet_resist_color_on() -> bool {
+    std::env::var("D2R_CHARSHEET_RESIST_COLOR").map_or(true, |v| v.trim() != "0")
+}
+
+/// Maps a stat value box's base path to its sibling FocusableWidget tooltip path in `characterstatspanelhd.json`
+/// (and fallback installed `ui.json` key if a trimmed fixture omits the sibling widget).
+fn value_box_tooltip_target(path: &str) -> Option<(&'static str, &'static str)> {
+    match path {
+        "StrengthStat" => Some(("StrengthTitle/Tooltip", "@CharacterStatsTooltipStrength")),
+        "DexStat" => Some(("DexterityTitle/Tooltip", "@CharacterStatsTooltipDexterity")),
+        "VitalityStat" => Some(("VitalityTitle/Tooltip", "@CharacterStatsTooltipVitality")),
+        "EnergyStat" => Some(("EnergyTitle/Tooltip", "@CharacterStatsTooltipEnergy")),
+        "ArmorClass" => Some(("DefenseTitle/Tooltip", "@CharacterStatsTooltipDefense")),
+        "CurrentStamina" | "MaxStamina" => Some(("StaminaTitle/Tooltip", "@CharacterStatsTooltipStamina")),
+        "CurrentHP" | "MaxHP" => Some(("LifeTitle/Tooltip", "@CharacterStatsTooltipLife")),
+        "CurrentMana" | "MaxMana" => Some(("ManaTitle/Tooltip", "@CharacterStatsTooltipMana")),
+        "FireText" => Some(("FireResistanceTitle/Tooltip", "@CharacterStatsTooltipFireResistance")),
+        "ColdText" => Some(("ColdResistanceTitle/Tooltip", "@CharacterStatsTooltipColdResistance")),
+        "LightningText" => Some(("LightningResistanceTitle/Tooltip", "@CharacterStatsTooltipLightningResistance")),
+        "PoisonText" => Some(("PoisonResistanceTitle/Tooltip", "@CharacterStatsTooltipPoisonResistance")),
+        "LeftSkillStats/Damage/AttackDamageStat"
+        | "LeftSkillStats/Damage/AttackDamageStatTop"
+        | "LeftSkillStats/Damage/AttackDamageStatBottom" => {
+            Some(("LeftSkillStats/Damage/AttackDamageTitle/Tooltip", "@CharacterStatsTooltipAttackDamage"))
+        }
+        "RightSkillStats/Damage/AttackDamageStat"
+        | "RightSkillStats/Damage/AttackDamageStatTop"
+        | "RightSkillStats/Damage/AttackDamageStatBottom" => {
+            Some(("RightSkillStats/Damage/AttackDamageTitle/Tooltip", "@CharacterStatsTooltipAttackDamage"))
+        }
+        "LeftSkillStats/Rating/AttackRatingStat"
+        | "LeftSkillStats/Rating/AttackRatingStatTop"
+        | "LeftSkillStats/Rating/AttackRatingStatBottom" => {
+            Some(("LeftSkillStats/Rating/AttackRatingTitle/Tooltip", "@CharacterStatsTooltipAttackRating"))
+        }
+        "RightSkillStats/Rating/AttackRatingStat"
+        | "RightSkillStats/Rating/AttackRatingStatTop"
+        | "RightSkillStats/Rating/AttackRatingStatBottom" => {
+            Some(("RightSkillStats/Rating/AttackRatingTitle/Tooltip", "@CharacterStatsTooltipAttackRating"))
+        }
+        _ => None,
+    }
+}
+
+/// A base attribute, in the layout's `statsIndex` order (SOURCE: `StrengthPointButton` 0, `DexPointButton` 1,
+/// `VitalityPointButton` 2, `EnergyPointButton` 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Attribute {
+    Strength,
+    Dexterity,
+    Vitality,
+    Energy,
+}
+
+impl Attribute {
+    pub const ALL: [Attribute; 4] = [Self::Strength, Self::Dexterity, Self::Vitality, Self::Energy];
+
+    pub fn from_stats_index(index: u32) -> Option<Self> {
+        Self::ALL.get(index as usize).copied()
+    }
+
+    /// `itemstatcost.txt` row of the stat (public table: strength 0, energy 1, dexterity 2, vitality 3); the id
+    /// carried by the server's attribute updates and by a stat point request.
+    pub fn stat_id(self) -> u16 {
+        match self {
+            Self::Strength => 0,
+            Self::Energy => 1,
+            Self::Dexterity => 2,
+            Self::Vitality => 3,
+        }
+    }
+
+    fn value_box(self) -> &'static str {
+        match self {
+            Self::Strength => "StrengthStat",
+            Self::Dexterity => "DexStat",
+            Self::Vitality => "VitalityStat",
+            Self::Energy => "EnergyStat",
+        }
+    }
+}
+
+/// Zero, one or two values of a skill row (two: one per weapon).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Measured<T> {
+    #[default]
+    Missing,
+    One(T),
+    Two(T, T),
+}
+
+/// Damage and attack rating of the skill on one mouse button.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SkillStats<'a> {
+    pub skill: Option<&'a str>,
+    /// minimum, maximum; `Two` = top, bottom ([`attack::DamageLines::order`])
+    pub damage: Measured<[u32; 2]>,
+    pub rating: Measured<u32>,
+    /// Whether the skill draws a damage row: `Some(false)` hides the value boxes and the `strchrskm` line. From
+    /// [`attack::AttackDesc::damage_row`]; the publisher also sets `Some(false)` when the skill's handler produces
+    /// nothing (missing item; [`attack`] module note). `None`: unknown, the row draws.
+    pub damage_row: Option<bool>,
+    /// Whether the skill draws an attack rating value ([`attack::AttackDesc::rating_row`]); `None`: unknown, drawn.
+    pub rating_row: Option<bool>,
+}
+
+/// The block caption as the sheet draws it, upper-cased. A character changes only when it and its single upper-case
+/// form are both below U+0100 ("kick target" -> "KICK TARGET", "ß" and "ÿ" stay).
+pub fn sheet_caption(caption: &str) -> String {
+    caption
+        .chars()
+        .map(|c| {
+            let mut up = c.to_uppercase();
+            match (up.next(), up.next()) {
+                (Some(u), None) if u32::from(c) < 0x100 && u32::from(u) < 0x100 => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
+impl SkillStats<'_> {
+    /// The row gates of the skill's installed skilldesc.txt columns; a missing row leaves them unknown.
+    pub fn gated(self, desc: Option<&attack::AttackDesc>) -> Self {
+        Self { damage_row: desc.and_then(attack::AttackDesc::damage_row), rating_row: desc.and_then(attack::AttackDesc::rating_row), ..self }
+    }
+}
+
+/// What the product knows about the character. `None` stays visible as the installed blank value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CharacterSheet<'a> {
+    pub name: Option<&'a str>,
+    pub class_name: Option<&'a str>,
+    pub level: Option<u32>,
+    pub experience: Option<u32>,
+    /// `experience.txt` totals at the start of `level` and of the next level.
+    pub level_bounds: Option<[u32; 2]>,
+    /// Whether the character has reached its class limit (`MaxLvl` in experience.txt). At that level,
+    /// retail shows "3,520,485,254 of 0" in `CombinedXP` and a full `XpProgress` bar.
+    pub max_level: bool,
+    /// The published base attributes, in [`Attribute::ALL`] order.
+    pub attributes: [Option<u32>; 4],
+    /// Complete effective totals in the same order. Each is used only with its corresponding known base.
+    pub attribute_totals: [Option<u32>; 4],
+    pub stat_points: Option<u32>,
+    /// current, maximum
+    pub life: [Option<u32>; 2],
+    pub mana: [Option<u32>; 2],
+    pub stamina: [Option<u32>; 2],
+    pub defense: Option<i32>,
+    /// True while actively running (`Run` locomotion), replacing Defense with red `- -`.
+    pub defense_zero_running: bool,
+    /// The shown values, fire, cold, lightning, poison: [`resistance::ResistanceRules::sheet`] from explicit stat
+    /// totals (difficulty penalty, cap and floor applied there); `None` stays blank.
+    pub resistances: [Option<i32>; 4],
+    /// Effective resistance cap per element (`min(75 + max_bonus, 95)`), used for gold color coding.
+    pub resistance_caps: [Option<i32>; 4],
+    pub left: SkillStats<'a>,
+    pub right: SkillStats<'a>,
+}
+
+/// At maximum level, retail shows "/ 0" on the HUD, "of 0" on the panel and a full panel bar.
+/// `D2R_MAX_LEVEL_EXP=0` restores the earlier blank display.
+pub fn max_level_exp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_MAX_LEVEL_EXP").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Group digits by three with commas, as observed in retail enUS ("3,520,485,254").
+/// Separators for other locales remain UNRESOLVED.
+pub fn grouped_thousands(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+impl CharacterSheet<'_> {
+    /// Fraction of the current level reached (see the module note); `None` without the figures.
+    pub fn level_progress(&self) -> Option<f32> {
+        if self.max_level && max_level_exp_on() {
+            return Some(1.);
+        }
+        let [start, next] = self.level_bounds?;
+        let span = next.checked_sub(start).filter(|&s| s > 0)?;
+        Some((self.experience?.saturating_sub(start) as f32 / span as f32).clamp(0., 1.))
+    }
+}
+
+/// One widget of the installed layout, in panel layout units.
+#[derive(Clone, Debug)]
+pub struct PanelWidget {
+    /// Names from the panel down, joined by `/`; an unnamed widget uses its type. A repeated path gets `#n`
+    /// (n = earlier widgets with that path), e.g. the three `separator` boxes `separator`, `separator#1`, `separator#2`.
+    pub path: String,
+    pub kind: String,
+    /// Relative to the panel origin (parent offsets applied).
+    pub rect: LRect,
+    pub fields: Value,
+    pub style: Option<Style>,
+    pub alt_style: Option<Style>,
+    /// `spacing.leading` of `style` / `altStyle` (default 1)
+    pub leading: [f32; 2],
+}
+
+impl PanelWidget {
+    fn str(&self, key: &str) -> Option<&str> {
+        self.fields.get(key).and_then(Value::as_str)
+    }
+    fn num(&self, key: &str) -> Option<f32> {
+        jsonc::num(self.fields.get(key))
+    }
+    /// The path with its `#n` suffix removed.
+    pub fn base_path(&self) -> &str {
+        self.path.split('#').next().unwrap_or(&self.path)
+    }
+    fn frames(&self) -> Frames {
+        let d = Frames::default();
+        let frame = |k: &str, v: u32| self.num(k).map_or(v, |f| f as u32);
+        Frames { normal: frame("frame", d.normal), pressed: frame("pressedFrame", d.pressed), disabled: frame("disabledFrame", d.disabled), hovered: frame("hoveredFrame", d.hovered) }
+    }
+}
+
+/// The installed panel, flattened in file (drawing) order.
+#[derive(Clone, Debug)]
+pub struct CharacterPanelLayout {
+    pub anchor: [f32; 2],
+    pub rect: LRect,
+    pub panel_scale: f32,
+    pub default_color: [f32; 4],
+    attribute_boost_color: Option<[f32; 4]>,
+    defense_running_color: Option<[f32; 4]>,
+    resistance_gold_color: Option<[f32; 4]>,
+    resistance_red_color: Option<[f32; 4]>,
+    pub points_active: Option<[f32; 4]>,
+    pub points_inactive: Option<[f32; 4]>,
+    pub widgets: Vec<PanelWidget>,
+    /// Structural problems met while reading (the readable widgets are still kept).
+    pub errors: Vec<String>,
+}
+
+/// Value boxes the panel fills (module note), listed for [`CharacterPanelLayout::missing_value_boxes`].
+pub const VALUE_BOXES: &[&str] = &[
+    "CharacterName", "FullClassInfo", "CombinedXP", "StrengthStat", "DexStat", "VitalityStat", "EnergyStat",
+    "ArmorClass", "CurrentStamina", "MaxStamina", "CurrentHP", "MaxHP", "CurrentMana", "MaxMana", "FireText",
+    "ColdText", "LightningText", "PoisonText", "CombinedPointsInfo",
+    "LeftSkillStats/Damage/AttackDamageStat", "LeftSkillStats/Rating/AttackRatingStat",
+    "RightSkillStats/Damage/AttackDamageStat", "RightSkillStats/Rating/AttackRatingStat",
+];
+
+impl CharacterPanelLayout {
+    pub fn load(assets: &Assets) -> Result<Self, String> {
+        Self::from_tree(&assets.layout(LAYOUT), &assets.profile)
+    }
+
+    pub fn from_tree(tree: &Value, profile: &Profile) -> Result<Self, String> {
+        let root = WidgetNode::from_value(tree).map_err(|e| format!("{LAYOUT}: {e}"))?;
+        if root.kind() != "CharacterStatsPanel" {
+            return Err(format!("{LAYOUT}: no CharacterStatsPanel"));
+        }
+        let f = root.resolved_fields(profile).unwrap_or(Value::Null);
+        let rect = jsonc::rect_of(f.get("rect"));
+        let default_color = jsonc::color_of(f.get("defaultTextColor")).unwrap_or(crate::style::WHITE);
+        let mut out = CharacterPanelLayout {
+            anchor: jsonc::xy_of(f.get("anchor")),
+            rect,
+            panel_scale: jsonc::rect_scale(f.get("rect")),
+            default_color,
+            attribute_boost_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorBlue".into())))),
+            defense_running_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorRed".into())))),
+            resistance_gold_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorGoldYellow".into()))))
+                .or_else(|| jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorGold".into()))))),
+            resistance_red_color: jsonc::color_of(Some(&profile.resolve(&Value::String("$FontColorRed".into())))),
+            points_active: jsonc::color_of(f.get("statPointsRemainingActiveFontColor")),
+            points_inactive: jsonc::color_of(f.get("statPointsRemainingInactiveFontColor")),
+            widgets: Vec::new(),
+            errors: Vec::new(),
+        };
+        let mut seen = BTreeMap::new();
+        out.collect(root, "", LRect { x: 0., y: 0., w: rect.w, h: rect.h }, profile, &mut seen);
+        Ok(out)
+    }
+
+    fn collect(&mut self, node: WidgetNode<'_>, prefix: &str, parent: LRect, profile: &Profile, seen: &mut BTreeMap<String, usize>) {
+        for child in node.children() {
+            let child = match child {
+                Ok(c) => c,
+                Err(e) => {
+                    self.errors.push(format!("{prefix}: {e}"));
+                    continue;
+                }
+            };
+            let fields = child.resolved_fields(profile).unwrap_or(Value::Null);
+            let rect = if fields.get("fitToParent").and_then(Value::as_bool) == Some(true) {
+                parent
+            } else {
+                let r = jsonc::rect_of(fields.get("rect"));
+                LRect { x: parent.x + r.x, y: parent.y + r.y, ..r }
+            };
+            let name = child.name().unwrap_or(child.kind());
+            let base = if prefix.is_empty() { name.to_string() } else { format!("{prefix}/{name}") };
+            let n = seen.entry(base.clone()).or_insert(0);
+            let path = if *n == 0 { base.clone() } else { format!("{base}#{n}") };
+            *n += 1;
+            let style_value = |k: &str| fields.get(k).filter(|v| v.is_object());
+            let styled = |v: &Value| {
+                let mut s = style_of(v);
+                if v.get("fontColor").is_none() {
+                    s.color = self.default_color;
+                }
+                s
+            };
+            let leading = |v: Option<&Value>| jsonc::num(v.and_then(|s| s.get("spacing")).and_then(|s| s.get("leading"))).unwrap_or(1.);
+            let alt = (fields.get("useAltStyleIfDoesntFit").and_then(Value::as_bool) == Some(true)).then(|| style_value("altStyle")).flatten();
+            let widget = PanelWidget {
+                path: path.clone(),
+                kind: child.kind().to_string(),
+                rect,
+                style: style_value("style").map(styled).or_else(|| (child.kind() == "TextBoxWidget").then(|| styled(&Value::Null))),
+                alt_style: alt.map(styled),
+                leading: [leading(style_value("style")), leading(alt)],
+                fields,
+            };
+            self.widgets.push(widget);
+            self.collect(child, &path, rect, profile, seen);
+        }
+    }
+
+    pub fn widget(&self, path: &str) -> Option<&PanelWidget> {
+        self.widgets.iter().find(|w| w.path == path)
+    }
+
+    /// Value boxes this module fills that the installed layout does not have (a changed layout).
+    pub fn missing_value_boxes(&self) -> Vec<&'static str> {
+        VALUE_BOXES.iter().copied().filter(|p| self.widget(p).is_none()).collect()
+    }
+}
+
+/// A request from the panel; the product validates it (a stat point request goes to the game server).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanelAction {
+    Close,
+    SpendStatPoint(Attribute),
+    ToggleAdvancedStats,
+}
+
+/// What a text box shows.
+#[derive(Clone, Debug, PartialEq)]
+enum Content {
+    /// the layout's own `text` (resolved `@` key), or nothing
+    Layout,
+    Text(String, Option<[f32; 4]>),
+    Hidden,
+}
+
+/// `%d` / `%i` / `%u` / `%s` (optional width digits) take the next argument; `%%` is a percent sign.
+pub fn format_string(format: &str, args: &[String]) -> String {
+    let mut out = String::new();
+    let mut args = args.iter();
+    let mut chars = format.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        if chars.peek() == Some(&'%') {
+            chars.next();
+            out.push('%');
+            continue;
+        }
+        let mut spec = String::from('%');
+        while let Some(&d) = chars.peek().filter(|d| d.is_ascii_digit()) {
+            spec.push(d);
+            chars.next();
+        }
+        match chars.next() {
+            Some('d' | 'i' | 'u' | 's') => out.push_str(args.next().map_or("", String::as_str)),
+            Some(o) => {
+                out.push_str(&spec);
+                out.push(o);
+            }
+            None => out.push_str(&spec),
+        }
+    }
+    out
+}
+
+fn content(path: &str, sheet: &CharacterSheet<'_>, layout: &CharacterPanelLayout, text: &dyn Fn(&str) -> String) -> Content {
+    let blank = || text(BLANK);
+    let show = |v: Option<String>| Content::Text(v.unwrap_or_else(blank), None);
+    let n = |v: Option<u32>| show(v.map(|v| v.to_string()));
+    let pair = |v: [Option<u32>; 2], max: bool| n(v[usize::from(max)]);
+    let skill = |s: &SkillStats<'_>| s.skill.map(sheet_caption).unwrap_or_else(blank);
+    let (side, rest) = match path.split_once('/') {
+        Some((side @ ("LeftSkillStats" | "RightSkillStats"), rest)) => (Some(if side == "LeftSkillStats" { &sheet.left } else { &sheet.right }), rest),
+        _ => (None, path),
+    };
+    if let Some(s) = side {
+        let range = |d: [u32; 2]| format!("{}-{}", d[0], d[1]);
+        let value_box = |r: &str| r.ends_with("Stat") || r.ends_with("Top") || r.ends_with("Bottom");
+        let (no_damage, no_rating) = (s.damage_row == Some(false), s.rating_row == Some(false));
+        return match (rest, s.damage, s.rating) {
+            ("Damage/AttackDamageTitle", ..) if no_damage => Content::Text(skill(s), None),
+            (r, ..) if value_box(r) && ((no_damage && r.starts_with("Damage/")) || (no_rating && r.starts_with("Rating/"))) => Content::Hidden,
+            // A skill without a rating draws nothing in the rating box.
+            ("Rating/AttackRatingTitle", ..) if no_rating => Content::Hidden,
+            ("Damage/AttackDamageTitle", ..) => Content::Text(format!("{}\n{}", skill(s), text("@strchrskm")), None),
+            ("Rating/AttackRatingTitle", ..) => Content::Text(format_string(&text("@strchratr"), &[skill(s)]), None),
+            ("Damage/AttackDamageStat", Measured::One(d), _) => show(Some(range(d))),
+            ("Damage/AttackDamageStat", Measured::Missing, _) => show(None),
+            ("Damage/AttackDamageStatTop", Measured::Two(d, _), _) | ("Damage/AttackDamageStatBottom", Measured::Two(_, d), _) => show(Some(range(d))),
+            ("Rating/AttackRatingStat", _, Measured::One(r)) => n(Some(r)),
+            ("Rating/AttackRatingStat", _, Measured::Missing) => show(None),
+            ("Rating/AttackRatingStatTop", _, Measured::Two(r, _)) | ("Rating/AttackRatingStatBottom", _, Measured::Two(_, r)) => n(Some(r)),
+            (r, ..) if value_box(r) => Content::Hidden,
+            _ => Content::Layout,
+        };
+    }
+    let resist_color_on = charsheet_resist_color_on();
+    let resistance = |i: usize| match sheet.resistances[i] {
+        Some(r) => {
+            let formatted = format_string(&text("@CharacterSheetResistanceStat"), &[r.to_string()]);
+            let cap = sheet.resistance_caps[i].unwrap_or(resistance::BASE_MAX);
+            let tint = if !resist_color_on {
+                None
+            } else if r < 0 {
+                layout.resistance_red_color
+            } else if r >= cap {
+                layout.resistance_gold_color
+            } else {
+                None
+            };
+            Content::Text(formatted, tint)
+        }
+        None => show(None),
+    };
+    match rest {
+        "CharacterName" => show(sheet.name.map(str::to_string)),
+        "FullClassInfo" => Content::Text(
+            format_string(&text("@LevelAndClassDescription"), &[sheet.level.map_or_else(blank, |l| l.to_string()), sheet.class_name.map_or_else(blank, str::to_string)]),
+            None,
+        ),
+        // At maximum level retail shows "<experience> of 0" with grouped digits. Use the installed
+        // `ItemStats1j` connector "of" (item-modifiers.json id 3463, HYPOTHESIS: no dedicated string).
+        // Keep the installed `panelexp` below level 99, where the retail display has not been verified.
+        "CombinedXP" if sheet.max_level && max_level_exp_on() => Content::Text(
+            format!("{} {} 0", sheet.experience.map_or_else(blank, grouped_thousands), text("@ItemStats1j")),
+            None,
+        ),
+        "CombinedXP" => Content::Text(
+            format_string(&text("@panelexp"), &[sheet.experience.map_or_else(blank, |e| e.to_string()), sheet.level_bounds.map_or_else(blank, |b| b[1].to_string())]),
+            None,
+        ),
+        "ArmorClass" => {
+            if sheet.defense_zero_running {
+                Content::Text("- -".into(), layout.defense_running_color)
+            } else {
+                show(sheet.defense.map(|d| d.to_string()))
+            }
+        }
+        "CurrentStamina" => pair(sheet.stamina, false),
+        "MaxStamina" => pair(sheet.stamina, true),
+        "CurrentHP" => pair(sheet.life, false),
+        "MaxHP" => pair(sheet.life, true),
+        "CurrentMana" => pair(sheet.mana, false),
+        "MaxMana" => pair(sheet.mana, true),
+        "FireText" => resistance(0),
+        "ColdText" => resistance(1),
+        "LightningText" => resistance(2),
+        "PoisonText" => resistance(3),
+        "CombinedPointsInfo" => match sheet.stat_points {
+            Some(p) => {
+                let key = if p == 1 { "@CharacterSheetStatPointsRemainingSingular" } else { "@CharacterSheetStatPointsRemainingPlural" };
+                Content::Text(format_string(&text(key), &[p.to_string()]), if p > 0 { layout.points_active } else { layout.points_inactive })
+            }
+            None => show(None),
+        },
+        other => match Attribute::ALL.iter().find(|a| a.value_box() == other) {
+            Some(&a) => {
+                let base = sheet.attributes[a as usize];
+                match (base, sheet.attribute_totals[a as usize]) {
+                    (Some(base), Some(total)) => {
+                        let tint = if total > base { layout.attribute_boost_color } else { None };
+                        Content::Text(total.to_string(), tint)
+                    }
+                    _ => n(base),
+                }
+            }
+            None => Content::Layout,
+        },
+    }
+}
+
+/// Mouse capture and hover belong to the displayed instance of a panel.
+#[derive(Default)]
+pub(crate) struct PanelPointer {
+    projection: Option<([f32; 2], Rect, bool)>,
+    active: Option<Id>,
+    tip: Option<Id>,
+}
+
+pub(crate) struct PointerBefore {
+    active: Option<Id>,
+    tip: Option<(Id, f64)>,
+}
+
+impl PanelPointer {
+    pub(crate) fn invalidate(&mut self) {
+        self.projection = None;
+    }
+
+    pub(crate) fn begin(&mut self, ui: &mut Ui<'_>, bounds: Option<Rect>) -> PointerBefore {
+        let projection = bounds.map(|r| ([ui.w, ui.h], r, ui.assets.large_font()));
+        if projection.is_none() || projection != self.projection {
+            if self.active.is_some() && ui.st.active == self.active {
+                ui.st.active = None;
+            }
+            if ui.st.tip.is_some_and(|(wid, _)| self.tip == Some(wid)) {
+                ui.st.tip = None;
+            }
+            self.active = None;
+            self.tip = None;
+            self.projection = projection;
+        }
+        PointerBefore { active: ui.st.active, tip: ui.st.tip }
+    }
+
+    pub(crate) fn finish(&mut self, ui: &Ui<'_>, before: PointerBefore) {
+        // A panel can set or clear only its own widget IDs.
+        if ui.st.active != before.active {
+            self.active = ui.st.active;
+        }
+        if ui.st.tip != before.tip {
+            self.tip = ui.st.tip.map(|(wid, _)| wid);
+        }
+    }
+}
+
+/// Open state of the panel (the product decides when it opens: the game's character panel key).
+#[derive(Default)]
+pub struct CharacterPanel {
+    open: bool,
+    pointer: PanelPointer,
+}
+
+impl CharacterPanel {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+    pub fn set_open(&mut self, open: bool) {
+        if self.open != open {
+            self.cancel_pointer();
+            self.open = open;
+        }
+    }
+    pub fn toggle(&mut self) {
+        self.set_open(!self.open);
+    }
+
+    /// Disarm the previous gesture and hover before the next draw, while keeping the panel open.
+    pub fn cancel_pointer(&mut self) {
+        self.pointer.invalidate();
+    }
+
+    /// Panel origin in output pixels: the layout anchor (fraction of the output) plus the rect offset.
+    pub fn origin(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> [f32; 2] {
+        ui.anchored(layout.anchor, [layout.rect.x, layout.rect.y])
+    }
+
+    /// The installed click catcher in output pixels for world-pointer routing.
+    pub fn bounds(ui: &Ui<'_>, layout: &CharacterPanelLayout) -> Rect {
+        let o = Self::origin(ui, layout);
+        let scale = ui.scale * layout.panel_scale;
+        let c = layout.widgets.iter().find(|w| w.kind == "ClickCatcherWidget").map_or(
+            LRect { x: 0., y: 0., w: layout.rect.w, h: layout.rect.h },
+            |w| w.rect,
+        );
+        Rect::new(o[0] + c.x * scale, o[1] + c.y * scale, c.w * scale, c.h * scale)
+    }
+
+    /// Draws the open panel at its installed place and returns the clicked request.
+    pub fn draw(&mut self, ui: &mut Ui<'_>, layout: &CharacterPanelLayout, sheet: &CharacterSheet<'_>) -> Option<PanelAction> {
+        self.draw_with_stat_spending(ui, layout, sheet, |_| true)
+    }
+
+    /// Draws the panel with the host's per-attribute spending permissions. The points label
+    /// still reflects the sheet, and denied buttons use their disabled frame.
+    pub fn draw_with_stat_spending(
+        &mut self,
+        ui: &mut Ui<'_>,
+        layout: &CharacterPanelLayout,
+        sheet: &CharacterSheet<'_>,
+        can_spend: impl Fn(Attribute) -> bool,
+    ) -> Option<PanelAction> {
+        let bounds = self.open.then(|| Self::bounds(ui, layout));
+        let pointer_before = self.pointer.begin(ui, bounds);
+        if !self.open {
+            return None;
+        }
+        let o = Self::origin(ui, layout);
+        let output_scale = ui.scale;
+        let s = output_scale * layout.panel_scale;
+        ui.scale = s;
+        let px = |r: LRect| Rect::new(o[0] + r.x * s, o[1] + r.y * s, r.w * s, r.h * s);
+        let assets = ui.assets;
+        let text = |k: &str| assets.text(k);
+        let mut action = None;
+        let mut tips: Vec<(String, Rect, String, Value)> = Vec::new();
+        let mut value_tips: Vec<(String, Rect, String, Value)> = Vec::new();
+        let value_tips_on = charsheet_value_tips_on();
+        let level_up = sheet.stat_points.is_some_and(|p| p > 0);
+        for w in &layout.widgets {
+            let r = px(w.rect);
+            let wid = id(&["character_panel", &w.path]);
+            match w.kind.as_str() {
+                "ClickCatcherWidget" => {
+                    ui.interact(wid, r, true);
+                }
+                "ImageWidget" => {
+                    if let Some(sheet_name) = w.str("filename") {
+                        ui.image(sheet_name, w.num("frame").unwrap_or(0.) as u32, [r.x, r.y], [1.; 4]);
+                    }
+                }
+                "ProgressBarWidget" => {
+                    if let (Some(name), Some(fraction)) = (w.str("filename"), sheet.level_progress())
+                        && let Some(sh) = ui.sheet(name)
+                    {
+                        let [fw, fh] = [sh.frame_w as f32, sh.h as f32];
+                        let dst = Rect::new(r.x, r.y, ui.px(fw) * fraction, ui.px(fh));
+                        ui.image_part(&sh, w.num("frame").unwrap_or(0.) as u32, [0., 0., fw * fraction, fh], dst, [1.; 4]);
+                    }
+                }
+                "TextBoxWidget" => {
+                    if let Some(style) = w.style {
+                        let (shown, color) = match content(w.base_path(), sheet, layout, &text) {
+                            Content::Layout => {
+                                let shown = w.str("text").map(|source| layout_text(ui, source, &w.fields, &style, r.w));
+                                (shown.unwrap_or_default(), None)
+                            }
+                            Content::Text(t, c) => (t, c),
+                            Content::Hidden => continue,
+                        };
+                        let style = color.map_or(style, |c| style.color(c));
+                        let alt = w.alt_style.map(|a| color.map_or(a, |c| a.color(c)));
+                        draw_text(ui, &shown, style, w.leading[0], alt.map(|a| (a, w.leading[1])), r);
+                        // In retail, an attribute raised by items (drawn blue) shows
+                        // "Base Value: %d" (`TooltipBaseValue`, ui.json 11191) with the published base on its value.
+                        let boosted_base = Attribute::ALL.iter().find(|a| a.value_box() == w.base_path()).and_then(|&a| {
+                            match (sheet.attributes[a as usize], sheet.attribute_totals[a as usize]) {
+                                (Some(base), Some(total)) if total > base => Some(base),
+                                _ => None,
+                            }
+                        });
+                        if value_tips_on && charsheet_base_value_tip_on() && r.w > 0. && r.h > 0.
+                            && let Some(base) = boosted_base
+                            && let Some((sibling_path, _)) = value_box_tooltip_target(w.base_path())
+                        {
+                            let format = assets.text("@TooltipBaseValue");
+                            if !format.is_empty() && !format.starts_with('@') {
+                                let fields = layout.widget(sibling_path).map_or(Value::Null, |s| s.fields.clone());
+                                value_tips.push((format!("{}/ValueTip", w.path), r, format_string(&format, &[base.to_string()]), fields));
+                            }
+                        } else if value_tips_on && r.w > 0. && r.h > 0.
+                            && let Some((sibling_path, fallback_key)) = value_box_tooltip_target(w.base_path())
+                        {
+                            let sibling = layout.widget(sibling_path);
+                            let key = sibling.and_then(|s| s.str("tooltipString")).unwrap_or(fallback_key);
+                            let resolved = assets.text(key);
+                            if !resolved.is_empty() && resolved != key && !resolved.starts_with('@') {
+                                let fields = sibling.map_or(Value::Null, |s| s.fields.clone());
+                                value_tips.push((format!("{}/ValueTip", w.path), r, resolved, fields));
+                            }
+                        }
+                    }
+                }
+                "ButtonWidget" | "CharacterStatLevelUpButtonWidget" => {
+                    let stat = w.num("statsIndex").and_then(|i| Attribute::from_stats_index(i as u32));
+                    if w.kind == "CharacterStatLevelUpButtonWidget" && (!level_up || stat.is_none()) {
+                        continue;
+                    }
+                    let Some(sh) = w.str("filename").and_then(|f| ui.sheet(f)) else { continue };
+                    let r = Rect::new(r.x, r.y, ui.px(sh.frame_w as f32), ui.px(sh.h as f32));
+                    let enabled = stat.is_none_or(&can_spend);
+                    let resp = ui.interact(wid, r, enabled);
+                    let frames = w.frames();
+                    let frame = if !enabled { frames.disabled } else if resp.held { frames.pressed } else if resp.hovered { frames.hovered } else { frames.normal };
+                    ui.image_in(&sh, frame, r, [1.; 4]);
+                    if enabled && let Some(t) = w.str("tooltipString") {
+                        tips.push((w.path.clone(), r, assets.text(t), w.fields.clone()));
+                    }
+                    if resp.clicked {
+                        if let Some(snd) = w.str("sound").filter(|s| *s != "none") {
+                            ui.sounds.push(snd.to_string());
+                        }
+                        action = match (stat, w.str("onClickMessage")) {
+                            (Some(a), _) => Some(PanelAction::SpendStatPoint(a)),
+                            (None, Some(CLOSE_MESSAGE)) => Some(PanelAction::Close),
+                            (None, Some(ADVANCED_MESSAGE)) => Some(PanelAction::ToggleAdvancedStats),
+                            _ => action,
+                        };
+                    }
+                }
+                "FocusableWidget" => {
+                    // The tooltip of a hidden title (a skill without a rating) goes with it (HYPOTHESIS).
+                    let parent = w.base_path().rsplit_once('/').map(|(p, _)| p);
+                    if parent.is_some_and(|p| content(p, sheet, layout, &text) == Content::Hidden) {
+                        continue;
+                    }
+                    if let Some(t) = w.str("tooltipString") {
+                        tips.push((w.path.clone(), r, assets.text(t), w.fields.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+        ui.scale = output_scale;
+        let declared_hit = tips.iter().any(|(_, r, _, _)| r.contains(ui.input.cursor));
+        for (path, r, t, fields) in tips {
+            let style = crate::options::tip_style(ui, &fields);
+            ui.tooltip(id(&["character_panel", &path, "tip"]), r, &t, &style);
+        }
+        if !declared_hit {
+            for (path, r, t, fields) in value_tips {
+                let style = crate::options::tip_style(ui, &fields);
+                ui.tooltip(id(&["character_panel", &path, "tip"]), r, &t, &style);
+            }
+        }
+        self.pointer.finish(ui, pointer_before);
+        if action == Some(PanelAction::Close) {
+            self.set_open(false);
+        }
+        action
+    }
+}
+
+/// Lines of `text` (`\n`, standard order) stacked in `area`; the alternative style when a line does not fit. Shared
+/// with `hireling_panel` (player-companions HOOK).
+pub(crate) fn draw_text(ui: &mut Ui<'_>, text: &str, style: Style, leading: f32, alt: Option<(Style, f32)>, area: Rect) {
+    if text.is_empty() {
+        return;
+    }
+    let lines: Vec<&str> = text.split('\n').collect();
+    let widest = |st: &Style| lines.iter().map(|l| ui.text_width(l, st)).fold(0f32, f32::max);
+    let (style, leading) = match alt {
+        Some(a) if area.w > 0. && widest(&style) > area.w => a,
+        _ => (style, leading),
+    };
+    if lines.len() == 1 {
+        ui.text(text, &style, area);
+        return;
+    }
+    // The game advances lines by FreeType's face height at the output em times the
+    // style's leading, truncated in 26.6 (wiki Technical/UI font point size rule; was (ascent - descent) x leading).
+    let line_h = (ui.line_h(&style) * leading * 64.).trunc() / 64.;
+    let total = line_h * lines.len() as f32;
+    let top = match style.v {
+        VAlign::Top => area.y,
+        VAlign::Center => area.y + (area.h - total) * 0.5,
+        VAlign::Bottom => area.bottom() - total,
+    };
+    let line_style = style.align(style.h, VAlign::Center);
+    for (i, line) in lines.iter().enumerate() {
+        ui.text(line, &line_style, Rect::new(area.x, top + line_h * i as f32, area.w, line_h));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn layout() -> CharacterPanelLayout {
+        let rect = |x, y, w, h| json!({"x": x, "y": y, "width": w, "height": h});
+        let rgb = |r, g, b| json!({"r": r, "g": g, "b": b, "a": 255});
+        let profile = Profile::from_value(json!({
+            "bounds": rect(236, -651, 1162, 1507), "pin": {"x": 0, "y": 0.397}, "sprite": "joint",
+            "ink": rgb(240, 240, 240), "FontColorRed": rgb(252, 70, 70), "muted": rgb(125, 141, 144),
+            "off": "$muted", "size": 26, "caption": "$size", "small": 22
+        }));
+        let node = |kind: &str, name: &str, fields: Value| json!({"type": kind, "name": name, "fields": fields});
+        let label = |name: &str, fields| node("TextBoxWidget", name, fields);
+        let mut title = label("StrengthTitle", json!({"rect": rect(7, 9, 40, 20), "style": {"pointSize": "$caption"}}));
+        title["children"] = json!([node("FocusableWidget", "Tooltip", json!({"fitToParent": true}))]);
+        let mut damage = node("Widget", "Damage", json!({"rect": rect(-19, -101, 0, 0)}));
+        damage["children"] = json!([
+            label("AttackDamageStat", json!({"rect": rect(315, -2, 225, 86)})),
+            label("AttackDamageTitle", json!({
+                "useAltStyleIfDoesntFit": true, "style": {"pointSize": "$small", "spacing": {"leading": 1.0}},
+                "altStyle": {"spacing": {"leading": 0.75, "kerning": 0.87}}
+            }))
+        ]);
+        let mut side = node("Widget", "LeftSkillStats", json!({"rect": rect(547, 433, 0, 0)}));
+        side["children"] = json!([damage]);
+        let mut buttons = node("Widget", "LevelUpInfo", json!({}));
+        buttons["children"] = json!([node("CharacterStatLevelUpButtonWidget", "DexPointButton",
+            json!({"statsIndex": 1, "pressedFrame": 2, "hoveredFrame": 1}))]);
+        let tree = json!({
+            "type": "CharacterStatsPanel",
+            "fields": {"anchor": "$pin", "rect": "$bounds", "defaultTextColor": "$ink",
+                "statPointsRemainingInactiveFontColor": "$off", "statPointsRemainingActiveFontColor": "$FontColorRed"},
+            "children": [
+                side, title, buttons, label("separator", json!({})), label("StrengthStat", json!({})),
+                label("CurrentHP", json!({})), label("separator", json!({})), label("MaxHP", json!({})),
+                label("CombinedPointsInfo", json!({})), node("ButtonWidget", "CloseButton", json!({"hoveredFrame": 3})),
+                node("ImageWidget", "LeftHinge", json!({"filename": "$sprite", "rect": {"x": -236}})),
+                {"type": "ClickCatcherWidget", "fields": {"rect": rect(0, 0, 1162, 1507)}}
+            ]
+        });
+        CharacterPanelLayout::from_tree(&tree, &profile).unwrap()
+    }
+
+    fn sample_text(key: &str) -> String {
+        match key {
+            "@CharacterSheetBlankValue" => "?",
+            "@LevelAndClassDescription" => "tier %d [%s]",
+            "@panelexp" => "xp %u -> %u",
+            "@ItemStats1j" => "to",
+            "@CharacterSheetResistanceStat" => "%d%%",
+            "@CharacterSheetStatPointsRemainingSingular" => "%d token",
+            "@CharacterSheetStatPointsRemainingPlural" => "%d tokens",
+            "@strchrskm" => "Impact",
+            "@strchratr" => "%s\nAim",
+            _ => panic!("unexpected localization key {key}"),
+        }.to_owned()
+    }
+
+    fn check_geometry(l: &CharacterPanelLayout) {
+        assert_eq!((l.anchor, l.rect), ([0., 0.397], LRect { x: 236., y: -651., w: 1162., h: 1507. }));
+        assert_eq!(l.points_active, Some([252. / 255., 70. / 255., 70. / 255., 1.]));
+        assert!(l.errors.is_empty());
+        assert_eq!(l.widget("ClickCatcherWidget").unwrap().rect, LRect { x: 0., y: 0., w: 1162., h: 1507. });
+        assert_eq!(l.widget("LeftHinge").unwrap().rect.x, -236.);
+        // LeftSkillStats (547, 433) + Damage (-19, -101) + AttackDamageStat (315, -2)
+        assert_eq!(l.widget("LeftSkillStats/Damage/AttackDamageStat").unwrap().rect, LRect { x: 843., y: 330., w: 225., h: 86. });
+        let tip = l.widget("StrengthTitle/Tooltip").unwrap();
+        assert_eq!(tip.rect, l.widget("StrengthTitle").unwrap().rect, "fitToParent");
+        // a text box without its own colour takes the panel's defaultTextColor; the alt style keeps its leading
+        let title = l.widget("LeftSkillStats/Damage/AttackDamageTitle").unwrap();
+        assert_eq!((title.leading, title.alt_style.unwrap().kerning), ([1., 0.75], 0.87));
+        assert_eq!(l.widget("CurrentHP").unwrap().style.unwrap().color, l.default_color);
+        let dex = l.widget("LevelUpInfo/DexPointButton").unwrap();
+        assert_eq!((dex.frames().hovered, dex.frames().pressed, dex.num("statsIndex")), (1, 2, Some(1.)));
+        assert_eq!(l.widget("CloseButton").unwrap().frames().hovered, 3);
+    }
+
+    #[test]
+    fn sample_tree_flattens_with_parent_offsets_and_unique_paths() {
+        let l = layout();
+        check_geometry(&l);
+        assert_eq!(l.points_inactive, Some([125. / 255., 141. / 255., 144. / 255., 1.]));
+        assert_eq!(l.widget("LeftHinge").unwrap().str("filename"), Some("joint"));
+        assert_eq!(l.widget("StrengthTitle").unwrap().style.unwrap().size, 26.);
+        assert_eq!(l.widget("LeftSkillStats/Damage/AttackDamageTitle").unwrap().style.unwrap().size, 22.);
+        let paths: Vec<&str> = l.widgets.iter().filter(|w| w.base_path() == "separator").map(|w| w.path.as_str()).collect();
+        assert_eq!(paths, ["separator", "separator#1"]);
+        let missing = l.missing_value_boxes();
+        assert!(missing.contains(&"FireText") && !missing.contains(&"StrengthStat") && !missing.contains(&"CurrentHP"));
+    }
+
+    #[test]
+    fn installed_tree_flattens_with_parent_offsets_and_unique_paths() {
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(crate::assets::GameReader::new().unwrap())).unwrap();
+        let l = CharacterPanelLayout::load(&assets).unwrap();
+        check_geometry(&l);
+        assert_eq!(l.widget("LeftHinge").unwrap().str("filename"), Some("PANEL\\Docking_Bar\\SidePanel_Hinge_L"));
+        assert!(l.widget("separator#1").is_some());
+        assert!(l.missing_value_boxes().is_empty());
+    }
+
+    #[test]
+    fn unknown_values_stay_blank_and_known_values_use_the_installed_formats() {
+        d2r_assets::gamefiles::require();
+        let assets = Assets::load(Box::new(crate::assets::GameReader::new().unwrap())).unwrap();
+        let l = CharacterPanelLayout::load(&assets).unwrap();
+        let t = |key: &str| assets.text(key);
+        assert_eq!(format_string(&t("@LevelAndClassDescription"), &["3".into()]), "Level 3 ");
+        check_values(&l, t, ["--", "Level -- --", "Level 12 Paladin", "Experience: 70000 / 76560",
+            "1 Stat Point Remaining", "0 Stat Points Remaining", "ZEAL\nAttack Rating", "--\nDamage", "3,520,485,254 of 0"]);
+        check_skill_rows(&l, t, "Damage", "--");
+        check_titles(&l, t, "Damage", "Attack Rating", "--");
+    }
+
+    #[test]
+    fn unknown_values_stay_blank_and_known_values_use_the_selected_formats() {
+        check_values(&layout(), sample_text, ["?", "tier ? [?]", "tier 12 [Paladin]", "xp 70000 -> 76560",
+            "1 token", "0 tokens", "ZEAL\nAim", "?\nImpact", "3,520,485,254 to 0"]);
+    }
+
+    fn check_values(l: &CharacterPanelLayout, t: impl Fn(&str) -> String, expected: [&str; 9]) {
+        let [empty, missing_class, class, xp, singular, plural, rating, damage, max_xp] = expected;
+        let get = |path: &str, sheet: &CharacterSheet<'_>| content(path, sheet, l, &t);
+        let blank = CharacterSheet::default();
+        for path in ["CharacterName", "StrengthStat", "CurrentHP", "MaxMana", "ArmorClass", "FireText", "CombinedPointsInfo", "LeftSkillStats/Damage/AttackDamageStat"] {
+            assert_eq!(get(path, &blank), Content::Text(empty.into(), None), "{path}");
+        }
+        assert_eq!(get("FullClassInfo", &blank), Content::Text(missing_class.into(), None));
+        assert_eq!(get("StrengthTitle", &blank), Content::Layout);
+        assert_eq!(get("separator", &blank), Content::Layout);
+
+        let sheet = CharacterSheet {
+            name: Some("Sage"),
+            class_name: Some("Paladin"),
+            level: Some(12),
+            experience: Some(70_000),
+            level_bounds: Some([55_810, 76_560]),
+            attributes: [Some(45), Some(30), Some(60), Some(15)],
+            stat_points: Some(1),
+            life: [Some(40), Some(55)],
+            resistances: [Some(-20), None, Some(75), Some(0)],
+            left: SkillStats { skill: Some("Zeal"), damage: Measured::Two([2, 8], [3, 9]), rating: Measured::One(215), ..Default::default() },
+            ..Default::default()
+        };
+        assert_eq!(get("FullClassInfo", &sheet), Content::Text(class.into(), None));
+        assert_eq!(get("CombinedXP", &sheet), Content::Text(xp.into(), None));
+        assert_eq!(get("DexStat", &sheet), Content::Text("30".into(), None));
+        assert_eq!((get("CurrentHP", &sheet), get("MaxHP", &sheet)), (Content::Text("40".into(), None), Content::Text("55".into(), None)));
+        assert_eq!(get("FireText", &sheet), Content::Text("-20%".into(), l.resistance_red_color));
+        assert_eq!(get("ColdText", &sheet), Content::Text(empty.into(), None));
+        assert_eq!(get("LightningText", &sheet), Content::Text("75%".into(), l.resistance_gold_color));
+        assert_eq!(get("PoisonText", &sheet), Content::Text("0%".into(), None));
+        assert_eq!(get("CombinedPointsInfo", &sheet), Content::Text(singular.into(), l.points_active));
+        let none_left = CharacterSheet { stat_points: Some(0), ..sheet };
+        assert_eq!(get("CombinedPointsInfo", &none_left), Content::Text(plural.into(), l.points_inactive));
+        assert_eq!(get("LeftSkillStats/Damage/AttackDamageStat", &sheet), Content::Hidden, "two ranges use the top / bottom pair");
+        assert_eq!(get("LeftSkillStats/Damage/AttackDamageStatBottom", &sheet), Content::Text("3-9".into(), None));
+        assert_eq!(get("LeftSkillStats/Rating/AttackRatingStat", &sheet), Content::Text("215".into(), None));
+        assert_eq!(get("LeftSkillStats/Rating/AttackRatingStatTop", &sheet), Content::Hidden);
+        assert_eq!(get("LeftSkillStats/Rating/AttackRatingTitle", &sheet), Content::Text(rating.into(), None));
+        assert_eq!(get("RightSkillStats/Damage/AttackDamageTitle", &sheet), Content::Text(damage.into(), None));
+        assert_eq!(sheet.level_progress(), Some((70_000. - 55_810.) / (76_560. - 55_810.)));
+        assert_eq!(CharacterSheet { experience: None, ..sheet }.level_progress(), None);
+        assert_eq!(CharacterSheet { experience: Some(90_000), ..sheet }.level_progress(), Some(1.));
+        // At level 99 retail shows "3,520,485,254 of 0" with a full bar.
+        let top = CharacterSheet { level: Some(99), experience: Some(3_520_485_254), level_bounds: None, max_level: true, ..sheet };
+        assert_eq!(get("CombinedXP", &top), Content::Text(max_xp.into(), None));
+        assert_eq!(top.level_progress(), Some(1.));
+        assert_eq!([0, 999, 1000, 76_560, 1_000_000].map(grouped_thousands), ["0", "999", "1,000", "76,560", "1,000,000"]);
+    }
+
+    #[test]
+    fn skill_rows_follow_the_skilldesc_gates_and_keep_blanks_for_unknown_values() {
+        check_skill_rows(&layout(), sample_text, "Impact", "?");
+    }
+
+    fn check_skill_rows(l: &CharacterPanelLayout, t: impl Fn(&str) -> String, damage: &str, blank: &str) {
+        let get = |path: &str, sheet: &CharacterSheet<'_>| content(path, sheet, l, &t);
+        let side = |left: SkillStats<'static>| CharacterSheet { left, ..Default::default() };
+        let kick = attack::AttackDesc { descdam: 2, descatt: 0, ..Default::default() };
+        let aura = attack::AttackDesc { descdam: 0, descatt: 0, ..Default::default() };
+        let d2r_only = attack::AttackDesc { descdam: 25, descatt: 0, ..Default::default() };
+
+        // Kick: damage known, no attack rating (descatt 0): the rating box is empty, title included (retail).
+        let s = side(SkillStats { skill: Some("kick target"), damage: Measured::One([0, 1]), ..Default::default() }.gated(Some(&kick)));
+        assert_eq!(get("LeftSkillStats/Damage/AttackDamageTitle", &s), Content::Text(format!("KICK TARGET\n{damage}"), None));
+        assert_eq!(get("LeftSkillStats/Damage/AttackDamageStat", &s), Content::Text("0-1".into(), None));
+        assert_eq!(get("LeftSkillStats/Rating/AttackRatingStat", &s), Content::Hidden);
+        assert_eq!(get("LeftSkillStats/Rating/AttackRatingTitle", &s), Content::Hidden);
+
+        // An aura (descdam 0): name only, no damage boxes, even with a stale value.
+        let s = side(SkillStats { skill: Some("Might"), damage: Measured::Two([1, 2], [3, 4]), ..Default::default() }.gated(Some(&aura)));
+        assert_eq!(get("LeftSkillStats/Damage/AttackDamageTitle", &s), Content::Text("MIGHT".into(), None));
+        for path in ["Damage/AttackDamageStat", "Damage/AttackDamageStatTop", "Damage/AttackDamageStatBottom", "Rating/AttackRatingStat"] {
+            assert_eq!(get(&format!("LeftSkillStats/{path}"), &s), Content::Hidden, "{path}");
+        }
+
+        // Unknown gate (D2R-only descdam 25, or no skilldesc row) and unknown value: the blank value.
+        for desc in [Some(&d2r_only), None] {
+            let s = side(SkillStats { skill: Some("Holy Fire"), ..Default::default() }.gated(desc));
+            assert_eq!(get("LeftSkillStats/Damage/AttackDamageStat", &s), Content::Text(blank.into(), None));
+            assert_eq!(get("LeftSkillStats/Damage/AttackDamageTitle", &s), Content::Text(format!("HOLY FIRE\n{damage}"), None));
+        }
+
+        // Charged Strike (descdam 17): the elemental range on top, the weapon hit below; the right hand is separate.
+        let lines = attack::DamageLines::of(17).unwrap();
+        let right = SkillStats { skill: Some("Charged Strike"), damage: lines.order([4, 9], [1, 40]), rating: Measured::Missing, ..Default::default() };
+        let s = CharacterSheet { right, ..Default::default() };
+        assert_eq!(get("RightSkillStats/Damage/AttackDamageStatTop", &s), Content::Text("1-40".into(), None));
+        assert_eq!(get("RightSkillStats/Damage/AttackDamageStatBottom", &s), Content::Text("4-9".into(), None));
+        assert_eq!(get("RightSkillStats/Rating/AttackRatingStat", &s), Content::Text(blank.into(), None));
+        assert_eq!(get("LeftSkillStats/Damage/AttackDamageStatTop", &s), Content::Hidden);
+    }
+
+    #[test]
+    fn skill_titles_per_case_follow_retail() {
+        check_titles(&layout(), sample_text, "Impact", "Aim", "?");
+    }
+
+    // Left and right damage, then left and right rating. A missing title is hidden.
+    fn check_titles(l: &CharacterPanelLayout, t: impl Fn(&str) -> String, damage: &str, rating: &str, blank: &str) {
+        let titles = |sheet: &CharacterSheet<'_>| {
+            ["LeftSkillStats/Damage/AttackDamageTitle", "RightSkillStats/Damage/AttackDamageTitle", "LeftSkillStats/Rating/AttackRatingTitle", "RightSkillStats/Rating/AttackRatingTitle"]
+                .map(|p| match content(p, sheet, l, &t) {
+                    Content::Text(s, _) => Some(s),
+                    Content::Hidden => None,
+                    Content::Layout => Some("<layout>".to_owned()),
+                })
+        };
+        let hit = |name: &str| Some(format!("{name}\n{damage}"));
+        let aim = |name: &str| Some(format!("{name}\n{rating}"));
+        let desc = |descdam, descatt| attack::AttackDesc { descdam, descatt, ..Default::default() };
+        let (attack, kick, throw, bash, double_swing) = (desc(1, 2), desc(2, 0), desc(3, 3), desc(7, 1), desc(19, 2));
+        let (hammer, aura, fire_bolt, swing) = (desc(12, 0), desc(0, 0), desc(5, 0), desc(0, 0));
+        let hand = |skill, desc: &attack::AttackDesc, damage, rating| SkillStats { skill: Some(skill), damage, rating, ..Default::default() }.gated(Some(desc));
+        let sheet = |left, right| CharacterSheet { left, right, ..Default::default() };
+
+        // The rating caption repeats the skill name for the default attack in English.
+        let unarmed = sheet(hand("Attack", &attack, Measured::One([1, 2]), Measured::One(25)), hand("Attack", &attack, Measured::One([1, 2]), Measured::One(25)));
+        let attack_titles = [hit("ATTACK"), hit("ATTACK"), aim("ATTACK"), aim("ATTACK")];
+        assert_eq!(titles(&unarmed), attack_titles, "unarmed");
+        // One weapon, unknown values, and a weapon switch (other values for the same skills): the same titles.
+        let armed = sheet(hand("Attack", &attack, Measured::One([30, 61]), Measured::One(485)), hand("Attack", &attack, Measured::Missing, Measured::Missing));
+        assert_eq!(titles(&armed), attack_titles, "one weapon / switch");
+        // Two weapons (Double Swing, descdam 19, one range and one rating per weapon) next to Bash.
+        let dual = sheet(
+            hand("Double Swing", &double_swing, Measured::Two([3, 9], [2, 8]), Measured::Two(300, 280)),
+            hand("Bash", &bash, Measured::One([5, 12]), Measured::One(320)),
+        );
+        assert_eq!(titles(&dual), [hit("DOUBLE SWING"), hit("BASH"), aim("DOUBLE SWING"), aim("BASH")]);
+        assert_eq!(content("LeftSkillStats/Rating/AttackRatingStatBottom", &dual, l, &t), Content::Text("280".into(), None));
+        // Paladin: B. Hammer (descatt 0) and Holy Shield (descdam 0, descatt 0).
+        let paladin = sheet(hand("B. Hammer", &hammer, Measured::One([2336, 2362]), Measured::Missing), hand("Holy Shield", &aura, Measured::Missing, Measured::Missing));
+        assert_eq!(titles(&paladin), [hit("B. HAMMER"), Some("HOLY SHIELD".to_owned()), None, None]);
+        // Assassin Kick (`skillan1` "kick target"), Amazon Throw, Sorceress Fire Bolt, Left Swing (no item: descdam 0).
+        let a = sheet(hand("kick target", &kick, Measured::One([0, 1]), Measured::Missing), hand("Throw", &throw, Measured::One([4, 9]), Measured::One(90)));
+        assert_eq!(titles(&a), [hit("KICK TARGET"), hit("THROW"), None, aim("THROW")]);
+        let s = sheet(hand("Fire Bolt", &fire_bolt, Measured::One([3, 6]), Measured::Missing), hand("Left Swing", &swing, Measured::Missing, Measured::Missing));
+        assert_eq!(titles(&s), [hit("FIRE BOLT"), Some("LEFT SWING".to_owned()), None, None]);
+        // No skill known yet, or no skilldesc row (gates unknown): the blank name, both rows drawn.
+        let unknown = CharacterSheet { right: SkillStats { skill: Some("Abyss"), ..Default::default() }, ..Default::default() };
+        assert_eq!(titles(&unknown), [hit(blank), hit("ABYSS"), aim(blank), aim("ABYSS")]);
+        // Upper-casing: Latin-1 only, single-character forms only.
+        assert_eq!(["Attack", "kick target", "B. Hammer", "Éclair", "Straße", "ÿ", "Удар", "--"].map(sheet_caption), ["ATTACK", "KICK TARGET", "B. HAMMER", "ÉCLAIR", "STRAßE", "ÿ", "Удар", "--"]);
+    }
+
+    #[test]
+    fn installed_stat_buttons_require_host_permission_but_advanced_stats_still_opens() {
+        use crate::{assets::GameReader, text::Fonts, ui::{Input, UiState}};
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let layout = CharacterPanelLayout::load(&assets).unwrap();
+        let sheet = CharacterSheet { stat_points: Some(2), ..Default::default() };
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut button = |path: &str, can_spend: bool| {
+            let mut state = UiState::default();
+            let mut panel = CharacterPanel { open: true, ..Default::default() };
+            let r = layout.widget(path).unwrap().rect;
+            let no_input = Input::default();
+            let view = Ui::new(&assets, &mut fonts, &no_input, &mut state, 1920, 1080);
+            let [x, y] = CharacterPanel::origin(&view, &layout);
+            let cursor = [x + (r.x + 4.) * view.scale, y + (r.y + 4.) * view.scale];
+            let press = Input { cursor, pressed: true, down: true, ..Default::default() };
+            let mut u = Ui::new(&assets, &mut fonts, &press, &mut state, 1920, 1080);
+            assert_eq!(panel.draw_with_stat_spending(&mut u, &layout, &sheet, |_| can_spend), None);
+            let release = Input { cursor, released: true, ..Default::default() };
+            let mut u = Ui::new(&assets, &mut fonts, &release, &mut state, 1920, 1080);
+            panel.draw_with_stat_spending(&mut u, &layout, &sheet, |_| can_spend)
+        };
+        assert_eq!(button("LevelUpInfo/DexPointButton", false), None);
+        assert_eq!(button("LevelUpInfo/DexPointButton", true), Some(PanelAction::SpendStatPoint(Attribute::Dexterity)));
+        assert_eq!(button("AdvancedStats", false), Some(PanelAction::ToggleAdvancedStats));
+    }
+
+    #[test]
+    fn installed_sheet_value_roles_in_hd_and_large_font() {
+        use crate::{assets::GameReader, draw::Tex, text::Fonts, ui::{Input, UiState}};
+        let reader = GameReader::new().expect("the installed game files");
+        let mut assets = Assets::load(Box::new(reader)).unwrap();
+        let rgba = |r: u8, g: u8, b: u8| [r, g, b, 255].map(|v| f32::from(v) / 255.);
+        let white = rgba(240, 240, 240);
+        let blue = rgba(110, 110, 255);
+        // The displayed values match the reference primary rows. The bases are authored inputs.
+        let sheet = CharacterSheet {
+            name: Some("Paladin"),
+            class_name: Some("Paladin"),
+            level: Some(38),
+            experience: Some(14_949_417),
+            level_bounds: Some([14_000_000, 15_468_534]),
+            max_level: false,
+            attributes: [Some(70), Some(51), Some(134), Some(15)],
+            attribute_totals: [Some(70), Some(61), Some(144), Some(25)],
+            stat_points: Some(50),
+            defense: Some(362),
+            defense_zero_running: false,
+            stamina: [Some(305), Some(305)],
+            life: [Some(597), Some(597)],
+            mana: [Some(283), Some(283)],
+            resistances: [Some(26), Some(75), Some(75), Some(74)],
+            resistance_caps: [Some(75), Some(75), Some(75), Some(75)],
+            left: SkillStats { skill: Some("B. Hammer"), damage: Measured::One([826, 837]), rating_row: Some(false), ..Default::default() },
+            right: SkillStats { skill: Some("Attack"), damage: Measured::Two([4, 8], [2, 3]), rating: Measured::Two(30, 60), ..Default::default() },
+        };
+        let incomplete = CharacterSheet {
+            attributes: [None, Some(61), Some(145), Some(0)],
+            attribute_totals: [Some(70), None, Some(144), Some(0)],
+            stat_points: Some(0),
+            ..Default::default()
+        };
+
+        for large_font in [false, true] {
+            assets.set_large_font(large_font);
+            assert_eq!(assets.large_font(), large_font);
+            let layout = CharacterPanelLayout::load(&assets).unwrap();
+            assert!(layout.missing_value_boxes().is_empty());
+            assert_eq!(layout.default_color, white);
+            assert_eq!(layout.attribute_boost_color, Some(blue));
+            let text = |key: &str| assets.text(key);
+            let check = |sheet: &CharacterSheet<'_>, path, value: &str, color| {
+                assert_eq!(content(path, sheet, &layout, &text), Content::Text(value.into(), color), "{path}, Large Font {large_font}");
+            };
+            for (path, value, color) in [
+                ("StrengthStat", "70", None), ("DexStat", "61", Some(blue)),
+                ("VitalityStat", "144", Some(blue)), ("EnergyStat", "25", Some(blue)),
+                ("ArmorClass", "362", None), ("CurrentStamina", "305", None), ("MaxStamina", "305", None),
+                ("CurrentHP", "597", None), ("MaxHP", "597", None), ("CurrentMana", "283", None), ("MaxMana", "283", None),
+                ("FireText", "26%", None), ("ColdText", "75%", layout.resistance_gold_color), ("LightningText", "75%", layout.resistance_gold_color), ("PoisonText", "74%", None),
+                ("LeftSkillStats/Damage/AttackDamageStat", "826-837", None),
+                ("RightSkillStats/Damage/AttackDamageStatTop", "4-8", None),
+                ("RightSkillStats/Damage/AttackDamageStatBottom", "2-3", None),
+                ("RightSkillStats/Rating/AttackRatingStatTop", "30", None),
+                ("RightSkillStats/Rating/AttackRatingStatBottom", "60", None),
+            ] {
+                check(&sheet, path, value, color);
+            }
+            for path in ["CharacterName", "FullClassInfo", "CombinedXP", "LeftSkillStats/Damage/AttackDamageTitle", "RightSkillStats/Rating/AttackRatingTitle"] {
+                assert!(matches!(content(path, &sheet, &layout, &text), Content::Text(_, None)), "{path}");
+            }
+            for path in ["LeftSkillStats/Rating/AttackRatingStat", "RightSkillStats/Damage/AttackDamageStat", "RightSkillStats/Rating/AttackRatingStat"] {
+                assert_eq!(content(path, &sheet, &layout, &text), Content::Hidden, "{path}");
+            }
+            assert!(matches!(content("CombinedPointsInfo", &sheet, &layout, &text), Content::Text(_, c) if c == layout.points_active));
+            let running = CharacterSheet { defense_zero_running: true, ..sheet };
+            check(&running, "ArmorClass", "- -", layout.defense_running_color);
+            assert!(matches!(content("CombinedPointsInfo", &incomplete, &layout, &text), Content::Text(_, c) if c == layout.points_inactive));
+            for (path, value) in [("StrengthStat", "--"), ("DexStat", "61"), ("VitalityStat", "144"), ("EnergyStat", "0")] {
+                check(&incomplete, path, value, None);
+            }
+            for path in ["CurrentHP", "MaxMana", "ArmorClass", "FireText", "LeftSkillStats/Rating/AttackRatingStat"] {
+                check(&incomplete, path, "--", None);
+            }
+
+            let mut fonts = Fonts::new(&assets).unwrap();
+            let mut state = UiState::default();
+            let input = Input { cursor: [960., 540.], ..Default::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            let mut panel = CharacterPanel { open: true, ..Default::default() };
+            assert_eq!(panel.draw(&mut ui, &layout, &sheet), None);
+            let [x, y] = CharacterPanel::origin(&ui, &layout);
+            for (attribute, tint) in Attribute::ALL.into_iter().zip([white, blue, blue, blue]) {
+                let r = layout.widget(attribute.value_box()).unwrap().rect;
+                let scale = ui.scale * layout.panel_scale;
+                let bbox = Rect::new(x + r.x * scale, y + r.y * scale, r.w * scale, r.h * scale);
+                assert!(ui.list.quads.iter().any(|q| {
+                    let [x, y, w, h] = q.dst;
+                    matches!(q.tex, Tex::Glyphs) && bbox.contains([x + w * 0.5, y + h * 0.5]) && q.tint == tint
+                }), "{attribute:?}, Large Font {large_font}");
+            }
+        }
+    }
+
+    #[test]
+    fn stat_buttons_map_to_server_stat_ids_and_formats_take_arguments() {
+        let ids: Vec<u16> = (0..4).map(|i| Attribute::from_stats_index(i).unwrap().stat_id()).collect();
+        assert_eq!(ids, [0, 2, 3, 1]);
+        assert_eq!(Attribute::from_stats_index(4), None);
+        assert_eq!(format_string("%d%%", &["75".into()]), "75%");
+        assert_eq!(format_string("slot %d %s", &["3".into()]), "slot 3 ");
+        assert_eq!(format_string("%x %", &[]), "%x %");
+    }
+
+    #[test]
+    fn installed_layout_text_prefers_one_line_and_keeps_explicit_breaks() {
+        use crate::{
+            assets::GameReader,
+            draw::Tex,
+            hireling_panel::{HirelingLayout, HirelingPanel, HirelingSheet},
+            text::Fonts,
+            ui::{Input, UiState},
+        };
+        use serde_json::json;
+
+        let reader = GameReader::new().expect("the installed game files");
+        let mut assets = Assets::load(Box::new(reader)).unwrap();
+        for (key, text) in [
+            ("GermanFixture", "Feuer-\nWiderstand"),
+            ("FrenchFixture", "RÃ©sistance\nau Feu"),
+            ("ParagraphFixture", "First\n\nSecond"),
+        ] {
+            assets.strings.insert(key.into(), text.into());
+        }
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let input = Input::default();
+        for large in [false, true] {
+            assets.set_large_font(large);
+            assert_eq!(assets.large_font(), large);
+            let layout = CharacterPanelLayout::load(&assets).unwrap();
+            let hireling_layout = HirelingLayout::load(&assets).unwrap();
+            let mut state = UiState::default();
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            let labels = ["FireResistanceTitle", "ColdResistanceTitle", "LightningResistanceTitle", "PoisonResistanceTitle"];
+            for path in labels {
+                let w = layout.widget(path).unwrap();
+                let style = w.style.unwrap();
+                let source = w.str("text").unwrap();
+                let supplied = assets.text(source);
+                let one_line = supplied.replace('\n', " ");
+                let ink_width = ui.text_width(&one_line, &style);
+                let line_width = ui.px(w.rect.w);
+                let narrow = supplied.split('\n').map(|line| ui.text_width(line, &style)).fold(0., f32::max);
+                assert!(supplied.contains('\n') && narrow < ink_width && ink_width <= line_width, "{path}");
+                assert_eq!(layout_text(&ui, source, &w.fields, &style, line_width), one_line);
+                assert_eq!(layout_text(&ui, source, &w.fields, &style, narrow), supplied);
+                eprintln!("Large Font {large}, {path}: advance {ink_width:.2} px, field {line_width:.2} px");
+            }
+
+            let style = layout.widget("FireResistanceTitle").unwrap().style.unwrap();
+            for (source, options, expected) in [
+                ("@GermanFixture", json!({}), "Feuer- Widerstand"),
+                ("@FrenchFixture", json!({}), "RÃ©sistance au Feu"),
+                ("@GermanFixture", json!({"newlineHandling": "standard"}), "Feuer-\nWiderstand"),
+                ("@FrenchFixture", json!({"newlineHandling": "reversed"}), "RÃ©sistance\nau Feu"),
+                ("@ParagraphFixture", json!({}), "First\n\nSecond"),
+                ("First\nSecond", json!({}), "First\nSecond"),
+            ] {
+                let fields = json!({"style": {"options": options}});
+                assert_eq!(layout_text(&ui, source, &fields, &style, 500.), expected);
+            }
+            let sheet = CharacterSheet { left: SkillStats { skill: Some("B. Hammer"), ..Default::default() }, ..Default::default() };
+            let text = |key: &str| assets.text(key);
+            assert_eq!(
+                content("LeftSkillStats/Damage/AttackDamageTitle", &sheet, &layout, &text),
+                Content::Text("B. HAMMER\nDamage".into(), None)
+            );
+            let mut character = CharacterPanel::default();
+            character.set_open(true);
+            character.draw(&mut ui, &layout, &sheet);
+            let character_quads = std::mem::take(&mut ui.list.quads);
+            let mut hireling = HirelingPanel::default();
+            hireling.set_open(true);
+            hireling.draw(&mut ui, &hireling_layout, &HirelingSheet::default());
+            let hireling_quads = std::mem::take(&mut ui.list.quads);
+
+            let character_origin = CharacterPanel::origin(&ui, &layout);
+            let hireling_origin = HirelingPanel::origin(&ui, &hireling_layout);
+            let glyphs = |quads: &[crate::draw::Quad], area: Rect| {
+                quads.iter().filter_map(|q| {
+                    let [x, y, w, h] = q.dst;
+                    (matches!(q.tex, Tex::Glyphs) && area.contains([x + w / 2., y + h / 2.])).then_some(q.dst)
+                }).collect::<Vec<_>>()
+            };
+            for path in labels {
+                let w = layout.widget(path).unwrap();
+                let h = hireling_layout.widget(path).unwrap();
+                let expected = assets.text(w.str("text").unwrap()).replace('\n', " ");
+                for ([x, y], rect, style, panel_scale, actual) in [
+                    (character_origin, w.rect, w.style.unwrap(), layout.panel_scale, character_quads.as_slice()),
+                    (hireling_origin, h.rect, h.style.unwrap(), hireling_layout.panel_scale, hireling_quads.as_slice()),
+                ] {
+                    let output_scale = ui.scale;
+                    ui.scale *= panel_scale;
+                    let area = Rect::new(x + ui.px(rect.x), y + ui.px(rect.y), ui.px(rect.w), ui.px(rect.h));
+                    ui.text(&expected, &style, area);
+                    ui.scale = output_scale;
+                    let reference = glyphs(&ui.list.quads, area);
+                    assert!(!reference.is_empty());
+                    assert_eq!(glyphs(actual, area), reference, "{path}, Large Font {large}");
+                    ui.list.quads.clear();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn installed_value_boxes_show_stat_tooltips_without_shadowing_titles() {
+        use crate::assets::GameReader;
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let layout = CharacterPanelLayout::load(&assets).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut panel = CharacterPanel::default();
+        panel.set_open(true);
+        let sheet = CharacterSheet {
+            attributes: [Some(156), Some(75), Some(320), Some(35)],
+            defense: Some(1420),
+            life: [Some(1200), Some(1200)],
+            mana: [Some(650), Some(650)],
+            stamina: [Some(400), Some(400)],
+            resistances: [Some(75), Some(75), Some(75), Some(75)],
+            left: SkillStats { skill: Some("Fire Ball"), damage: Measured::One([3200, 3550]), rating: Measured::Missing, damage_row: Some(true), rating_row: Some(false) },
+            right: SkillStats { skill: Some("Blizzard"), damage: Measured::One([4100, 4400]), rating: Measured::Missing, damage_row: Some(true), rating_row: Some(false) },
+            ..Default::default()
+        };
+        let s = 1080. / 2160. * layout.panel_scale;
+        let mut state = UiState::default();
+        let origin = {
+            let input = Input::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            CharacterPanel::origin(&ui, &layout)
+        };
+        for path in ["StrengthStat", "DexStat", "VitalityStat", "EnergyStat", "ArmorClass", "CurrentHP", "MaxMana", "FireText", "LeftSkillStats/Damage/AttackDamageStat"] {
+            let w = layout.widget(path).unwrap_or_else(|| panic!("missing {path}"));
+            let target = Rect::new(origin[0] + w.rect.x * s, origin[1] + w.rect.y * s, w.rect.w * s, w.rect.h * s);
+            let input = Input { cursor: target.center(), ..Input::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            assert_eq!(panel.draw(&mut ui, &layout, &sheet), None);
+            assert!(
+                ui.top.quads.iter().any(|q| matches!(q.tex, Tex::White)),
+                "expected tooltip box when hovering value widget {path}"
+            );
+        }
+        // Hidden rating box (rating_row = Some(false)) must NOT emit a phantom tooltip.
+        let hidden = layout.widget("LeftSkillStats/Rating/AttackRatingStat").unwrap();
+        let target = Rect::new(origin[0] + hidden.rect.x * s, origin[1] + hidden.rect.y * s, hidden.rect.w * s, hidden.rect.h * s);
+        let input = Input { cursor: target.center(), ..Input::default() };
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        assert_eq!(panel.draw(&mut ui, &layout, &sheet), None);
+        assert!(
+            ui.top.quads.iter().all(|q| !matches!(q.tex, Tex::White)),
+            "hidden AttackRatingStat should not emit a tooltip"
+        );
+    }
+
+    /// In retail, a blue (item-raised) attribute value shows "Base Value: N" and
+    /// an unraised one keeps the installed description.
+    #[test]
+    fn installed_raised_attribute_value_shows_base_value_tooltip() {
+        use crate::assets::GameReader;
+        use crate::draw::Tex;
+        use crate::text::Fonts;
+        use crate::ui::{Input, UiState};
+
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let layout = CharacterPanelLayout::load(&assets).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut panel = CharacterPanel::default();
+        panel.set_open(true);
+        let raised = CharacterSheet {
+            attributes: [Some(156), Some(75), Some(393), Some(35)],
+            attribute_totals: [Some(156), Some(75), Some(413), Some(35)],
+            ..Default::default()
+        };
+        let plain = CharacterSheet { attribute_totals: [Some(156), Some(75), Some(393), Some(35)], ..raised.clone() };
+        let s = 1080. / 2160. * layout.panel_scale;
+        let mut state = UiState::default();
+        let origin = {
+            let input = Input::default();
+            let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            CharacterPanel::origin(&ui, &layout)
+        };
+        let w = layout.widget("VitalityStat").unwrap();
+        let target = Rect::new(origin[0] + w.rect.x * s, origin[1] + w.rect.y * s, w.rect.w * s, w.rect.h * s);
+        let input = Input { cursor: target.center(), ..Input::default() };
+        let fields = layout.widget("VitalityTitle/Tooltip").map_or(Value::Null, |t| t.fields.clone());
+        let mut box_w = |sheet: &CharacterSheet| {
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+            assert_eq!(panel.draw(&mut ui, &layout, sheet), None);
+            ui.top.quads.iter().find(|q| matches!(q.tex, Tex::White)).map(|q| q.dst[2]).expect("a tooltip box")
+        };
+        let raised_w = box_w(&raised);
+        let plain_w = box_w(&plain);
+        let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let style = crate::options::tip_style(&ui, &fields);
+        let text = format_string(&assets.text("@TooltipBaseValue"), &["393".into()]);
+        assert_eq!(text, "Base Value: 393");
+        let [pl, _, pr, _] = style.padding.map(|p| ui.px(p));
+        let expected = ui.text_width(&text, &style.font) + pl + pr;
+        assert!((raised_w - expected).abs() < 0.5, "raised box {raised_w} fits {text:?} ({expected})");
+        assert!((plain_w - expected).abs() > 1., "an unraised value keeps the description ({plain_w})");
+    }
+
+    #[test]
+    fn resistance_color_coding_gold_red_white_and_caps() {
+        let mut l = layout();
+        let gold = [0.78, 0.70, 0.47, 1.0];
+        let red = [1.0, 0.30, 0.30, 1.0];
+        l.resistance_gold_color = Some(gold);
+        l.resistance_red_color = Some(red);
+        let t = sample_text;
+        let sheet = CharacterSheet {
+            // Fire: negative (-40%), Cold: below raised cap (75% vs 80% cap -> White),
+            // Lightning: at raised cap (80% vs 80% cap -> Gold), Poison: capped at 95% -> Gold.
+            resistances: [Some(-40), Some(75), Some(80), Some(95)],
+            resistance_caps: [Some(75), Some(80), Some(80), Some(95)],
+            ..Default::default()
+        };
+        assert_eq!(content("FireText", &sheet, &l, &t), Content::Text("-40%".into(), Some(red)));
+        assert_eq!(content("ColdText", &sheet, &l, &t), Content::Text("75%".into(), None), "75% below 80% cap stays white");
+        assert_eq!(content("LightningText", &sheet, &l, &t), Content::Text("80%".into(), Some(gold)), "80% at 80% cap turns gold");
+        assert_eq!(content("PoisonText", &sheet, &l, &t), Content::Text("95%".into(), Some(gold)), "95% at 95% cap turns gold");
+    }
+}

@@ -1,0 +1,393 @@
+// Gameplay overlay for gameplayoptionspanelhd.json. Only importFields entries come from that page.
+// calibrationFields selects the inline controls from colorblindcalibrationpanelhd.json.
+// State keys carry @ for localization. The store uses values in state order or the index for chat size.
+// The store handles changes. Combat feedback keeps its click message but stays hidden while pending.
+// Custom opacity affects Everything mode. Whether the original control disables elsewhere is unknown.
+// The mapping of automap sizes to center, upper left and upper right remains a hypothesis.
+{
+    "type": "GameplayOptionsPanel", "name": "GameplayOptionsPanel",
+    "importFields": ["priority", "rect", "anchor"],
+    "fields": {},
+    "children": [
+        {
+            "type": "ImageWidget", "name": "ScrollBarBackground",
+            "importFields": ["rect", "anchor", "filename"],
+            "fields": {},
+            "children": [
+                {
+                    "type": "ScrollControllerWidget", "name": "ScrollController",
+                    "importFields": ["rect", "anchor", "upArrowFilepath", "downArrowFilepath", "barFilepath", "viewName", "wheelScrollSound", "buttonScrollSound"],
+                    "fields": {}
+                }
+            ]
+        },
+        {
+            "type": "ScrollViewWidget", "name": "ScrollView",
+            "importFields": ["fitToParent", "scrollControllerName"],
+            "fields": {},
+            "children": [
+                {
+                    "type": "TableWidget", "name": "OptionsTable",
+                    "importFields": ["columns", "rowHeight"],
+                    "fields": {},
+                    "children": [
+                        {
+                            "type": "TableRowWidget", "name": "Row AutoGold",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AutoGoldText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "AutoGold",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.auto_gold_pickup"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ItemNameDisplayMode",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ItemNameDisplayModeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "ItemNameDisplayMode",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@ItemDisplayHold", "@ItemDisplayToggle", "@ItemDisplayTimed"],
+                                        "values": ["hold", "toggle", "timed"],
+                                        "optionId": "gameplay.item_label_display"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row UnfilteredItemNameDisplayMode", "sourceName": "Row ItemNameDisplayMode",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "UnfilteredItemNameDisplayModeText", "sourceName": "ItemNameDisplayModeText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "@CfgShowItemsUnfiltered"}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "UnfilteredItemNameDisplayMode", "sourceName": "ItemNameDisplayMode",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@ItemDisplayHold", "@ItemDisplayToggle", "@ItemDisplayTimed"],
+                                        "values": ["hold", "toggle", "timed"],
+                                        "tooltipString": "@UnfilteredItemNameDisplayModeTooltip",
+                                        "optionId": "gameplay.unfiltered_item_label_display"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ShowItemLevel", "sourceName": "Row AutoGold",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShowItemLevelText", "sourceName": "AutoGoldText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "@ShowItemLevelSetting", "enUS": "Show Item Level"}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ShowItemLevel", "sourceName": "AutoGold",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.show_item_level"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row OfflineDifficultyScaling",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "OfflineDifficultyScalingText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "OfflineDifficultyScaling",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "isHorizontal", "indicatorFilepath", "background", "leftButton", "rightButton", "valueText", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "increment": 1,
+                                        "optionId": "gameplay.offline_difficulty_scaling",
+                                        "range": [1, 8],
+                                        "pendingReader": "monster reads it (set_players)"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row KeyboardQuickCastEnabled",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "KeyboardQuickCastEnabledText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "KeyboardQuickCastEnabled",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.quick_cast",
+                                        "pendingReader": "the skill key owner reads it (d2r_options::gameplay::quick_cast)"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row DisplayActiveSkillBindings",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "DisplayActiveSkillBindingsText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "DisplayActiveSkillBindings",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.skill_bindings",
+                                        "pendingReader": "the skill bar owner reads it (d2r_options::gameplay::skill_bindings / skill_key)"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ShowClock",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShowClockText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ShowClock",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.show_clock"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row LowVisionMode",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "LowVisionModeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "LowVisionMode",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.large_font"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row CameraShake",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "CameraShakeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "CameraShake",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.camera_shake"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row CombatFeedback",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "CombatFeedbackText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "@CombatFeedbackTextSetting"}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "CombatFeedback",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.attack_miss_indicator",
+                                        "pending": "waiting for confirmed combat results and original miss effect",
+                                        "onClickMessage": "OptionsPanelMessage:SetCombatFeedback",
+                                        "tooltipString": "@OptionsMenuCombatFeedbackTooltip"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ColorBlindCalibration",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ColorBlindModeText",
+                                    "calibrationFields": ["text"],
+                                    "fields": {"style": "$StyleSettingsText"}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "ColorBlindMode",
+                                    "calibrationFields": ["focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "states": ["@ColorBlindNormal", "@ColorBlindProtan", "@ColorBlindDeutran", "@ColorBlindTritan"],
+                                        "values": ["normal", "protan", "deutan", "tritan"],
+                                        "optionId": "gameplay.color_blind_mode"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ColorBlindStrength",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ColorBlindStrengthText",
+                                    "calibrationFields": ["text"],
+                                    "fields": {"style": "$StyleSettingsText"}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "ColorBlindStrength",
+                                    "calibrationFields": ["focusIndicatorPadding", "focusIndicatorFilename", "isHorizontal", "indicatorFilepath", "background", "leftButton", "rightButton", "valueText", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "optionId": "gameplay.color_blind_strength",
+                                        "range": [0, 100],
+                                        "increment": 1
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ChatFontSize",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ChatFontSizeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "ChatFontSize",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString"],
+                                    "fields": {
+                                        "states": ["@Small", "@OptionsMenuMedium", "@Large", "@ExtraLarge"],
+                                        "optionId": "gameplay.chat_font_size",
+                                        "tooltipStyle": {"showAfterDelay": true}
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Automap",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Automap",
+                                    "importFields": ["text", "style"],
+                                    "fields": {},
+                                    "children": [
+                                        {
+                                            "type": "ImageWidget", "name": "Divider",
+                                            "importFields": ["rect", "filename"],
+                                            "fields": {}
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AutomapSize",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AutomapSizeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "AutomapSize",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@FullScreen", "@MiniMapLeft", "@MiniMapRight"],
+                                        "values": ["center", "left", "right"],
+                                        "optionId": "gameplay.automap_size"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AutomapFade",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AutomapFadeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "AutomapFade",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@No", "@Center", "@Everything", "@Auto"],
+                                        "values": ["no", "center", "everything", "auto"],
+                                        "optionId": "gameplay.automap_fade"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AutomapFadeAllOpacity",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AutomapFadeAllOpacityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "AutomapFadeAllOpacity",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "isHorizontal", "indicatorFilepath", "background", "leftButton", "rightButton", "valueText", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.automap_opacity", "range": [0, 100], "increment": 1}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AutomapAutoOpen",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AutomapAutoOpenText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "AutomapAutoOpen",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@AutomapClosed", "@AutomapOpen"],
+                                        "values": ["closed", "open"],
+                                        "optionId": "gameplay.automap_auto_open",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row CenterWhenCleared",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "CenterWhenClearedText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "CenterWhenCleared",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.automap_center_when_cleared"}
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        }
+    ]
+}

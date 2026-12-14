@@ -1,0 +1,216 @@
+//! perf sprint (2026-11-22): shader modules of the scene passes without wgpu's runtime checks.
+//!
+//! wgpu writes index / buffer / texel-load clamps and a per-loop iteration bound into every module made
+//! with `create_shader_module`. The scene programs are the original, hash-pinned programs, so the
+//! clamps guard nothing the original did not already do. `D2R_SHADER_UNCHECKED=1` makes the
+//! scene passes' modules with `ShaderRuntimeChecks::unchecked()` (experiment switch, default off).
+use std::sync::OnceLock;
+
+/// `D2R_SHADER_UNCHECKED=1`.
+pub fn unchecked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("D2R_SHADER_UNCHECKED").is_ok_and(|v| v == "1");
+        if on {
+            println!("perf SHADER_UNCHECKED on: scene pass modules without wgpu runtime checks");
+        }
+        on
+    })
+}
+
+/// The WGSL modules one device has made, by their text. The world that follows the
+/// character select stage on the same device builds the same grass, clutter, terrain and host modules again; each
+/// build parsed and validated its text again. A module is immutable, so the second scene takes the first one's.
+/// The memo holds the modules of one device; a call with another device starts it again. Index: runtime checks
+/// off (1), depth vertex contract (2). `D2R_SHADER_MODULE_MEMO=0`: every module made anew, as before.
+struct Memo {
+    device: wgpu::Device,
+    modules: [std::collections::HashMap<String, wgpu::ShaderModule>; 4],
+}
+static MEMO: std::sync::Mutex<Option<Memo>> = std::sync::Mutex::new(None);
+static MEMO_COUNTS: [std::sync::atomic::AtomicU64; 2] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+fn memo_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_SHADER_MODULE_MEMO").map_or(true, |v| v.trim() != "0"))
+}
+
+fn memo_get(device: &wgpu::Device, kind: usize, text: &str) -> Option<wgpu::ShaderModule> {
+    if !memo_on() {
+        return None;
+    }
+    let slot = MEMO.lock().ok()?;
+    let found = slot.as_ref().filter(|m| m.device == *device)?.modules[kind].get(text).cloned();
+    MEMO_COUNTS[found.is_some() as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    found
+}
+
+fn memo_put(device: &wgpu::Device, kind: usize, text: String, module: &wgpu::ShaderModule) {
+    if !memo_on() {
+        return;
+    }
+    let Ok(mut slot) = MEMO.lock() else { return };
+    if slot.as_ref().is_none_or(|m| m.device != *device) {
+        *slot = Some(Memo { device: device.clone(), modules: Default::default() });
+    }
+    if let Some(m) = slot.as_mut() {
+        m.modules[kind].insert(text, module.clone());
+    }
+}
+
+/// WGSL modules made anew and taken from the memo so far in this process.
+pub fn memo_counts() -> (u64, u64) {
+    (MEMO_COUNTS[0].load(std::sync::atomic::Ordering::Relaxed), MEMO_COUNTS[1].load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// `device.create_shader_module(desc)`, or the trusted form without runtime checks when the switch is on.
+/// A WGSL text this device already has a module of returns that module.
+pub fn module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    if let wgpu::ShaderSource::Wgsl(text) = &desc.source {
+        let kind = unchecked() as usize;
+        if let Some(module) = memo_get(device, kind, text) {
+            return module;
+        }
+        let text = memo_on().then(|| text.to_string());
+        let module = module_new(device, desc);
+        if let Some(text) = text {
+            memo_put(device, kind, text, &module);
+        }
+        return module;
+    }
+    module_new(device, desc)
+}
+
+fn module_new(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+    if unchecked() {
+        // SAFETY: the scene modules are the pinned original programs (or their fixed host companions);
+        // the switch is an explicit experiment.
+        unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
+    } else {
+        device.create_shader_module(desc)
+    }
+}
+
+/// Depth prepass and EQUAL color shaders can be linked separately. Keep their final
+/// clip-position arithmetic invariant across links. Both links retain their source operations.
+pub fn invariant_vertex_position(module: &mut naga::Module) -> Result<(), &'static str> {
+    use naga::{Binding, BuiltIn, ShaderStage, TypeInner};
+
+    let [entry] = module.entry_points.as_mut_slice() else { return Err("expected a single vertex entry point"); };
+    if entry.stage != ShaderStage::Vertex {
+        return Err("expected a vertex stage");
+    }
+    let result = entry.function.result.as_mut().ok_or("vertex stage has no output")?;
+    if let Some(Binding::BuiltIn(BuiltIn::Position { invariant })) = &mut result.binding {
+        *invariant = true;
+        return Ok(());
+    }
+
+    // The result type is also used by the entry's return expression. Replace it in its
+    // existing arena slot so that the function and its expressions continue to agree.
+    let mut ty = module.types[result.ty].clone();
+    if let TypeInner::Struct { members, .. } = &mut ty.inner {
+        for member in members {
+            if let Some(Binding::BuiltIn(BuiltIn::Position { invariant })) = &mut member.binding {
+                if !*invariant {
+                    *invariant = true;
+                    // Anonymous structs may have a preexisting invariant counterpart.
+                    // Keep this handle (including all its expression users) distinct.
+                    while module.types.get(&ty).is_some() {
+                        ty.name.get_or_insert_with(|| "DepthVertex".into()).push('_');
+                    }
+                    module.types.replace(result.ty, ty);
+                }
+                return Ok(());
+            }
+        }
+    }
+    Err("vertex stage has no position output")
+}
+
+/// Import the original WGSL vertex stage once and apply the same position contract used
+/// for IR stages. Fragment shaders still use their normal submission path.
+pub fn depth_vertex_wgsl(device: &wgpu::Device, label: &str, text: &str) -> Result<wgpu::ShaderModule, String> {
+    let kind = 2 + unchecked() as usize; // loadperf (module memo)
+    if let Some(module) = memo_get(device, kind, text) {
+        return Ok(module);
+    }
+    let mut ir = naga::front::wgsl::parse_str(text).map_err(|e| e.emit_to_string(text))?;
+    invariant_vertex_position(&mut ir).map_err(|e| format!("{label}: {e}"))?;
+    let module = module(device, wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
+    });
+    memo_put(device, kind, text.to_string(), &module);
+    Ok(module)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use naga::back::hlsl;
+
+    fn hlsl(ir: &naga::Module) -> String {
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all(),
+        ).validate(ir).unwrap();
+        let mut out = String::new();
+        hlsl::Writer::new(&mut out, &hlsl::Options::default(), &hlsl::PipelineOptions::default())
+            .write(ir, &info, None).unwrap();
+        out
+    }
+
+    #[test]
+    fn paired_vertex_marks_only_the_final_position_in_hlsl() {
+        for src in [
+            "@vertex fn main(@location(0) p: vec4f) -> @builtin(position) vec4f { return p * 2.0 + 1.0; }",
+            "struct Out { @builtin(position) p: vec4f, @location(0) v: vec4f };
+             @vertex fn main(@location(0) p: vec4f) -> Out { return Out(p * 2.0 + 1.0, p); }",
+        ] {
+            let mut ir = naga::front::wgsl::parse_str(src).unwrap();
+            let before = hlsl(&ir);
+            invariant_vertex_position(&mut ir).unwrap();
+            let after = hlsl(&ir);
+            assert!(after.lines().any(|line| line.contains("precise float4") && line.to_lowercase().contains("sv_position")));
+            assert_eq!(after.replace("precise ", ""), before);
+            invariant_vertex_position(&mut ir).unwrap();
+            assert_eq!(hlsl(&ir), after);
+        }
+    }
+
+    #[test]
+    fn reflected_vulkan_path_decorates_position_in_spirv() {
+        let src = "@vertex fn main(@location(0) p: vec4f) -> @builtin(position) vec4f { return p; }";
+        let mut ir = naga::front::wgsl::parse_str(src).unwrap();
+        invariant_vertex_position(&mut ir).unwrap();
+        let info = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(), naga::valid::Capabilities::all(),
+        ).validate(&ir).unwrap();
+        let words = naga::back::spv::write_vec(&ir, &info, &Default::default(), None).unwrap();
+        let mut words = &words[5..];
+        let (mut invariant, mut position) = (None, None);
+        while !words.is_empty() {
+            let size = (words[0] >> 16) as usize;
+            let operands = &words[1..size];
+            if words[0] as u16 == 71 { // OpDecorate
+                match operands {
+                    [id, 18] => invariant = Some(*id), // Invariant
+                    [id, 11, 0] => position = Some(*id), // BuiltIn Position
+                    _ => {}
+                }
+            }
+            words = &words[size..];
+        }
+        assert!(position.is_some());
+        assert_eq!(invariant, position);
+    }
+
+    #[test]
+    fn fragment_position_is_an_input_and_remains_untouched() {
+        let src = "@fragment fn main(@builtin(position) p: vec4f) -> @location(0) vec4f { return p; }";
+        let mut ir = naga::front::wgsl::parse_str(src).unwrap();
+        let before = hlsl(&ir);
+        assert!(invariant_vertex_position(&mut ir).is_err());
+        assert_eq!(hlsl(&ir), before);
+    }
+}

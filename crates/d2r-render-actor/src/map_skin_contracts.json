@@ -1,0 +1,591 @@
+{
+ "schema": "face1138-skin-contracts-v1",
+ "note": "Authored host caller contract of the original skin program ps_models_p ActorSkin152 (register -> group/binding, bound constant-buffer extents), copied verbatim from the retained iridia50 export. The VS row (ActorVertex4) and the null-SRV rule come from map_hair_contracts.json and d2r_shader::null_srv. Test map_skin::embedded_contract_matches_the_retained_export re-checks the copy (local fixtures).",
+ "actor": {
+  "ActorSkin152": {
+   "caller": {
+    "revision": "d2r-iridia-explicit-resources52-v2",
+    "resources": [
+     {
+      "class": "constant_buffer",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 10,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 3,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 0,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 2,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 2,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 6,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 6,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 1,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 1,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 4,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 128,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 1,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 129,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 131,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 132,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 6,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 134,
+      "resource": {
+       "kind": "sampler",
+       "comparison": true
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 7,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 135,
+      "resource": {
+       "kind": "sampler",
+       "comparison": true
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 36,
+      "resource": {
+       "kind": "structured_buffer",
+       "stride_bytes": 4,
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 1,
+        "source_stride_bytes": 4,
+        "source_resource_bytes": 4
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 5,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 37,
+      "resource": {
+       "kind": "structured_buffer",
+       "stride_bytes": 1024,
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 1,
+        "source_stride_bytes": 1024,
+        "source_resource_bytes": 1024
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 8,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 40,
+      "resource": {
+       "kind": "typed_buffer",
+       "format": "R32G32B32A32_FLOAT",
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 512,
+        "source_stride_bytes": 16,
+        "source_resource_bytes": 8192
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 42,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 11,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 43,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 12,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 44,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 13,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 45,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 15,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 47,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 16,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 48,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 20,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 52,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 21,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 53,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 22,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 54,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 23,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 55,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 24,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 56,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 30,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 62,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 31,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 63,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 32,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 64,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 33,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 65,
+      "resource": {
+       "kind": "texture",
+       "dimension": "cube",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 34,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 66,
+      "resource": {
+       "kind": "texture",
+       "dimension": "cube",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 37,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 69,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 39,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 71,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 40,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 72,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 44,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 76,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 45,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 77,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 46,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 78,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 47,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 79,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 48,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 80,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     }
+    ]
+   },
+   "original": {
+    "original_dxbc_sha256": "e961dcf8b85b6536eb9375d3a71c77ee0b709c42f9ae541f7ff2cf6d8e4521d6",
+    "original_resource_sha256": "af7daf1fd88d3e76460e2a22e497eedcd3e4a4e94299654b21bcf717196d958a"
+   },
+   "retained": {
+    "path": "artifacts/rust-migration192/iridia50/resources52/exports18/graphics/actor177-ActorSkin152-v1.ps.caller.json",
+    "sha256": "78dd4ddccd733a2f71357d56e07eb85227f1a6d9214e3d9ed558016c126b271b"
+   }
+  }
+ }
+}

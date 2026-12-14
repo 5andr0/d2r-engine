@@ -1,0 +1,9 @@
+/target/
+/.native-deps/
+# Acquired vkd3d / SPIRV-Headers dependency roots of support/shader-compiler (build inputs, never committed).
+/support/shader-compiler/vendor/
+_deps/
+__pycache__/
+
+# Local working files, never committed.
+/.workspace/

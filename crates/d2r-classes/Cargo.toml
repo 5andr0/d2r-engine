@@ -1,0 +1,19 @@
+[package]
+name = "d2r-classes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Every hero class and skill of the install, the generic skill chain and its listing (pure CPU)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+d2r-assets = { path = "../d2r-assets" }
+d2r-animation = { path = "../d2r-animation" }
+d2r-audio = { path = "../d2r-audio" }
+d2r-bestiary = { path = "../d2r-bestiary" }
+
+[[bin]]
+name = "classes-list"
+path = "src/bin/classes-list.rs"

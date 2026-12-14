@@ -1,0 +1,16 @@
+[package]
+name = "d2r-xr-rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# VR hands: VR hand, finger and arm retargeting onto the installed hero rigs (pure CPU, no OpenXR yet).
+# Shared by d2r-client and d2r-es through the engine; the OpenXR session (phase 3) comes later in its own crate.
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+glam.workspace = true
+d2r-animation = { path = "../d2r-animation" }
+d2r-motion = { path = "../d2r-motion" }

@@ -1,0 +1,11 @@
+/* Authored restricted DXBC module configuration; upstream C sources unchanged. */
+#define PACKAGE_VERSION "2.1"
+#define VKD3D_VCS_ID ""
+#define HAVE_STDBOOL_H 1
+#define HAVE_INTTYPES_H 1
+#define HAVE_STDINT_H 1
+#cmakedefine HAVE_STRTOF_L 1
+#cmakedefine HAVE__STRTOF_L 1
+#cmakedefine HAVE_PTHREAD_H 1
+#cmakedefine HAVE_SPIRV_UNIFIED1_SPIRV_H 1
+#cmakedefine HAVE_SPIRV_UNIFIED1_GLSL_STD_450_H 1

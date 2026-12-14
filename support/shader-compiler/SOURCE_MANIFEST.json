@@ -1,0 +1,2522 @@
+{
+  "schema": "d2r-shader-compiler-source/v2",
+  "source_only": true,
+  "compiler_license": "LGPL-2.1-or-later",
+  "game_data_included": false,
+  "native_binaries_included": false,
+  "tracked_content": "Authored glue, retained legal notices, source pins and hash inventories only; no unmodified library/header source",
+  "dependency_source_storage": "Acquired dependency root; vendor/ paths below are relative to that root, not committed files",
+  "dependency_files": 486,
+  "vkd3d_upstream_files": 483,
+  "khronos_pristine_lf_files": 3,
+  "refs": [
+    {
+      "path": ".gitattributes",
+      "bytes": 198,
+      "sha256": "27fee6adfc513cc8afe971ae83ff4a3b675565fd460bc87546cac4bb9ff19c10"
+    },
+    {
+      "path": "AcquireSources.cmake",
+      "bytes": 14782,
+      "sha256": "8133bc60ddda5a254ddef8d1d7d555a4b354d25b895dd84e53b77e1baf10edcb"
+    },
+    {
+      "path": "build-macos.sh",
+      "bytes": 4178,
+      "sha256": "47f9b187eda5c72c3835aae7926da54bd8d84a7f04747a1d27fc47bf92ec6202"
+    },
+    {
+      "path": "CMakeLists.txt",
+      "bytes": 3608,
+      "sha256": "520c2896ccabd338cacd36b09a5c83524c19c2b1795fb2b210bceff83c1ee7df"
+    },
+    {
+      "path": "module/config.h.in",
+      "bytes": 394,
+      "sha256": "cb962f2c57ffbbaffde8e62c7e7fa4140852a64887154a21089706b9b52e3673"
+    },
+    {
+      "path": "module/unsupported_hlsl.c",
+      "bytes": 814,
+      "sha256": "43e81d9d5f9c1dedf5f7e93746f1d4b4507106bfc053a7eca4abeaff7c4fdeb6"
+    },
+    {
+      "path": "module/vkd3d_version.h.in",
+      "bytes": 99,
+      "sha256": "f315e9d53978646d6204780ccaf5bf8961eb131f487371dc3a81c6445848a6d9"
+    },
+    {
+      "path": "module/windows/unistd.h",
+      "bytes": 161,
+      "sha256": "39fe2e318bd4498015b584f52e4fec4a15031ae3304c478fc97482186633ae0e"
+    },
+    {
+      "path": "notices/COPYING.vkd3d",
+      "bytes": 786,
+      "sha256": "1f69abfaeee0131bba28ad72d87683a223743d8c9ee1da113fde10cb082f3c91"
+    },
+    {
+      "path": "notices/LICENSE.SPIRV-Headers",
+      "bytes": 23503,
+      "sha256": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613"
+    },
+    {
+      "path": "notices/LICENSE.vkd3d",
+      "bytes": 26530,
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+    },
+    {
+      "path": "probe.c",
+      "bytes": 4965,
+      "sha256": "6c7e5bf20894f81781c3c4e9a73d9ef547c3f00b8eee67f48d46fc7980a91545"
+    },
+    {
+      "path": "README.md",
+      "bytes": 4280,
+      "sha256": "14c89bc49bd67b47f0bd23536d043e813b3365a47cecd618a18445535ecd6835"
+    },
+    {
+      "path": "SOURCE_PROVENANCE.json",
+      "bytes": 2992,
+      "sha256": "48a1694bdff03b0b4995ba164d6f1f329e40a9ca0547e36e81ce0b646a82c2a2"
+    },
+    {
+      "path": "VENDOR_SHA256SUMS",
+      "bytes": 55892,
+      "sha256": "30a26d23105cbde904a011a9e6d12a5d3b29cc152d3177b2e0cfe28eafdbd003"
+    }
+  ],
+  "dependency_refs": [
+    {
+      "path": "vendor/SPIRV-Headers/LICENSE",
+      "bytes": 23503,
+      "sha256": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613"
+    },
+    {
+      "path": "vendor/SPIRV-Headers/include/spirv/unified1/GLSL.std.450.h",
+      "bytes": 3087,
+      "sha256": "d18a932ee97c268a57e33134651d554dbe71a5654b975e89e9e9487fa59ac9df"
+    },
+    {
+      "path": "vendor/SPIRV-Headers/include/spirv/unified1/spirv.h",
+      "bytes": 327909,
+      "sha256": "89d2d87a097c2d6bca8422586122d5c1c5fee51adcc7faea4ada066a347896ce"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/ANNOUNCE",
+      "bytes": 29784,
+      "sha256": "36b3d8c2246350f493a4fc6ecede57a4820c0bd2765a8bf98a2948c729b01f60"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/AUTHORS",
+      "bytes": 699,
+      "sha256": "0ce4d5c704e7c3261735a39e6ce8879cc4806c97953e5de61d99b48180b29243"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/COPYING",
+      "bytes": 786,
+      "sha256": "1f69abfaeee0131bba28ad72d87683a223743d8c9ee1da113fde10cb082f3c91"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/ChangeLog.md",
+      "bytes": 90714,
+      "sha256": "7bf5139e42aea231a0e8bd5e33ac773129bb8e668dc6cdcb37b76f2d798a05ac"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/Doxyfile.in",
+      "bytes": 731,
+      "sha256": "d0b1aa9ba5234f9f76a16d81fe45d4ec3931ef4376d2e3fc1ae22a05f9163a87"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/INSTALL",
+      "bytes": 15752,
+      "sha256": "e07808836b9bd90b07bc32117cde46b06821ff718514f575719a0ec5c306a24a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/LICENSE",
+      "bytes": 26530,
+      "sha256": "dc626520dcd53a22f727af3ee42c770e56c97a64fe3adb063799d8ab032fe551"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/Makefile.am",
+      "bytes": 30310,
+      "sha256": "c7ff97ab1a46df7b4d26bae9fba017dff19c8570c21e7192e7e679c3b59cce04"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/Makefile.in",
+      "bytes": 204465,
+      "sha256": "37f43e9ddd0b326f2ac1e2f5ec6d93d423e7786f3fa917c88783b00f5be87a3d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/README",
+      "bytes": 13449,
+      "sha256": "61704f2ae1db7e42889c63e60cb8e0a6e4b1d922d99364cfa3b09dfa1c182930"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/aclocal.m4",
+      "bytes": 66603,
+      "sha256": "ef33a3cd941e6a566cb95c523e3fa2800d2e631d12332e046f9ff30fac53e655"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/ar-lib",
+      "bytes": 6465,
+      "sha256": "8e211dd0df621bf4985c1d3466548564a835e379acfc12dc0c1009ced4f90417"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/compile",
+      "bytes": 8064,
+      "sha256": "92ed7feeda61ad958dc3c4cc4efd724e1414482f1cad60b74b09e0633a93dfd6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/config.guess",
+      "bytes": 50743,
+      "sha256": "e3d148130e9151735f8b9a8e69a70d06890ece51468a9762eb7ac0feddddcc2f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/config.sub",
+      "bytes": 39713,
+      "sha256": "11c54f55c3ac99e5d2c3dc2bb0bcccbf69f8223cc68f6b2438daa806cf0d16d8"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/depcomp",
+      "bytes": 23700,
+      "sha256": "ac3ae010382a83144ff6ec1a4c368a3f16a14ea2b12751aa73ddfb548d931574"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/install-sh",
+      "bytes": 15442,
+      "sha256": "776876b3909b096439109a4c7642eb0f9100f6ba3fb42fa93d05351e50a0a7ef"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/ltmain.sh",
+      "bytes": 337407,
+      "sha256": "dfb3dd936ea0fd7d44d2c700b93369305890bb0375020b2589fc11fc0d34d884"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/bin/missing",
+      "bytes": 7733,
+      "sha256": "4f17c4a66ec5b8000d44573a576f6b5d9c0c84848e8fd1286f84a52f439db4e9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/configure",
+      "bytes": 692362,
+      "sha256": "3cd31ed334f013cbd47bb61bac0cebc6c90be6e8c5880637bc38a902d9c877fe"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/configure.ac",
+      "bytes": 11126,
+      "sha256": "42322ba6ad10f6d461ffa62ccfbd651e5b0ce7f28ff245d8eaebf3fb81343b11"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/crosslibs/d3d12.cross32.def",
+      "bytes": 180,
+      "sha256": "f6700a9a1d08d3e0463e2ccd86c63ac4dd7522ac530681fe464b88d6523292f1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/crosslibs/d3d12.cross64.def",
+      "bytes": 169,
+      "sha256": "e6041ebd66951d4176968b7d5afcd18681836c12ccfe1f90beedde7c4b927b62"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/demo.h",
+      "bytes": 8696,
+      "sha256": "f088c92ebad8a05c30067638878750896ce39d8aee6ae5087b88cbcfa572df0a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/demo_d3d12.h",
+      "bytes": 7372,
+      "sha256": "39efb92c13e0090c5ea868c2ff603ad0f86c6a8a1fffb642759ce82d53c1cef6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/demo_macos.h",
+      "bytes": 9833,
+      "sha256": "628315dd646dc98ef5c13c13d6fb3085043627ae2dc902e5460d5cdc7b268840"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/demo_vkd3d.h",
+      "bytes": 20211,
+      "sha256": "32cae93556976b671edc8343c964a14c5dcc4928b7c0ef6bda2a02590777e0d4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/demo_win32.h",
+      "bytes": 7330,
+      "sha256": "a5ecc8bd8582ab79f331e25c50dd8010e08309b10f585d849017bf113cd7d72c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/demo_xcb.h",
+      "bytes": 8069,
+      "sha256": "c3228d4446be5417821e2a7fd4adb7f69fa04027fa158b40052050f5bcb894c2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/etl16-unicode.h",
+      "bytes": 11574,
+      "sha256": "b701241090a591df2b97504c7307a0ee5fc72e57b2494421161b0987b7dba8d3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/gears.c",
+      "bytes": 33266,
+      "sha256": "e9efd46e2c884ede9cff11ea65c1613f41eed5b72af0ab9128a781491d975305"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/gears.hlsl",
+      "bytes": 2165,
+      "sha256": "8c3b72077f1c25be7ab8e50ec7ea18e017c7d93c047c76a37335a4e43ee8c369"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/make_objc",
+      "bytes": 4474,
+      "sha256": "1fc463de41df474bccb775815e652aaf6e8cc53b7d9acf4be960bce7ec3c3b78"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/teapot.c",
+      "bytes": 41535,
+      "sha256": "0afbb53fd66aa259d213d929a951f8072a89d8b29385b185a1cf96fcf13649c9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/teapot.h",
+      "bytes": 8203,
+      "sha256": "ae55ff7cdf616841b4a29972d0fecad416b1b44150183287accc9d1e9464c063"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/teapot.hlsl",
+      "bytes": 8065,
+      "sha256": "cb7508fb766ba39fa003bdefbcc799582ed8000928b129eb8b216eee42fbc5ce"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/text.hlsl",
+      "bytes": 2952,
+      "sha256": "910d020694521439762bb14ff63246199a8064016434116b1f7eec177a6c83c6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/triangle.c",
+      "bytes": 15667,
+      "sha256": "b479b5f26e4a7ca4ca2734183c2d7882bebb71278d2543ce796f28dffaf3d0bc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/demos/triangle.hlsl",
+      "bytes": 2340,
+      "sha256": "731c79a76f52851eb4cd34ea255e7268a1744575a2b0dc13d97b578f48cc5fd9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/config.h.in",
+      "bytes": 7723,
+      "sha256": "b529c2eb7127a1f3eefb916d91c0fee997cf5ad5d02b14a7da2aa9d827c21c15"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/appkit.json",
+      "bytes": 7926,
+      "sha256": "ef5cc7b26aa45cf0e5b994398faebbf609c1f8e81d80a2e2885b6731986ee387"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/foundation.json",
+      "bytes": 1524,
+      "sha256": "523c05804a588ca016f76d710c5406391fe194de6ee34168998a8eff38e42b2a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/list.h",
+      "bytes": 8183,
+      "sha256": "0a26ad30970b147c06f2068e6e419f88b638db03414aed653fc4df594ef73ae7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/quartzcore.json",
+      "bytes": 1495,
+      "sha256": "b0579dbbc3faa66d98851c6e3f3c3749b2e6bf21ea7cd76be2da36018199371c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/rbtree.h",
+      "bytes": 10415,
+      "sha256": "7a9096144091e0ac49827bc554b192879a72b288df0c5c0525bb19ee798baef1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/spirv.core.grammar.json",
+      "bytes": 560065,
+      "sha256": "4de2ef3e72c19d2a2f8947c4b7e1be889e5bfc77e7e9c68763b63d609110ee97"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/spirv_grammar.h",
+      "bytes": 367082,
+      "sha256": "6247dcb53332a3498edc9493e5267cd9ab88a0ab61d38b07e3958460ddcec44b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/vkd3d_blob.h",
+      "bytes": 1001,
+      "sha256": "ad593430382d73af3e87f28358f576a602e2c72b9a3b3e13ebb1963db50ad6fd"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/vkd3d_common.h",
+      "bytes": 25098,
+      "sha256": "3d2d4688656a633a20cabff7452cf2922ddbaa1bdd2034697b017c8304d9af7a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/vkd3d_memory.h",
+      "bytes": 2028,
+      "sha256": "da59a05c9be041d21e754f2cea84fd0d4015dffef7eb14ba0fa3b0a305616652"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/vkd3d_shader_utils.h",
+      "bytes": 3095,
+      "sha256": "7bb1eaf8bf6ac95fda151e51d9e972e60fbafc2ee103be7e7ef950c6c48f1163"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/vkd3d_test.h",
+      "bytes": 15114,
+      "sha256": "54c703ba1f359788598df9bc3f4a69730db4a7e7a9ba95ca332570803404f404"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/private/vkd3d_utf8.h",
+      "bytes": 961,
+      "sha256": "d720501047172fa7c5d7d83935e5cbf062d9bb42d95585d9c78d2b9645b98f09"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d.h",
+      "bytes": 20466,
+      "sha256": "76306417111f4332536576e887ce146f48581ca0d7d53cd08e340c6230bdf0a2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d10_1shader.h",
+      "bytes": 11643,
+      "sha256": "3ad9d930a7fa479e223f83b87e70131c2b0cd1d083d47240779929a2688f6107"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d10_1shader.idl",
+      "bytes": 1949,
+      "sha256": "08ceef27b0127d572cefb1e1a7af1d520d277a8050ca888b10cbd81b5c1397bc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d10shader.h",
+      "bytes": 21205,
+      "sha256": "ad40c0f544a311042eb1fbef01676807e8370915e90d6cd49c498c5b8211cd8a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d10shader.idl",
+      "bytes": 7871,
+      "sha256": "ea3f03cde66553b8a7cbeeafa700dd1e119ea929cd8f29ba2c4da233f60c9388"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d11shader.h",
+      "bytes": 71904,
+      "sha256": "150b5a7ed4703c9affd33c56e8c818af84fdf47aa84ed6c975f4f2eaa3b39715"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d11shader.idl",
+      "bytes": 14786,
+      "sha256": "9e0723504bfdba072c396680ec9054e8a775a13962cce3c26a3339721539eb09"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d12.h",
+      "bytes": 1232922,
+      "sha256": "0f8d37e03931a6d228dba9a4a1f99e9e8b271c0ab9ef7a964eceef66c0405d18"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d12.idl",
+      "bytes": 179547,
+      "sha256": "f3b8104b9d7fcb1a7e08f0ddb577624c62fd991efb2e7d265d487217c5d13ebd"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d12sdklayers.h",
+      "bytes": 137603,
+      "sha256": "5512f565d56d6772ab6d8b8b7a78c50f7673d1d87b07edb51b035bc2d16ecdae"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d12sdklayers.idl",
+      "bytes": 69157,
+      "sha256": "3e6e6ced2b0e7a83552ea47e3c8e85a20fb55769bf97471d9f33d2a54b63417b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d12shader.h",
+      "bytes": 42769,
+      "sha256": "9803394fa2a3f12fd88b5292e6f3739c1cd866aa66cd60d6fc192c564e5aba0a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d12shader.idl",
+      "bytes": 9056,
+      "sha256": "8ec34bacc028a3243719c467aca25fbcb08dd95c6bea2f211a57c70fa1afef75"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3d9types.h",
+      "bytes": 7699,
+      "sha256": "31e6ffa0ed28f87447485ff9c0e36bba0742407805d0b55bc16e482002ca5c0f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3dcommon.h",
+      "bytes": 22703,
+      "sha256": "6ba468f989afd3f9e79d4464a1cfa2c22a70035a49cbdb282a23220ca483c478"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3dcommon.idl",
+      "bytes": 14896,
+      "sha256": "4767394d64bf716bc8dd1a0efe35fc46b6c369c81d6f33468f85044446fa8fd3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3dcompiler.h",
+      "bytes": 5560,
+      "sha256": "aff2dee7c69e6dd95253e49167ee01a2234fea1e532b2a0367e2c1def2830954"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3dcompiler_types.h",
+      "bytes": 1561,
+      "sha256": "75aa5e32dbb5c653f4ef31a98725312efde82548d40b9fa1fd781a5974f9c42a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3dx9shader.h",
+      "bytes": 1926,
+      "sha256": "87b1afc61549af6b4a4716973bc325bf252fa056eaa120e514262a1c320542b5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_d3dx9shader.idl",
+      "bytes": 1953,
+      "sha256": "e5361fdc2caf4c41cd9b2f5653a1fef5ea7b41cfb937c80761cf48b447b98583"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi.h",
+      "bytes": 43007,
+      "sha256": "e39fa0076ddf2eaf4bbace3f5c6a7b40eeed04c3fe2d81a0b93170aa2d4abeb4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi.idl",
+      "bytes": 4927,
+      "sha256": "5144ba52676856571d357f7c2be80903d7483da14697c2556f23db70583010e0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi1_2.h",
+      "bytes": 30102,
+      "sha256": "a683292d1c40f22e05e11e90eee1e94b65e8245bb2329d87b0567b292aacdcf5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi1_2.idl",
+      "bytes": 3802,
+      "sha256": "699d6c1faac263e752b6f508afa8b1a40ba7d220a517066fab123d50be0f238e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi1_3.h",
+      "bytes": 30521,
+      "sha256": "5d6905f2394e280091be6173b7053cf5ace7eb307ca90a7a5fa5f09aa1d15a84"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi1_3.idl",
+      "bytes": 1628,
+      "sha256": "068d7bcf3050cdca93f2feb90d309bfbc3755accd61d9e7120e6baa36b2542f1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi1_4.h",
+      "bytes": 33526,
+      "sha256": "4b6ab40f1b4856be7d5e3d01bb1c1f560e288a0b83211c602a627ed1c7ca12c2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgi1_4.idl",
+      "bytes": 1642,
+      "sha256": "504c2d9bd38b20614d6ecea31e4b95a0f06209577522a3b4d2bcec461a07ac12"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgibase.h",
+      "bytes": 968,
+      "sha256": "7565e70e427466007ad91002b6e9221e0fdcff32c077c8fefe3e1954867532a6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgibase.idl",
+      "bytes": 1228,
+      "sha256": "5ef4d5d70974bed3207b91d601d281c629ae2331fd86f8dcd12ad3e4e9524430"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgiformat.h",
+      "bytes": 5002,
+      "sha256": "623ab6954867b6dbdb62f5d73b84fbdee0566a00e71c80605a0733841d89f6b3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgiformat.idl",
+      "bytes": 6927,
+      "sha256": "98c7a5c0830bf380ab000c68eb4f8716c868c7577e60fe0bdd5181b7bd306c1b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgitype.h",
+      "bytes": 1535,
+      "sha256": "8c5752319326ec46d4f7cae6ab0ab87a8e89aecdacee36e43267b446128f13f6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_dxgitype.idl",
+      "bytes": 1824,
+      "sha256": "29799ee3b99c06030073a048522b22c962c4792abea5740560421cdbe581e7d6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_shader.h",
+      "bytes": 137398,
+      "sha256": "27bb621f86f2d4b2bd0aa1efe169c88551dc3a0f2914196617d74acc3798c89c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_types.h",
+      "bytes": 2649,
+      "sha256": "c3e55c06f6fbfe9523d3a35b0ecad474fcdc20fd8dfb077decf951e4659128d2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_unknown.idl",
+      "bytes": 1543,
+      "sha256": "424d398b3d6eadd0b5f3ee8ee0d89c1a4da3c1a8ed072f2166912fa55f89447a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_utils.h",
+      "bytes": 8333,
+      "sha256": "e655a67809f670db95793f0aaf6e2adb1616a1c93f800b7503f6b23c9694fe0e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/include/vkd3d_windows.h",
+      "bytes": 7945,
+      "sha256": "9ec351c4a8bc51e9b290cd417ecc54c8c7faffd330bf55127f9ef721816c7455"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-common/blob.c",
+      "bytes": 3727,
+      "sha256": "6d70c648e0bc864bc3d278034f56beca81715f5366997c22a28c1b83d12d3190"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-common/debug.c",
+      "bytes": 12957,
+      "sha256": "205c251723176fedbf5b571efd1e4693c12056b861ee28aa8e6feafd021ff7d3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-common/error.c",
+      "bytes": 1703,
+      "sha256": "0d22b3f957c186952473c0c20b284b0f29cf59c0bc346bef5d64d97be1dcdbc9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-common/memory.c",
+      "bytes": 1607,
+      "sha256": "586b645052200f19464a7a3b72c221f9dff75036eb987d3e2a7b5cb693282ea6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-common/utf8.c",
+      "bytes": 3677,
+      "sha256": "e7be320bc67f8d5ba50a2fe99dd90d1e2d47fb4e15a40d0a02ee2315c5aeb441"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/checksum.c",
+      "bytes": 10151,
+      "sha256": "4f44212d7a29417583d3b89728e28c597ade13f883227cf1ed21644252a02a13"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/d3d_asm.c",
+      "bytes": 93438,
+      "sha256": "fb88f6396ee9b8ea24b094200ac7014147fd77f6f5a1800184450405c5d9c2f1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/d3dbc.c",
+      "bytes": 101087,
+      "sha256": "13105ac4f7cbdcb6d67179e5d827cd5674c90fb1a96444b0e1c32cb6197410d0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/dxbc.c",
+      "bytes": 65116,
+      "sha256": "27ca9b8425fe6521600b7ccbb4de2891e3da278ab8ec6ff7482656efe32f5469"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/dxil.c",
+      "bytes": 420422,
+      "sha256": "9b577e8525660cce1a431650501869c1894bf2b2cb60b76d96fb3741c4995028"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/fx.c",
+      "bytes": 213955,
+      "sha256": "12765a9dd1569aa1c6f1b7e5b01a4ff8759ac1edea8b6b7400933d5ff5ec13b5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/glsl.c",
+      "bytes": 115115,
+      "sha256": "5f81c3dcd74415bba2562551b785a1b4646e6ad709c05e68154cb91bc39b69a1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/hlsl.c",
+      "bytes": 180595,
+      "sha256": "c76b5227592d0e6345a9b342d88fb4d8477a0ddc0e04ab0c5e2e62add89c7d62"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/hlsl.h",
+      "bytes": 77793,
+      "sha256": "142ae96a0f46b00500f7f485bc0eb57e3a073619f2970cfd7e34cada3a9a3f1f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/hlsl.l",
+      "bytes": 19688,
+      "sha256": "3850824807ff696f724b3c0595504a5b48c250861b10b62eec38791813dddf13"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/hlsl.y",
+      "bytes": 345751,
+      "sha256": "03bf308f1cb129015624e9a8dfe3c75dd5828d73aec36227e842b2cf2e205301"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/hlsl_codegen.c",
+      "bytes": 614889,
+      "sha256": "6d54bdf032d41dbf05888e38ca41e91ad2949d36a344e8a47c6e27d09951abe3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/hlsl_constant_ops.c",
+      "bytes": 62355,
+      "sha256": "91bc7a0b404b0eaa75454851556864410a9e47d0c3ee5e208df6efac8ebc2868"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/ir.c",
+      "bytes": 673342,
+      "sha256": "a7dbd41ca82bdb8d64e5cb7abcb3742811e0e034748794f75fc5abbe35ce162a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/libvkd3d-shader.pc.in",
+      "bytes": 242,
+      "sha256": "fa1dc79ed93c88b4a80e34c27f049b5610cac38dcf16752298115b0221036399"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/make_spirv",
+      "bytes": 5738,
+      "sha256": "264753c7fc6d326c4a699fabf61ce865f3d69e37a600ac119dbf170557172baf"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/msl.c",
+      "bytes": 97366,
+      "sha256": "30e9e52eaf5bf57d8a8bb2ce4ebf296a6dbce4ba75dd9e9aa2a0bbe54572f4f9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/preproc.h",
+      "bytes": 4471,
+      "sha256": "05c8427862789fdf581fecea4f38cfd6a80bb5a6a3cfcc0a1b03d5ceac3791c6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/preproc.l",
+      "bytes": 31453,
+      "sha256": "d7b8c75751e2f8cec9f79aadf2a6ba61ffe3af7dfe8f271aa92d962caa477aee"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/preproc.y",
+      "bytes": 17674,
+      "sha256": "6d51044486832fa38ddf538ce199579bcf2ffaf361ca5c6ae722ba8ba484cd28"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/spirv.c",
+      "bytes": 440596,
+      "sha256": "8b3aaa79d65011d9f4a3e190a6e4dea4dab80f696f43c7b0c89f3a9147dab41e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/tpf.c",
+      "bytes": 199886,
+      "sha256": "bfcb1fbdca545b8e5febdf4064d1ccee6d09e105c2294c551fd71824e85d1b3c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/vkd3d_shader.map",
+      "bytes": 888,
+      "sha256": "cfd8cecb7e42556f203549cc60f5a3947c74c9db19db31d4fc6b717c20de3d3d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/vkd3d_shader_main.c",
+      "bytes": 83726,
+      "sha256": "7cb33f12549f22f20717575aa0fe11bd363231df8351b5cf3942b90df9f1be24"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-shader/vkd3d_shader_private.h",
+      "bytes": 83019,
+      "sha256": "775dfb70aba299ed2371ddf6623d90298a304aea63a68c4f93ae8db1d44c70fa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-utils/libvkd3d-utils.pc.in",
+      "bytes": 241,
+      "sha256": "a83c5ccde8438f315be33c405ac36116d363d3318c198a0cd2e96cf670b42d26"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-utils/reflection.c",
+      "bytes": 60560,
+      "sha256": "ea41e62947135449ca8353035d93fab938af9e101da4d5277b735d20e5e41383"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-utils/vkd3d_utils.map",
+      "bytes": 769,
+      "sha256": "5fb8e8a97ab878521d8310826b3ffa695615b689ae79c248eb695ef4c6c0e4f1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-utils/vkd3d_utils_main.c",
+      "bytes": 38871,
+      "sha256": "26426801621a666aacd0b57e005e4c2f8852be963b34a568d4e8608bffb20b8d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d-utils/vkd3d_utils_private.h",
+      "bytes": 1313,
+      "sha256": "e270967cc4228c484001bef5b6c7b4c9452269528e35d3cd41df24fcc6daf8bf"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/cache.c",
+      "bytes": 6980,
+      "sha256": "26b2568937d7dddba3b885581914e11be48ccea62c77af7d5030bd34702c6a7b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/command.c",
+      "bytes": 302180,
+      "sha256": "e3f022ff576a7d8187f79ea85572e168e52781a144db995f2e46a494842df6fb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/device.c",
+      "bytes": 245009,
+      "sha256": "c6cb281ba0050c1cd723519eb93d5efd3632e61964fc88fa2b62d68cc9fa7f4a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/libvkd3d.pc.in",
+      "bytes": 221,
+      "sha256": "8583a956b1677211ed697d4da1c8b43569f1cdcf71830deb5a1ec92ed0342320"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/resource.c",
+      "bytes": 188702,
+      "sha256": "5e1550f3aed0d988aa669025dfb9096e2eeaf7790c0e95fadd662c2be4efb275"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/state.c",
+      "bytes": 173520,
+      "sha256": "80e23abf0f6a0cbe93d9c0767bb24d5b1aa3b2e0dfbe5ff62bd1502cbf51d820"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/utils.c",
+      "bytes": 43415,
+      "sha256": "4cbd0b6d4342bde560701675e35f906ffff21f5fbf439606e481d8472388f562"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/vkd3d.map",
+      "bytes": 771,
+      "sha256": "cf6c709b58cc1e8a5044799dda7bf8932f0da3b85ea6032917c64a239c49ad2e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/vkd3d_main.c",
+      "bytes": 18051,
+      "sha256": "be125f9bb94795af5f32c9b9690af2106780ef03921bbd3184331f081e099a53"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/vkd3d_private.h",
+      "bytes": 57458,
+      "sha256": "dcbddff80bc4108d2b3efb410a336cda585a65709663ec04a7efeed8e048b011"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/vkd3d_shaders.h",
+      "bytes": 6678,
+      "sha256": "a69ad8ff919973935235eca20f82fd7a548839cd5f0c24f8985cd99d0f0b26ea"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/libs/vkd3d/vulkan_procs.h",
+      "bytes": 7762,
+      "sha256": "6ab77b0318f25e3debaf2a9787ef7840bef2ed58a3c14a856409fa4374956ef0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/ax_compare_version.m4",
+      "bytes": 6571,
+      "sha256": "31bdb8d266fcceff318418bac3b5e4a7d36451e0c6ebcbbd50af7598725cc899"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/ax_prog_doxygen.m4",
+      "bytes": 20498,
+      "sha256": "f8c782e54bf5997680678641557716c80926780bcb23a1a792b4cfea92286825"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-cflags.m4",
+      "bytes": 741,
+      "sha256": "60c5bc66123d0de0ba79709d2d61c2da7c422b3e591ca5758415285307c4a3aa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-functions.m4",
+      "bytes": 2167,
+      "sha256": "9bdfbe21fda78a64ffda25d20cdd3bfe2bdb2aa49e8fa12d4cbff35337d72ee4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-mingw-prog.m4",
+      "bytes": 1628,
+      "sha256": "db038385b5ee4e7313cb09c2a28169cd84f1e2cd90268ad969d6bec2fa3094cb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-perl-module.m4",
+      "bytes": 296,
+      "sha256": "6096465d07764d5540a35d9067661f8ae2802c2b75bedcbe80f89191988670d7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-pthread.m4",
+      "bytes": 799,
+      "sha256": "88af588d7149620d62639ba727a2ae9eccaac0686dc3cd4aac3247a2b6621156"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-soname.m4",
+      "bytes": 2746,
+      "sha256": "772c2cca50ac6df861e542db64e5886de1041cd0c92b4821df79733c7ce8fe4e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/check-vulkan.m4",
+      "bytes": 894,
+      "sha256": "261aff2dc10b743a8447f7221c2ddba6529f3efeb40188f785cd4f5a8cefecc6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/ld-version-script.m4",
+      "bytes": 1660,
+      "sha256": "6eeb7d43f563b61689a34476a93fe8d2a8fd6f458e67b08cfa97297ae8034eb3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/libtool.m4",
+      "bytes": 311813,
+      "sha256": "467f27ce41c9b69519ddade6c3f9ebe360633591c3402430db69c0e7a48e7206"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/ltoptions.m4",
+      "bytes": 15441,
+      "sha256": "4cc29b667909fcde7a08c984367bce1a1902c860acf8774794484a2e1adeb07b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/ltsugar.m4",
+      "bytes": 4395,
+      "sha256": "4f022724d2703c0c318eed04e04e833b82761b0a0cc02c865d0b7c1e5b2c6aba"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/ltversion.m4",
+      "bytes": 714,
+      "sha256": "40207e691ec7d3f06cedd592e50e44d7bc187b21ad791aeabdd50871b6606799"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/lt~obsolete.m4",
+      "bytes": 6151,
+      "sha256": "5a416905cc27c5d99ff81b61b9cf6a85c168b80178bb88f4c3eaf2e8f76c8cac"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/vulkan.m4",
+      "bytes": 747,
+      "sha256": "0f8446b3df6d20749da23f39bd385f843dcee690c5e7629a16ec7400f46cb4c6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/m4/widl.m4",
+      "bytes": 492,
+      "sha256": "4f5a80770a280a6817c0a3aadbf4f191f0fe6881a5364a007c40d6879a9111c5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/programs/vkd3d-compiler/main.c",
+      "bytes": 33066,
+      "sha256": "cab24a00a306da8afa29a04e83b1f41c68ac78e28448aad7f0da4640ad6348b8"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/programs/vkd3d-dxbc/main.c",
+      "bytes": 22712,
+      "sha256": "0b5a40c61e99be1cf8958fc728f526a4ac059b7d24b1e4262a85efa739c635d9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3d12.c",
+      "bytes": 1960164,
+      "sha256": "b5d19af0cdd7ea30d3c2e57f92ad242713b73838a104dd21aee7420ec26447dc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3d12_crosstest.h",
+      "bytes": 35864,
+      "sha256": "bf9ef35e09da6c5b7b882bc7fbd583b0ff78294b178761b9077d2c9e1a3c98aa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3d12_invalid_usage.c",
+      "bytes": 12886,
+      "sha256": "7dbda1dfd7bfbd88b8678073547d1e542875774b46052e92f67aa67b0c4fe9f8"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3d12_test_utils.h",
+      "bytes": 58638,
+      "sha256": "81e23d0f380af54b289336451aad79d1145ad8531b22d121cca9491c168952ac"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/bool.shader_test",
+      "bytes": 2140,
+      "sha256": "afc266d5ce307630e54a0dba8d5350a0a5e447a5e114ea12e9c0679f74f4da5b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/break-cmp.shader_test",
+      "bytes": 8640,
+      "sha256": "b28ee316518c5974e98c004ecabf28b029f7fb09fe717c5f41d8b71f172a8733"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/bump.shader_test",
+      "bytes": 4139,
+      "sha256": "4110a10f86bb2aed3d600649e1a9ee7ea3e32eea58e175dbe41c60a6cdd377b3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/dp2add.shader_test",
+      "bytes": 1432,
+      "sha256": "e784580f27296f19189e511744e1f4892af12e4281f51c283b9b15ea97dc7014"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/loop.shader_test",
+      "bytes": 6457,
+      "sha256": "df9a2f0c2279d6d31eca2d3b70641e083916028971322daeacf06ad47770866f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/lrp.shader_test",
+      "bytes": 1786,
+      "sha256": "e5e5db7e355b44ed614ce63b7c139cfc65075cf856737934c41e440cf942ad7a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/mnxn.shader_test",
+      "bytes": 5011,
+      "sha256": "60c766f19f0325eda1fa1114d5843fc09a71579d054067684a081f9c5b232420"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/modifiers.shader_test",
+      "bytes": 15094,
+      "sha256": "893b9c8daaf7bb07ce51e508e377be041b73e2f48be089d7082b16f8e812a987"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/nrm.shader_test",
+      "bytes": 5264,
+      "sha256": "a55dcade5da7ef07c7e7543fc436386eeb0b4d9e306736add17a85248901fafa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/partial-io.shader_test",
+      "bytes": 1559,
+      "sha256": "6384bbdcd3a4d6926dae9d93b9c292ea7ab1ff4e70c2feba905453f11d4ab8bc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/pow.shader_test",
+      "bytes": 2112,
+      "sha256": "03a9c69a1874d23aa0792697e1090c8d559a7679079cfe5ba717877a5b75af8c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/rep.shader_test",
+      "bytes": 3317,
+      "sha256": "468c943aea0add04c7f7899c299694b47b13f24d305b29ea40dd5833e05b2730"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/sub.shader_test",
+      "bytes": 3308,
+      "sha256": "157bdf486a9a170a59472b7460c9c2a660ad8743de1b28e5a2875e80db791711"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/texdepth.shader_test",
+      "bytes": 1685,
+      "sha256": "4d709416e1cebdfc74fd087c337863185f5a497e23ece78651e39d501f9ac538"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/d3dbc/texreg.shader_test",
+      "bytes": 3945,
+      "sha256": "702c7dcd1fa349963c126b4028595da15904b86dc8eee2a70f52ba4ef8534d1f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/driver.c",
+      "bytes": 11359,
+      "sha256": "7d2a53255b2c4a06f1c9a44f0553fef0b48a29578b9027edbf68534e69462f2a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/dxcompiler.h",
+      "bytes": 34403,
+      "sha256": "44d7ce619fabb77e4e7e81b6b831ed10e71fd02a1fa3d5599f16d577d5712982"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/dxcompiler.idl",
+      "bytes": 4320,
+      "sha256": "885bea9366be6f35582cb16a2bcbc00d0c547842db0e2d9dcc4ef2f47a2e3d7f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/abs.shader_test",
+      "bytes": 2066,
+      "sha256": "2ca6bf8f7f65ddafd8e61608f68b98b51968ba8ad612d9e6adb9606111aaa938"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/all.shader_test",
+      "bytes": 980,
+      "sha256": "d85e72813140fec0c3b6c68251ab023d7c9ed220673d253e3973e2e65d32da3d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/alpha-test.shader_test",
+      "bytes": 1883,
+      "sha256": "a8c03194f278a366bd3d421457d351fd4d7d2b84f27c6d8b5e9dd2d92afc5536"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/angle-unit.shader_test",
+      "bytes": 427,
+      "sha256": "e69ac6129b753b743dec7539e4858e14b11d478773841613bd6c5de6bb3fae15"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/any.shader_test",
+      "bytes": 2146,
+      "sha256": "05c3309e3f87ec66ed687bb01e0a3c45a9efe4a7ed8c0325bcf1447ad5b5e793"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/arithmetic-float-uniform.shader_test",
+      "bytes": 15355,
+      "sha256": "be09898b98f115e16d81c3ca46b7c8205fcb906b448ebcfbaabbc2eba8c1ca2a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/arithmetic-float.shader_test",
+      "bytes": 1215,
+      "sha256": "42d26903ebb414ce7989a966bd79dbe24ca4e3e4132a4b426d617bb493f8d76b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/arithmetic-half.shader_test",
+      "bytes": 1011,
+      "sha256": "d3fc5415b5deb790ce8cea80162d8c279e4c0b064f68afdf24551534b453236c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/arithmetic-int-uniform.shader_test",
+      "bytes": 7780,
+      "sha256": "cfef4b0e69a23a702baf405639d0fed807a38bd11e92e7e16aeb31cdf571a81f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/arithmetic-int.shader_test",
+      "bytes": 3714,
+      "sha256": "77b45d6c7e60dadf8cbe454054331d5465013d6cb00a2428d16ac8739d8a1102"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/arithmetic-uint.shader_test",
+      "bytes": 6621,
+      "sha256": "5f297b084605850e3392ad643d419d9a1ad4d22f702a7ce63b8f54bc8f1bd3d7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/array-dimension.shader_test",
+      "bytes": 2276,
+      "sha256": "de5892f9d65a8caded04fa6010bdf50c921e80ce4399eecbdebd77fb7f960b5c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/array-parameters.shader_test",
+      "bytes": 2230,
+      "sha256": "ca61708e8d4dde15a595ac04786219aa4720ece4138958bb7f5065d1bca594f1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/array-size-expr.shader_test",
+      "bytes": 1709,
+      "sha256": "b964afbce7c8fd0fad12bbcde8f2fc6499332a4c358873bee7050a5d8e98b849"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/asfloat.shader_test",
+      "bytes": 856,
+      "sha256": "f7a1a42110c6d7b5988d54a5d71ff4f814cb6456d9af11446640dcb95328ea02"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/asint.shader_test",
+      "bytes": 857,
+      "sha256": "d67e229f5407e9019e0cc07bc812281070d4c94d968810595a5c99483d561a3e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/asuint.shader_test",
+      "bytes": 874,
+      "sha256": "a3388a22ff785cf21135ae471592dd9e246441e1e1d588e49727227857dae070"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/attributes.shader_test",
+      "bytes": 2246,
+      "sha256": "a8f345e56492c0a0fee4908b9b0ceb75e7ffc3ea13e782229507242342dc3749"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/attrout-semantics.shader_test",
+      "bytes": 1364,
+      "sha256": "2dd7621aaa7337f7e4001e88e9dac0ae7cba089e9cb0e4333b29accac169e8b5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/barriers.shader_test",
+      "bytes": 4025,
+      "sha256": "789b96a8a897eceb7ff0d94299078eda7c39aa7e226120fd0d3ece8e257bc013"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/barycentrics.shader_test",
+      "bytes": 315,
+      "sha256": "c5d4a586261aa7595d954dce1021cff5ba96a2042ee87333054c7bdef56c996e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/bitwise-assignment.shader_test",
+      "bytes": 1747,
+      "sha256": "fb207c48ccd601806a6e28fdbedd2aecb4a58e3b992f7019ad9d9dc60cacad68"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/bitwise.shader_test",
+      "bytes": 7787,
+      "sha256": "ceb6d9629d648d1639756124eda38b6a63f3c02eaacfafed38a05f67f83f1358"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/bool-cast.shader_test",
+      "bytes": 1040,
+      "sha256": "bfc3ec969ca5a41c97a7a97ea0d1d892a86a0b040f802cf1fc2bb175ac3dc55c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/bool-semantics.shader_test",
+      "bytes": 881,
+      "sha256": "f52467714b43178b1a7840ad7957e5ce6332a9c18c7b2a9f8315c51509ec14a2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/calculate-lod.shader_test",
+      "bytes": 2833,
+      "sha256": "2260a06d4953862860e1bf3acd8d6ab0e24e3e8864b7dce81337c3a63bde9bce"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-64-bit.shader_test",
+      "bytes": 5956,
+      "sha256": "82deb51dd2cbcdfea233a70490004ba498f51e62caa26299008d2bd8963a3452"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-broadcast.shader_test",
+      "bytes": 1073,
+      "sha256": "171cf3eb5f5be9b99d8beb06a1ae61584f13157f317c74597f449e88860edb2b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-componentwise-compatible.shader_test",
+      "bytes": 7395,
+      "sha256": "2e67e885ca79f8aee7aa6cd1f16bc50db32582b89353839234364885b7112e00"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-componentwise-equal.shader_test",
+      "bytes": 3721,
+      "sha256": "7b52e6ec1f12674769a722252a06d0621cdc338d0c33e9b0913512f81f567f2f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-to-float.shader_test",
+      "bytes": 717,
+      "sha256": "c64b5afa41a34f0f93e18d84ad3ea4c4153c90c7f36fc77d9875585b8d686abe"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-to-half.shader_test",
+      "bytes": 1640,
+      "sha256": "9b885aaa765960d90db35e9f6831ec9dd7341ed03f0ccec73a7267294b141da9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-to-int.shader_test",
+      "bytes": 2216,
+      "sha256": "ae8c58a1d5e46d7cb921c66f9cbadf1e1ac820306340c772046ec67d4f235023"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cast-to-uint.shader_test",
+      "bytes": 1513,
+      "sha256": "d56a22c7f774bd1a29c79ebfb8d2c44c3ba0d561765c006861c2ce88eb100755"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cbuffer.shader_test",
+      "bytes": 14841,
+      "sha256": "1f36c4b1e439313a011605155c3aa0af797291821c793d82050544d92bd8385b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ceil.shader_test",
+      "bytes": 893,
+      "sha256": "b4942220825f1cfefb27ce8cf498390e43e67f02666e538607bfbe6df7a3173b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cf-cond-types.shader_test",
+      "bytes": 2076,
+      "sha256": "953d4647e291d00e851c812ac691c051c3daa60c019ed83887cc12a73102b741"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/clamp.shader_test",
+      "bytes": 723,
+      "sha256": "5322c5c79bf49374bc36cefe11b440019ee1eac22bb6369463c3ff329a7542f4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/clip-cull-distance-1.shader_test",
+      "bytes": 23906,
+      "sha256": "a58abaceb4fb975a44ec440475321f6575deefb92cd7384d6289f765f9e76a70"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/clip-cull-distance-2.shader_test",
+      "bytes": 4677,
+      "sha256": "6a6eeb90b110103bb5f5bed4783f4d6feeb4fa575d646d14289e05401126a541"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/clip-planes.shader_test",
+      "bytes": 1635,
+      "sha256": "43483931f4d54457eb251b4af311c89e1b1737c62e9394607771fb569e97eba0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/clip.shader_test",
+      "bytes": 1088,
+      "sha256": "e673d4146477fe27f340eb2f3cbf90bae96232e8f57cda9b46f273ad8891aee5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/color-clamping.shader_test",
+      "bytes": 2647,
+      "sha256": "8fd2924427d79b6581440ef35c6278e551bbcd2bac83b6b4fd9440424a291f88"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/combined-samplers.shader_test",
+      "bytes": 4542,
+      "sha256": "4db8fb490d460502a82936d2cb80ad64c5fb0066db624184539f924a9bb71daa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/comma.shader_test",
+      "bytes": 175,
+      "sha256": "50c38f4a74a7152a263af6a4da5b2bb7b2bf2d14471ee0676d4a918008057eda"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/compute.shader_test",
+      "bytes": 1899,
+      "sha256": "68592a06e797a80cc9bb7078bb5ede9f10da2715235dc1a987225793ec6c5d2d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/conditional.shader_test",
+      "bytes": 8286,
+      "sha256": "7af89dd40da14a909b22941c2c7bcf905edec08079b71c5d9088586631b2ea50"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/const.shader_test",
+      "bytes": 482,
+      "sha256": "391f430817a674a36c989ef64da193953142881b631acb7f1ac9a6568def91a2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/constructgswithso.shader_test",
+      "bytes": 1060,
+      "sha256": "46a3f1da31da7e676e565882d69992bb4973e836e4305e5da9adee55457ab919"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/coverage.shader_test",
+      "bytes": 1597,
+      "sha256": "3464be7ad11ad7d57c40f43afca72e47d8dab6447b7c22cb6b009448b6b68e25"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/cross.shader_test",
+      "bytes": 510,
+      "sha256": "f91d263df4810678379858b383a623856d268fcaa993093f7d53dc88bae96965"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/d3dcolor-to-ubyte4.shader_test",
+      "bytes": 431,
+      "sha256": "5041bf0a3639a3ccb2e4f7720575be5abc5201a021cfd9d3a3fa3cb602b177c9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ddxddy.shader_test",
+      "bytes": 2456,
+      "sha256": "d552190e77cf7f7abcc714a72be41966421f52d25fccf27d82a136fc52f54553"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/dead-store-elimination.shader_test",
+      "bytes": 2523,
+      "sha256": "ca0b949f81f90b3fdf7407b30c2fa8be0a2ae334ce2fe5bdf1eaa1cd2dffb12a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/default-values.shader_test",
+      "bytes": 7444,
+      "sha256": "f8eeb9fbbc4f6fafc30aaf75ce92df0d8e4826d4c289a074e3da7c263ecf56df"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/depth-bounds.shader_test",
+      "bytes": 1148,
+      "sha256": "38d952fb2b0e4a08459ffdbac4c0a6eb962204a8796024055988fed8798ba1fe"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/depth-out.shader_test",
+      "bytes": 2098,
+      "sha256": "5e0be41c20147318887c4a97db2c46464350cce678c5a7259154dc1b1eb7d7f6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/descriptors.shader_test",
+      "bytes": 4195,
+      "sha256": "40314a48568da4896b3099267f923f5ac4811cb603cd91c6cd999ee9dc6f733a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/determinant.shader_test",
+      "bytes": 1808,
+      "sha256": "40894beb1afe30f710b8519df4f31938b8fe32c0c76e508a8db73b1330c08b1f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/discard.shader_test",
+      "bytes": 2750,
+      "sha256": "8a66ce8e96a3c08388f0c46fe1508a778869f9039cac1644173aef3de1806b9d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/distance.shader_test",
+      "bytes": 2197,
+      "sha256": "ab9688ac59e53a41b62582c88c241a816454237d5a634fd6f0a1f6fc391a679d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/dot.shader_test",
+      "bytes": 1905,
+      "sha256": "1d6b64ee292fd6f27c78d81dc37ce6ce14cd8d4b74a1c7e62eeb3d864e31a471"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/duplicate-modifiers.shader_test",
+      "bytes": 293,
+      "sha256": "533af5479c0209c4f3b2f80b2ac6b83fcce87808107c41d38200c314d5fdd729"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/early-depth-stencil.shader_test",
+      "bytes": 439,
+      "sha256": "8487e216baae473782eb7d91b46ce167cdadd1bf8213926b32619acef0d3b794"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-annotations-fx_2.shader_test",
+      "bytes": 1958,
+      "sha256": "24c966d19a82ef4ac23b438175d55f794c7c88ef2f20b2420d36f492347e5e94"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-annotations-fx_4.shader_test",
+      "bytes": 2092,
+      "sha256": "957e15133751222d58a8f2455491ce9e7d3815643e1ad00f0ff9cf52994497bd"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-assignments-fx_5.shader_test",
+      "bytes": 654,
+      "sha256": "d700c39a1f552e6bb223e80ae74bff693f85511a66837c6af0fde7a0fb28e074"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-compile.shader_test",
+      "bytes": 11983,
+      "sha256": "085b0a338389587f023ad2d4df734f40bb42a9c490c1a62a002b8e1472e3a1e5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-constructgswithso-4.shader_test",
+      "bytes": 707,
+      "sha256": "5287d040d71b6af4062d0d2268ecc829ef54fae7d48e0a0da4c882032752af5b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-constructgswithso-5.shader_test",
+      "bytes": 591,
+      "sha256": "e04e0dddbba423e2045e81198cb1c96492d385fcdf75f2d0da846bacf9b6eed6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-initial-values-fx_2.shader_test",
+      "bytes": 214,
+      "sha256": "7963534c77f4f55bd93ae69f2df01b3882656b99b12469b1f6fdf02c314448e9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-initial-values-fx_4.shader_test",
+      "bytes": 220,
+      "sha256": "6bf15660729aad82c6720b3578951a204d1297cde8469c0cf1256a068cb8c879"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-pass-states-fx_4.shader_test",
+      "bytes": 477,
+      "sha256": "d09ecd146e80873cebb475721734a07265d15603ea47185d52610706be3b41d0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-pass-states-fx_5.shader_test",
+      "bytes": 1329,
+      "sha256": "02b90d35ec8bcff673b3a852353af1fd6347863551b1fd5c3b0889de780b41fe"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-shader-objects-fx_2.shader_test",
+      "bytes": 402,
+      "sha256": "383ea3f3569439721ea0d143bf7f83675e4c397d1d0b9115be5e61f8942cc734"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-shader-objects-fx_5.shader_test",
+      "bytes": 408,
+      "sha256": "4b68982a4812596249dc7a533c4fe58f00509288d3fd8598d64c746be576e0db"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-technique-fx_2.shader_test",
+      "bytes": 1904,
+      "sha256": "7fc0a932eb2e3ce5aa72c7743851c9c1e2ea3902ed2845a1faa95e3860c6b593"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-technique-fx_4.shader_test",
+      "bytes": 1414,
+      "sha256": "b7c7cc153add7e0f3cc395589835c808dc4ade06123ab9d93330d1eb0c8b7752"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-technique-fx_5.shader_test",
+      "bytes": 1866,
+      "sha256": "ef9aa9c8720843180b119db15763b72a79a7301e2c457cfe5171ea6437a83337"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-variables-fx_2.shader_test",
+      "bytes": 405,
+      "sha256": "1c4fa939471c08c834aa9e96b21586127f37b03955041835a92c721c1523e4f0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-variables-fx_4.shader_test",
+      "bytes": 1269,
+      "sha256": "23f3fbf30b0b5d0eb58c853c9e69dcbdd207a707043b1c060229c61226509e1c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-variables-fx_4_1.shader_test",
+      "bytes": 425,
+      "sha256": "a757ae2601d8b184413e366f5f75f357ead96d28dd8d969370ba0a3a6db91563"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/effect-variables-fx_5.shader_test",
+      "bytes": 1583,
+      "sha256": "83ef5c6bc1f1f211cf7c082dfa389c0f0d2b96395d5ebfdb609e4f2757119ca7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/entry-point-semantics.shader_test",
+      "bytes": 6697,
+      "sha256": "b25c2e489c224199296fe2ba491995d0c5d54fec690ec133d9e64d21920734d5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/eval-attrib.shader_test",
+      "bytes": 14674,
+      "sha256": "ed33956275258630b393d0badc59d1bd6e0dc36298475e758d2c4ac9bc1ad615"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/exp.shader_test",
+      "bytes": 374,
+      "sha256": "79214c6c6ba4b616ecb036e034969ddb4d6668e3123eab3b2eebdcc5b6ffbbed"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/expr-indexing.shader_test",
+      "bytes": 1306,
+      "sha256": "b8bccd25fd7bbe84311813ed5769f63561c1a7d3947f0e5393b3cddc76c10663"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/f16tof32.shader_test",
+      "bytes": 2216,
+      "sha256": "eb15d204085d248a40d39de4a798e5b1640eeeb5634d581e27e2b4961c156d8a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/f32tof16.shader_test",
+      "bytes": 1979,
+      "sha256": "f194fa85f3d763182fc612cbe9d872fd607535580ad67d43a701d523ef1ddfc1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/faceforward.shader_test",
+      "bytes": 1264,
+      "sha256": "df53e7e39752267c68745f177ae0eb1bf5b2bb2ec6b92f1147d8ec3172c2e578"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ffp-point-size.shader_test",
+      "bytes": 1268,
+      "sha256": "9b6af4ae0a7fdf33aa49b003f70d305700fb5e33fbaf1b6d9cfc52f8f1b7f9e2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/float-comparison.shader_test",
+      "bytes": 4393,
+      "sha256": "b912cd6a9f6e2856b32c28198b45d88477a7eecf466f1868926173e6c261ccbc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/floor.shader_test",
+      "bytes": 905,
+      "sha256": "86f2139254e37cb3b6b5b2f26f5cab03f10925ca86ad1b3e224f5a7e03c9b227"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/fmod.shader_test",
+      "bytes": 571,
+      "sha256": "00b10c89ccd99fce075a03c2dfe98645b8be3e7296d57f7986aa7602c3201c37"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/fog.shader_test",
+      "bytes": 3641,
+      "sha256": "befac070a71ba66fbf0091ba7dcf7b3f01dd56263899cc451bc5a045467db9f5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/for.shader_test",
+      "bytes": 2322,
+      "sha256": "5efd89e9cfe94f66b5986f9966629a2a3da9467f667edcd976938284fafed92e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/frac.shader_test",
+      "bytes": 177,
+      "sha256": "6792226d293470dc713605a6e07c498889741b3180fe2071cbab7810dccc6caf"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/frexp.shader_test",
+      "bytes": 2669,
+      "sha256": "83af9a5dd7aef4adab79d0eea334544e00ad39d27a9aba92b20321dc17b0bc3d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/function-call-on-argument.shader_test",
+      "bytes": 648,
+      "sha256": "062ad84a6b5dbee474d10811a11bdcc2a630586b7f1e4f8de33083ca38786ae8"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/function-cast.shader_test",
+      "bytes": 2746,
+      "sha256": "a790b965b6fdd8343f4b92e6861d2a3dd5b0c450b07e8391bdf479219f60c1a3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/function-modifiers.shader_test",
+      "bytes": 1346,
+      "sha256": "dae7c4cbc342e7ff6278b31e60590b4ae0425a3264b15ad4c4eb19f6e8eeda62"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/function-overload.shader_test",
+      "bytes": 11310,
+      "sha256": "19f82a00a8e3317270da6f7f235068fb50e06ffc5f5504907ecf7401b454ae39"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/function-return.shader_test",
+      "bytes": 4631,
+      "sha256": "dd93a9d2453bfe8f9088f5dd74917a2da2da2543a4a25c4b1641edcc4861d2e2"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/function.shader_test",
+      "bytes": 6430,
+      "sha256": "336e559f986ad3e5d37f2758239b9971559da93009e97ed7b134a66e67453884"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/fwidth.shader_test",
+      "bytes": 741,
+      "sha256": "18eddbdbc050f8d425d55c7a315f3fc5bdd890d1b9a7fcd553291897b1b62bb6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/fxgroup-syntax.shader_test",
+      "bytes": 678,
+      "sha256": "02ff7bc7934d02f29d34b23d6e159cbc742f28a60d72e2b6a8e2dd89513c06a7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/gather-cmp.shader_test",
+      "bytes": 2763,
+      "sha256": "e30ac41581e951d5073e795f5aadd72c96d5e30157237178cdc02858e8a6a7af"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/gather-offset.shader_test",
+      "bytes": 1707,
+      "sha256": "ab18410d780367eb8030053532abf97ee4f337ad09f5dea95a4f4b48da169d6d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/gather.shader_test",
+      "bytes": 1684,
+      "sha256": "14711a96c75952e1bb80573b9fbda11d20693de460eb1b7c0ed9f4e517a37618"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/geometry-shader-syntax.shader_test",
+      "bytes": 12276,
+      "sha256": "89ee20b1ef420aacff3ee7457484c9ade0bf680ff5a1ebc590c3180c38d81a97"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/geometry.shader_test",
+      "bytes": 11726,
+      "sha256": "2438a3ab227f1a2ad25fa13d9741d30bfd9b7adeb94df3263fc17ce6dd23e8f4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/get-sample-pos.shader_test",
+      "bytes": 317,
+      "sha256": "eb48878efd2440bd3cd06556d7f1f6594444f38763398438808d403d2db8854b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/getdimensions.shader_test",
+      "bytes": 3087,
+      "sha256": "3f2bf9bcfd1ee42c9e1949b239a706784e23de8cb25d785ae4d94eaa4ee89105"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/half.shader_test",
+      "bytes": 4141,
+      "sha256": "a869d2fb71b6e02fa5b9cd375391e9a33e3d6fe2bd6e4dc425ef7b17ea827d6c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/hard-copy-prop.shader_test",
+      "bytes": 3932,
+      "sha256": "6b0cbccd4a67be7a7f280a41f2a04b820f8d4d52c23cb21c4e7b087d3fcf0825"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/hull-shader-attributes.shader_test",
+      "bytes": 8625,
+      "sha256": "7fc362b339726fe0a1f307a6b60444427a2a99d59f8d77f2b9f997d518429373"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/hull-shader-syntax.shader_test",
+      "bytes": 3833,
+      "sha256": "90f20bc08e93bbe8e4b906deb4b560384bf5c1a12485dfa4f8583373902a5ac4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-flatten.shader_test",
+      "bytes": 955,
+      "sha256": "400af11ef2a232db5885fd2845a725d922fa33aa1bb76f05e1e39e68326ffb29"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-implicit-array.shader_test",
+      "bytes": 3748,
+      "sha256": "c97356a0d1d5833135837beca5c62df9a5a83af62eb94d21c13260037427f4e9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-invalid-arg-count.shader_test",
+      "bytes": 1569,
+      "sha256": "b32306ec8fdd58e6c7290337b72eb89f2a4bf832f4f11ce8a5fc0df82d033c01"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-local-array.shader_test",
+      "bytes": 587,
+      "sha256": "b62713c42e78a428d251248b84f08524bebf5ea16ae2545b965e9efdb8170020"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-matrix.shader_test",
+      "bytes": 1211,
+      "sha256": "522c5378209e7c5c2209f7a1d89b12fd220b48e53c81c1e458227ba8d80f1e65"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-multi.shader_test",
+      "bytes": 822,
+      "sha256": "aadf22009535a6a180f54a3efebbf1704ecd16819061ccb7f54c57566e6881eb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-nested.shader_test",
+      "bytes": 722,
+      "sha256": "b28834c7b817b0b5ade6237c47b27016951a3998ba9c9a85c76dff46e74f5f1a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-numeric.shader_test",
+      "bytes": 1238,
+      "sha256": "5ec9f68a514339a57465fa9c5b512d00884dfa1a06365335985b6594b1be4542"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-objects.shader_test",
+      "bytes": 1675,
+      "sha256": "fd5fabb3450f65e43e926c87d17b3ef2c7f855a9026129a3a2c49656920cf37a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-static-array.shader_test",
+      "bytes": 551,
+      "sha256": "55d1c55543b1ad8b801b99f94d10363f66fdf158ec04559105a9c020a0d10b60"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/initializer-struct.shader_test",
+      "bytes": 1226,
+      "sha256": "550683f0ef23ed679473901cf95a6a2f462d1ccb4f12621ce6c9a08795d20634"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/instance-id.shader_test",
+      "bytes": 2257,
+      "sha256": "e385f03d7f8059a2e0a7ab29fd4000e7141d718c8025728f45b6926ac9223e69"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/interface-packing.shader_test",
+      "bytes": 8012,
+      "sha256": "eb1092869b9c77b45347d78719bf0458a3239fc442873de5f0bc7b405e731f2c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/intrinsic-override.shader_test",
+      "bytes": 762,
+      "sha256": "8af9f1018728bc221f479cf5c9502020ee391c5f49f3b02dfa54b0527489de8c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/invalid.shader_test",
+      "bytes": 3661,
+      "sha256": "101f312eebf5f4ccb1f3174efdaa6ad9ffc9f06a0b113675cd9ffbfc493dbff4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/inverse-trig.shader_test",
+      "bytes": 4512,
+      "sha256": "70d2471a0c2c1817028769b5df569482a5338921c41d843d01782a6b6a728544"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/is-front-face.shader_test",
+      "bytes": 4069,
+      "sha256": "bff985035a087253cba4dd9c8129b49e1bbbfdc458fb82613a33fe609363286f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/isinf.shader_test",
+      "bytes": 549,
+      "sha256": "c3237d0c3dbde62e57259d01812b01533c04d45481659f4997a170bec059468d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ldexp.shader_test",
+      "bytes": 960,
+      "sha256": "c567bef4f044eb3f6d7237edd24d72c91df9d586b51a76ed965229a3601c2722"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/length-property.shader_test",
+      "bytes": 2771,
+      "sha256": "be4193ae9af1f3f311e904b11522a167cac6bb90c74d9c37dcf4734a2cd61f17"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/length.shader_test",
+      "bytes": 1159,
+      "sha256": "5e55f895c43faf9b205606fefa072a15df611548e77e75c971644a3e2f03ad81"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/lerp.shader_test",
+      "bytes": 1161,
+      "sha256": "7a8603573be9eb6c5f31f287167e6705ce8f0d2b6f6c13af180b8c74a042a80f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/lhs-cast.shader_test",
+      "bytes": 1787,
+      "sha256": "d53802331558b4d4e3b88b1d7e94b5899297d373bfca5afb9f4a98503168661a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/lhs-partial-assignment.shader_test",
+      "bytes": 2838,
+      "sha256": "83577ee6fd587fb6a6cecabe2075ffd4b246b9a0e9eedec858c9e535b1becc1f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/lit.shader_test",
+      "bytes": 1239,
+      "sha256": "c6d0410b95b437c9aea49d3f3f73c780521439f7676c54463415ade151676bdf"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/load-level.shader_test",
+      "bytes": 679,
+      "sha256": "9066c2e7ac14cbdc79d8574d200195ff28accacfa65fb15b3e41760c9ccf116b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/log.shader_test",
+      "bytes": 567,
+      "sha256": "61620014944ae18b4c4c6376107acb3bd5d04b5ef76de6b363401f7665605cfb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/logic-operations.shader_test",
+      "bytes": 3334,
+      "sha256": "0cc92d7d56c73b910cf03ab4799a69ea796e72c1ce9db70b09004ad76791e168"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/loop-sm3.shader_test",
+      "bytes": 23652,
+      "sha256": "30ebcb0ee118f8e692a46b627843e389793e5a9ddb7532a91aaaedb1846bd9be"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/loop.shader_test",
+      "bytes": 3923,
+      "sha256": "ea0a8b0a76b2ce2b1acda2aa3ebe5a65c86fc6d301c093896a09397c4a4a15fa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/majority-pragma.shader_test",
+      "bytes": 7200,
+      "sha256": "b5125737882e1b0062eb12f4c35b30fa4234d6f417f9d69ef099253e0eb98d0f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/majority-syntax.shader_test",
+      "bytes": 1444,
+      "sha256": "98a888e96521673f0400611e1cfe19d08f2fa385a7ac0892597556e42217d415"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/majority-typedef.shader_test",
+      "bytes": 515,
+      "sha256": "e6bbde7e49f7d02846c9504a4996aae733d52302bd0e6555b284efdf8f9077c5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/many-semantics.shader_test",
+      "bytes": 1059,
+      "sha256": "e0976cfe04807f494b674bd8ab2478017e1181a68b3e4b23e1800623fd4e0710"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/math.shader_test",
+      "bytes": 403,
+      "sha256": "52069932573e84d253ca5f468b11b2b28106de2f3969b5fec11d6ec44e14c9e7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/matrix-indexing.shader_test",
+      "bytes": 2550,
+      "sha256": "cdce9c47cd749a769f4b283c2abb601269a0e475c44c749abd302efade1b4bc5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/matrix-semantics.shader_test",
+      "bytes": 1780,
+      "sha256": "f3f68a91a3261828f4f31788f3b5bb980d0978f56703b3e82bc686398a322cfb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/max-min.shader_test",
+      "bytes": 1911,
+      "sha256": "4c45fe8926756ebe26a9f78147bf75b02d54bec2aad2e04a3b889638708656d7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/mesh.shader_test",
+      "bytes": 33402,
+      "sha256": "c7fd7e2f430500b967e68d3051ebbd8e71af45ca20ba443f79f192713006d299"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/minimum-precision.shader_test",
+      "bytes": 7642,
+      "sha256": "269de3adca7b8a562f009a1a69b2b452e78d0ca01d9ceb7ea394118e52ef0470"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/modf.shader_test",
+      "bytes": 389,
+      "sha256": "dc11abbf8b26892ce3a2660c7542bfb4c546b4bc910cb6eba544d2403ee69796"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/mul.shader_test",
+      "bytes": 7048,
+      "sha256": "d4eae215af918bbc1bb319b891a4225f066e9a25d404ba4dcc0ae9ab62cf57c7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/multiple-rt.shader_test",
+      "bytes": 371,
+      "sha256": "5cf97e7e127cd2901d327e773350d9338e4ceb07634984cb59d57c712b9b77bc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/nested-arrays.shader_test",
+      "bytes": 515,
+      "sha256": "f3ce4c214769f37330ef2ee9aa806c14618b75054bd2d8d8c6d6837bc8f61806"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/nointerpolation.shader_test",
+      "bytes": 3422,
+      "sha256": "9cd71d6b27b5555ea997b6b57299fd02a2fe0084016e9f640f00bad03c7cf33d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/noise.shader_test",
+      "bytes": 420,
+      "sha256": "deb9ecbffa21358eafbf9a6d6f773bbb286ef54acf2c715adeeaa6271a1e498d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/non-const-indexing.shader_test",
+      "bytes": 8584,
+      "sha256": "61dd501c6a57847fc2cfe8624aa8d134a7911db18b3d842210195f9c8860acb3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/normalize.shader_test",
+      "bytes": 1199,
+      "sha256": "3ec528f1ff79f70111893f044ddb22c95bc3685c79d5bd3973181c5f733b8844"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/null.shader_test",
+      "bytes": 1092,
+      "sha256": "ad1188a1a3622e795525dd7ee6c3b39c4ddd03d9aaf3e4d1349dee3f348ebca4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/numeric-constructor-truncation.shader_test",
+      "bytes": 474,
+      "sha256": "85c125f9772303354f3cc8a2871b11a916b1744ccc26a448abe3afb0db2df7e9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/numeric-types.shader_test",
+      "bytes": 2625,
+      "sha256": "bb9d3bb2d5c2afca92bb3f451ae21feb13776c4055d0c65fe2c489b1802d16d1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/numthreads.shader_test",
+      "bytes": 3450,
+      "sha256": "b89679278a22b173e9d2e199c12ee443dfee673dd530c5d02dcdc848b536d10f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/object-field-offsets.shader_test",
+      "bytes": 965,
+      "sha256": "1ad3c70868637382d998ac8de3fcc6c435f5ed8f25dd03221c5353a0a31f8935"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/object-parameters.shader_test",
+      "bytes": 4067,
+      "sha256": "bbd444d9be82553b78a3d31e230053093b3c83383e6676a5f174681275ea4c41"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/object-references.shader_test",
+      "bytes": 3677,
+      "sha256": "39a713d21e30e4773bb2c05ca0a47398a8cb32f1d5febc5148eeeabc396cffb6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/patch-syntax.shader_test",
+      "bytes": 9471,
+      "sha256": "ef4118f8ecb956d2b8feba31e746e8fd7d27d7df6888ffa259ca1247b383ebfc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/pixel-position.shader_test",
+      "bytes": 2694,
+      "sha256": "64581fc37682850df50d4954c672ae765877f4e936a6bcf342261e7cde9ce50d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/point-sprite.shader_test",
+      "bytes": 961,
+      "sha256": "c9f73c31e987ca25e767c5aec0a4151c563255f841b97b4e9a0851df631b98d9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/pointer-cast.shader_test",
+      "bytes": 523,
+      "sha256": "96c1dd653bbbe23cce607491e73eddc73639f76fc887721b7626f5f90325fe6e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/pow.shader_test",
+      "bytes": 610,
+      "sha256": "aaa9382db560eb36bb120c902a1546920a1bf071b302695418d0da5399cdfe36"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/precise-modifier.shader_test",
+      "bytes": 605,
+      "sha256": "dd37fae65b6dbd5355bff3b77ae635ebcee833a483fe27920139d4c4dd3a513f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/primitive-id.shader_test",
+      "bytes": 1844,
+      "sha256": "44fdbaf941686fe93e4b5f605e36da1ecf56ae823738f05cbbef5b894cb2ef0f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ps1-projection.shader_test",
+      "bytes": 3261,
+      "sha256": "321c1f87263b82c6f8613d82d3f206d087cf39f38880008e301baf5f6e023141"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ps1-sampler.shader_test",
+      "bytes": 4009,
+      "sha256": "b6346ff466db5070cbf519b96c193a837a995304159849289f4320a123391133"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/rasteriser-ordered-views.shader_test",
+      "bytes": 3589,
+      "sha256": "271611cda01534074417554fea33fe96ac4f0b3f2de98be28ab6195f8af581f0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/rcp.shader_test",
+      "bytes": 1440,
+      "sha256": "7fdcd64757a529ec8d59c7e639b4b6120a258c1154a42499db48fc0504284843"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/reflect.shader_test",
+      "bytes": 1636,
+      "sha256": "5eb4308cec7797b30e6d3ec2de93bd053586c3e8fe11bb1dbb3c8b920b9a2165"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/refract.shader_test",
+      "bytes": 3871,
+      "sha256": "d76220f5af0bc5497cc88dd6a4d9627ff7d536988689924317b531eebbf70fca"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/register-reservations-numeric.shader_test",
+      "bytes": 15408,
+      "sha256": "a2f6b7f3b54bf22327998a725377046494d3c19cac0470645312f377fbf23df9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/register-reservations-profile.shader_test",
+      "bytes": 5245,
+      "sha256": "1b70db59540c3383b485148c49d0347229c715a3c737e67932b21581eb933a59"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/register-reservations-resources.shader_test",
+      "bytes": 3892,
+      "sha256": "437d7a8090a65edb03062a5da2d58ef6ce97262965177e08c217cdc7dc30c11a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/register-reservations-space.shader_test",
+      "bytes": 3480,
+      "sha256": "25e99af5f58aa686a56ca7d10786b41e9563d9fb031f58a2d2d13f8b8ca49be3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/required-semantics.shader_test",
+      "bytes": 367,
+      "sha256": "47bf3be898738fc433d2cafa51162716f89b130f0e293ca69300c1e14d6f739c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/return-implicit-conversion.shader_test",
+      "bytes": 3231,
+      "sha256": "b6d83e2ae023c2c6948a47ed0e66497556d02e969ed2a8539fe395e105dfc1ca"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/return-semantics.shader_test",
+      "bytes": 1487,
+      "sha256": "1c71a8ffe6bb0edd112a92da3db1b72ab34730269147d26f7ada32cd33272854"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/return.shader_test",
+      "bytes": 4295,
+      "sha256": "45d0ea1161fb40a63cfb3a62863f5da8921c2df6ab5c192f5e64137f72c0cbc5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/round.shader_test",
+      "bytes": 847,
+      "sha256": "43cfebaaed99d767f7d1b4a6c4402d7dce4be39544573050502cef6c8054bb96"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/rt-array-index.shader_test",
+      "bytes": 1108,
+      "sha256": "508dd0c151d303d2fc24f843610b43373817fc7761f7ffea9c9773ede4d4e07e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/rt-format-mismatch.shader_test",
+      "bytes": 3434,
+      "sha256": "09360f0eeb380cbc1348c10f52be51d3fe24fb0d2052e5a540df704a8707949f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/rt-get-sample-info.shader_test",
+      "bytes": 2509,
+      "sha256": "a7e9efb4172861600cace553f1651e364523144b7aec094eb863d8485456220e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sample-bias.shader_test",
+      "bytes": 4704,
+      "sha256": "cf73e072d1595f0175f1b5e10b8e4eb31e2a735d88793304998efa3ae41ff7a9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sample-cmp.shader_test",
+      "bytes": 2633,
+      "sha256": "6d0cac3f97e19b11e81367c6b42c984fdb6d41ff2e01ce4aeb5fef1e596d8c75"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sample-grad.shader_test",
+      "bytes": 1500,
+      "sha256": "99bccf2c2067b04e34bb585e3904ce973a57b32c92963170ecc109acc8e7d95a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sample-level.shader_test",
+      "bytes": 3607,
+      "sha256": "84736d8c4ddec39f570131ccaed6c15da75787b3a75a3a46fc9e92b35edaa88c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sample-minmax.shader_test",
+      "bytes": 1520,
+      "sha256": "d85afe5c0287caf6331c73fcc4aaf586ebd78d5cdc72784b4bd49af95cb4f66e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sampler-offset.shader_test",
+      "bytes": 1276,
+      "sha256": "54ece6b11ee150b6fc5f4016c2541ea0ffb71d1dd6ef6a5459022dcd6a3b0aed"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sampler-state.shader_test",
+      "bytes": 3377,
+      "sha256": "d485bdeb21c851c2f9cf09e2e070a85f3f3403723d616dd82b40c13bacd7cb64"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sampler.shader_test",
+      "bytes": 12178,
+      "sha256": "6cf57f7618e0ab41a86474b92a17a013c06042256c3a0c2835a88f8de2939e1f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/saturate.shader_test",
+      "bytes": 608,
+      "sha256": "c6e1cda480b7d0ee6a91837e02a8b4f381677d5bfad92933ecd94ea57dc2a1a7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/scope.shader_test",
+      "bytes": 3561,
+      "sha256": "05ebd690dc0eaf8b14af61a3c3c7051d8215917db2d721fbe875a70ac8b6dc74"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/semantic-cascading.shader_test",
+      "bytes": 8399,
+      "sha256": "ed5a212609cb2ef98fe7727c8a7ae85d343aa34dd2e5c19125ff52d9d3aae05f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/shade-mode.shader_test",
+      "bytes": 460,
+      "sha256": "1593ef269842044a6faa41c67c300cb0620567b9b17794868e9d073118af04df"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/shader-interstage-interface.shader_test",
+      "bytes": 10097,
+      "sha256": "ad323c3ad7f0e3b4cce46b15b6463faece4a324a803a8b47ec9ff8c70b5b7976"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/shader-point-size.shader_test",
+      "bytes": 1189,
+      "sha256": "6f278b57af56eaa34c3c271e1bf1dfc7f4abcaa4c03b0864662eec94823d5b06"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/shape.shader_test",
+      "bytes": 6997,
+      "sha256": "025f1309ad4d41029c8506979706a54efe1dab7e9753c6b1c13e3dd9468e80e7"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/side-effects.shader_test",
+      "bytes": 704,
+      "sha256": "ee902a515195bd6536cbaf5ac77080a5ef446ba28fe552d207931687e8a1eb22"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sign.shader_test",
+      "bytes": 1799,
+      "sha256": "dc8b34393085f51a428650e72e0a693cfa3355844408880abbc11d213ecea08e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/single-numeric-initializer.shader_test",
+      "bytes": 323,
+      "sha256": "5b5e633ab73660e5d33716ab08c600a40e29299ec886a316f1609be2b887edbc"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sm1-centroid.shader_test",
+      "bytes": 4561,
+      "sha256": "d15a1fd7d502dae403e21ff2927f2a06d79aef119b1a3986d16ab6d606394f2d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sm1-const-allocation.shader_test",
+      "bytes": 8683,
+      "sha256": "e39f7a470f7bc9e29b1fbbd90d7de9fd098110988b6b44a2d49b38e605da0052"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sm1-const-folding.shader_test",
+      "bytes": 3570,
+      "sha256": "8b076952c2aeb0d783bc7f4ec15b76224af2e7900b23a8145e820d6392ae48ad"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sm1-interstage-interface.shader_test",
+      "bytes": 958,
+      "sha256": "5b7af69c085a61deeea7e64c67157a7187cd218813d4f932deacbe427633675d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sm6-ternary.shader_test",
+      "bytes": 756,
+      "sha256": "57c25b6c9abc9968acb63f5af3865b296dacd216d54dee31f98a352f2295250d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sm6-uav-rwtexture.shader_test",
+      "bytes": 3675,
+      "sha256": "effd6e03df2ce4d1a629a7d72b1ddf0784c2291edf4e228c1e9233182048f993"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/smoothstep.shader_test",
+      "bytes": 2794,
+      "sha256": "6fc9474cb29e67f7a2759acc80fff1131b949fe3b3938730a11a5cab8d30c424"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/sqrt.shader_test",
+      "bytes": 375,
+      "sha256": "24b33a61ec4fdc67b4e1153cb5ca2fc75a9e902043055cb2b2ff45ab6605784d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/srv-buffers.shader_test",
+      "bytes": 5614,
+      "sha256": "1e7d9e9adbcc5c1404e10989edb75cd0f4971c0ff870ab3f042ef380b4358499"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/srv-byteaddressbuffer.shader_test",
+      "bytes": 1552,
+      "sha256": "8d447f573603ec92c61ef0c42dbefa3a6829efaeea3ccf900c7fa9c00acf2011"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/srv-structuredbuffer.shader_test",
+      "bytes": 8993,
+      "sha256": "77899d8f1ea2f9c723e8f8ea659f85793aae76daea542172e002f768e06c9b55"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/state-block-function-syntax.shader_test",
+      "bytes": 2385,
+      "sha256": "125e6da489216ba0f7d002776f1523666e8e1ec1d7b238a2cccc9d482a7836e5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/state-block-syntax.shader_test",
+      "bytes": 9687,
+      "sha256": "5412a0e8dfef6ac7882433caffe41137620faf40311e7a4217add0bba04dca03"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/static-initializer.shader_test",
+      "bytes": 3141,
+      "sha256": "81018e97a745fd2d4c6485bc2a3ed947d3c6db61c7de6b998f92878560491bec"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/stencil.shader_test",
+      "bytes": 1430,
+      "sha256": "b8952fcf1a7324bce6d254125c5a25f2072ada78d1b2a6d357d6b3646059cb45"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/step.shader_test",
+      "bytes": 799,
+      "sha256": "7116c7ffe57bb49185fea59020459517cc3a15b5c24656727792428a72e160ad"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/storage-qualifiers.shader_test",
+      "bytes": 857,
+      "sha256": "975d74283cce514b6297c9382d3709c9779fe8c7d929c798bfd6d5d439ed7dec"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/strings.shader_test",
+      "bytes": 2712,
+      "sha256": "ea7a04bd1a8f346135b03a370c1f8625ca41af852159e48f1f0edad55ce359d0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/struct-array.shader_test",
+      "bytes": 444,
+      "sha256": "26f5d7a50f6fd847f61a27814c95096832919e1bf23e9a69fd738e2a726050df"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/struct-assignment.shader_test",
+      "bytes": 325,
+      "sha256": "e4f962784f0513d0ce0cab82b9ce02730fc20ab070d5928aecd90ff5dae61ea8"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/struct-inheritance.shader_test",
+      "bytes": 1496,
+      "sha256": "2c5681d1b6b773272db2d75cbc09af509efedf226ad7c9718602ff627e00b6ed"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/struct-semantics.shader_test",
+      "bytes": 908,
+      "sha256": "45bbb0b4453fd14e6e3717208161df77c0738254166a4902c7b6451848f903c9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/struct-syntax.shader_test",
+      "bytes": 874,
+      "sha256": "783c436476fbb4e0ad3f6dce58de68ad723e6297b9b486f771b6c564ba0c2b22"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/switch.shader_test",
+      "bytes": 11128,
+      "sha256": "ba4bd0060bdc030d5981ee1cffe49b07967b81587e610b83b68d02e19503a941"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/swizzle-constant-prop.shader_test",
+      "bytes": 1268,
+      "sha256": "b99cec08ae0bd52519d699baa2dde36721ca2e967869febf9df3b46b9d25519c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/swizzle-matrix.shader_test",
+      "bytes": 3087,
+      "sha256": "133d1a410ab0a78702e1b923cb03e5857b8d9e44b44dce678c840a493c2eb44a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/swizzles.shader_test",
+      "bytes": 2511,
+      "sha256": "dd387563c7f0aae872c34bfee4ccf501e474953a9349c786bfc52329a0e3671d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/ternary.shader_test",
+      "bytes": 8661,
+      "sha256": "c6caecaeef47a8af3378e4eafaac01dbadebaea0c3c257f271e74dbe05ab1af1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/tessellation-patch-vars.shader_test",
+      "bytes": 2869,
+      "sha256": "aebe05a098de15f5cb02e2f625beb04b83813f4325542d1845b7e87ca8f284fe"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/tessellation.shader_test",
+      "bytes": 15590,
+      "sha256": "496e2679c6145f1ee5c63aa50e66e7dca6c469c30cc33bd37507fc083678fd16"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/texture-load-offset.shader_test",
+      "bytes": 1331,
+      "sha256": "fea072427d2abea561935aa43d56b8d7fb35d552107cfe1e5274e772e101fc5d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/texture-load-typed.shader_test",
+      "bytes": 1377,
+      "sha256": "c3e0b27340e8c01b6d95c52ff62090852f2eae6b1c5ea2c0da8466541fff90a5"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/texture-load.shader_test",
+      "bytes": 5768,
+      "sha256": "8771ef0d4ae8861d6a2926dfccc8590b3c47fbbc8581ad41fa4902ce9e7ab2eb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/texture-ordering.shader_test",
+      "bytes": 10373,
+      "sha256": "badb10f28c54f6244e16a54cabecd3fbdc84aacbe2d8740b3b4c55b919df0fa9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/tgsm.shader_test",
+      "bytes": 13652,
+      "sha256": "66b64c3609da8874c0f5ad6e6aef3175521cf1e4bb77d9f02f68830159609423"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/tiled-status.shader_test",
+      "bytes": 3336,
+      "sha256": "28ce440c502ef3572c125caad8f4962b6c5971ff1ebaf38346426cfda0921443"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/transpose.shader_test",
+      "bytes": 1180,
+      "sha256": "708d049ce4e7a0182423d42f7a9dacd7129774527effad72c766627d109ad742"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/trigonometry.shader_test",
+      "bytes": 4390,
+      "sha256": "95f0de6ba46b1a03eab2a1f5cdf1bb8e950e77f2fa74bd2dd6bc38d9c219dfe8"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/trunc.shader_test",
+      "bytes": 827,
+      "sha256": "5b241d68a1f4afc0ed63192bf023fe94c797521bcace8cf8afa90742224fc6cb"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/type-names.shader_test",
+      "bytes": 2582,
+      "sha256": "9ece13655c49b0c616036dd32a51f668429fb88d134d371d781d501118b87faa"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-atomics.shader_test",
+      "bytes": 7629,
+      "sha256": "447fcec31e9094897277d27e26a24bd3170f1bebd157ce6f2d280d6315dc984a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-counter.shader_test",
+      "bytes": 1262,
+      "sha256": "f2e841a907e1530726061d01be0c040c4165c1a9bf5b951a3ec8fe8a152f330b"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-load.shader_test",
+      "bytes": 482,
+      "sha256": "457f9f07b86032ca9816282ce68416d746f4f68a6ab809c797ac96d236f68917"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-out-param.shader_test",
+      "bytes": 631,
+      "sha256": "c856848c3dafeca38eb181d2c44edec4f93ffbf9dd5c59cf529922e7e68bb33c"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-rwbuffer.shader_test",
+      "bytes": 10279,
+      "sha256": "98858d2209be291978e76cd92b1ca0e411525f1ae1b8e847adac222943658c86"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-rwbyteaddressbuffer.shader_test",
+      "bytes": 2443,
+      "sha256": "664c241ce452674812396cdc075014515a793fcb95b7db993a4f43b1b0372452"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-rwstructuredbuffer.shader_test",
+      "bytes": 12889,
+      "sha256": "c0a06f317278b2f7725ba1c11dc03c0be7c8774c5534a6ec3042dbfa443ad1ae"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uav-rwtexture.shader_test",
+      "bytes": 10866,
+      "sha256": "5308e4b7d3d57f895422147529236c108b15c91cb5fe8ca0ff340f8b20f8529d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/unbounded-array-5.1.shader_test",
+      "bytes": 2140,
+      "sha256": "bb03b1cd9a724976c7f3aa960632b3c97167daca0bc143b4e508620b4b66e525"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uniform-parameters.shader_test",
+      "bytes": 739,
+      "sha256": "bd615bccce55ce52861046c75485b8dc27318fa367018342c8ac3f98fddc053a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uniform-semantics.shader_test",
+      "bytes": 589,
+      "sha256": "0c2a35fd3d48ff0a37463781540f586e26c0b8a0c4617a91c4dfc610101ed922"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uniform-temp-copies.shader_test",
+      "bytes": 7951,
+      "sha256": "60742565701f80b8b8bd7bbd8072609e8a6a8f0af84e376a827b710cdc1f8532"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/uninitialized-varyings.shader_test",
+      "bytes": 894,
+      "sha256": "c6159c2408e603c488806f84108e934a13e7d18f2b20417c8b4ab556eff33f54"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/unorm-snorm.shader_test",
+      "bytes": 473,
+      "sha256": "4078c0a7ff8b41b3c7f5a4aec5c6ad0fc698a870d1c44248eceff865e10bb0d0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/unroll.shader_test",
+      "bytes": 2161,
+      "sha256": "d2d50700af3b69ee1b1398600bee473e813c90b7c37d6d7750ea795ddd133a9d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/unsigned.shader_test",
+      "bytes": 815,
+      "sha256": "2b6018328dd7b5d752eec182510a0e3fab2a1ad90a6dec4dbff4539c127b1749"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/vector-indexing-uniform.shader_test",
+      "bytes": 301,
+      "sha256": "f8d6025f1d46f9cd4e34f05db98a9a002f702ab89bbefd3f697a58a28a7124ed"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/vector-indexing.shader_test",
+      "bytes": 991,
+      "sha256": "8e0b43b152e35c971939b305383cbc69a3349466b3a2cea7e3f2021c7be2c855"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/vertex-shader-ops.shader_test",
+      "bytes": 2593,
+      "sha256": "1b5f6052fcfaf79e21f8dc0400265e7ccea6bef9c6f544fd9652da155f256287"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/vp-array-index.shader_test",
+      "bytes": 1151,
+      "sha256": "4047378ca64182626588b685bfbf4ae87e486e6408d1ddbd04f8be50753f4889"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/wave-ops-float.shader_test",
+      "bytes": 15836,
+      "sha256": "53a8d958d7f2f9ef4b7475d1077fc0d4fafdb28e7930e21b97d386e3d438ab85"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/wave-ops-int.shader_test",
+      "bytes": 1952,
+      "sha256": "3ea16cfed99d17749fa50820e6e5d7bddcc5b3c4d9e9d9683c9480d4ddd73392"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/wave-ops-uint.shader_test",
+      "bytes": 11585,
+      "sha256": "a35d29ec96cde76fc1f03155df397fdbb140e8654b24c1a63e677d3cef1f0b86"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/wave-reconvergence.shader_test",
+      "bytes": 4372,
+      "sha256": "488f433186ef63150490814a82e153fd718da544b0ed33ef2212b9108f83d7db"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl/writemask-assignop.shader_test",
+      "bytes": 1050,
+      "sha256": "a7416a7dac7aeb642805612253501de4786d93c519c25bab928ea90ad88dee4f"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/hlsl_d3d12.c",
+      "bytes": 237121,
+      "sha256": "5e273e9e740807bdc591f34e200b73929d161cc00ef97fc1b5183db3818d0ef3"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/preproc-if-expr.shader_test",
+      "bytes": 2574,
+      "sha256": "bf85d8fc992d3a96c60b8f79aa7ce0bf479e3f12962dc53e5ce774e2591ad900"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/preproc-if.shader_test",
+      "bytes": 910,
+      "sha256": "47c6b3fedecb7d703b76047db32258e9c3ce5b7195744a41b4a47cbbff4a275e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/preproc-ifdef.shader_test",
+      "bytes": 754,
+      "sha256": "b61f9d44f1dd7ccc198bfb0f5bbdc9d5d5043d3642b59382125043ff3f3dc5ef"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/preproc-invalid.shader_test",
+      "bytes": 110,
+      "sha256": "e362afd92dbcba9045941bf5c129723024b426357ba1cc15d7945b66a03cb460"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/preproc-macro.shader_test",
+      "bytes": 4608,
+      "sha256": "2b3b91ae0b81738454eac167d05e7a60abd72b5f630125118448c998de8d9492"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/preproc-misc.shader_test",
+      "bytes": 725,
+      "sha256": "7054f33da0721657c0289c71454fe129b6514df305ff0df20c2fbab65b575190"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner.c",
+      "bytes": 121511,
+      "sha256": "8258aaa77be81df97dea9c933f2c0e10d0f29d2c6ddbf85b778eda782fd8b23a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner.h",
+      "bytes": 11144,
+      "sha256": "96311244b94f876512b0e8d75634bedcf508693030e028641370bfa1acbb91a4"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner_d3d11.c",
+      "bytes": 47817,
+      "sha256": "67fccb72af191388d981841b792574b5f3a91583e6b13e5d3569da1dc932f4d6"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner_d3d12.c",
+      "bytes": 64161,
+      "sha256": "de12c27d32852c4d351d2e203791e98b70c61e6068b071b4b12a05c74742324e"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner_d3d9.c",
+      "bytes": 39546,
+      "sha256": "d34b23d7c10addcd7be37e90686a5103a50e0a4b599c7546fd44ca5774ccf123"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner_gl.c",
+      "bytes": 64658,
+      "sha256": "61152d8cee18599d99d199c05d0030ced1743caf18089ac43f01354ebb685b27"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner_metal.m",
+      "bytes": 54876,
+      "sha256": "0da21867adf520c84dfa8c61d16d6aa234a5de3344abcd25286c97e762df0fe9"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/shader_runner_vulkan.c",
+      "bytes": 99287,
+      "sha256": "fb4c89b37900e14fb9a18d2a888697a62a8cb3030240b96d489ea2525219b5fe"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/test-driver.sh",
+      "bytes": 8221,
+      "sha256": "d4bac4b5c50de758b768b993f41fb55b8637c9423f8a0dd408a3bce228f013d0"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/tpf/all-resources-bound.shader_test",
+      "bytes": 1108,
+      "sha256": "3838f7bfeefceebec7da4b63847d8e76e15591e9e21be3dea29bedff62569558"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/utils.h",
+      "bytes": 25080,
+      "sha256": "9031960b8cf003542f4dae6d033d93c8a8eda4cb9fbdb27a452523d39b3a1e7a"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/vkd3d_api.c",
+      "bytes": 49939,
+      "sha256": "570165f4fb84962230be07a5c7e662ac3977cc609293ffdfb54d326c675f360d"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/vkd3d_common.c",
+      "bytes": 3994,
+      "sha256": "c45c35c3bd40b7f91c073dd6657a1f6e4fb64bb8a57f5f3f42acdd0633d774db"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/vkd3d_shader_api.c",
+      "bytes": 115980,
+      "sha256": "4a678fda3d195adaa1cbb9392bda3c48bf79d00b6eda24a9ebb17fcc4d8708b1"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/vulkan_procs.h",
+      "bytes": 4017,
+      "sha256": "a4edb48503eaf84ef553445e5db9c2c9b300abc3a2a796000a104fd957ca2096"
+    },
+    {
+      "path": "vendor/vkd3d-2.1/tests/vulkan_utils.h",
+      "bytes": 20503,
+      "sha256": "2abf5e22fad6eab46e5cc6f9042bccba98ea0d8e7b51b1c2ba402a18ced77dd1"
+    }
+  ],
+  "manifest_self_hash_not_embedded": true
+}

@@ -1,0 +1,417 @@
+//! Character create without the 3D scene: `charactercreatepanelhd.json`.
+//!
+//! SOURCE (installed layout): the class areas are the `HDCharacterSelectorWidget` rects; Title `@strSelectHeroClass`;
+//! InfoContainer `ClassTitle` and `ClassDescription`; InputContainer `NameLabel`, `InputBackground`
+//! (`FrontEnd_CharNameEntry`), `InputText` (`maxStringLength` 15, `alwaysAcceptsKeyInput`), `HardcoreCheckbox` and
+//! `LadderToggle` (`ToggleButtonWidget`); `ToMainMenu` `@UIBack`; `ToGame` `@UICreate`; the game version dropdown
+//! (`gameVersionNames` `@Classic`, `@Expansion`; `@RotWLong` hidden) opening upwards (`expandUpwards`).
+//! The class description keys are the classic ones (`strAmazonDesc` ... `strAssDesc`).
+//!
+//! Viewer-authored in place of the 3D figures (marked so on the wiki): each class area shows its installed class
+//! name at its foot in the ClassTitle style, bright when hovered or chosen. A host that draws the 3D stage turns
+//! them off (`class_labels`).
+//! SOURCE: `ToggleLegacy` is drawn in its disabled frame (UNRESOLVED: there is no legacy renderer to switch to);
+//! `GameVersionInfoButton` is drawn (its tooltip `@CharacterGameVersionTooltip` is not drawn yet). The Warlock area
+//! is shown: the installed data has 8 classes (class 7 `war`); whether the realm creates one is the server's answer.
+//! SOURCE: the toggles queue their layout sounds ([`tree::toggle`]).
+//! HYPOTHESIS: choosing a class queues `cursor_<class>_select_hd`, leaving one `cursor_<class>_deselect_hd`
+//! (sounds.txt rows; nothing in the installed layouts names them). The Necromancer's and Sorceress's
+//! `CharSel_Selected` state loop (`audioId`, SOURCE state machines) belongs to the 3D stage host.
+//! HYPOTHESIS: Create needs a class and a name of 2 or more characters (2..15: Arreat Summit realm FAQ https://classic.battle.net/diablo2exp/faq/realms.shtml;
+//! PvPGN `d2char_check_charname` checks the same length).
+//! HYPOTHESIS: Ladder and Hardcore start off and Expansion is the default version.
+
+use super::text_input::{Charset, TextEvent, TextInput, TextKey};
+use super::tree::{self, Tree};
+use super::{walk, CLASS_DESCRIPTIONS, CLASS_KEYS, Layouts};
+use crate::draw::Rect;
+use crate::ui::{id, Ui};
+
+pub const FILE: &str = "charactercreatepanelhd.json";
+const HIDDEN: &[&str] = &[
+    "Camera", "UpsellDescription", "UpsellButton", "LoadingScreen",
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateEvent {
+    Back,
+    Create(NewCharacter),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NewCharacter {
+    pub name: String,
+    /// MCP class, Amazon = 0
+    pub class: u8,
+    pub hardcore: bool,
+    pub ladder: bool,
+    pub expansion: bool,
+}
+
+/// Rollback switch for Character Create/Delete & Lobby Join-Game polish
+/// (`D2R_REALM_POLISH=0` disables).
+pub fn realm_polish_on() -> bool {
+    std::env::var("D2R_REALM_POLISH").map_or(true, |v| v.trim() != "0")
+}
+
+/// Validates a Battle.net / PvPGN character name (2..=15 chars, ASCII letters with at most
+/// one non-leading, non-trailing separator `-`, `_`, or `.`). Arreat Summit realm FAQ https://classic.battle.net/diablo2exp/faq/realms.shtml:
+/// 2..15 letters with one `-` or `_`, not first or last; the `.` is PvPGN's (`d2char_check_charname`).
+pub fn validate_character_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("Enter a character name (2-15 letters).");
+    }
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() < 2 {
+        return Err("Character name must be at least 2 characters.");
+    }
+    if chars.len() > 15 {
+        return Err("Character name cannot exceed 15 characters.");
+    }
+    if !chars[0].is_ascii_alphabetic() {
+        return Err("Character name must start with a letter.");
+    }
+    if !chars[chars.len() - 1].is_ascii_alphabetic() {
+        return Err("Character name must end with a letter.");
+    }
+    let mut seps = 0usize;
+    let mut prev_sep = false;
+    for &c in &chars {
+        if c.is_ascii_alphabetic() {
+            prev_sep = false;
+        } else if matches!(c, '-' | '_' | '.') {
+            if prev_sep {
+                return Err("Separators cannot be adjacent.");
+            }
+            seps += 1;
+            if seps > 1 {
+                return Err("Character name may contain at most one separator.");
+            }
+            prev_sep = true;
+        } else {
+            return Err("Only letters, '-', '_', and '.' are allowed.");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+pub struct CharacterCreate {
+    pub class: Option<u8>,
+    pub name: TextInput,
+    pub hardcore: bool,
+    pub ladder: bool,
+    /// 0 Classic, 1 Expansion
+    pub version: usize,
+    /// the viewer-authored class names at the area feet (off when the host draws the 3D heroes)
+    pub class_labels: bool,
+    /// Inline validation feedback shown after a rejected Enter or invalid name entry.
+    pub validation_error: Option<String>,
+}
+
+impl CharacterCreate {
+    /// The looping sound of the chosen class while it stays chosen.
+    /// SOURCE (installed state machines): the Necromancer's and Sorceress's `CharSel_Selected` states carry `audioId`
+    /// `cursor_necro_selected_loop_hd` / `cursor_sorceress_selected_loop_hd` (sounds.txt Loop 1, Fade In 50); the other
+    /// classes' select states have none, and sounds.txt has no other `_selected_loop` row.
+    /// HYPOTHESIS: it starts when the class is chosen (the state follows the intro clip; its fade in covers the start).
+    pub fn selected_loop(&self) -> Option<&'static str> {
+        match CLASS_KEYS.get(usize::from(self.class?)).copied()? {
+            "Necromancer" => Some("cursor_necro_selected_loop_hd"),
+            "Sorceress" => Some("cursor_sorceress_selected_loop_hd"),
+            _ => None,
+        }
+    }
+}
+
+impl Default for CharacterCreate {
+    fn default() -> Self {
+        Self {
+            class: None,
+            name: TextInput::new(15, false).with_charset(Charset::CharacterName),
+            hardcore: false,
+            ladder: false,
+            version: 1,
+            class_labels: true,
+            validation_error: None,
+        }
+    }
+}
+
+impl CharacterCreate {
+    pub fn can_create(&self) -> bool {
+        if realm_polish_on() {
+            self.class.is_some() && validate_character_name(self.name.text()).is_ok()
+        } else {
+            self.class.is_some() && self.name.len() >= 2
+        }
+    }
+
+    /// Exact human-readable reason why Create is currently disabled, if any.
+    pub fn validation_hint(&self) -> Option<&'static str> {
+        if self.class.is_none() {
+            return Some("Select a hero class first.");
+        }
+        validate_character_name(self.name.text()).err()
+    }
+
+    fn request(&self) -> Option<CreateEvent> {
+        let class = self.class?;
+        self.can_create().then(|| CreateEvent::Create(NewCharacter { name: self.name.text().to_string(), class, hardcore: self.hardcore, ladder: self.ladder, expansion: self.version == 1 }))
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui<'_>, l: &Layouts, busy: bool, keys: &[TextKey]) -> Option<CreateEvent> {
+        let t: &Tree = &l.create;
+        let mut out = None;
+        let polish = realm_polish_on();
+        // keys: the name field always takes them (alwaysAcceptsKeyInput)
+        for &k in keys {
+            let before = self.name.text().to_string();
+            match self.name.apply(k, &[]) {
+                Some(TextEvent::Submit) if !busy => {
+                    if let Some(req) = self.request() {
+                        self.validation_error = None;
+                        out = Some(req).or(out);
+                    } else if polish {
+                        self.validation_error = self.validation_hint().map(str::to_string);
+                    }
+                }
+                Some(TextEvent::Escape) => out = Some(CreateEvent::Back),
+                _ => {
+                    if polish && self.name.text() != before {
+                        self.validation_error = if self.name.is_empty() {
+                            None
+                        } else {
+                            validate_character_name(self.name.text()).err().map(str::to_string)
+                        };
+                    }
+                }
+            }
+        }
+        let max_len = t.get("InputText").and_then(|n| n.num("maxStringLength")).unwrap_or(15.) as usize;
+        self.name.max_chars = max_len;
+        let versions: Vec<String> = ["@Classic", "@Expansion"].iter().map(|k| ui.assets.text(k)).collect();
+        let class_title_style = t.get("ClassTitle").map(|n| n.style("style"));
+        let can_create = self.can_create();
+        walk(ui, t, [0., 0.], HIDDEN, |ui, _, n| {
+            if n.kind == "HDCharacterSelectorWidget" {
+                let Some(class) = CLASS_KEYS.iter().position(|k| *k == n.name) else { return true };
+                let r = tree::rect(ui, n, [0., 0.]);
+                let resp = ui.interact(id(&["frontend/create/class", &n.name]), r, !busy);
+                if resp.clicked && self.class != Some(class as u8) {
+                    // HYPOTHESIS (sounds.txt rows `cursor_<class>_select` / `_deselect`, classic index 17 to 26 and
+                    // 4707 to 4710, redirected to the `_hd` rows; no layout names them): the chosen class's select
+                    // cue, the left one's deselect cue
+                    if let Some(prev) = self.class {
+                        ui.sounds.push(format!("cursor_{}_deselect_hd", CLASS_KEYS[prev as usize].to_ascii_lowercase()));
+                    }
+                    ui.sounds.push(format!("cursor_{}_select_hd", CLASS_KEYS[class].to_ascii_lowercase()));
+                    self.class = Some(class as u8);
+                    if polish && self.validation_error.as_deref() == Some("Select a hero class first.") {
+                        self.validation_error = None;
+                    }
+                }
+                if let (Some(mut st), true) = (class_title_style, self.class_labels) {
+                    let chosen = self.class == Some(class as u8);
+                    st.h = crate::text::HAlign::Center;
+                    if !(chosen || resp.hovered) {
+                        st.color = [st.color[0] * 0.55, st.color[1] * 0.55, st.color[2] * 0.55, st.color[3]];
+                    }
+                    let label = ui.assets.text(&format!("@{}", CLASS_KEYS[class]));
+                    // fit the label to the area's width (the areas are 330 to 400 units wide)
+                    let width = ui.text_width(&label, &st);
+                    if width > r.w * 0.9 {
+                        st.size *= r.w * 0.9 / width;
+                    }
+                    ui.text(&label, &st, Rect::new(r.x, r.y + r.h - ui.px(160.), r.w, ui.px(60.)));
+                }
+                return true;
+            }
+            match n.name.as_str() {
+                "ClassTitle" => {
+                    if let Some(c) = self.class {
+                        let text = ui.assets.text(&format!("@{}", CLASS_KEYS[c as usize]));
+                        tree::label(ui, n, [0., 0.], &text);
+                    }
+                    true
+                }
+                "ClassDescription" => {
+                    if let Some(c) = self.class {
+                        let text = ui.assets.text(&format!("@{}", CLASS_DESCRIPTIONS[c as usize]));
+                        super::wrapped_label(ui, n, [0., 0.], &text);
+                    }
+                    true
+                }
+                "InputText" => {
+                    let r = tree::rect(ui, n, [0., 0.]);
+                    let st = super::input_style(n);
+                    let hint = [st.color[0], st.color[1], st.color[2], 0.5];
+                    self.name.draw(ui, r, &st, true, hint, &[]);
+                    if polish && let Some(err) = &self.validation_error {
+                        let mut err_st = st.clone();
+                        err_st.size = (st.size * 0.72).max(18.);
+                        err_st.color = [1.0, 0.32, 0.28, 1.0];
+                        err_st.h = crate::text::HAlign::Center;
+                        let err_r = Rect::new(r.x - ui.px(120.), r.bottom() + ui.px(8.), r.w + ui.px(240.), ui.px(36.));
+                        ui.text(err, &err_st, err_r);
+                    }
+                    true
+                }
+                "HardcoreCheckbox" => {
+                    if tree::toggle(ui, "frontend/create", n, [0., 0.], self.hardcore, !busy) {
+                        self.hardcore = !self.hardcore;
+                    }
+                    true
+                }
+                "LadderToggle" => {
+                    if tree::toggle(ui, "frontend/create", n, [0., 0.], self.ladder, !busy) {
+                        self.ladder = !self.ladder;
+                    }
+                    true
+                }
+                "ToggleLegacy" => {
+                    // UNRESOLVED: no legacy renderer; the button shows its disabled frame
+                    let _ = tree::button(ui, "frontend/create", n, [0., 0.], false);
+                    true
+                }
+                "GameVersionInfoButton" => {
+                    let mut img = n.clone();
+                    img.kind = "ImageWidget".into();
+                    tree::draw_static(ui, &img, [0., 0.]);
+                    true
+                }
+                "GameVersionDropdown" => {
+                    tree::dropdown(ui, "frontend/create", n, [0., 0.], &mut self.version, &versions, !busy);
+                    true
+                }
+                "ToMainMenu" => {
+                    if tree::button(ui, "frontend/create", n, [0., 0.], !busy) {
+                        out = Some(CreateEvent::Back);
+                    }
+                    true
+                }
+                "ToGame" => {
+                    if tree::button(ui, "frontend/create", n, [0., 0.], !busy && can_create) {
+                        out = self.request();
+                    }
+                    true
+                }
+                _ => false,
+            }
+        });
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::{click, dump, frames, idle, installed};
+    use super::*;
+    use crate::ui::UiState;
+
+    /// Only the Necromancer and the Sorceress loop while chosen (their state machines' `audioId`).
+    #[test]
+    fn chosen_class_loops() {
+        let mut c = CharacterCreate::default();
+        assert_eq!(c.selected_loop(), None);
+        let at = |k: &str| CLASS_KEYS.iter().position(|c| *c == k).unwrap() as u8;
+        c.class = Some(at("Necromancer"));
+        assert_eq!(c.selected_loop(), Some("cursor_necro_selected_loop_hd"));
+        c.class = Some(at("Sorceress"));
+        assert_eq!(c.selected_loop(), Some("cursor_sorceress_selected_loop_hd"));
+        for k in CLASS_KEYS.iter().filter(|k| !matches!(**k, "Necromancer" | "Sorceress")) {
+            c.class = Some(at(k));
+            assert_eq!(c.selected_loop(), None, "{k}");
+        }
+    }
+
+    #[test]
+    fn create_needs_class_and_name() {
+        let mut c = CharacterCreate::default();
+        assert!(!c.can_create());
+        c.name.set_text("A");
+        c.class = Some(1);
+        assert!(!c.can_create());
+        c.name.set_text("Ab");
+        assert_eq!(c.request(), Some(CreateEvent::Create(NewCharacter { name: "Ab".into(), class: 1, hardcore: false, ladder: false, expansion: true })));
+    }
+
+    #[test]
+    fn character_name_validation_edge_cases() {
+        assert!(validate_character_name("Ab").is_ok());
+        assert!(validate_character_name("Zephyra_x").is_ok());
+        assert!(validate_character_name("Sorc-Two").is_ok());
+        assert!(validate_character_name("").is_err());
+        assert!(validate_character_name("A").is_err());
+        assert!(validate_character_name("Ab-").is_err());
+        assert!(validate_character_name("-Ab").is_err());
+        assert!(validate_character_name("A--B").is_err());
+        assert!(validate_character_name("A-B-C").is_err());
+        assert!(validate_character_name("ABCDEFGHIJKLMNOP").is_err());
+        let mut c = CharacterCreate::default();
+        assert_eq!(c.validation_hint(), Some("Select a hero class first."));
+        c.class = Some(3);
+        c.name.set_text("Pal-");
+        assert!(!c.can_create());
+        assert_eq!(c.validation_hint(), Some("Character name must end with a letter."));
+        c.name.set_text("Pal-One");
+        assert!(c.can_create());
+        assert_eq!(c.validation_hint(), None);
+    }
+
+    /// Installed files (skipped without them): a click on the Sorceress area chooses her, typed keys fill the name,
+    /// Hardcore toggles, Create returns the request. Writes `create.png`.
+    #[test]
+    fn installed_character_create_draws_and_clicks() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let scale = h as f32 / 2160.;
+        let mut st = UiState::default();
+        let mut screen = CharacterCreate::default();
+        let centre = |n: &tree::Node, size: [f32; 2]| [n.anchor[0] * w as f32 + (n.at[0] + size[0] * 0.5) * scale, n.anchor[1] * h as f32 + (n.at[1] + size[1] * 0.5) * scale];
+        let sorc = l.create.get("Sorceress").unwrap();
+        let mut events = Vec::new();
+        let mut sounds = Vec::new();
+        let mut run = |screen: &mut CharacterCreate, st: &mut UiState, inputs: &[crate::ui::Input], keys: &[TextKey], fonts: &mut crate::text::Fonts| {
+            frames(&assets, fonts, st, inputs, w, h, |ui, f| {
+                if let Some(e) = screen.draw(ui, &l, false, if f == 0 { keys } else { &[] }) {
+                    events.push(e);
+                }
+                sounds.extend(ui.sounds.iter().cloned());
+            })
+        };
+        run(&mut screen, &mut st, &click(centre(sorc, sorc.size)), &[], &mut fonts);
+        assert_eq!(screen.class, Some(1));
+        let keys: Vec<TextKey> = "1Zephyra_x".chars().map(TextKey::Char).collect();
+        run(&mut screen, &mut st, &[idle()], &keys, &mut fonts);
+        assert_eq!(screen.name.text(), "Zephyra_x");
+        let hc = l.create.get("HardcoreCheckbox").unwrap();
+        let hsize = assets.sheet(hc.str("filename").unwrap()).unwrap().size();
+        run(&mut screen, &mut st, &click(centre(hc, hsize)), &[], &mut fonts);
+        assert!(screen.hardcore);
+        let ladder = l.create.get("LadderToggle").unwrap();
+        let lsize = assets.sheet(ladder.str("filename").unwrap()).unwrap().size();
+        run(&mut screen, &mut st, &click(centre(ladder, lsize)), &[], &mut fonts);
+        run(&mut screen, &mut st, &click(centre(ladder, lsize)), &[], &mut fonts);
+        assert!(!screen.ladder);
+        let list = run(&mut screen, &mut st, &[idle()], &[], &mut fonts);
+        let png = dump("create.png", &list, &fonts, w, h);
+        let to_game = l.create.get("ToGame").unwrap();
+        let gsize = assets.sheet(to_game.str("filename").unwrap()).unwrap().size();
+        run(&mut screen, &mut st, &click(centre(to_game, gsize)), &[], &mut fonts);
+        screen.class_labels = false;
+        let list = run(&mut screen, &mut st, &[idle()], &[], &mut fonts);
+        dump("create-nolabels.png", &list, &fonts, w, h);
+        // one frame per chosen class (title and description), to lay over the stage's `create-<class>` shots
+        for (i, class) in super::super::stage3d::CLASSES.iter().enumerate() {
+            screen.class = Some(i as u8);
+            let list = run(&mut screen, &mut st, &[idle()], &[], &mut fonts);
+            dump(&format!("create-{}.png", class.to_ascii_lowercase()), &list, &fonts, w, h);
+        }
+        assert_eq!(events, vec![CreateEvent::Create(NewCharacter { name: "Zephyra_x".into(), class: 1, hardcore: true, ladder: false, expansion: true })], "frame {}", png.display());
+        // the Sorceress's select cue, Hardcore on, Ladder on and off (its single `sound`), then Create (ToGame has no
+        // sound)
+        assert_eq!(sounds, vec!["cursor_sorceress_select_hd", "cursor_hardcore_flag_hd", "cursor_character_flag_hd", "cursor_character_flag_hd"]);
+    }
+}

@@ -1,0 +1,356 @@
+//! ui HUD parts drawn while no panel is open (and under an open one).
+//!
+//! Show Clock (Gameplay page, root 2026-11-22 09:40): the local system time in the game's HUD warnings panel.
+//! - SOURCE `hudwarningshd.json`: `HUDWarningsPanel` anchor {1, 0}, rect {-40, 12}; first child
+//!   `BatteryInfoTextWrapper` (LayoutItemWidget, marginRight 12, marginTop 12, minHeight 50) holding the TextBoxWidget
+//!   `BatteryInfoText` (style pointSize `$MediumFontSize`, `$FontColorGoldYellow`, top / right, kerning 0.9).
+//! - SOURCE ui.json `HUDWarningsShowClockFormat` = "%I:%M %p" (a strftime format, read at run time).
+//! - Second child `InfoTextWrapper` (marginRight 12, marginTop -12, marginBottom 12, minHeight 50) holding `InfoText`
+//!   (the same style; the automap game, difficulty and area lines).
+//! - HYPOTHESIS: the wrappers stack top-down (marginTop + minHeight + marginBottom, an empty box keeps its minHeight),
+//!   `BatteryInfoText` stays empty on PC and the clock is the first line of `InfoText`: the box top is then 74 layout
+//!   units (37 px at 1080), and the retail captures of 2026-12-10 show the clock glyphs at 40..51 px, right edge
+//!   1891 px. Drawn in `BatteryInfoText` (24 units) the clock stood about 25 px too high. Which box the game fills is
+//!   not traced.
+//! - Lines below the clock (the automap info) step by the wrapper's minHeight (HYPOTHESIS, no retail capture).
+//! - The text follows the active profile, so Large Font Mode changes its size like the game's `$MediumFontSize`.
+use crate::jsonc;
+use crate::draw::Rect;
+use crate::style::style_of;
+use crate::ui::Ui;
+use serde_json::Value;
+
+pub const HUD_WARNINGS: &str = "hudwarningshd.json";
+pub const CLOCK_FORMAT_KEY: &str = "HUDWarningsShowClockFormat";
+
+/// Local wall-clock time (hour 0-23, minute).
+pub fn local_hm() -> (u32, u32) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLocalTime(st: *mut SystemTime);
+        }
+        let mut st = SystemTime::default();
+        // SAFETY: GetLocalTime fills the caller's SYSTEMTIME and has no other effect.
+        unsafe { GetLocalTime(&mut st) };
+        (st.hour as u32, st.minute as u32)
+    }
+    #[cfg(not(windows))]
+    {
+        // HOST POLICY: UTC where no local time call is wired
+        let s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        (((s / 3600) % 24) as u32, ((s / 60) % 60) as u32)
+    }
+}
+
+/// The strftime subset the game's format uses: %I (12-hour, 01-12), %H, %M, %p (AM / PM), %%. Other codes are copied.
+pub fn format_time(fmt: &str, hour: u32, minute: u32) -> String {
+    let mut out = String::new();
+    let mut it = fmt.chars();
+    while let Some(c) = it.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match it.next() {
+            Some('I') => out.push_str(&format!("{:02}", (hour + 11) % 12 + 1)),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('M') => out.push_str(&format!("{minute:02}")),
+            Some('p') => out.push_str(if hour < 12 { "AM" } else { "PM" }),
+            Some('%') => out.push('%'),
+            Some(o) => {
+                out.push('%');
+                out.push(o);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+/// The top-right text stack of `hudwarningshd.json` (layout units): the panel anchor, the right edge, the top of
+/// `InfoText` and the line pitch (module notes).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InfoStack {
+    pub anchor: [f32; 2],
+    pub right: f32,
+    pub top: f32,
+    pub pitch: f32,
+}
+
+pub fn info_stack(ui: &Ui) -> InfoStack {
+    let lay = ui.assets.layout(HUD_WARNINGS);
+    let field = |name: &str| jsonc::fields(&lay, &ui.assets.profile, name).unwrap_or(Value::Null);
+    let (panel, battery, info) = (field("HUDWarnings"), field("BatteryInfoTextWrapper"), field("InfoTextWrapper"));
+    let n = |v: &Value, k: &str| jsonc::num(v.get(k)).unwrap_or(0.);
+    let anchor = panel.get("anchor").map_or([1., 0.], |a| [n(a, "x"), n(a, "y")]);
+    let rect = panel.get("rect").map_or([0., 0.], |r| [n(r, "x"), n(r, "y")]);
+    let battery_height = n(&battery, "marginTop") + n(&battery, "minHeight") + n(&battery, "marginBottom");
+    InfoStack {
+        anchor,
+        right: rect[0] - n(&info, "marginRight"),
+        top: rect[1] + battery_height + n(&info, "marginTop"),
+        pitch: n(&info, "minHeight").max(40.),
+    }
+}
+
+/// Draws one right-aligned top-right HUD info line (`line_index = 0` for the clock, `1` for the automap area name
+/// below the clock, etc.) in the installed `InfoText` place and style (module notes).
+pub fn top_right_line(ui: &mut Ui, line_index: usize, text: &str) {
+    let stack = info_stack(ui);
+    let lay = ui.assets.layout(HUD_WARNINGS);
+    let boxf = jsonc::fields(&lay, &ui.assets.profile, "InfoText").unwrap_or(Value::Null);
+    let o = ui.anchored(stack.anchor, [stack.right, stack.top + (line_index as f32) * stack.pitch]);
+    let style = style_of(boxf.get("style").unwrap_or(&Value::Null));
+    let h = ui.px(stack.pitch);
+    ui.text(text, &style, Rect::new(0., o[1], o[0].max(0.), h));
+}
+
+/// Draws the clock text at the game's place (see the module notes).
+pub fn clock(ui: &mut Ui, text: &str) {
+    top_right_line(ui, 0, text);
+}
+
+/// How far below `BatteryInfoText` the stack starts: the installed `BatteryInfoTextWrapper` minHeight 50 plus its
+/// marginBottom 12 and the `InfoTextWrapper` marginTop -12 (`info_stack`, checked against the installed layout).
+pub const INFO_TEXT_SHIFT: f32 = 50.;
+
+/// Dynamic vertical layout offset (under `HUDWarningsPanel`) for `duroicon.sprite` beneath `top_right_lines`
+/// active top-right HUD info lines (0 = clear top-right, 1 = clock OR automap level name, 2+ = stacked lines).
+pub fn durability_top_offset(top_right_lines: usize) -> f32 {
+    let shift = if top_right_lines == 0 { 0. } else { INFO_TEXT_SHIFT };
+    24.0 + shift + (top_right_lines as f32) * 56.0
+}
+
+/// When `Automap Size = Mini Map Right` (`Layout::Right`, occupying `y = 78..798` in 2160p
+/// layout units at the upper-right corner), offset `duroicon.sprite` cleanly below the minimap box so it never
+/// overlaps the corner map.
+pub fn durability_top_offset_with_minimap(top_right_lines: usize, right_minimap_open: bool) -> f32 {
+    let base = durability_top_offset(top_right_lines);
+    if right_minimap_open {
+        base.max(820.0)
+    } else {
+        base
+    }
+}
+
+/// Original D2R paperdoll durability warning sprite (`data/hd/global/ui/panel/duroicon.sprite`, 33 frames = 3 bands x 11 parts).
+pub const DURABILITY_SPRITE: &str = "panel/duroicon";
+
+/// Damage band of one worn equipment piece in `panel/duroicon.sprite` (11 frames per band).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurabilityBand {
+    /// Grey (undamaged / above warning threshold).
+    Undamaged = 0,
+    /// Yellow/gold (low durability, `>= mediumDamageFraction` damaged).
+    Damaged = 1,
+    /// Red (0 durability / broken).
+    Broken = 2,
+}
+
+/// Body-part frame offset (0..=10) inside each band of `panel/duroicon.sprite` (measured on installed `duroicon.sprite`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DurabilityPart {
+    Gloves = 0,
+    Head = 1,
+    Belt = 2,
+    Feet = 3,
+    Torso = 4,
+    LeftArmShield = 5,
+    RightArmWeapon = 6,
+    RightArmShield = 7,
+    LeftArmWeapon = 8,
+    LeftArmQuiver = 9,
+    RightArmQuiver = 10,
+}
+
+/// Frame index `0..33` in `panel/duroicon.sprite` for `(part, band)`.
+pub fn durability_frame(part: DurabilityPart, band: DurabilityBand) -> u32 {
+    (band as u32) * 11 + (part as u32)
+}
+
+/// Clean horizontal sub-rect `[x0, x1]` (in sprite pixels) inside a `frame_w`-wide frame of `panel/duroicon.sprite`.
+///
+/// The installed `duroicon.sprite` (`236x268`, 33 frames, stride `236`, zero gutter) has slight neighbor-frame bleed
+/// at two borders: `RightArmWeapon` (`f6/f17/f28`, sword at `x=0..63`) carries a 7 px right-edge sliver of the
+/// adjacent `RightArmShield` (`x=229..235`), and `LeftArmQuiver` (`f9/f20/f31`, quiver at `x=190..233`) carries a
+/// 6 px left-edge shadow of `LeftArmWeapon` (`x=0..5`). Clipping to the part's own horizontal span keeps every
+/// pixel of the part intact while eliminating neighbor bleed.
+pub fn durability_part_x_clip(part: DurabilityPart, frame_w: f32) -> [f32; 2] {
+    match part {
+        DurabilityPart::RightArmWeapon => [0.0, 220.0_f32.min(frame_w)],
+        DurabilityPart::LeftArmQuiver => [10.0_f32.min(frame_w), frame_w],
+        _ => [0.0, frame_w],
+    }
+}
+
+/// Reads `(mediumDamageFraction, highDamageFraction)` from `hudwarningshd.json` `DurabilityWarning` (defaults `0.75`, `1.0`).
+pub fn durability_thresholds(ui: &Ui<'_>) -> (f32, f32) {
+    let lay = ui.assets.layout(HUD_WARNINGS);
+    let warn = jsonc::fields(&lay, &ui.assets.profile, "DurabilityWarning").unwrap_or(Value::Null);
+    let med = jsonc::num(warn.get("mediumDamageFraction")).unwrap_or(0.75);
+    let high = jsonc::num(warn.get("highDamageFraction")).unwrap_or(1.0);
+    (med, high)
+}
+
+/// Draws the retail `DurabilityWidget` paperdoll from `panel/duroicon.sprite` under `HUDWarningsPanel` (top-right)
+/// whenever at least one worn piece is `Damaged` (yellow) or `Broken` (red). Returns the drawn rect or `None`.
+pub fn durability_warning(ui: &mut Ui<'_>, parts: &[(DurabilityPart, DurabilityBand)], top_offset_layout: f32) -> Option<Rect> {
+    if !parts.iter().any(|&(_, band)| matches!(band, DurabilityBand::Damaged | DurabilityBand::Broken)) {
+        return None;
+    }
+    let sheet = ui.sheet(DURABILITY_SPRITE)?;
+    let lay = ui.assets.layout(HUD_WARNINGS);
+    let panel = jsonc::fields(&lay, &ui.assets.profile, "HUDWarnings").unwrap_or(Value::Null);
+    let warn = jsonc::fields(&lay, &ui.assets.profile, "DurabilityWarning").unwrap_or(Value::Null);
+    let n = |v: &Value, k: &str| jsonc::num(v.get(k)).unwrap_or(0.);
+    let anchor = panel.get("anchor").map_or([1., 0.], |a| [n(a, "x"), n(a, "y")]);
+    let rect = panel.get("rect").map_or([-40., 12.], |r| [n(r, "x"), n(r, "y")]);
+    let alpha_undamaged = jsonc::num(warn.get("undamagedAlpha")).unwrap_or(1.0);
+    let alpha_damaged = jsonc::num(warn.get("damagedAlpha")).unwrap_or(1.0);
+    let fw = sheet.frame_w as f32;
+    let fh = sheet.h as f32;
+    let w_px = ui.px(fw);
+    let h_px = ui.px(fh);
+    let o = ui.anchored(anchor, [rect[0] - fw, rect[1] + top_offset_layout]);
+    let dst = Rect::new(o[0].clamp(0., (ui.w - w_px).max(0.)), o[1].clamp(0., (ui.h - h_px).max(0.)), w_px, h_px);
+    for &(part, band) in parts {
+        let frame = durability_frame(part, band);
+        if frame < sheet.frames {
+            let alpha = match band {
+                DurabilityBand::Undamaged => alpha_undamaged,
+                DurabilityBand::Damaged | DurabilityBand::Broken => alpha_damaged,
+            };
+            let [x0, x1] = durability_part_x_clip(part, fw);
+            let sw = (x1 - x0).max(0.0);
+            if sw > 0.0 {
+                let scale_x = if fw > 0.0 { dst.w / fw } else { 1.0 };
+                let sub_dst = Rect::new(dst.x + x0 * scale_x, dst.y, sw * scale_x, dst.h);
+                ui.image_part(&sheet, frame, [x0, 0.0, sw, fh], sub_dst, [1., 1., 1., alpha]);
+            }
+        }
+    }
+    Some(dst)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn the_games_format_gives_twelve_hour_time() {
+        let f = "%I:%M %p";
+        assert_eq!(format_time(f, 0, 5), "12:05 AM");
+        assert_eq!(format_time(f, 9, 30), "09:30 AM");
+        assert_eq!(format_time(f, 12, 0), "12:00 PM");
+        assert_eq!(format_time(f, 23, 59), "11:59 PM");
+        assert_eq!(format_time("%H:%M %%", 7, 3), "07:03 %");
+    }
+
+    /// The clock at 1920 x 1080 on the CPU raster against the retail captures of 2026-12-10 (2000 x 1125, scaled to
+    /// 1080 lines): glyphs of "10:37 PM" at x 1820..1891, y 40..51 (module notes).
+    #[test]
+    fn installed_clock_sits_in_the_info_text_box_like_the_retail_capture() {
+        use crate::{assets::{Assets, GameReader}, text::Fonts, ui::{Input, UiState}};
+        let reader = GameReader::new().expect("installed game files (D2R_GAME_FILES)");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut st = UiState::default();
+        let input = Input { cursor: [-1., -1.], ..Default::default() };
+        let (w, h) = (1920u32, 1080u32);
+        let mut ui = Ui::new(&assets, &mut fonts, &input, &mut st, w, h);
+        let stack = info_stack(&ui);
+        assert_eq!(stack, InfoStack { anchor: [1., 0.], right: -52., top: 74., pitch: 50. });
+        let lay = ui.assets.layout(HUD_WARNINGS);
+        let battery = jsonc::fields(&lay, &ui.assets.profile, "BatteryInfoTextWrapper").unwrap();
+        let battery_top = 12. + jsonc::num(battery.get("marginTop")).unwrap();
+        assert_eq!(stack.top - battery_top, INFO_TEXT_SHIFT);
+        clock(&mut ui, &format_time("%I:%M %p", 22, 37));
+        let (list, _, _) = ui.finish();
+        let mut px = [0u8, 0, 0, 255].repeat((w * h) as usize);
+        crate::draw::raster(&list, &fonts.atlas, &mut px, w, h);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for y in 0..120 {
+            for x in 1600..w {
+                let p = &px[((y * w + x) * 4) as usize..][..3];
+                if u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 300 {
+                    (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                }
+            }
+        }
+        let near = |got: u32, want: f32, tol: f32| (got as f32 - want).abs() <= tol;
+        assert!(near(x1, 1891., 2.) && near(y0, 40., 2.) && near(y1, 51., 2.) && near(x0, 1820., 3.), "clock glyphs {:?}", (x0, y0, x1, y1));
+    }
+
+    #[test]
+    fn durability_sprite_frame_mapping_matches_duroicon() {
+        assert_eq!(durability_frame(DurabilityPart::Gloves, DurabilityBand::Undamaged), 0);
+        assert_eq!(durability_frame(DurabilityPart::Head, DurabilityBand::Damaged), 12);
+        assert_eq!(durability_frame(DurabilityPart::Torso, DurabilityBand::Broken), 26);
+        assert_eq!(durability_frame(DurabilityPart::RightArmWeapon, DurabilityBand::Broken), 28);
+        assert_eq!(durability_frame(DurabilityPart::LeftArmShield, DurabilityBand::Damaged), 16);
+        assert_eq!(durability_frame(DurabilityPart::RightArmQuiver, DurabilityBand::Broken), 32);
+        assert_eq!(durability_part_x_clip(DurabilityPart::RightArmWeapon, 236.0), [0.0, 220.0]);
+        assert_eq!(durability_part_x_clip(DurabilityPart::LeftArmQuiver, 236.0), [10.0, 236.0]);
+        assert_eq!(durability_part_x_clip(DurabilityPart::Torso, 236.0), [0.0, 236.0]);
+        assert_eq!(durability_top_offset(0), 24.0);
+        assert_eq!(durability_top_offset(1), 130.0);
+        assert_eq!(durability_top_offset(2), 186.0);
+        assert_eq!(durability_top_offset_with_minimap(2, false), 186.0);
+        assert_eq!(durability_top_offset_with_minimap(2, true), 820.0);
+    }
+
+    #[test]
+    fn duroicon_sprite_all_33_frames_nonempty_and_band_symmetric() {
+        let mut casc = d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let bytes = casc.read_raw("data/hd/global/ui/panel/duroicon.sprite").expect("duroicon.sprite");
+        let (hdr, rgba) = d2r_assets::sprite::strip_rgba(&bytes).expect("decode duroicon.sprite");
+        assert_eq!((hdr.frame_width, hdr.height, hdr.frames, hdr.stride()), (236, 268, 33, 236));
+        let all_parts = [
+            DurabilityPart::Gloves,
+            DurabilityPart::Head,
+            DurabilityPart::Belt,
+            DurabilityPart::Feet,
+            DurabilityPart::Torso,
+            DurabilityPart::LeftArmShield,
+            DurabilityPart::RightArmWeapon,
+            DurabilityPart::RightArmShield,
+            DurabilityPart::LeftArmWeapon,
+            DurabilityPart::LeftArmQuiver,
+            DurabilityPart::RightArmQuiver,
+        ];
+        let count_opaque = |frame: u32, x0: u32, x1: u32| -> usize {
+            let sw = hdr.strip_width as usize;
+            let fx = (frame * hdr.stride()) as usize;
+            let mut n = 0usize;
+            for y in 0..hdr.height as usize {
+                for x in x0 as usize..x1 as usize {
+                    if rgba[(y * sw + fx + x) * 4 + 3] > 0 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        for part in all_parts {
+            let [cx0, cx1] = durability_part_x_clip(part, hdr.frame_width as f32);
+            let c0 = count_opaque(durability_frame(part, DurabilityBand::Undamaged), cx0 as u32, cx1 as u32);
+            let c1 = count_opaque(durability_frame(part, DurabilityBand::Damaged), cx0 as u32, cx1 as u32);
+            let c2 = count_opaque(durability_frame(part, DurabilityBand::Broken), cx0 as u32, cx1 as u32);
+            assert!(c0 > 1000, "{part:?} frame must be non-empty (got {c0})");
+            assert_eq!((c0, c1, c2), (c0, c0, c0), "{part:?} pixel footprint must match across all 3 color bands");
+        }
+    }
+}

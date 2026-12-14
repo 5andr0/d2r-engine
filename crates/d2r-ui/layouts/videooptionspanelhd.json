@@ -1,0 +1,643 @@
+// Video overlay for videooptionspanelhd.json. Only importFields entries come from that page.
+// calibrationFields takes the inline brightness control from gammacalibrationpanelhd.json.
+// The viewer uses carousels for display mode and DLSS and lists only supported states.
+// The second DLSS tooltip key explains the performance and quality tradeoff.
+// optionId binds a control to the store. values follows state order. range and increment set slider steps.
+// The frame cap uses positions 0 through 99 for 8 through 300 FPS and 100 for uncapped.
+// The Recording block is local. Its valueOf cells display bindings, arguments, the command and status.
+{
+    "type": "VideoOptionsPanel", "name": "VideoOptionsPanel",
+    "importFields": ["priority", "rect", "anchor"],
+    "fields": {},
+    "children": [
+        {
+            "type": "ImageWidget", "name": "ScrollBarBackground",
+            "importFields": ["rect", "anchor", "filename"],
+            "fields": {},
+            "children": [
+                {
+                    "type": "ScrollControllerWidget", "name": "ScrollController",
+                    "importFields": ["rect", "anchor", "upArrowFilepath", "downArrowFilepath", "barFilepath", "viewName", "wheelScrollSound", "buttonScrollSound"],
+                    "fields": {}
+                }
+            ]
+        },
+        {
+            "type": "ScrollViewWidget", "name": "ScrollView",
+            "importFields": ["fitToParent", "scrollControllerName"],
+            "fields": {},
+            "children": [
+                {
+                    "type": "TableWidget", "name": "OptionsTable",
+                    "importFields": ["columns", "rowHeight"],
+                    "fields": {},
+                    "children": [
+                        {
+                            "type": "TableRowWidget", "name": "Row Video Options",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Display",
+                                    "sourceName": "Video Options",
+                                    "importFields": ["text", "style"],
+                                    "fields": {},
+                                    "children": [
+                                        {
+                                            "type": "ImageWidget", "name": "Divider",
+                                            "importFields": ["rect", "filename"],
+                                            "fields": {}
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row WindowMode",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "WindowModeText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "WindowMode",
+                                    "sourceType": "DropdownListWidget",
+                                    "importFields": ["tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": ["@Windowed", "@Fullscreen"],
+                                        "values": ["windowed", "fullscreen"],
+                                        "optionId": "video.window_mode",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row DLSS",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "DLSSText",
+                                    "sourceName": "ResolutionScaleText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "DLSS",
+                                    "sourceType": "DropdownListWidget",
+                                    "importFields": ["tooltipStyle"],
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": ["@Off", "@Quality", "@Balanced", "@Performance", "@UltraPerformance"],
+                                        "values": ["off", "quality", "balanced", "performance", "ultra-performance"],
+                                        "optionId": "video.dlss_sr",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": ["@DLSSTooltip", "@VendorUpscalerTooltip"]
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row DLSS 5.0",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "DLSS5Text", "fields": { "text": "DLSS 5.0", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "DLSS5",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "video.dlss_nr",
+                                        "tooltipString": "Enable DLSS 5.0 Neural Rendering. Bestiary inherits this setting until you change its own DLSS 5.0 checkbox.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row DLSS 5.0 stabilization",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "DLSS5StabilizationText", "fields": { "text": "DLSS 5.0 stabilization", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "DLSS5Stabilization",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "video.dlss5_stabilization",
+                                        "tooltipString": "Use temporal stabilization when DLSS 5.0 is enabled in gameplay or Bestiary.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Sharpening",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "SharpeningText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "Sharpening",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "isHorizontal", "indicatorFilepath", "background", "leftButton", "rightButton", "valueText", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "video.sharpening", "range": [0, 100], "increment": 1}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row GammaCalibration",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "GammaCalibrationText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "GammaHD",
+                                    "calibrationFields": ["focusIndicatorPadding", "focusIndicatorFilename", "isHorizontal", "indicatorFilepath", "background", "leftButton", "rightButton"],
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "optionId": "video.gamma_hd",
+                                        "range": [1600, 3200],
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "tooltipString": "@OptionsMenuGammaTooltip",
+                                        "tooltipStyle": {"fontStyle": {"options": {"newlineHandling": "standard"}}, "showAfterDelay": true},
+                                        "increment": 100
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row VSync",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "VSyncText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "VSync",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "video.vsync"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row FramerateCap",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "FramerateCapText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "FramerateCap",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "isHorizontal", "indicatorFilepath", "background", "leftButton", "rightButton", "valueText", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "video.framerate_cap",
+                                        "positionTable": "framerate-cap",
+                                        "range": [0, 100],
+                                        "increment": 1
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Graphics",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Graphics",
+                                    "importFields": ["text", "style"],
+                                    "fields": {},
+                                    "children": [
+                                        {
+                                            "type": "ImageWidget", "name": "Divider",
+                                            "importFields": ["rect", "filename"],
+                                            "fields": {}
+                                        }
+                                    ]
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AntiAliasing",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AntiAliasingText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "AntiAliasing",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString"],
+                                    "fields": {
+                                        "states": ["Off", "SMAA1x", "SMAAT2x"],
+                                        "values": ["off", "smaa-1x", "smaa-t2x"],
+                                        "optionId": "video.anti_aliasing",
+                                        "tooltipStyle": {"showAfterDelay": true}
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AmbientOcclusionQuality",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "AmbientOcclusionQualityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "AmbientOcclusionQuality",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Off", "@High", "@VeryHigh"],
+                                        "values": ["off", "high", "very-high"],
+                                        "optionId": "video.ambient_occlusion"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ShadowQuality",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShadowQualityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "ShadowQuality",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@VeryHigh"],
+                                        "values": ["low", "medium", "high", "very-high"],
+                                        "optionId": "video.shadow_quality"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row TextureQuality",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "TextureQualityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "TextureQuality",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@VeryHigh"],
+                                        "values": ["low", "medium", "high", "veryhigh"],
+                                        "optionId": "video.texture_quality",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row CharacterDetail",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "CharacterDetailText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "CharacterDetail",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@VeryHigh"],
+                                        "values": ["low", "medium", "high", "veryhigh"],
+                                        "optionId": "video.character_detail",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row EnvironmentDetail",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "EnvironmentDetailText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "EnvironmentDetail",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@VeryHigh"],
+                                        "values": ["low", "medium", "high", "veryhigh"],
+                                        "optionId": "video.environment_detail",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row TransparencyQuality",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "TransparencyQualityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "TransparencyQuality",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@High", "@VeryHigh", "@Ultra"],
+                                        "values": ["high", "very-high", "ultra"],
+                                        "optionId": "video.transparency_quality",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row VfxQuality",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "VfxQualityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "VfxQuality",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@VeryHigh", "@Ultra"],
+                                        "values": ["low", "medium", "high", "very-high", "ultra"],
+                                        "optionId": "video.vfx_quality",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Perspective",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "PerspectiveText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "Perspective",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "focusIndicatorOffset", "tooltipString"],
+                                    "fields": {
+                                        "optionId": "video.perspective",
+                                        "tooltipStyle": {"fontStyle": {"options": {"newlineHandling": "standard"}}, "showAfterDelay": true}
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Recording",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Recording",
+                                    "fields": { "text": "Recording", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } },
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordKey",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordKeyText", "fields": { "text": "Start / Stop Recording", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "TextBoxWidget", "name": "RecordKey",
+                                    "fields": {
+                                        "rect": { "x": 1000, "y": 0, "width": 700, "height": 100 },
+                                        "valueOf": "binding:record",
+                                        "style": "$StyleSettingsCarousel",
+                                        "tooltipString": "The key that starts a new recording and ends the running one. Change it on the Controls page.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordEncoder",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordEncoderText", "fields": { "text": "Encoder", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "RecordEncoder",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "Auto", "CPU (x264 / x265)", "GPU (NVENC)" ],
+                                        "values": [ "auto", "sw", "nvenc" ],
+                                        "optionId": "record.encoder",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "onUpdateMessage": "ui:Record:Encoder",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Auto: the GPU encoder (NVENC) when it works on this machine, else the CPU encoder.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordCodec",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordCodecText", "fields": { "text": "Codec", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "RecordCodec",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "H.264", "H.265", "AV1" ],
+                                        "values": [ "h264", "h265", "av1" ],
+                                        "optionId": "record.codec",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "onUpdateMessage": "ui:Record:Codec",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Video codec of the MP4 file. AV1 records with the GPU encoder (NVENC) only.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordQuality",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordQualityText", "fields": { "text": "Quality", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "RecordQuality",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "record.quality",
+                                        "range": [ 0, 63 ],
+                                        "increment": 1,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "onUpdateMessage": "ui:Record:Quality",
+                                        "tooltipString": "Lower = better picture and larger files (CRF for the CPU encoder, CQ for NVENC). Default 18.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordPreset",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordPresetText", "fields": { "text": "Preset", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "RecordPreset",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "Ultrafast", "Superfast", "Veryfast", "Faster", "Fast", "Medium", "Slow", "Slower", "Veryslow" ],
+                                        "values": [ "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow" ],
+                                        "optionId": "record.preset",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "onUpdateMessage": "ui:Record:Preset",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Encoder speed: slower = smaller files at the same quality, more CPU / GPU time. With NVENC the names map to p1-p7.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordAudio",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordAudioText", "fields": { "text": "Record Audio", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "RecordAudio",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "focusIndicatorOffset": { "x": 0, "y": -4 },
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "untoggledFrame": 0,
+                                        "untoggledPressedFrame": 1,
+                                        "untoggledHoveredFrame": 3,
+                                        "untoggledDisabledFrame": 2,
+                                        "toggledFrame": 4,
+                                        "toggledPressedFrame": 5,
+                                        "toggledHoveredFrame": 6,
+                                        "optionId": "record.audio",
+                                        "onClickMessage": "ui:Record:Audio",
+                                        "tooltipString": "Adds the game sound to the recording (AAC).",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    },
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordAudioBitrate",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordAudioBitrateText", "fields": { "text": "Audio Bitrate (kbit/s)", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "RecordAudioBitrate",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "record.audio_bitrate",
+                                        "range": [ 32, 512 ],
+                                        "increment": 32,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "onUpdateMessage": "ui:Record:AudioBitrate",
+                                        "tooltipString": "AAC audio bitrate. Default 192.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordFfmpegArgs",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordFfmpegArgsText", "fields": { "text": "Extra ffmpeg Arguments", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "TextBoxWidget", "name": "RecordFfmpegArgs",
+                                    "fields": {
+                                        "rect": { "x": 560, "y": 0, "width": 1140, "height": 100 },
+                                        "valueOf": "record.ffmpeg_args",
+                                        "style": { "fontFace": "Formal", "pointSize": "$SmallFontSize", "fontColor": "$FontColorWhite", "alignment": { "h": "left", "v": "center" } },
+                                        "tooltipString": "Replaces the encoder arguments. No text entry in this window yet: set it with --record-ffmpeg-args or D2R_RECORD_FFMPEG_ARGS.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordNext",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordNextText", "fields": { "text": "Next Recording", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "TextBoxWidget", "name": "RecordNext",
+                                    "fields": {
+                                        "rect": { "x": 560, "y": 0, "width": 1140, "height": 100 },
+                                        "valueOf": "record:next",
+                                        "style": { "fontFace": "Formal", "pointSize": "$SmallFontSize", "fontColor": "$FontColorWhite", "alignment": { "h": "left", "v": "center" } },
+                                        "tooltipString": "The encoder and the ffmpeg encoder arguments the next recording uses. Changes apply when a recording starts.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row RecordStatus",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "RecordStatusText", "fields": { "text": "Recorder", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "TextBoxWidget", "name": "RecordStatus",
+                                    "fields": {
+                                        "rect": { "x": 560, "y": 0, "width": 1140, "height": 100 },
+                                        "valueOf": "record:status",
+                                        "style": { "fontFace": "Formal", "pointSize": "$SmallFontSize", "fontColor": "$FontColorWhite", "alignment": { "h": "left", "v": "center" } },
+                                    }
+                                },
+                            ]
+                        },
+                    ]
+                },
+            ]
+        },
+    ]
+}

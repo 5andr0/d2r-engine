@@ -1,0 +1,40 @@
+{
+  "note": "vrhands synthetic hand sequences (AUTHORED test data). Angles in degrees: thumb [abduction, flex, roll, mcp, ip], fingers per long finger [splay, mcp, pip, dip]; curl 0..1 per long finger (index, middle, ring, little). form: articulation, joints (OpenXR 26-joint poses made by the canonical hand, then retargeted) or touch (Quest Touch inputs).",
+  "sequences": [
+    {"name": "open_fist", "label": "open hand - fist - open (OpenXR joint poses)", "form": "joints", "keys": [
+      {"t": 0.0, "pose": "open"}, {"t": 1.0, "pose": "open"}, {"t": 2.2, "pose": "fist"}, {"t": 3.4, "pose": "fist"}, {"t": 4.6, "pose": "open"}, {"t": 5.4, "pose": "open"}]},
+    {"name": "point", "label": "point with the index (OpenXR joint poses)", "form": "joints", "keys": [
+      {"t": 0.0, "pose": "relaxed"}, {"t": 1.0, "pose": "point"}, {"t": 3.0, "pose": "point"}, {"t": 4.0, "pose": "relaxed"}]},
+    {"name": "thumbs_up", "label": "thumbs-up (OpenXR joint poses)", "form": "joints", "keys": [
+      {"t": 0.0, "pose": "relaxed"}, {"t": 1.0, "pose": "thumbs_up"}, {"t": 3.0, "pose": "thumbs_up"}, {"t": 4.0, "pose": "relaxed"}]},
+    {"name": "finger_sweep", "label": "per-finger curl sweep: index, middle, ring, little", "form": "joints", "keys": [
+      {"t": 0.0, "pose": "open"},
+      {"t": 0.8, "pose": "open", "curl": [1, 0, 0, 0]}, {"t": 1.6, "pose": "open"},
+      {"t": 2.4, "pose": "open", "curl": [0, 1, 0, 0]}, {"t": 3.2, "pose": "open"},
+      {"t": 4.0, "pose": "open", "curl": [0, 0, 1, 0]}, {"t": 4.8, "pose": "open"},
+      {"t": 5.6, "pose": "open", "curl": [0, 0, 0, 1]}, {"t": 6.4, "pose": "open"}]},
+    {"name": "thumb_sweep", "label": "thumb sweep: abduction, flexion, opposition, MCP and IP", "form": "articulation", "keys": [
+      {"t": 0.0, "pose": "open", "thumb": [0, 0, 0, 0, 0]},
+      {"t": 1.0, "pose": "open", "thumb": [60, 0, 0, 0, 0]},
+      {"t": 2.0, "pose": "open", "thumb": [0, 0, 0, 0, 0]},
+      {"t": 3.0, "pose": "open", "thumb": [0, 55, 0, 0, 0]},
+      {"t": 4.0, "pose": "open", "thumb": [10, 45, 45, 0, 0]},
+      {"t": 5.0, "pose": "open", "thumb": [10, 45, 45, 55, 75]},
+      {"t": 6.0, "pose": "open", "thumb": [0, 0, 0, 0, 0]}]},
+    {"name": "splay", "label": "finger spread: together - spread - together", "form": "articulation", "keys": [
+      {"t": 0.0, "pose": "open", "fingers": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]},
+      {"t": 1.2, "pose": "open", "fingers": [[18, 0, 0, 0], [0, 0, 0, 0], [-12, 0, 0, 0], [-20, 0, 0, 0]]},
+      {"t": 2.4, "pose": "open", "fingers": [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]]}]},
+    {"name": "touch", "label": "Quest Touch: idle, trigger touch, trigger pull, grip, thumb on stick, thumbs-up, point", "form": "touch", "keys": [
+      {"t": 0.0, "touch": {"thumbrest_touch": true}},
+      {"t": 0.8, "touch": {"thumbrest_touch": true, "trigger_touch": true}},
+      {"t": 1.6, "touch": {"thumbrest_touch": true, "trigger_touch": true, "trigger": 1.0}},
+      {"t": 2.4, "touch": {"thumbrest_touch": true, "trigger_touch": true, "trigger": 1.0, "squeeze": 1.0}},
+      {"t": 3.2, "touch": {"thumbstick_touch": true, "trigger_touch": true, "trigger": 1.0, "squeeze": 1.0}},
+      {"t": 4.0, "touch": {"primary_touch": true, "trigger_touch": true, "trigger": 1.0, "squeeze": 1.0}},
+      {"t": 4.8, "touch": {"trigger_touch": true, "trigger": 1.0, "squeeze": 1.0}},
+      {"t": 5.6, "touch": {"thumbrest_touch": true, "squeeze": 1.0}},
+      {"t": 6.4, "touch": {"thumbrest_touch": true, "squeeze": 1.0}},
+      {"t": 7.2, "touch": {"thumbrest_touch": true}}]}
+  ]
+}

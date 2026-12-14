@@ -1,0 +1,33 @@
+[package]
+name = "d2r-ngx-nr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Optional Windows D3D12/Vulkan DLSS Neural Rendering (NGX feature 18) owner for wgpu frames"
+
+# The NVIDIA NGX SDK pieces are NOT part of this repository. They are fetched and
+# verified by tools/ngx-nr/fetch_ngx_sdk.py and passed in as D2R_NGX_SDK.
+# Without D2R_NGX_SDK (or off Windows) the crate builds a stub that reports
+# `NrError::Unavailable`, so default and Mac builds never load NVIDIA code.
+
+[dependencies]
+# The optional NGX SDK owner and ngx-nr-probe use the Vulkan HAL directly, even on Windows.
+wgpu = { workspace = true, features = ["metal", "vulkan"] }
+png.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+ash.workspace = true
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common",
+    # A15: the adapter for NGX's pre-Init requirements query (CreateDXGIFactory1, EnumAdapterByLuid).
+    "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader",
+    # NR runtime search: registry, version resource, Authenticode signer.
+    "Win32_System_Registry", "Win32_Storage_FileSystem", "Win32_Security_WinTrust", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip"] }
+
+[build-dependencies]
+sha2.workspace = true
+
+[[bin]]
+name = "ngx-nr-probe"
+path = "src/bin/ngx-nr-probe.rs"

@@ -1,0 +1,107 @@
+{
+  "ed373ab62124a35417d445e65bdb5ccbaea197ba3517108c73bea68193ae4319": {
+    "role": "base",
+    "bytes": 256467912,
+    "sha256": "b7fb71ac2d4426767d0e98a1366a0d22e7310b0ddb325aaf18e43c1fdd1e130c"
+  },
+  "3d7bf8304f79a86e1ecf64aee2630669eee2cc5cd65b70e8f51acf7a20ce61be": {
+    "role": "unit",
+    "bytes": 64,
+    "sha256": "5a2e3567bc4f288759480c34d26a2924c3660f771ce9c5054dc4b977083c47ca"
+  },
+  "e5743dd991707e059a0c3ef6d9c4ab0a7b228c8fd8775dd25fdada43ff51b49a": {
+    "role": "packet",
+    "bytes": 5518836,
+    "sha256": "f51d1dbb88c6e4283fcc4ed2593a6fc5b5414baf186cc4c7b83c01db69556e2f"
+  },
+  "aa7d62dc34244fbd81cd460e1ba6a71ce0fc575f6bcf6160b88d8973531da429": {
+    "role": "camera_header",
+    "bytes": 2190,
+    "sha256": "c890ea091493fb0d2ca603e450ac40492cf74a3542ef7f0baf671545847e5c76"
+  },
+  "88a1322d9caa8e0769614425e96816e6d59e74c870ab680741495646828fd54c": {
+    "role": "bank_header",
+    "bytes": 26940,
+    "sha256": "15b5b5fc952f876100fabb245d8bf417e924609deb6bb60a2b8fb96fc875205e"
+  },
+  "ec4f1f727364d7b20ab1a61895c6007a608953c96c22300c0d37c648ad5ad0a0": {
+    "role": "packet_proof",
+    "bytes": 9965,
+    "sha256": "7cb12b77d1e31e209986cbb661ab0ee6ed4ae630acee605176bc6eb59ce2d2b5"
+  },
+  "1c68000619cef7e584f65605f17a3dccc93d582c48a2f972a6e45e196c7db82d": {
+    "role": "request_proof",
+    "bytes": 39367,
+    "sha256": "16b8a184abf56338706bc3eb56cbfe7f11d0c60de5fc4ba5e6fed33da183dd3a"
+  },
+  "b635f4528297d5df452332741213c43d562310aabf7f9cb312b9ca32cb2c4dad": {
+    "role": "command",
+    "bytes": 2926,
+    "sha256": "a2a2ee314e3f8640187aebe2756e1b11c721af3eaca83b5e88554ad9678b777b"
+  },
+  "38400055808f0417d79d646512ff9047c0d235f6691c70c8941cf66a43d41168": {
+    "role": "banks_243",
+    "bytes": 43008,
+    "sha256": "773bd37459109d37c59418ac778f87d5803b4501bcbcb80398237c43e16d7b43"
+  },
+  "93c7bb6d53beaac9a42dc9dd18c6dcf621410863a7093381ebd1ab042a39f98b": {
+    "role": "banks_244",
+    "bytes": 43008,
+    "sha256": "773bd37459109d37c59418ac778f87d5803b4501bcbcb80398237c43e16d7b43"
+  },
+  "c54b25a3837b71a686842934cf91fec188431fc5ffa10b82b7a99d16d494852b": {
+    "role": "banks_245",
+    "bytes": 43008,
+    "sha256": "b7edf5a7cfc06268bb4e8400245ddda8e361ab583fcd9dca71d7eae60031fd8f"
+  },
+  "94a79027d5ce1b636280fc1130148ea676f52367bb8902cb34449b1524da75a1": {
+    "role": "sky_albedo",
+    "bytes": 1398252,
+    "sha256": "58f32d10c499e81549f607c1ffe09fa7c4e69170765e430afffce36ed39523f0"
+  },
+  "a5e208c44ddd4e4be6f4842150ab866a9269a7f2bb477e02fe3fe67085c8864d": {
+    "role": "sky_orm",
+    "bytes": 349668,
+    "sha256": "8f9e3716c082d62f35b5ee5d0d00cb2c565c02e3c51bf519e7b4fed46b1ab954"
+  },
+  "f20391391a35198fdb1b102bdb7e63fd910130e9e0f76bf5da5529f9cbea76af": {
+    "role": "normal",
+    "bytes": 21972,
+    "sha256": "373ea0721cc2ebc431e9845edadefa88859c1a0b346d640299887e53a244b635"
+  },
+  "514679e95dedbe00f2db57530309f687ad95f815c2d6a1d7c305939bec58a299": {
+    "role": "tower_albedo",
+    "bytes": 1398252,
+    "sha256": "7ae253f39dfe5b23ab89daaff07422866de8a85e27d8881664a1f88b96b6dafc"
+  },
+  "4bd8e3381be5ae097753b0e072d315fb398116d23577602c3846c5f8a19ed4c3": {
+    "role": "tower_orm",
+    "bytes": 349668,
+    "sha256": "5ff7ae8f65048eb21fc1669daec5f884425d487e3322aaa8024de11beeb1bd1a"
+  },
+  "1525e9664ffe830fb14a9f16e624bbf7d99cf7ec3ab14008a508ac3788dea801": {
+    "role": "ambient",
+    "bytes": 144,
+    "sha256": "8ea6b479783beeb6b969d49706e05de125d45591bbdc75f5ca45f2f68733e6d5"
+  },
+  "8fe40f604020ed02555c75385c0900e78d99507ea115eb366d971c736f11b546": {
+    "role": "day",
+    "bytes": 80,
+    "sha256": "5ca929e14171d2371845baf29e88c74f0a8d566804cdb7429f1dfb0fb418f23f"
+  },
+  "3d2141e4cf5050f78c9b166755a5e8e9e454fbf289dda80d5a0160ce1520f87c": {
+    "role": "exposure",
+    "bytes": 1568,
+    "sha256": "91b0d8be0e81c5beeca0aa7d1b00bfab81aa5aafbebff015fd79dc60ab4881b8"
+  },
+  "e70c5d2542abfed1ec89181ba2eb4c84578ec9607ea41f8fdc0c6a9d55751229": {
+    "role": "pixel_shader",
+    "bytes": 12012288,
+    "sha256": "af7daf1fd88d3e76460e2a22e497eedcd3e4a4e94299654b21bcf717196d958a"
+  },
+  "b0243e2c0c5539f2dc4d87a75ad93209eeb2371299f63775c90a63c9edfabdc0": {
+    "role": "vertex_shader",
+    "bytes": 31684,
+    "sha256": "9cedad26a9cbdafad11f960a624842cd526914b0d612c5cca27fc3c463f5c555"
+  }
+}

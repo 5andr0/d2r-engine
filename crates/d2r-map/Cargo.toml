@@ -1,0 +1,23 @@
+[package]
+name = "d2r-map"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+twox-hash = { workspace = true }
+lz4_flex = "0.12.3"
+structured-zstd.workspace = true
+byteorder.workspace = true
+d2r-assets = { path = "../d2r-assets" }
+d2r-quality = { path = "../d2r-quality" }
+# Rest-pose bake of skinned env meshes reuses the original compose / build_pose.
+d2r-animation = { path = "../d2r-animation" }
+
+[dev-dependencies]
+png.workspace = true

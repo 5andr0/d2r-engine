@@ -1,0 +1,23 @@
+[package]
+name = "iridia-corpus"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+d2r-shader = { path = "../../crates/d2r-shader" }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+
+[profile.dev]
+debug = 0
+
+# The d2r branches of our forks, as the engine workspace's patched-crates block pins them (the crates of
+# that block this graph uses; same revs). This standalone workspace does not see the engine's [patch], so
+# without these lines its Cargo.lock names the crates.io packages. Bump the revs together with the engine's
+# block (Cargo.toml, BEGIN patched-crates).
+[patch.crates-io]
+naga = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }

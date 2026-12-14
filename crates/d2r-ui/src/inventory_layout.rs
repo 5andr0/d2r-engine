@@ -1,0 +1,614 @@
+//! The player inventory panel's installed HD layouts, read into typed widget data for [`crate::inventory`].
+//!
+//! SOURCE (installed `data/global/ui/layouts/`):
+//! - `playerinventoryoriginallayouthd.json` (Classic): `PlayerInventoryPanel` "PlayerInventoryOriginalLayout", rect
+//!   `$RightPanelRect`, anchor `$RightPanelAnchor`. Children: `click_catcher` (`$PanelClickCatcherRect`),
+//!   `background` (`PANEL\Inventory\Classic_Background`), `RightHinge` (`$RightHingeRect`, `$RightHingeSprite`),
+//!   `title` (`$InGamePanelTitleRect`, `$StyleTitleBlock`, `@strpanel4`), `gold_amount` (`$StyleGoldAmount`),
+//!   `gold_button` (`PANEL\GoldButton`, hoveredFrame 3, `@strGoldDrop`, `PlayerInventoryPanelMessage:DropGold`),
+//!   `close` (`PANEL\closebtn_4x`, hoveredFrame 3, `@strClose`, sound `cursor_close_window_hd`,
+//!   `PlayerInventoryPanelMessage:Close`), `grid` (`InventoryGridWidget`, cellCount 10 x 4, `$ItemCellSize`,
+//!   `PANEL\gemsocket`) and ten `InventorySlotWidget`s with `location` and `backgroundFilename`.
+//! - `playerinventoryexpansionlayouthd.json` (Expansion): `"basedOn": "PlayerInventoryOriginalLayoutHD.json"`,
+//!   background `PANEL\Inventory\Background`, fields `activeWeaponSwapFontColor` / `inactiveWeaponSwapFontColor`, and
+//!   the weapon swap widgets: `background_{right,left}_arm_selected` (`PANEL\Inventory\Tab`, no frame field = 0),
+//!   `background_{right,left}_arm` (frame 1), `text_i_*` / `text_ii_*` (`$StyleWeaponSwapTabs`) and the focus rects
+//!   `weaponswap_{right,left}_arm`.
+//! - `_profilehd.json` resolves every `$` value (the layouts are read through [`Assets::layout`] and the profile).
+//! - HYPOTHESIS (`basedOn` merge): the derived file is merged over its base widget by widget, matched by `name`; a
+//!   derived widget's `fields` override the base's per key, children keep the derived order and base children the
+//!   derived file does not list follow in base order. The Expansion file lists every Classic child, so the order
+//!   question does not arise for these two files.
+//! - Unnamed children (no `name`) cannot be matched by name. STATIC: the installed
+//!   `questlogpanelexpansionhd.json` restates `Tab3`'s unnamed `ImageWidget` (`QLPanelCover` at 82, 528) exactly as
+//!   its base `questlogpaneloriginalhd.json` lists it, so appending the base's unnamed children drew it twice. Rule
+//!   (HYPOTHESIS, no public source on `basedOn` found): a derived unnamed child takes the place of one identical
+//!   unnamed base child (exact JSON equality, each base child at most once); every other unnamed child of either file
+//!   is kept, so distinct unnamed children are never merged or dropped. UNRESOLVED: whether the original merges a
+//!   derived unnamed child that differs from the base's (kept as two widgets here).
+//! - STATIC (installed `tab.sprite`, 215 x 60, 2 frames): frame 0 is bright over its left half (`I`, mean
+//!   premultiplied RGB 151 left / 61 right), frame 1 over its right half (`II`, 60 / 151). So the `*_selected` images
+//!   (frame 0) show set I active and the plain ones (frame 1) set II active.
+//! - The controller layouts (`controller/playerinventory*layouthd.json`) are not read (mouse panel only).
+use crate::assets::Assets;
+use crate::jsonc::{self, LRect};
+use crate::style::style_of;
+use crate::text::Style;
+use serde_json::{Map, Value};
+
+/// Classic (original game) or Expansion (Lord of Destruction) inventory panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Variant {
+    Classic,
+    Expansion,
+}
+
+impl Variant {
+    /// The panel of a character: Expansion characters get the expansion layout.
+    pub fn of_character(expansion: bool) -> Self {
+        if expansion { Self::Expansion } else { Self::Classic }
+    }
+    pub fn layout_file(self) -> &'static str {
+        match self {
+            Self::Classic => "playerinventoryoriginallayouthd.json",
+            Self::Expansion => "playerinventoryexpansionlayouthd.json",
+        }
+    }
+}
+
+/// `bodylocs.txt` row index of an equipment location (SOURCE row order: None, Head, Neck, Torso, Right Arm, Left Arm,
+/// Right Ring, Left Ring, Belt, Feet, Gloves). This is the id carried by [`crate::inventory::Location::Equipment`].
+pub mod body_loc {
+    pub const HEAD: u8 = 1;
+    pub const NECK: u8 = 2;
+    pub const TORSO: u8 = 3;
+    pub const RIGHT_ARM: u8 = 4;
+    pub const LEFT_ARM: u8 = 5;
+    pub const RIGHT_RING: u8 = 6;
+    pub const LEFT_RING: u8 = 7;
+    pub const BELT: u8 = 8;
+    pub const FEET: u8 = 9;
+    pub const GLOVES: u8 = 10;
+}
+
+/// `InventorySlotWidget` `location` value -> `bodylocs.txt` row (STATIC: the layout's names against the table's
+/// rows; `right_hand` / `left_hand` are the ring slots `rrin` / `lrin`).
+pub fn body_loc_of(location: &str) -> Option<u8> {
+    use body_loc::*;
+    Some(match location {
+        "head" => HEAD,
+        "neck" => NECK,
+        "torso" => TORSO,
+        "right_arm" => RIGHT_ARM,
+        "left_arm" => LEFT_ARM,
+        "right_hand" => RIGHT_RING,
+        "left_hand" => LEFT_RING,
+        "belt" => BELT,
+        "feet" => FEET,
+        "gloves" => GLOVES,
+        _ => return None,
+    })
+}
+
+/// A `ButtonWidget` (position from `rect`, size from the sprite).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ButtonLayout {
+    pub at: [f32; 2],
+    pub sheet: String,
+    pub hovered_frame: u32,
+    /// `tooltipString` (`@Key`, resolved at draw time)
+    pub tooltip: String,
+    pub sound: Option<String>,
+    /// `onClickMessage`
+    pub message: String,
+    /// the widget's resolved fields (tooltip style override)
+    pub fields: Value,
+}
+
+/// A `TextBoxWidget`.
+#[derive(Clone, Debug)]
+pub struct TextLayout {
+    pub rect: LRect,
+    pub style: Style,
+    /// `text` as written (`@Key` or literal); empty when the panel fills it (gold amount)
+    pub text: String,
+}
+
+/// An `ImageWidget`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImageLayout {
+    pub at: [f32; 2],
+    pub sheet: String,
+    pub frame: u32,
+}
+
+/// The `InventoryGridWidget`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridLayout {
+    pub origin: [f32; 2],
+    pub cells: [u8; 2],
+    pub cell: [f32; 2],
+    pub gem_socket: Option<String>,
+}
+
+impl GridLayout {
+    /// Layout rect (panel space) of the footprint of `size` cells at `column`, `row`.
+    pub fn footprint(&self, column: u8, row: u8, size: [u8; 2]) -> LRect {
+        LRect {
+            x: self.origin[0] + f32::from(column) * self.cell[0],
+            y: self.origin[1] + f32::from(row) * self.cell[1],
+            w: f32::from(size[0]) * self.cell[0],
+            h: f32::from(size[1]) * self.cell[1],
+        }
+    }
+}
+
+/// Output-space transform for an installed item panel. The anchor offset is in
+/// output scale. The panel profile scale applies only to its local coordinates.
+#[derive(Clone, Copy, Debug)]
+pub struct PanelTransform {
+    pub origin: [f32; 2],
+    scale: f32,
+}
+
+impl PanelTransform {
+    pub fn new([width, height]: [f32; 2], anchor: [f32; 2], root: LRect, panel_scale: f32) -> Self {
+        let scale = height / crate::ui::LAYOUT_HEIGHT;
+        Self {
+            origin: [anchor[0] * width + root.x * scale, anchor[1] * height + root.y * scale],
+            scale: scale * panel_scale,
+        }
+    }
+
+    pub fn point(self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [self.origin[0] + x * self.scale, self.origin[1] + y * self.scale]
+    }
+
+    /// Project both edges so adjacent cells share the same boundary.
+    pub fn rect(self, area: LRect) -> crate::draw::Rect {
+        let [x, y] = self.point([area.x, area.y]);
+        let [right, bottom] = self.point([area.x + area.w, area.y + area.h]);
+        crate::draw::Rect::new(x, y, right - x, bottom - y)
+    }
+
+    pub(crate) fn bounds(self, root: LRect, catcher: LRect) -> crate::draw::Rect {
+        let area = if catcher.w > 0. && catcher.h > 0. {
+            catcher
+        } else {
+            LRect { x: 0., y: 0., w: root.w, h: root.h }
+        };
+        self.rect(area)
+    }
+
+    /// Sprite sizes and text inside the panel use its local scale. Restore the
+    /// output transform even when the panel renderer returns a close event.
+    pub(crate) fn paint<T>(self, ui: &mut crate::ui::Ui<'_>, f: impl FnOnce(&mut crate::ui::Ui<'_>) -> T) -> T {
+        let output_scale = std::mem::replace(&mut ui.scale, self.scale);
+        let result = f(ui);
+        ui.scale = output_scale;
+        result
+    }
+}
+
+pub(crate) struct ScreenGrid<'a> {
+    grid: &'a GridLayout,
+    transform: PanelTransform,
+    cells: [u8; 2],
+}
+
+impl<'a> ScreenGrid<'a> {
+    pub(crate) fn new(grid: &'a GridLayout, transform: PanelTransform, cells: [u8; 2]) -> Self {
+        Self { grid, transform, cells }
+    }
+
+    pub(crate) fn area(&self, column: u8, row: u8, size: [u8; 2]) -> crate::draw::Rect {
+        self.transform.rect(self.grid.footprint(column, row, size))
+    }
+
+    pub(crate) fn fits(&self, column: u8, row: u8, size: [u8; 2]) -> bool {
+        size[0] > 0 && size[1] > 0
+            && u16::from(column) + u16::from(size[0]) <= u16::from(self.cells[0])
+            && u16::from(row) + u16::from(size[1]) <= u16::from(self.cells[1])
+    }
+
+    pub(crate) fn bounds(&self) -> crate::draw::Rect {
+        self.area(0, 0, self.cells)
+    }
+
+    pub(crate) fn hit(&self, cursor: [f32; 2]) -> Option<(u8, u8)> {
+        if !self.bounds().contains(cursor) {
+            return None;
+        }
+        let column = (0..self.cells[0]).find(|&column| cursor[0] < self.area(column, 0, [1, 1]).right())?;
+        let row = (0..self.cells[1]).find(|&row| cursor[1] < self.area(0, row, [1, 1]).bottom())?;
+        Some((column, row))
+    }
+
+    pub(crate) fn centered(&self, cursor: [f32; 2], hit: (u8, u8), size: [u8; 2]) -> (u8, u8) {
+        crate::inventory::footprint_from_hit(cursor, hit, self.area(hit.0, hit.1, [1, 1]), size, self.cells)
+    }
+}
+
+/// One `InventorySlotWidget`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlotLayout {
+    pub name: String,
+    /// `bodylocs.txt` row ([`body_loc`])
+    pub body_loc: u8,
+    pub rect: LRect,
+    pub background: Option<String>,
+    pub gem_socket: Option<String>,
+}
+
+/// One arm's weapon swap tab (Expansion).
+#[derive(Clone, Debug)]
+pub struct SwapTabLayout {
+    /// `background_*_arm_selected`: shown while set I is active (tab frame 0, see the module note)
+    pub set_one: ImageLayout,
+    /// `background_*_arm`: shown while set II is active (tab frame 1)
+    pub set_two: ImageLayout,
+    /// `text_i_*`, `text_ii_*`
+    pub labels: [TextLayout; 2],
+    /// `weaponswap_*_arm`
+    pub focus: LRect,
+}
+
+/// The weapon swap tabs (Expansion only).
+#[derive(Clone, Debug)]
+pub struct SwapLayout {
+    /// right arm (screen left), left arm (screen right)
+    pub tabs: [SwapTabLayout; 2],
+    pub active_color: [f32; 4],
+    pub inactive_color: [f32; 4],
+}
+
+/// The whole panel, in layout units relative to the panel origin (`anchor` x output size + `rect.x/y` x scale).
+#[derive(Clone, Debug)]
+pub struct InventoryLayout {
+    pub variant: Variant,
+    pub anchor: [f32; 2],
+    pub rect: LRect,
+    pub panel_scale: f32,
+    pub click_catcher: LRect,
+    pub background: Option<ImageLayout>,
+    pub hinge: Option<ImageLayout>,
+    pub title: Option<TextLayout>,
+    pub gold_amount: Option<TextLayout>,
+    pub gold_button: Option<ButtonLayout>,
+    pub close: Option<ButtonLayout>,
+    pub grid: GridLayout,
+    pub slots: Vec<SlotLayout>,
+    pub swap: Option<SwapLayout>,
+}
+
+impl InventoryLayout {
+    pub fn transform(&self, extent: [f32; 2]) -> PanelTransform {
+        PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    /// Bag cell for a carried footprint at an independent pointer sample, in frame pixels (the connected client's
+    /// physical button-up position; the same grid transform and footprint rule as the panel's own hover).
+    pub fn bag_target_at(&self, extent: [f32; 2], bag: [u8; 2], cursor: [f32; 2], size: [u8; 2]) -> Option<(u8, u8)> {
+        let cells = [bag[0].min(self.grid.cells[0]), bag[1].min(self.grid.cells[1])];
+        let grid = ScreenGrid::new(&self.grid, self.transform(extent), cells);
+        if !grid.fits(0, 0, size) {
+            return None;
+        }
+        Some(grid.centered(cursor, grid.hit(cursor)?, size))
+    }
+
+    /// Reads the installed layout of `variant` (with its `basedOn` base) through the HD profile.
+    pub fn load(assets: &Assets, variant: Variant) -> Result<Self, String> {
+        let tree = merged(assets, variant.layout_file(), 0);
+        Self::from_tree(&tree, &assets.profile, variant)
+    }
+
+    /// Reads an already merged widget tree (tests use the installed text).
+    pub fn from_tree(tree: &Value, profile: &jsonc::Profile, variant: Variant) -> Result<Self, String> {
+        if tree.get("type").and_then(Value::as_str) != Some("PlayerInventoryPanel") {
+            return Err(format!("{}: no PlayerInventoryPanel", variant.layout_file()));
+        }
+        let fields = |name: &str| -> Option<Value> { jsonc::fields(tree, profile, name) };
+        let root = profile.resolve(tree.get("fields").unwrap_or(&Value::Null));
+        let rect = jsonc::rect_of(root.get("rect"));
+        let anchor = jsonc::xy_of(root.get("anchor"));
+        let xy = |f: &Value| jsonc::xy_of(f.get("rect"));
+        let image = |name: &str| -> Option<ImageLayout> {
+            let f = fields(name)?;
+            Some(ImageLayout { at: xy(&f), sheet: f.get("filename")?.as_str()?.to_string(), frame: jsonc::num(f.get("frame")).unwrap_or(0.) as u32 })
+        };
+        let text = |name: &str| -> Option<TextLayout> {
+            let f = fields(name)?;
+            Some(TextLayout {
+                rect: jsonc::rect_of(f.get("rect")),
+                style: style_of(f.get("style").unwrap_or(&Value::Null)),
+                text: f.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+            })
+        };
+        let button = |name: &str| -> Option<ButtonLayout> {
+            let f = fields(name)?;
+            Some(ButtonLayout {
+                at: xy(&f),
+                sheet: f.get("filename")?.as_str()?.to_string(),
+                hovered_frame: jsonc::num(f.get("hoveredFrame")).unwrap_or(3.) as u32,
+                tooltip: f.get("tooltipString").and_then(Value::as_str).unwrap_or("").to_string(),
+                sound: f.get("sound").and_then(Value::as_str).map(str::to_string),
+                message: f.get("onClickMessage").and_then(Value::as_str).unwrap_or("").to_string(),
+                fields: f.clone(),
+            })
+        };
+        let string = |f: &Value, k: &str| f.get(k).and_then(Value::as_str).map(str::to_string);
+
+        let g = fields("grid").ok_or("no grid widget")?;
+        let count = jsonc::xy_of(g.get("cellCount"));
+        let grid = GridLayout {
+            origin: xy(&g),
+            cells: [count[0] as u8, count[1] as u8],
+            cell: jsonc::xy_of(g.get("cellSize")),
+            gem_socket: string(&g, "gemSocketFilename"),
+        };
+        let mut slots = Vec::new();
+        for c in widgets(tree) {
+            if c.get("type").and_then(Value::as_str) != Some("InventorySlotWidget") {
+                continue;
+            }
+            let f = profile.resolve(c.get("fields").unwrap_or(&Value::Null));
+            let Some(loc) = f.get("location").and_then(Value::as_str).and_then(body_loc_of) else { continue };
+            slots.push(SlotLayout {
+                name: c.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                body_loc: loc,
+                rect: jsonc::rect_of(f.get("rect")),
+                background: string(&f, "backgroundFilename"),
+                gem_socket: string(&f, "gemSocketFilename"),
+            });
+        }
+        let swap = (|| {
+            let arm = |side: &str| -> Option<SwapTabLayout> {
+                Some(SwapTabLayout {
+                    set_one: image(&format!("background_{side}_arm_selected"))?,
+                    set_two: image(&format!("background_{side}_arm"))?,
+                    labels: [text(&format!("text_i_{}", screen_side(side)))?, text(&format!("text_ii_{}", screen_side(side)))?],
+                    focus: jsonc::rect_of(fields(&format!("weaponswap_{side}_arm"))?.get("rect")),
+                })
+            };
+            Some(SwapLayout {
+                tabs: [arm("right")?, arm("left")?],
+                active_color: jsonc::color_of(root.get("activeWeaponSwapFontColor"))?,
+                inactive_color: jsonc::color_of(root.get("inactiveWeaponSwapFontColor"))?,
+            })
+        })();
+        Ok(InventoryLayout {
+            variant,
+            anchor,
+            rect,
+            panel_scale: jsonc::rect_scale(root.get("rect")),
+            click_catcher: fields("click_catcher").map(|f| jsonc::rect_of(f.get("rect"))).unwrap_or(LRect { x: 0., y: 0., w: rect.w, h: rect.h }),
+            background: image("background"),
+            hinge: image("RightHinge"),
+            title: text("title"),
+            gold_amount: text("gold_amount"),
+            gold_button: button("gold_button"),
+            close: button("close"),
+            grid,
+            slots,
+            swap,
+        })
+    }
+
+    pub fn slot(&self, body_loc: u8) -> Option<&SlotLayout> {
+        self.slots.iter().find(|s| s.body_loc == body_loc)
+    }
+}
+
+/// SOURCE naming: the `text_*` labels name the screen side (`left` above the right arm, which is drawn on the left).
+fn screen_side(arm: &str) -> &'static str {
+    if arm == "right" { "left" } else { "right" }
+}
+
+/// Depth-first widgets below `node` (not `node` itself).
+fn widgets(node: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for c in node.get("children").and_then(Value::as_array).into_iter().flatten() {
+        out.push(c);
+        out.extend(widgets(c));
+    }
+    out
+}
+
+/// Layout `file` with its `basedOn` chain merged (see the module note; depth-limited).
+pub fn merged(assets: &Assets, file: &str, depth: u32) -> Value {
+    let v = assets.layout(file);
+    match v.get("basedOn").and_then(Value::as_str) {
+        Some(base) if depth < 4 => merge_widget(&merged(assets, &base.to_ascii_lowercase(), depth + 1), &v),
+        _ => (*v).clone(),
+    }
+}
+
+/// `derived` over `base` (HYPOTHESIS, module note). `basedOn` itself is dropped.
+pub fn merge_widget(base: &Value, derived: &Value) -> Value {
+    let (Some(b), Some(d)) = (base.as_object(), derived.as_object()) else { return derived.clone() };
+    let mut out = Map::new();
+    for (k, v) in b.iter().chain(d.iter()) {
+        if k == "basedOn" || k == "fields" || k == "children" {
+            continue;
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    let mut fields = b.get("fields").and_then(Value::as_object).cloned().unwrap_or_default();
+    for (k, v) in d.get("fields").and_then(Value::as_object).into_iter().flatten() {
+        fields.insert(k.clone(), v.clone());
+    }
+    if !fields.is_empty() || b.contains_key("fields") || d.contains_key("fields") {
+        out.insert("fields".into(), Value::Object(fields));
+    }
+    let empty = Vec::new();
+    let bc = b.get("children").and_then(Value::as_array).unwrap_or(&empty);
+    let dc = d.get("children").and_then(Value::as_array).unwrap_or(&empty);
+    let name = |v: &Value| v.get("name").and_then(Value::as_str).map(str::to_string);
+    let mut children: Vec<Value> = dc
+        .iter()
+        .map(|c| match name(c).and_then(|n| bc.iter().find(|x| name(*x).as_deref() == Some(n.as_str()))) {
+            Some(base_child) => merge_widget(base_child, c),
+            None => c.clone(),
+        })
+        .collect();
+    // Unnamed: a derived child restating a base child exactly takes its place, one to one (module note).
+    let mut restated = vec![false; bc.len()];
+    for c in dc.iter().filter(|c| name(*c).is_none()) {
+        if let Some(i) = (0..bc.len()).find(|&i| !restated[i] && name(&bc[i]).is_none() && bc[i] == *c) {
+            restated[i] = true;
+        }
+    }
+    for (c, restated) in bc.iter().zip(restated) {
+        let listed = match name(c) {
+            Some(n) => dc.iter().any(|x| name(x).as_deref() == Some(n.as_str())),
+            None => restated,
+        };
+        if !listed {
+            children.push(c.clone());
+        }
+    }
+    if !children.is_empty() {
+        out.insert("children".into(), Value::Array(children));
+    }
+    Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jsonc::{parse, Profile};
+    use serde_json::json;
+
+    fn profile() -> Profile {
+        Profile::from_value(parse(r#"{
+            "panel": {"width":1162,"height":1507,"x":-1394,"y":-651},
+            "pivot": {"x":1.0,"y":0.397}, "catch": {"width":1162,"height":1507},
+            "hinge": {"x":1076,"y":630}, "pin": "pin", "cell": {"x":98,"y":98},
+            /* Resolve both tab colors through aliases. */
+            "on": "$light", "off": "$dark",
+            "light": {"r":200,"g":200,"b":200,"a":255}, "dark": {"r":80,"g":90,"b":110,"a":255},
+            "label": {"alignment":{"h":"center","v":"center"},"pointSize":30},
+        }"#).unwrap())
+    }
+
+    fn child(name: &str, fields: Value) -> Value {
+        json!({"name": name, "fields": fields})
+    }
+
+    fn classic_input() -> Value {
+        let slot = |location: &str, x: i32, y: i32, w: i32, h: i32, art: &str| json!({
+            "name": location, "type": "InventorySlotWidget",
+            "fields": {"location": location, "backgroundFilename": art,
+                       "rect": {"width": w, "height": h, "x": x, "y": y}}
+        });
+        let grid = child("grid", json!({
+            "cellSize": "$cell", "cellCount": {"x":10,"y":4},
+            "gemSocketFilename": r"PANEL\gemsocket", "rect": {"x":93,"y":897}
+        }));
+        let close = child("close", json!({
+            "tooltipString": "@strClose", "sound": "cursor_close_window_hd", "filename": "exit",
+            "onClickMessage": "PlayerInventoryPanelMessage:Close", "hoveredFrame": 3, "rect": {"x":1075,"y":9}
+        }));
+        let tree = json!({
+            "type": "PlayerInventoryPanel", "fields": {"anchor": "$pivot", "rect": "$panel"},
+            "children": [
+                grid, close, child("RightHinge", json!({"filename":"$pin", "rect":"$hinge"})),
+                child("click_catcher", json!({"rect":"$catch"})),
+                child("background", json!({"filename": r"PANEL\Inventory\Classic_Background"})),
+                slot("head", 0, 0, 196, 196, r"PANEL\Inventory\Inventory_Paperdoll_HeadArmor"),
+                slot("right_hand", 344, 770, 98, 98, "ring"),
+                slot("right_arm", 0, 220, 196, 392, "arm"), slot("left_arm", 500, 220, 196, 392, "arm")
+            ]
+        });
+        parse(&tree.to_string()).unwrap()
+    }
+
+    fn expansion_input() -> Value {
+        let mut children = vec![child("background", json!({"filename": r"PANEL\Inventory\Background"}))];
+        // Restate the inherited slots in a different order to exercise matching by name.
+        for name in ["right_hand", "head", "right_arm", "left_arm", "grid", "close", "click_catcher", "RightHinge"] {
+            children.push(json!({"name": name}));
+        }
+        for (arm, screen, x) in [("right", "left", 99), ("left", "right", 850)] {
+            let at = json!({"x": x, "y": 179});
+            children.push(child(&format!("background_{arm}_arm_selected"), json!({"filename":"tab", "rect":at})));
+            children.push(child(&format!("background_{arm}_arm"), json!({"filename":"tab", "rect":at, "frame":1})));
+            children.push(child(&format!("weaponswap_{arm}_arm"), json!({"rect":{"x":x,"y":179,"width":215,"height":48}})));
+            for (id, text, dx) in [("i", "I", 0), ("ii", "II", 106)] {
+                children.push(child(&format!("text_{id}_{screen}"), json!({
+                    "style": "$label", "text": text, "rect": {"x": x + dx, "y": 180, "width": 107, "height": 48}
+                })));
+            }
+        }
+        let tree = json!({
+            "basedOn": "base.json", "children": children,
+            "fields": {"inactiveWeaponSwapFontColor": "$off", "activeWeaponSwapFontColor": "$on"}
+        });
+        parse(&tree.to_string()).unwrap()
+    }
+
+    #[test]
+    fn classic_and_expansion_panels_from_the_installed_layouts() {
+        let p = profile();
+        let classic_tree = classic_input();
+        let classic = InventoryLayout::from_tree(&classic_tree, &p, Variant::Classic).unwrap();
+        assert_eq!((classic.anchor, classic.rect), ([1.0, 0.397], LRect { x: -1394., y: -651., w: 1162., h: 1507. }));
+        assert_eq!(classic.background.as_ref().unwrap().sheet, "PANEL\\Inventory\\Classic_Background");
+        assert_eq!(classic.hinge.as_ref().unwrap().at, [1076., 630.]);
+        assert_eq!(classic.grid, GridLayout { origin: [93., 897.], cells: [10, 4], cell: [98., 98.], gem_socket: Some("PANEL\\gemsocket".into()) });
+        assert_eq!(classic.grid.footprint(9, 3, [1, 1]), LRect { x: 93. + 9. * 98., y: 897. + 3. * 98., w: 98., h: 98. });
+        let close = classic.close.as_ref().unwrap();
+        assert_eq!((close.at, close.hovered_frame, close.sound.as_deref(), close.message.as_str()), ([1075., 9.], 3, Some("cursor_close_window_hd"), "PlayerInventoryPanelMessage:Close"));
+        assert_eq!(classic.slot(body_loc::RIGHT_RING).unwrap().rect, LRect { x: 344., y: 770., w: 98., h: 98. });
+        assert_eq!(classic.slot(body_loc::HEAD).unwrap().background.as_deref(), Some("PANEL\\Inventory\\Inventory_Paperdoll_HeadArmor"));
+        assert!(classic.swap.is_none(), "no weapon swap in Classic");
+
+        // Expansion = the Classic file with the derived widgets merged over it by name.
+        let expansion_tree = merge_widget(&classic_tree, &expansion_input());
+        assert!(expansion_tree.get("basedOn").is_none());
+        let expansion = InventoryLayout::from_tree(&expansion_tree, &p, Variant::Expansion).unwrap();
+        assert_eq!(expansion.background.as_ref().unwrap().sheet, "PANEL\\Inventory\\Background");
+        assert_eq!((expansion.rect, expansion.grid.clone(), expansion.close.clone()), (classic.rect, classic.grid.clone(), classic.close.clone()), "unlisted fields come from the base");
+        assert_eq!(expansion.click_catcher, classic.click_catcher);
+        assert_eq!(expansion.slots.len(), classic.slots.len());
+        let swap = expansion.swap.expect("Expansion weapon swap tabs");
+        assert_eq!((swap.tabs[0].set_one.frame, swap.tabs[0].set_two.frame, swap.tabs[0].set_one.at), (0, 1, [99., 179.]));
+        assert_eq!(swap.tabs[1].focus, LRect { x: 850., y: 179., w: 215., h: 48. });
+        assert_eq!((swap.tabs[0].labels[0].text.as_str(), swap.tabs[0].labels[1].rect.x, swap.tabs[1].labels[1].rect.x), ("I", 205., 956.));
+        assert_eq!((swap.active_color, swap.inactive_color), ([200. / 255., 200. / 255., 200. / 255., 1.], [80. / 255., 90. / 255., 110. / 255., 1.]));
+    }
+
+    /// AUTHORED cases for unnamed children: an exact restatement counts once, distinct or extra copies are kept.
+    #[test]
+    fn unnamed_children_merge_only_exact_restatements_one_to_one() {
+        let kids = |m: &Value| -> Vec<String> {
+            m["children"].as_array().unwrap().iter().map(|c| c["fields"]["filename"].as_str().or(c["name"].as_str()).unwrap_or("?").to_owned()).collect()
+        };
+        let cover = r#"{ "type": "ImageWidget", "fields": { "rect": { "x": 82, "y": 528 }, "filename": "Cover" } }"#;
+        let other = r#"{ "type": "ImageWidget", "fields": { "rect": { "x": 10, "y": 20 }, "filename": "Other" } }"#;
+        let moved = r#"{ "type": "ImageWidget", "fields": { "rect": { "x": 83, "y": 528 }, "filename": "Cover" } }"#;
+        let named = r#"{ "type": "ImageWidget", "name": "Named", "fields": { "filename": "N" } }"#;
+        let tree = |kids: &[&str]| parse(&format!(r#"{{ "type": "Widget", "name": "Tab3", "children": [{}] }}"#, kids.join(","))).unwrap();
+        // The installed quest log case: both files list the same unnamed cover (key order does not matter).
+        let restated = r#"{ "fields": { "filename": "Cover", "rect": { "y": 528, "x": 82 } }, "type": "ImageWidget" }"#;
+        assert_eq!(kids(&merge_widget(&tree(&[named, cover]), &tree(&[named, restated]))), ["N", "Cover"]);
+        // A distinct unnamed child in either file is kept, also a near copy (UNRESOLVED whether the original merges it).
+        assert_eq!(kids(&merge_widget(&tree(&[cover]), &tree(&[other]))), ["Other", "Cover"]);
+        assert_eq!(kids(&merge_widget(&tree(&[cover]), &tree(&[moved]))), ["Cover", "Cover"]);
+        // One to one: two base copies and one restatement stay two; one base copy and two derived copies stay two.
+        assert_eq!(kids(&merge_widget(&tree(&[cover, cover]), &tree(&[cover]))), ["Cover", "Cover"]);
+        assert_eq!(kids(&merge_widget(&tree(&[cover]), &tree(&[cover, cover]))), ["Cover", "Cover"]);
+        // Base-only unnamed children follow the derived ones in base order; a derived file without children keeps them.
+        assert_eq!(kids(&merge_widget(&tree(&[other, cover]), &tree(&[named, cover]))), ["N", "Cover", "Other"]);
+        assert_eq!(kids(&merge_widget(&tree(&[other, cover]), &parse(r#"{ "type": "Widget", "name": "Tab3" }"#).unwrap())), ["Other", "Cover"]);
+    }
+
+    #[test]
+    fn layout_slot_names_map_to_body_locations() {
+        let all = ["head", "neck", "torso", "right_arm", "left_arm", "right_hand", "left_hand", "belt", "feet", "gloves"];
+        let ids: Vec<u8> = all.iter().map(|n| body_loc_of(n).unwrap()).collect();
+        assert_eq!(ids, (1..=10).collect::<Vec<u8>>());
+        assert_eq!(body_loc_of("rrin"), None);
+    }
+}

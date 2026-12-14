@@ -1,0 +1,166 @@
+[workspace]
+resolver = "3"
+exclude = ["crates/d2r-shader-iridia", "tools/iridia-terrain"]
+members = [
+    "crates/d2r-assets",
+    "crates/d2r-animation",
+    "crates/d2r-motion",
+    "crates/d2r-particles",
+    "crates/d2r-shader",
+    "crates/d2r-map",
+    "crates/d2r-game",
+    "crates/d2r-audio",
+    "crates/d2r-render",
+    "crates/d2r-render-core",
+    "crates/d2r-render-map",
+    "crates/d2r-render-display",
+    "crates/d2r-render-actor",
+    "crates/d2r-render-scene",
+    "crates/d2r-render-skills",
+    "crates/d2r-ngx-nr",
+    "crates/d2r-ngx-sr",
+    "crates/d2r-shader-client",
+    "crates/dxbc-shader-translator",
+    "crates/d2r-ui", # Overlay UI framework
+    "crates/d2r-options", # Persistent options store
+    "crates/d2r-bestiary", # Bestiary monster catalogue (pure CPU)
+    "crates/d2r-classes", # Hero classes + generic skill chain listing (pure CPU)
+    "crates/d2r-quality", # Original quality tier selection rules (pure CPU)
+    "crates/d2r-cinema", # Cinematics menu, movie playback and Credits roll
+    "crates/d2r-modules", # Module framework and init graph (pure std)
+    "crates/d2r-xr-rig", # VR hand, finger and arm retargeting (pure CPU)
+    "crates/d2r-xr", # VR session layer (stereo math, pacing, replay; OpenXR behind openxr)
+]
+
+# Default build of the shared CPU libraries. Viewer builds select their rendering features explicitly.
+default-members = [
+    "crates/d2r-assets",
+    "crates/d2r-animation",
+    "crates/d2r-motion",
+    "crates/d2r-particles",
+    "crates/d2r-shader",
+    "crates/d2r-map",
+    "crates/d2r-game",
+    "crates/d2r-audio",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+thiserror = "=2.0.21"
+sha2 = "=0.10.9"
+byteorder = "=1.5.0"
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+# CASC reader migration (owner request 2026-12-11): the installed CASC storage is read by the pure-Rust casc-reader
+# (public MIT repository github.com/5andr0/casc-reader-rs; crate casc-reader, library casc_reader). d2r-client patches
+# it to the sibling checkout ../casc-reader-rs in its committed .cargo/config.toml, like this repository.
+casc-reader = { git = "https://github.com/5andr0/casc-reader-rs", rev = "a8a694f8b15a308418768e1fab620c038dc3fa04" }
+# Zstandard is structured-zstd, called directly as
+# `structured_zstd::encoding` / `structured_zstd::decoding` (pure Rust, Apache-2.0, from ruzstd, MIT;
+# no C, no build script). Default features off: no command-line tool (and its `libc`), no
+# dictionary builder, no pre-1.0 legacy frames. `hash` verifies and writes XXH64 content checksums
+# (pure-Rust twox-hash), `ldm` is the long-distance matcher the pair cache v2 bundle enables. The
+# kernel tiers are the crate's own SIMD with runtime CPU detection (scalar is always compiled).
+# Load-time decoders set `ContentChecksum::None` (no hashing of data at load or run time, user decision
+# 2026-12-09: no XXH64 pass) and keep the 2^27 window limit, as libzstd does; levels keep
+# libzstd's numbers (`CompressionLevel::from_level(n)`). scripts/merge_guard.py refuses any `zstd`
+# dependency key (also `package = "zstd"`), `d2r-zstd`, the C `zstd-sys`/`zstd-safe` and new
+# `zstd::` paths: write `structured_zstd::...`.
+structured-zstd = { version = "=0.4.4", default-features = false, features = [
+    "std",
+    "hash",
+    "ldm",
+    "kernel-scalar",
+    "kernel-sse",
+    "kernel-bmi2",
+    "kernel-avx2",
+    "kernel-neon",
+] }
+# Every XXH3-64 is `twox_hash::XxHash3_64::oneshot` (seed 0)
+# from twox-hash (pure Rust, MIT, no build script, no C; already in the graph as structured-zstd's XXH64
+# checksum crate): the cooked stage block dedup at cache build time and the mesh / bank ids. `std` keeps
+# the runtime AVX2 / SSE2 / NEON selection (without it only the scalar path is compiled in) and the
+# streaming hasher; `xxhash3_64` unifies with structured-zstd's `xxhash64` (one twox-hash in the graph).
+# Standard XXH3-64, checked against the official xxHash reference vectors in
+# crates/d2r-map/tests/xxh3_vectors.rs.
+twox-hash = { version = "=2.1.5", default-features = false, features = ["std", "xxhash3_64"] }
+glam = { version = "=0.33.12", features = ["bytemuck"] }
+libloading = "=0.8.9"
+naga = { version = "=30.0.1", features = ["spv-in", "spv-out", "wgsl-in", "wgsl-out", "msl-out", "hlsl-out"] }
+# Windows defaults to DX12. The renderer, UI and XR add their other backends per target.
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl", "counters"] }
+ash = { version = "=0.38.0", default-features = false, features = ["std"] }
+bytemuck = { version = "=1.25.2", features = ["derive"] }
+png = "=0.18.1"
+cpal = { version = "=0.18.2", default-features = false }
+symphonia = { version = "=0.5.5", default-features = false, features = ["flac", "pcm", "wav"] }
+md-5 = "=0.10.6"
+# No `cc` here. Our crates compile no C/C++ (the BitKnit2 decoder is Rust);
+# scripts/merge_guard.py refuses a `cc` build-dependency.
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+codegen-units = 16
+lto = false
+
+# Iteration profiles (build speed). The canonical [profile.release] above is
+# unchanged and stays the profile for final measurements and qualification.
+# Both keep opt-level 3, no debug assertions, no overflow checks and the same
+# features, so shader paths and floating-point semantics are those of release
+# (Rust never enables fast-math). Workspace and path crates build incrementally
+# with 256 codegen units; registry dependencies keep release's 16.
+#
+# iter: everyday edit/build/test/run loop. Also disables crate-local ThinLTO
+# (13 s of a 22 s incremental d2r-render rebuild), which makes the code slightly
+# slower than release. Not for timing runs.
+[profile.iter]
+inherits = "release"
+incremental = true
+codegen-units = 256
+lto = "off"
+
+[profile.iter.package."*"]
+codegen-units = 16
+
+# fastrelease: timing runs between canonical release measurements. Keeps
+# release's crate-local ThinLTO; dependencies get exactly release's settings.
+[profile.fastrelease]
+inherits = "release"
+incremental = true
+codegen-units = 256
+
+[profile.fastrelease.package."*"]
+codegen-units = 16
+
+# Patched graphics/shader crates: the `d2r` branches of our forks, pinned by rev. Each branch is the
+# upstream release (wgpu/naga v30.0.1, iridia v0.5.0, primase-naga 30.0.1, rusty_alloc 2.7.0) plus one
+# commit per authored edit set; provenance in tools/iridia-source-bootstrap/NOTICES.md. One rev per fork:
+# all crates of a fork come from the same commit, so Cargo resolves one copy of each.
+# To edit a fork, point the crates of the whole fork at a local checkout in the local Cargo config
+# (d2\.cargo\config.toml, [patch.crates-io]; a config patch overrides this block). Bumping a rev
+# changes this block, and with it the translator identity (d2r-render lift::patched_crates_block).
+
+# BEGIN patched-crates (forks pinned by rev; lift::patched_crates_block reads this block)
+[patch.crates-io]
+iridia = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
+iridia-dxbc = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
+iridia-ir = { git = "https://github.com/5andr0/iridia", rev = "703d49f9da1f276868b06e67c7e7ffc4c1ecaabd" }
+naga = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+# Unmodified naga sibling: primase-naga asks crates.io for it, naga takes it from
+# the wgpu fork; pinning it here keeps one copy (same source as crates.io 30.0.1).
+naga-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+primase-naga = { git = "https://github.com/5andr0/primase-naga", rev = "daf648d48c185bffee2b619637166009022630a2" }
+rusty_alloc = { git = "https://github.com/5andr0/rusty_alloc", rev = "91567967d349808ababad4165b46fd09dfe8b673" }
+wgpu = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu-core = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu-hal = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+wgpu-types = { git = "https://github.com/5andr0/wgpu", rev = "0acd5d0fcf83e3e3302c1b5ac5695926e3ccafa6" }
+# END patched-crates

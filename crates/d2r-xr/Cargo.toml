@@ -1,0 +1,36 @@
+[package]
+name = "d2r-xr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# vrphase3: the VR session layer (VR plan phase 3). Pure CPU by default: stereo view and projection math, the
+# tracking-to-world anchor, frame pacing, the input frame and its JSON record/replay runtime (headless tests without
+# a headset). The live OpenXR session (D3D12 binding on the renderer's wgpu device) is behind the `openxr`
+# feature, so normal builds compile and link none of it. Shared by d2r-client and d2r-es through the engine.
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+glam.workspace = true
+d2r-xr-rig = { path = "../d2r-xr-rig" }
+# openxr: the Rust OpenXR binding (MIT OR Apache-2.0; default feature `loaded`: the Khronos loader
+# openxr_loader.dll, Apache-2.0, is loaded at run time through libloading, ISC; no SDK source or binary in git).
+openxr = { version = "=0.23.0", optional = true }
+wgpu = { workspace = true, optional = true }
+
+[target.'cfg(not(windows))'.dependencies]
+wgpu = { workspace = true, optional = true, features = ["metal", "vulkan"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi_Common"], optional = true }
+
+[features]
+default = []
+# The live OpenXR session (Windows, XR_KHR_D3D12_enable, the wgpu DX12 device of the renderer).
+openxr = ["dep:openxr", "dep:wgpu", "dep:windows"]

@@ -1,0 +1,30 @@
+[package]
+name = "d2r-ngx-sr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Optional Windows D3D12 DLSS Super Resolution (NGX feature 1) owner for wgpu frames"
+
+# The NVIDIA NGX SDK pieces are NOT part of this repository (same verified cache as d2r-ngx-nr,
+# D2R_NGX_SDK, tools/ngx-nr/fetch_ngx_sdk.py). The SR runtime nvngx_dlss.dll is NEVER in the
+# repository or a package: it is loaded at run time from the user's own signed copy in the exe folder
+# or the installed game folder (runtime search, same order as the NR search).
+# Without D2R_NGX_SDK (or off Windows) the crate builds a stub that reports `SrError::Unavailable`.
+
+[dependencies]
+wgpu.workspace = true
+png.workspace = true
+serde_json.workspace = true
+# runtime search: the NR crate's Authenticode/version inspector (same search order, exe folder).
+d2r-ngx-nr = { path = "../d2r-ngx-nr" }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D12", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_System_LibraryLoader", "Win32_Storage_FileSystem"] }
+
+[build-dependencies]
+sha2.workspace = true
+
+[[bin]]
+name = "ngx-sr-probe"
+path = "src/bin/ngx-sr-probe.rs"

@@ -1,0 +1,27 @@
+[package]
+name = "d2r-cinema"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The front end's Cinematics menu, movie playback and Credits roll from the installed D2R files"
+
+[dependencies]
+serde_json.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+wgpu = { workspace = true, optional = true }
+d2r-assets = { path = "../d2r-assets" }
+d2r-audio = { path = "../d2r-audio" }
+d2r-ui = { path = "../d2r-ui" }
+# Open-source decoders (crates.io): WebM / Matroska demuxing (Zlib OR MIT OR Apache-2.0) and a pure-Rust VP8
+# decoder (Apache-2.0; RFC 6386, checked bit-exact against FFmpeg's libavcodec vp8 on the installed credits movie).
+matroska-demuxer = "=0.8.1"
+oximedia-codec = { version = "=0.2.1", default-features = false, features = ["vp8"] }
+
+[features]
+default = []
+# the wgpu YUV 4:2:0 movie pass (`gpu`)
+gpu = ["dep:wgpu", "d2r-ui/gpu"]
+# the movie sound on the default audio device
+device = ["d2r-audio/device"]

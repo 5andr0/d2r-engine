@@ -1,0 +1,103 @@
+[package]
+name = "d2r-render-display"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+# Display and post chain; re-exports d2r-render-map.
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+
+[dependencies]
+d2r-render-map = { path = "../d2r-render-map" }
+# terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with
+# -Od, compiled once on the CPU). Same versions and features wgpu-hal already uses.
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D12"], optional = true }
+windows-core = { version = "0.62", default-features = false, optional = true }
+libloading = { version = "0.8", optional = true }
+wgpu = { workspace = true, optional = true }
+# bundles D1: the patched wgpu-hal's per-thread hal call timing (timeline, timing only).
+wgpu-hal = { version = "=30.0.1", default-features = false, optional = true }
+naga.workspace = true
+# profiling Part O: sink for wgpu-hal / wgpu-core log lines (names a failing D3D12 allocation).
+log = "0.4"
+# profiling (Part O heap tracer): Rust v0 symbol names of the call sites (906 HEAPBIG).
+rustc-demangle = "0.1"
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+structured-zstd.workspace = true
+thiserror.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+d2r-assets = { path = "../d2r-assets" }
+d2r-audio = { path = "../d2r-audio", optional = true }
+# In-game overlay UI framework (pause menu, options window) in map-viewer.
+d2r-ui = { path = "../d2r-ui", features = ["gpu"], optional = true }
+d2r-bestiary = { path = "../d2r-bestiary", optional = true }
+# gameplay: play layer (collision grid, authored exp-orb mechanic) in map-viewer.
+d2r-game = { path = "../d2r-game" }
+d2r-animation = { path = "../d2r-animation" }
+d2r-motion = { path = "../d2r-motion" }
+d2r-particles = { path = "../d2r-particles" }
+d2r-quality = { path = "../d2r-quality" }
+d2r-shader = { path = "../d2r-shader" }
+# pretrans: GPL-free shader API (cross-process calls into dxbc-shader-translator); aliased to the
+# d2r_shader_iridia / d2r_iridia_terrain names (the GPL crates are never linked in process).
+d2r-shader-client = { path = "../d2r-shader-client", optional = true }
+d2r-map = { path = "../d2r-map" }
+# optional DLSS Neural Rendering owner (official NGX SDK supplied at build time via D2R_NGX_SDK).
+d2r-ngx-nr = { path = "../d2r-ngx-nr", optional = true }
+d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
+
+[features]
+# Allows the crossing fixture to retain the authored start piece's render frame.
+hybrid-crossing-fixture = ["map-viewer", "d2r-render-map/hybrid-crossing-fixture"]
+default = []
+gpu = ["dep:wgpu", "dep:wgpu-hal", "d2r-render-map/gpu"]
+vulkan = ["gpu", "d2r-render-map/vulkan"]
+
+# Original-shader translation through the shader client (particles, liquids).
+iridia-adapter = ["gpu", "shader-client", "wgpu/spirv", "wgpu/naga-ir", "d2r-render-map/iridia-adapter"]
+# pretrans: the shader API names resolve to d2r-shader-client (translations run in dxbc-shader-translator).
+shader-client = ["dep:d2r-shader-client", "d2r-render-map/shader-client"]
+# Streamed-map traversal domains under the map viewer. Standard props use the
+# Standard668 SPIR-V payloads (naga IR input); they declare FloatControls2, which
+# the patched naga/wgpu-hal crates (the `d2r` branches of our forks, workspace [patch.crates-io]) accept.
+map-traversal = ["gpu", "shader-client", "wgpu/naga-ir", "d2r-render-map/map-traversal"]
+# Map-placed original particle effects streamed with the traversal windows.
+map-particles = ["map-traversal", "iridia-adapter", "d2r-render-map/map-particles"]
+# Streamed-map directional shadows: original caster pair via create_pair, t39-physical terrain receiver.
+map-shadow = ["map-traversal", "iridia-adapter", "d2r-render-map/map-shadow"]
+# Original PPR (projected planar reflection) family over the streamed windows.
+map-reflections = ["map-traversal", "iridia-adapter", "d2r-render-map/map-reflections"]
+# Original Foliage23 streamed-map domain. Unqualified adapter build; no draw admission.
+map-foliage = ["iridia-adapter", "d2r-render-map/map-foliage"]
+# Requires the Iridia precision compiler lineage (prepare_precise_spirv).
+map-foliage-precise = ["map-foliage", "d2r-render-map/map-foliage-precise"]
+# Terrain+foliage scene on the terrain module and precise stage.
+map-scene = ["map-foliage-precise", "map-traversal", "d2r-render-map/map-scene"]
+# Original display/post chain for streamed-map frames: Iridia controlled
+# lift of the original display DXBC on raw wgpu.
+map-display = ["gpu", "shader-client", "wgpu/spirv", "dep:windows", "dep:windows-core", "dep:libloading", "d2r-render-map/map-display"]
+# Original atmosphere apply pass: original atmosphere_apply pairs after bloom.
+map-atmosphere = ["map-display", "map-traversal", "d2r-render-map/map-atmosphere"]
+# DLSS Neural Rendering on the final display frame (D2R_DLSS_NR=188a|188b|165 at run time).
+dlss-nr = ["map-display", "dep:d2r-ngx-nr", "d2r-render-map/dlss-nr"]
+# DLSS Super Resolution (NGX feature 1, the game's own nvngx_dlss.dll); OFF unless D2R_DLSS_SR
+dlss-sr = ["map-display", "dep:d2r-ngx-sr", "d2r-render-map/dlss-sr"]
+# Interactive streamed-map viewer: authored free-fly camera over the
+# traversal domains, the display chain, atmosphere, shadows,
+# reflections and particles; window, headless and CPU replay modes.
+map-viewer = ["map-traversal", "map-display", "map-atmosphere", "map-shadow", "map-reflections", "map-particles", "map-scene", "dep:d2r-ui", "dep:d2r-bestiary", "d2r-render-map/map-viewer"]
+# video: in-engine recording in map-viewer (GPU NV12 readback piped into an external ffmpeg).
+map-record = ["map-viewer", "d2r-render-map/map-record"]
+# audio: skill sounds and level ambience in map-viewer (bin module audio.rs)
+map-audio = ["map-viewer", "dep:d2r-audio", "d2r-audio/device", "d2r-audio/steam-audio", "d2r-render-map/map-audio"]
+# Retail skill-hover display math (`map_units::retail_display`, Sorceress damage lines from the
+# viewer's retail tables). OFF by default: ES builds and the connected client must not enable it (guard test
+# d2r-es/tests/retail_boundary.rs). Opt-in only for the retained retail reference viewer.
+retail-display = ["d2r-render-map/retail-display"]

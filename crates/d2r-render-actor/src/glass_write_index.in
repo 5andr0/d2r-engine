@@ -1,0 +1,8 @@
+{
+    need(i < self.meshes.len(), "glass mesh index")?;
+    let Some(g) = &self.gpu else { return Ok(()) };
+    let vb = &g.buffers[i].0;
+    need(bytes.len() as u64 == vb.size(), "posed raw20 size of the bound glass mesh")?;
+    queue.write_buffer(vb, 0, bytes);
+    Ok(())
+}

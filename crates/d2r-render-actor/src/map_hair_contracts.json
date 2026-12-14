@@ -1,0 +1,1341 @@
+{
+ "schema": "diablo1121-hair-contracts-v1",
+ "note": "Authored host caller contracts of the player hair programs (register -> group/binding, bound constant-buffer extents) and the accepted null-SRV fixtures of ps_hair_p-6 and ps_hair_p-7 (face: HairWeighted7 row added). Copied verbatim from the retained iridia50 exports. Test map_hair::embedded_contracts_match_the_retained_exports re-checks the copy (local fixtures).",
+ "actor": {
+  "ActorVertex4": {
+   "caller": {
+    "revision": "d2r-iridia-explicit-resources52-v2",
+    "resources": [
+     {
+      "class": "constant_buffer",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 0,
+      "binding": 0,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 0,
+      "binding": 3,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 2,
+      "space": 0,
+      "count": 1,
+      "group": 0,
+      "binding": 2,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 24576
+      }
+     }
+    ]
+   },
+   "original": {
+    "original_dxbc_sha256": "62ab1cfbbd7ae1458782eb416bd82e55ffcf726ca783c6903b5d436620e9b49b",
+    "original_resource_sha256": "9cedad26a9cbdafad11f960a624842cd526914b0d612c5cca27fc3c463f5c555"
+   },
+   "retained": {
+    "path": "artifacts/rust-migration192/iridia50/resources52/exports18/graphics/actor177-ActorVertex4-v1.vs.caller.json",
+    "sha256": "abd2823c8968e57365d3ff343ae7433b0a79e6a79de18d9e45434d92ca1c5cf7"
+   }
+  },
+  "ActorDepthVertex4": {
+   "caller": {
+    "revision": "d2r-iridia-explicit-resources52-v2",
+    "resources": [
+     {
+      "class": "constant_buffer",
+      "register": 2,
+      "space": 0,
+      "count": 1,
+      "group": 0,
+      "binding": 2,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 24576
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 0,
+      "binding": 0,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 0,
+      "binding": 3,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     }
+    ]
+   },
+   "original": {
+    "original_dxbc_sha256": "6301c1740ffeb9d8b0a8069262d5d1d84402d08d455e09e3919dfe5086622e1d",
+    "original_resource_sha256": "d1e61af87be432205ddfe94b6713b8f65e30cf524dc88d8a284e03f5c5b28f99"
+   },
+   "retained": {
+    "path": "artifacts/rust-migration192/iridia50/resources52/exports18/graphics/actor177-ActorDepthVertex4-v1.vs.caller.json",
+    "sha256": "0746206b82d717faaed45992c6dca8b7a50a99551e6f1fe70e5b5e87ce665200"
+   }
+  },
+  "HairDepthVelocity0": {
+   "caller": {
+    "revision": "d2r-iridia-explicit-resources52-v2",
+    "resources": [
+     {
+      "class": "constant_buffer",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 3,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 128,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 42,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     }
+    ]
+   },
+   "original": {
+    "original_dxbc_sha256": "a49c2f5a958198cedc1af3fb490ee045762aca4c6bd5a06e2e4c4ca93868ea9d",
+    "original_resource_sha256": "830c13e33ddd59807a870910980af526639f3f7b4f32bb15e57aec5894842fb8"
+   },
+   "retained": {
+    "path": "artifacts/rust-migration192/iridia50/resources52/exports18/graphics/actor177-HairDepthVelocity0-v1.ps.caller.json",
+    "sha256": "2cdaf41875f4f8b3b1d5d13d5123e36d3cf0607109492b7897681597c3139afd"
+   }
+  },
+  "HairOpaque6": {
+   "caller": {
+    "revision": "d2r-iridia-explicit-resources52-v2",
+    "resources": [
+     {
+      "class": "constant_buffer",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 10,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 3,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 2,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 2,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 4,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 6,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 6,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 1,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 1,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 128,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 1,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 129,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 131,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 132,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 5,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 133,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 6,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 134,
+      "resource": {
+       "kind": "sampler",
+       "comparison": true
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 7,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 135,
+      "resource": {
+       "kind": "sampler",
+       "comparison": true
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 36,
+      "resource": {
+       "kind": "structured_buffer",
+       "stride_bytes": 4,
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 1,
+        "source_stride_bytes": 4,
+        "source_resource_bytes": 4
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 5,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 37,
+      "resource": {
+       "kind": "structured_buffer",
+       "stride_bytes": 1024,
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 1,
+        "source_stride_bytes": 1024,
+        "source_resource_bytes": 1024
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 8,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 40,
+      "resource": {
+       "kind": "typed_buffer",
+       "format": "R32G32B32A32_FLOAT",
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 512,
+        "source_stride_bytes": 16,
+        "source_resource_bytes": 8192
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 42,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 11,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 43,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 12,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 44,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 13,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 45,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 14,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 46,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 33,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 65,
+      "resource": {
+       "kind": "texture",
+       "dimension": "cube",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 39,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 71,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 40,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 72,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 44,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 76,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 45,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 77,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 46,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 78,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 47,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 79,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 48,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 80,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     }
+    ]
+   },
+   "original": {
+    "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+    "original_resource_sha256": "76891757acac4fe7ba0367c014444b5cdf034d09824da94d1ac7c2b4e7a016e7",
+    "null_srv_fixture": {
+     "accepted_host_provenance_sha256": "bccd73046620c254dbda9b66c2782cf33d57302216e2f67e0115c7bd9cd85321",
+     "api": "D3D12-descriptor-table-null-SRV",
+     "array_layers": 1,
+     "binding": 71,
+     "dimension": "Texture2DArray",
+     "first_array_slice": 0,
+     "format": "R32G32B32A32_FLOAT",
+     "group": 1,
+     "mip_levels": 1,
+     "most_detailed_mip": 0,
+     "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+     "original_register": "ps:t39",
+     "plane_slice": 0,
+     "profile": "actor177-HairOpaque6-v1",
+     "resource_is_null": true,
+     "resource_min_lod_clamp_bits": 0,
+     "rule_revision": "accepted177-explicit-null-t39-sample-results-v1",
+     "shader_component_mapping": 5768
+    },
+    "additional_null_srv_fixtures": [
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 65,
+      "dimension": "TextureCube",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t33",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 1,
+      "binding": 72,
+      "dimension": "Texture2DArray",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t40",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 76,
+      "dimension": "Texture2D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t44",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 77,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t45",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 78,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t46",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 79,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t47",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 80,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "79a13e5e3a60959701dbbf430a75029754b9fc9ce8b3801af172cc6c008fbee3",
+      "original_register": "ps:t48",
+      "plane_slice": 0,
+      "profile": "actor177-HairOpaque6-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     }
+    ]
+   },
+   "retained": {
+    "path": "artifacts/rust-migration192/iridia50/resources52/exports18/graphics/actor177-HairOpaque6-v1.ps.caller.json",
+    "sha256": "cb6e80bf90d57734945c6a83057d8fd84954b546bb59a5af822b1a9fbe47ad54"
+   }
+  },
+  "HairWeighted7": {
+   "caller": {
+    "revision": "d2r-iridia-explicit-resources52-v2",
+    "resources": [
+     {
+      "class": "constant_buffer",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 10,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 3,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 2,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 2,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 4,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 6,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 6,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "constant_buffer",
+      "register": 1,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 1,
+      "resource": {
+       "kind": "constant_buffer",
+       "bound_bytes": 1536
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 0,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 128,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 1,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 129,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 3,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 131,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 132,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 5,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 133,
+      "resource": {
+       "kind": "sampler",
+       "comparison": false
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 6,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 134,
+      "resource": {
+       "kind": "sampler",
+       "comparison": true
+      }
+     },
+     {
+      "class": "sampler",
+      "register": 7,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 135,
+      "resource": {
+       "kind": "sampler",
+       "comparison": true
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 4,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 36,
+      "resource": {
+       "kind": "structured_buffer",
+       "stride_bytes": 4,
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 1,
+        "source_stride_bytes": 4,
+        "source_resource_bytes": 4
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 5,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 37,
+      "resource": {
+       "kind": "structured_buffer",
+       "stride_bytes": 1024,
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 1,
+        "source_stride_bytes": 1024,
+        "source_resource_bytes": 1024
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 8,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 40,
+      "resource": {
+       "kind": "typed_buffer",
+       "format": "R32G32B32A32_FLOAT",
+       "view": {
+        "source_first_element": 0,
+        "source_num_elements": 512,
+        "source_stride_bytes": 16,
+        "source_resource_bytes": 8192
+       }
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 10,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 42,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 11,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 43,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 12,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 44,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 13,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 45,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 14,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 46,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 33,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 65,
+      "resource": {
+       "kind": "texture",
+       "dimension": "cube",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 39,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 71,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 40,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 72,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": true,
+       "multisampled": false,
+       "sample": "depth"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 42,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 74,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 44,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 76,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d2",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 45,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 77,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 46,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 78,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 47,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 79,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     },
+     {
+      "class": "shader_resource",
+      "register": 48,
+      "space": 0,
+      "count": 1,
+      "group": 1,
+      "binding": 80,
+      "resource": {
+       "kind": "texture",
+       "dimension": "d3",
+       "arrayed": false,
+       "multisampled": false,
+       "sample": "float"
+      }
+     }
+    ]
+   },
+   "original": {
+    "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+    "original_resource_sha256": "76891757acac4fe7ba0367c014444b5cdf034d09824da94d1ac7c2b4e7a016e7",
+    "null_srv_fixture": {
+     "accepted_host_provenance_sha256": "bccd73046620c254dbda9b66c2782cf33d57302216e2f67e0115c7bd9cd85321",
+     "api": "D3D12-descriptor-table-null-SRV",
+     "array_layers": 1,
+     "binding": 71,
+     "dimension": "Texture2DArray",
+     "first_array_slice": 0,
+     "format": "R32G32B32A32_FLOAT",
+     "group": 1,
+     "mip_levels": 1,
+     "most_detailed_mip": 0,
+     "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+     "original_register": "ps:t39",
+     "plane_slice": 0,
+     "profile": "actor177-HairWeighted7-v1",
+     "resource_is_null": true,
+     "resource_min_lod_clamp_bits": 0,
+     "rule_revision": "accepted177-explicit-null-t39-sample-results-v1",
+     "shader_component_mapping": 5768
+    },
+    "additional_null_srv_fixtures": [
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 65,
+      "dimension": "TextureCube",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t33",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 1,
+      "binding": 72,
+      "dimension": "Texture2DArray",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t40",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 76,
+      "dimension": "Texture2D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t44",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 77,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t45",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 78,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t46",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 79,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t47",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     },
+     {
+      "accepted_host_provenance_sha256": "1303ee4f8c7e7d33028ac125edebaaed563ca99f7eb753e30b785a0c66eb003c",
+      "api": "D3D12-descriptor-table-null-SRV",
+      "array_layers": 0,
+      "binding": 80,
+      "dimension": "Texture3D",
+      "first_array_slice": 0,
+      "format": "R32G32B32A32_FLOAT",
+      "group": 1,
+      "mip_levels": 1,
+      "most_detailed_mip": 0,
+      "original_dxbc_sha256": "7c2cd8ea2c470bfc2f14aa8713bcec9fa7940fea29c6aaa78c3f70f33f4dbeae",
+      "original_register": "ps:t48",
+      "plane_slice": 0,
+      "profile": "actor177-HairWeighted7-v1",
+      "resource_is_null": true,
+      "resource_min_lod_clamp_bits": 0,
+      "rule_revision": "accepted177-explicit-null-material-image-results-usage-v3",
+      "shader_component_mapping": 5768
+     }
+    ]
+   },
+   "retained": {
+    "path": "artifacts/rust-migration192/iridia50/resources52/exports18/graphics/actor177-HairWeighted7-v1.ps.caller.json",
+    "sha256": "42e9d1997b98d94c4b55babcfbb499a162256826dae0c8393bc8a324d99acca6"
+   }
+  }
+ }
+}

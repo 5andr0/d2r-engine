@@ -1,0 +1,12 @@
+[package]
+name = "d2r-bestiary"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "The Bestiary page's monster catalogue, read at run time from the installed D2R tables (pure CPU)"
+
+[dependencies]
+serde_json.workspace = true
+d2r-assets = { path = "../d2r-assets" }
+d2r-map = { path = "../d2r-map" }

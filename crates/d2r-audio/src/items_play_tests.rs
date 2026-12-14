@@ -1,0 +1,156 @@
+//! items playback group tests: synthetic bank (authored WAVE fixture, not game data) for start / delay / silent /
+//! clip sharing, then one check on the installed game.
+use super::*;
+use crate::mix::Mixer;
+use crate::tables::Tsv;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+fn tsv(text: &str) -> Tsv {
+    Tsv::parse(text.replace("|", "\t").as_bytes())
+}
+
+// Small authored PCM WAVE fixture (stereo 16-bit 44.1 kHz), not bundled original game data.
+fn wave(frames: usize) -> Vec<u8> {
+    let bytes = (frames * 4) as u32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + bytes).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    for v in [16u32.to_le_bytes().to_vec(), 1u16.to_le_bytes().to_vec(), 2u16.to_le_bytes().to_vec(), 44100u32.to_le_bytes().to_vec(), 176400u32.to_le_bytes().to_vec(), 4u16.to_le_bytes().to_vec(), 16u16.to_le_bytes().to_vec()] {
+        out.extend_from_slice(&v);
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&bytes.to_le_bytes());
+    for i in 0..frames {
+        let s = ((i % 64) as i16 - 32) * 512;
+        out.extend_from_slice(&s.to_le_bytes());
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    out
+}
+
+fn player(mixer: Option<Shared>, reads: Arc<AtomicUsize>) -> ItemPlayer {
+    let m = tsv("name|code|dropsound|dropsfxframe|usesound|useable\nHealing Potion|hp1|item_potion|14|item_potion_drink|1\nOdd|odd|item_nofile|0||0");
+    let empty = tsv("name|code|dropsound|dropsfxframe|usesound|useable");
+    let u = tsv("index|*ID|code|dropsound|dropsfxframe|usesound");
+    let tables = ItemTables::from_tables(&empty, &empty, &m, &u, &u).unwrap();
+    let head = "Sound|*Index|Redirect|Channel|FileName|IsMusic|Volume Min|Volume Max|Pitch Min|Pitch Max|Group Size|Group Weight|Loop|Fade In|Fade Out|Stream|Is2D|Priority";
+    let rows = [
+        "item_flippy|0||sfx/ui|item\\flippy.wav|0|255|255|0|0|0|0|0|0|0|0|0|10",
+        "item_pickup|1||sfx/ui|item\\pickup.wav|0|255|255|0|0|0|0|0|0|0|0|1|10",
+        "item_potion|2||sfx/ui|item\\potionui.wav|0|128|128|0|0|0|0|0|0|0|0|0|10",
+        "item_potion_drink|3||sfx/ui|item\\drink.wav|0|255|255|0|0|0|0|0|0|0|0|1|10",
+        "item_nofile|4||sfx/ui|item\\missing.wav|0|255|255|0|0|0|0|0|0|0|0|1|10",
+    ];
+    let t = tsv(&format!("{head}\n{}", rows.join("\n")));
+    let channels = serde_json::json!({"channels": [
+        {"id": "sfx", "volume": 1.0, "parentid": ""},
+        {"id": "sfx/ui", "volume": 0.5, "parentid": "sfx", "nodes": [{"type": "compressor", "parameters": {"threshold": -10.0}}]}
+    ]});
+    let bank = Bank::from_tables(&t, &channels).unwrap();
+    let read: Reader = Box::new(move |p: &str| {
+        reads.fetch_add(1, Ordering::SeqCst);
+        if p.starts_with("data/hd/global/sfx/item/") && !p.ends_with("missing.wav") {
+            Ok(wave(2000))
+        } else {
+            Err(format!("{p} not installed"))
+        }
+    });
+    ItemPlayer::from_parts(tables, bank, read, mixer)
+}
+
+fn names(v: &[Played]) -> Vec<String> {
+    v.iter()
+        .map(|p| match p {
+            Played::Started { member, .. } => format!("start {member}"),
+            Played::Delayed { sound, ticks } => format!("delay {sound} {ticks}"),
+            Played::Silent { sound, why } => format!("silent {sound}: {why}"),
+        })
+        .collect()
+}
+
+#[test]
+fn items_play_start_delay_silent_and_shared_clips() {
+    use ItemSoundEvent as E;
+    use crate::items::ItemSoundMode as M;
+    // no output: resolves, reports, starts nothing, reads no file
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut p = player(None, reads.clone());
+    p.gate.go_live();
+    let v = p.server_event(1, "hp1", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false });
+    assert!(names(&v)[0].starts_with("silent item_flippy: no audio output"), "{v:?}");
+    assert_eq!(names(&v)[1], "delay item_potion 14");
+    assert!(!p.has_output() && reads.load(Ordering::SeqCst) == 0);
+
+    let mixer: Shared = Arc::new(Mutex::new(Mixer::new(48000, [8, 8])));
+    let reads = Arc::new(AtomicUsize::new(0));
+    let mut p = player(Some(mixer.clone()), reads.clone());
+    // the join snapshot is silent
+    assert!(p.server_event(1, "hp1", Quality::Other, E::Mode { mode: M::Cursor, fresh_drop: false }).is_empty());
+    p.gate.go_live();
+    // drop: flippy now, the landing sound after 14 ticks (0.56 s at 25 Hz)
+    let v = p.server_event(2, "hp1", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false });
+    assert_eq!(names(&v), vec!["start item_flippy", "delay item_potion 14"]);
+    assert!(p.advance(0.5).is_empty() && p.queued() == 1);
+    assert_eq!(names(&p.advance(0.1)), vec!["start item_potion"]);
+    assert_eq!(mixer.lock().unwrap().active(), 2);
+    // the repeated update stays silent; placement and use play 2D
+    assert!(p.server_event(2, "hp1", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false }).is_empty());
+    let v = p.local_event("hp1", Quality::Other, E::PanelPlaced);
+    assert!(matches!(&v[..], [Played::Started { at: CueAt::Ui, .. }]), "{v:?}");
+    assert_eq!(names(&p.local_event("hp1", Quality::Other, E::Used)), vec!["start item_potion_drink"]);
+    // the potion clip decoded once and shared: flippy, potionui, drink = 3 reads
+    assert_eq!(reads.load(Ordering::SeqCst), 3);
+    // missing file, unknown item and silent use stay silent with their reason
+    let v = p.server_event(3, "odd", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false });
+    assert_eq!(names(&v)[1], "delay item_nofile 12");
+    let v = p.advance(1.0);
+    assert!(names(&v)[0].starts_with("silent item_nofile: item_nofile: no installed file"), "{v:?}");
+    assert!(names(&p.local_event("zzz", Quality::Other, E::Used))[0].starts_with("silent item zzz"));
+    assert!(p.local_event("odd", Quality::Other, E::Used).is_empty());
+    // the voices render
+    let pcm = mixer.lock().unwrap().pull(256).unwrap();
+    assert!(pcm.iter().any(|s| s.abs() > 1e-4));
+}
+
+/// An item picked up before its landing frame drops its delayed landing sound only.
+#[test]
+fn cancel_delayed_drops_only_that_items_landing_sound() {
+    use ItemSoundEvent as E;
+    use crate::items::ItemSoundMode as M;
+    let mut p = player(None, Arc::new(AtomicUsize::new(0)));
+    p.gate.go_live();
+    p.server_event(7, "hp1", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false });
+    p.server_event(8, "hp1", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false });
+    assert_eq!(p.queued(), 2);
+    assert_eq!(p.cancel_delayed(7), vec!["item_potion".to_owned()]);
+    assert!(p.cancel_delayed(7).is_empty() && p.queued() == 1, "the other item's landing stays");
+    assert_eq!(names(&p.advance(1.0)).len(), 1);
+}
+
+/// Installed 3.3 tables and samples: voice caps, a potion drop / placement / use and the pickup cue start on a
+/// device-free mixer and render non-silent samples.
+#[test]
+fn items_play_installed() {
+    use ItemSoundEvent as E;
+    use crate::items::ItemSoundMode as M;
+    let c = d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+    let c = Arc::new(Mutex::new(c));
+    let rc = c.clone();
+    let read: Reader = Box::new(move |rel: &str| rc.lock().unwrap().read_raw(rel).map_err(|e| e.0));
+    let caps = ItemPlayer::voice_caps(&*read).unwrap();
+    assert!(caps[0] > 0 && caps[1] > 0, "{caps:?}");
+    let mixer: Shared = Arc::new(Mutex::new(Mixer::new(48000, caps)));
+    let mut p = ItemPlayer::load(read, Some(mixer.clone())).unwrap();
+    p.gate.go_live();
+    let mut all = p.server_event(7, "hp1", Quality::Other, E::Mode { mode: M::Dropping, fresh_drop: false });
+    all.extend(p.advance(1.0));
+    all.extend(p.server_event(7, "hp1", Quality::Other, E::Mode { mode: M::Cursor, fresh_drop: false }));
+    all.extend(p.local_event("hp1", Quality::Other, E::PanelPlaced));
+    all.extend(p.local_event("hp1", Quality::Other, E::Used));
+    let started: Vec<String> = all.iter().filter_map(|x| if let Played::Started { sound, .. } = x { Some(sound.clone()) } else { None }).collect();
+    assert_eq!(started, vec!["item_flippy", "item_potion", "item_pickup", "item_potion", "item_potion_drink"], "{all:?}");
+    let pcm = mixer.lock().unwrap().pull(4800).unwrap();
+    assert!(pcm.iter().any(|s| s.abs() > 1e-4), "installed item voices render silence");
+}

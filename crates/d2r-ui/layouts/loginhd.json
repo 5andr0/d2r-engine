@@ -1,0 +1,133 @@
+// Realm sign-in uses an authored arrangement of installed widgets and localized labels.
+// - text boxes: the Bestiary search box (FrontEnd_CharNameEntry art, the charactercreatepanelhd.json `InputText` box);
+// - buttons: confirmationmodalhd.json `Confirm` / `Dismiss` (Panel\Modals\ModalButton);
+// - checkbox: creategamepanelhd.json `AllowBnetFriendsJoinCheckbox` (CreateGame_AdvancedCheckbox) and its
+//   `ToggleDescriptionText`;
+// - strings: @strBattleNetLogin, @strEnterAccount, @strAccountName, @strPassword, @strCreateNewAccount. "Log In" and
+//   "Save password" have no installed key (English).
+{
+    "type": "LoginPanel", "name": "LoginPanel",
+    "fields": {
+        "anchor": { "x": 0.5, "y": 0.5 },
+    },
+    "children": [
+        {
+            "type": "TextBoxWidget", "name": "Title",
+            "fields": {
+                "rect": { "x": -800, "y": -660, "width": 1600, "height": 100 },
+                "text": "@strBattleNetLogin",
+                "style": "$StyleModalDialogTitle",
+            },
+        },
+        {
+            "type": "TextBoxWidget", "name": "Instructions",
+            "fields": {
+                "rect": { "x": -700, "y": -550, "width": 1400, "height": 140 },
+                "text": "@strEnterAccount",
+                "style": "$StyleModalDialogDescription",
+            },
+        },
+        {
+            "type": "TextBoxWidget", "name": "AccountLabel",
+            "fields": {
+                "rect": { "x": -392, "y": -390, "width": 784, "height": 60 },
+                "text": "@strAccountName",
+                "style": { "fontColor": "$FontColorGoldYellow", "pointSize": "$MediumFontSize", "dropShadow": "$DefaultDropShadow", "alignment": { "v": "center" } },
+            },
+        },
+        {
+            "type": "InputTextBoxWidget", "name": "AccountInput",
+            "fields": {
+                "rect": { "x": -441, "y": -330 },
+                "filename": "FrontEnd\\HD\\Final\\FrontEnd_CharNameEntry",
+                "maxStringLength": 15,
+                "style": { "fontColor": "$FontColorWhite", "dropShadow": "$DefaultDropShadow", "alignment": { "h": "left", "v": "center" } },
+                "hintColor": "$FontColorLightGray",
+            },
+        },
+        {
+            "type": "TextBoxWidget", "name": "PasswordLabel",
+            "fields": {
+                "rect": { "x": -392, "y": -160, "width": 784, "height": 60 },
+                "text": "@strPassword",
+                "style": { "fontColor": "$FontColorGoldYellow", "pointSize": "$MediumFontSize", "dropShadow": "$DefaultDropShadow", "alignment": { "v": "center" } },
+            },
+        },
+        {
+            "type": "MaskedInputTextBoxWidget", "name": "PasswordInput",
+            "fields": {
+                "rect": { "x": -441, "y": -100 },
+                "filename": "FrontEnd\\HD\\Final\\FrontEnd_CharNameEntry",
+                "maxStringLength": 63,
+                "style": { "fontColor": "$FontColorWhite", "dropShadow": "$DefaultDropShadow", "alignment": { "h": "left", "v": "center" } },
+                "hintColor": "$FontColorLightGray",
+            },
+        },
+        {
+            "type": "ToggleButtonWidget", "name": "SavePasswordCheckbox",
+            "fields": {
+                "rect": { "x": -392, "y": 70 },
+                "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                "untoggledFrame": 0,
+                "untoggledPressedFrame": 1,
+                "untoggledHoveredFrame": 3,
+                "untoggledDisabledFrame": 2,
+                "toggledFrame": 4,
+                "toggledPressedFrame": 5,
+                "toggledHoveredFrame": 6,
+            },
+            "children": [
+                {
+                    "type": "TextBoxWidget", "name": "ToggleDescriptionText",
+                    "fields": {
+                        "rect": { "x": 100, "y": 15, "width": 700, "height": 44 },
+                        "text": "Save password",
+                        "style": { "fontColor": "$FontColorGoldYellow", "pointSize": "$MediumFontSize", "dropShadow": "$DefaultDropShadow", "alignment": { "v": "center" } },
+                    },
+                },
+            ],
+        },
+        {
+            "type": "ButtonWidget", "name": "LogInButton",
+            "fields": {
+                "rect": { "x": -539, "y": 220 },
+                "filename": "Panel\\Modals\\ModalButton",
+                "hoveredFrame": 3,
+                "textString": "Log In",
+                "textColor": "$LightButtonTextColor",
+                "text/style": "$StyleFEButtonText",
+            },
+        },
+        {
+            "type": "ButtonWidget", "name": "CreateAccountButton",
+            "fields": {
+                "rect": { "x": 8, "y": 220 },
+                "filename": "Panel\\Modals\\ModalButton",
+                "hoveredFrame": 3,
+                "textString": "@strCreateNewAccount",
+                "textColor": "$LightButtonTextColor",
+                "text/style": "$StyleFEMultiLineButtonText",
+            },
+        },
+        // Account Settings (accounthd.json), the 1.14d login menu's button; the message moves below it
+        {
+            "type": "ButtonWidget", "name": "AccountSettingsButton",
+            "fields": {
+                "rect": { "x": -265, "y": 400 },
+                "filename": "Panel\\Modals\\ModalButton",
+                "hoveredFrame": 3,
+                "textString": "@strAccountSettings",
+                "textColor": "$LightButtonTextColor",
+                "text/style": "$StyleFEMultiLineButtonText",
+            },
+        },
+        {
+            "type": "TextBoxWidget", "name": "Message",
+            "fields": {
+                "rect": { "x": -800, "y": 600, "width": 1600, "height": 170 },
+                "style": "$StyleModalDialogDescription",
+                "errorColor": "$FontColorRed",
+            },
+        },
+    ],
+}

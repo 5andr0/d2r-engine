@@ -1,0 +1,557 @@
+//! The account screens of the realm window, after the 1.14d D2Launch menus (Redivivus
+//! `D2Launch/Src/MainMenus.cpp`, legacy code reconstruction). D2R installs no layout for them; the placement is
+//! authored (`layouts/accounthd.json`) from the sign-in screen's widgets ([`super::login`]), and every text is an
+//! installed key. The 1.14d menus fetch the same strings by index; the installed `ui.json` `id` of each key is that
+//! index (for example 0x2b2b `strChangePassword2`, 0x2b5f `strAccountRecoverMessage`, 0x13ee `strOk`).
+//!
+//! - **Account Settings** (`strAccountSettings` with the three help texts): Change Password, Get New Password, Change
+//!   Email, Cancel. The sign-in screen opens it; Cancel goes back there.
+//! - **Change Password**: Account Name, Current Password, New Password, Verify New Password. Checked on OK as 1.14d
+//!   does (`MAINMENU_HandlePasswordChange`), each failure a message box: the account name 2 to 15 characters
+//!   (`stratleasttwochars`, `strnomorethantwenty`), new and verify equal ignoring case (`strpassnotmatch`), the new
+//!   password 2 to 20 characters (`strpassmorethantwochars`, `strpassnomorethantwentychars`).
+//! - **Get New Password** (`strAccountRecoverMessage`): Account Name and Email Address. OK shows while the account
+//!   name is typed and the address is valid (`MAINMENU_ShowDisconnectMessage`).
+//! - **Change Email** (`strRebindMessage`): Account Name, Old, New and Verify New Email Address. OK shows while the
+//!   account name has more than two characters and all three addresses are valid (`MAINMENU_ShowDisconnectMessage2`);
+//!   on OK the new ones must match (`strRebindEmailMismatch`) and differ from the old (`strRebindEmailNoChange`).
+//! - **The e-mail address request** after a sign-in (`UIMENU_EnterEmailAddress`): Email Address and Verify Email
+//!   Address. REGISTER shows while either box holds text (`MAINMENU_EnterEmailCleanup`); on REGISTER the two must be
+//!   equal (`strAccountBindEmailMismatch`) and valid (`strAccountBindInvalidEmailMsg`). DON'T REGISTER asks
+//!   `strAccountBindAreYouSureDontBind` with CONTINUE and CANCEL (`MAINMENU_OnPressConfirmSkipEmailPopup`).
+//! - The address rule is the 1.14d `MAINMENU_IsValidEmailAddress` ([`valid_email`]).
+//!
+//! Message boxes are the confirmation modal ([`super::modal`]). HYPOTHESIS: the invalid-address box's title
+//! (`strAccountBindInvalidEmailTitle`) is left out, as the modal has no title row.
+//! HYPOTHESIS: Escape is Cancel (DON'T REGISTER on the address request); the 1.14d key handling of these menus was
+//! not read. Cancel on Change Password goes back to Account Settings as the other two forms do (their 1.14d Cancel).
+//! UNRESOLVED: the boxes take the sign-in screen's limits (account 15, passwords 63); the 1.14d boxes take 0x10 and
+//! 0xd (`D2WINEDITBOX_SetMaxLength`), and the address boxes set none (255 here).
+//!
+//! Passwords stay in the boxes until the host takes the [`Request`]; neither the form's nor the request's `Debug`
+//! prints them.
+
+use super::login::Message;
+use super::modal::{self, Modal};
+use super::text_input::{TextEvent, TextInput, TextKey};
+use super::tree::{self, Tree};
+use crate::assets::Assets;
+use crate::bestiary::trial;
+use crate::text::PX_PER_POINT;
+use crate::ui::Ui;
+
+pub const FILE: &str = "account_hd.json";
+const TEXT: &str = include_str!("../../layouts/accounthd.json");
+
+/// The authored layout (module note) with the installed profile's variables resolved.
+pub fn layout(assets: &Assets) -> Result<Tree, String> {
+    let v = crate::jsonc::parse(TEXT).map_err(|e| format!("{FILE}: {e}"))?;
+    Ok(Tree::from_value(FILE, &v, &assets.profile))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    Menu,
+    ChangePassword,
+    GetNewPassword,
+    ChangeEmail,
+    BindEmail,
+}
+
+impl Form {
+    /// The layout group of the form.
+    pub fn group(self) -> &'static str {
+        match self {
+            Form::Menu => "Menu",
+            Form::ChangePassword => "ChangePassword",
+            Form::GetNewPassword => "GetNewPassword",
+            Form::ChangeEmail => "ChangeEmail",
+            Form::BindEmail => "BindEmail",
+        }
+    }
+}
+
+/// What the host sends.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Request {
+    /// SID_CHANGEPASSWORD (or the NLS change) before a logon
+    ChangePassword { account: String, old_password: String, new_password: String },
+    /// SID_RESETPASSWORD
+    GetNewPassword { account: String, email: String },
+    /// SID_CHANGEEMAIL
+    ChangeEmail { account: String, old_email: String, new_email: String },
+    /// SID_SETEMAIL with the address
+    Register(String),
+    /// DON'T REGISTER, confirmed: SID_SETEMAIL with an empty address (Redivivus `MAINMENU_OnPressSkipEmailAddress`)
+    Skip,
+}
+
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Request::ChangePassword { account, .. } => write!(f, "ChangePassword {{ account: {account:?}, passwords: masked }}"),
+            Request::GetNewPassword { account, email } => write!(f, "GetNewPassword {{ account: {account:?}, email: {email:?} }}"),
+            Request::ChangeEmail { account, old_email, new_email } => write!(f, "ChangeEmail {{ account: {account:?}, old_email: {old_email:?}, new_email: {new_email:?} }}"),
+            Request::Register(e) => write!(f, "Register({e:?})"),
+            Request::Skip => write!(f, "Skip"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AccountEvent {
+    Submit(Request),
+    /// Cancel on Account Settings: back to the sign-in screen
+    Close,
+}
+
+/// What a message box's buttons do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Then {
+    /// OK: back to the form
+    Dismiss,
+    /// OK: the form closes (the host's answer after a request)
+    Close,
+    /// CONTINUE: the address request is skipped; CANCEL: back to it
+    Skip,
+}
+
+/// The 1.14d address rule (`MAINMENU_IsValidEmailAddress`): an `@` that is not the first character, a `.` after it
+/// that is not right after it, and at least one character after that `.`.
+pub fn valid_email(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(at) = b.iter().position(|&c| c == b'@') else { return false };
+    let Some(dot) = b[at..].iter().position(|&c| c == b'.').map(|d| at + d) else { return false };
+    at > 0 && dot > at + 1 && b.len() > dot + 1
+}
+
+pub struct Account {
+    tree: Tree,
+    confirm: Tree,
+    pub form: Form,
+    inputs: Vec<TextInput>,
+    pub focus: usize,
+    /// a request is under way: the buttons and Enter wait
+    pub busy: bool,
+    pub message: Option<Message>,
+    popup: Option<(Modal, Then)>,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown: Vec<String> = self.inputs.iter().map(TextInput::shown).collect();
+        f.debug_struct("Account")
+            .field("form", &self.form)
+            .field("inputs", &shown)
+            .field("focus", &self.focus)
+            .field("busy", &self.busy)
+            .field("message", &self.message)
+            .field("popup", &self.popup.as_ref().map(|(m, _)| m.prompt.clone()))
+            .finish()
+    }
+}
+
+impl Account {
+    /// No layout (hosts' tests without the game archives): the forms have no boxes and draw nothing.
+    pub fn empty() -> Self {
+        let none = || Tree { file: String::new(), nodes: Vec::new() };
+        Self { tree: none(), confirm: none(), form: Form::Menu, inputs: Vec::new(), focus: 0, busy: false, message: None, popup: None }
+    }
+
+    pub fn new(assets: &Assets, form: Form, account: &str) -> Result<Self, String> {
+        let mut a = Self { tree: layout(assets)?, confirm: Tree::load(assets, modal::CONFIRM_FILE)?, form, inputs: Vec::new(), focus: 0, busy: false, message: None, popup: None };
+        a.open(form, account);
+        Ok(a)
+    }
+
+    /// Switches to `form` with fresh boxes; the account name goes into the first box of the forms that ask for it,
+    /// and the focus to the first empty box (1.14d: the password box when the account is known).
+    pub fn open(&mut self, form: Form, account: &str) {
+        self.form = form;
+        self.message = None;
+        self.popup = None;
+        self.inputs.clear();
+        let Some(g) = self.tree.index(form.group()) else { return };
+        for i in 0..4 {
+            let Some(n) = self.tree.index_in(g, &format!("Input{i}")).map(|x| &self.tree.nodes[x]) else { break };
+            let max = n.num("maxStringLength").unwrap_or(15.) as usize;
+            self.inputs.push(TextInput::new(max, n.kind == "MaskedInputTextBoxWidget"));
+        }
+        if form != Form::BindEmail {
+            if let Some(b) = self.inputs.first_mut() {
+                b.set_text(account);
+            }
+        }
+        self.focus = self.inputs.iter().position(TextInput::is_empty).unwrap_or(0);
+    }
+
+    pub fn text(&self, i: usize) -> &str {
+        self.inputs.get(i).map_or("", TextInput::text)
+    }
+
+    /// Types into box `i` (tests and the headless check type through the same boxes).
+    pub fn set_text(&mut self, i: usize, s: &str) {
+        if let Some(b) = self.inputs.get_mut(i) {
+            b.set_text(s);
+        }
+    }
+
+    pub fn popup_prompt(&self) -> Option<&str> {
+        self.popup.as_ref().map(|(m, _)| m.prompt.as_str())
+    }
+
+    /// The form's OK (REGISTER) shows (module note).
+    pub fn can_submit(&self) -> bool {
+        if self.busy {
+            return false;
+        }
+        let t = |i| self.text(i);
+        match self.form {
+            Form::Menu => false,
+            Form::ChangePassword => true,
+            Form::GetNewPassword => !t(0).is_empty() && valid_email(t(1)),
+            Form::ChangeEmail => t(0).chars().count() > 2 && valid_email(t(1)) && valid_email(t(2)) && valid_email(t(3)),
+            Form::BindEmail => !t(0).is_empty() || !t(1).is_empty(),
+        }
+    }
+
+    /// OK (REGISTER): the request, or the message box of the first failed check (module note).
+    pub fn submit(&mut self) -> Option<AccountEvent> {
+        if !self.can_submit() {
+            return None;
+        }
+        let t = |i: usize| self.text(i).to_string();
+        let checked: Result<Request, &str> = match self.form {
+            Form::Menu => return None,
+            Form::ChangePassword => {
+                let (account, new, verify) = (t(0), t(2), t(3));
+                let (n, p) = (account.chars().count(), new.chars().count());
+                if n < 2 {
+                    Err("@stratleasttwochars")
+                } else if n > 15 {
+                    Err("@strnomorethantwenty")
+                } else if new.to_lowercase() != verify.to_lowercase() {
+                    Err("@strpassnotmatch")
+                } else if p < 2 {
+                    Err("@strpassmorethantwochars")
+                } else if p > 20 {
+                    Err("@strpassnomorethantwentychars")
+                } else {
+                    Ok(Request::ChangePassword { account, old_password: t(1), new_password: new })
+                }
+            }
+            Form::GetNewPassword => Ok(Request::GetNewPassword { account: t(0), email: t(1) }),
+            Form::ChangeEmail => {
+                if t(2) != t(3) {
+                    Err("@strRebindEmailMismatch")
+                } else if t(1) == t(2) {
+                    Err("@strRebindEmailNoChange")
+                } else {
+                    Ok(Request::ChangeEmail { account: t(0), old_email: t(1), new_email: t(2) })
+                }
+            }
+            Form::BindEmail => {
+                if t(0) != t(1) {
+                    Err("@strAccountBindEmailMismatch")
+                } else if !valid_email(&t(0)) {
+                    Err("@strAccountBindInvalidEmailMsg")
+                } else {
+                    Ok(Request::Register(t(0)))
+                }
+            }
+        };
+        match checked {
+            Ok(r) => Some(AccountEvent::Submit(r)),
+            Err(key) => {
+                self.popup = Some((Modal::message(key), Then::Dismiss));
+                None
+            }
+        }
+    }
+
+    /// Cancel (DON'T REGISTER on the address request).
+    pub fn cancel(&mut self) -> Option<AccountEvent> {
+        if self.busy {
+            return None;
+        }
+        match self.form {
+            Form::Menu => Some(AccountEvent::Close),
+            Form::BindEmail => {
+                self.popup = Some((Modal::new("@strAccountBindAreYouSureDontBind", "@strContinue", Some("@strCancel")), Then::Skip));
+                None
+            }
+            _ => {
+                let account = self.text(0).to_string();
+                self.open(Form::Menu, &account);
+                None
+            }
+        }
+    }
+
+    /// The host's answer to a request: a message box whose OK closes the form, or with None the form closes now.
+    pub fn answer(&mut self, text: Option<&str>) -> Option<AccountEvent> {
+        self.busy = false;
+        match text {
+            Some(t) => {
+                self.popup = Some((Modal::message(t), Then::Close));
+                None
+            }
+            None => Some(AccountEvent::Close),
+        }
+    }
+
+    /// A message box's button: the headless check presses them through this.
+    pub fn press_popup(&mut self, confirm: bool) -> Option<AccountEvent> {
+        let (_, then) = self.popup.take()?;
+        match (then, confirm) {
+            (Then::Close, _) => Some(AccountEvent::Close),
+            (Then::Skip, true) => Some(AccountEvent::Submit(Request::Skip)),
+            _ => None,
+        }
+    }
+
+    /// One key in the window's order: Tab and Shift+Tab move between the boxes, Enter is OK, Escape is Cancel.
+    pub fn key(&mut self, k: TextKey) -> Option<AccountEvent> {
+        if self.popup.is_some() {
+            return match k {
+                TextKey::Enter => self.press_popup(true),
+                TextKey::Escape => self.press_popup(false),
+                _ => None,
+            };
+        }
+        if self.inputs.is_empty() {
+            return if k == TextKey::Escape { self.cancel() } else { None };
+        }
+        let n = self.inputs.len();
+        let focus = self.focus.min(n - 1);
+        match self.inputs[focus].apply(k, &[])? {
+            TextEvent::Next => {
+                self.focus = (focus + 1) % n;
+                None
+            }
+            TextEvent::Previous => {
+                self.focus = (focus + n - 1) % n;
+                None
+            }
+            TextEvent::Submit => self.submit(),
+            TextEvent::Escape => self.cancel(),
+        }
+    }
+
+    /// Draws the current form from [`layout`]; `keys` are this frame's text keys.
+    pub fn draw(&mut self, ui: &mut Ui<'_>, keys: &[TextKey]) -> Option<AccountEvent> {
+        let mut out = None;
+        for &k in keys {
+            if let Some(e) = self.key(k) {
+                out = out.or(Some(e));
+            }
+        }
+        let tree = std::mem::replace(&mut self.tree, Tree { file: String::new(), nodes: Vec::new() });
+        let group = tree.index(self.form.group());
+        let open = self.popup.is_none();
+        let press = (open && ui.input.pressed).then_some(ui.input.cursor);
+        for (i, n) in tree.nodes.iter().enumerate() {
+            let in_form = group.is_some_and(|g| i != g && tree.is_within(i, g));
+            if !in_form && n.name != "Message" {
+                continue;
+            }
+            match n.name.as_str() {
+                name if name.starts_with("Input") => {
+                    let Some(b) = name[5..].parse::<usize>().ok().filter(|&b| b < self.inputs.len()) else { continue };
+                    let entry = tree::rect(ui, n, [0., 0.]);
+                    if let Some(s) = n.str("filename").and_then(|f| ui.sheet(f)) {
+                        ui.image_in(&s, 0, entry, [1.; 4]);
+                    }
+                    if press.is_some_and(|p| entry.contains(p)) {
+                        self.focus = b;
+                    }
+                    let style = n.style("style").size(trial::SEARCH_TEXT_EM / PX_PER_POINT);
+                    let hint = n.fields.get("hintColor").and_then(|c| crate::jsonc::color_of(Some(c))).unwrap_or([0.6, 0.6, 0.6, 1.]);
+                    let focused = open && self.focus == b;
+                    self.inputs[b].draw(ui, trial::name_text(entry), &style, focused, hint, &[]);
+                }
+                "Ok" | "Register" => {
+                    // 1.14d hides OK until the form may be sent (module note); Change Password always shows it
+                    if self.can_submit() && tree::button(ui, "frontend/account", n, [0., 0.], open) {
+                        out = self.submit().or(out);
+                    }
+                }
+                "Cancel" | "DontRegister" => {
+                    if tree::button(ui, "frontend/account", n, [0., 0.], open && !self.busy) {
+                        out = self.cancel().or(out);
+                    }
+                }
+                "ChangePasswordButton" | "GetNewPasswordButton" | "ChangeEmailButton" => {
+                    if tree::button(ui, "frontend/account", n, [0., 0.], open && !self.busy) {
+                        let form = match n.name.as_str() {
+                            "ChangePasswordButton" => Form::ChangePassword,
+                            "GetNewPasswordButton" => Form::GetNewPassword,
+                            _ => Form::ChangeEmail,
+                        };
+                        let account = self.text(0).to_string();
+                        self.open(form, &account);
+                    }
+                }
+                "Message" => {
+                    let Some(m) = &self.message else { continue };
+                    let (text, error) = match m {
+                        Message::Info(s) => (s, false),
+                        Message::Error(s) => (s, true),
+                    };
+                    let text = ui.assets.text(text);
+                    let mut style = n.style("style");
+                    if error {
+                        if let Some(c) = n.fields.get("errorColor").and_then(|c| crate::jsonc::color_of(Some(c))) {
+                            style = style.color(c);
+                        }
+                    }
+                    let r = tree::rect(ui, n, [0., 0.]);
+                    super::wrapped_text(ui, &text, &style, r);
+                }
+                // long texts wrap in their boxes; the menu's help texts start right of their buttons
+                name if name == "Description" || name.starts_with("Help") => {
+                    let text = n.str("text").map(|t| ui.assets.text(t)).unwrap_or_default();
+                    let mut style = n.style("style");
+                    if name.starts_with("Help") {
+                        style = style.align(crate::text::HAlign::Left, crate::text::VAlign::Center);
+                    }
+                    let r = tree::rect(ui, n, [0., 0.]);
+                    super::wrapped_text(ui, &text, &style, r);
+                }
+                _ => tree::draw_static(ui, n, [0., 0.]),
+            }
+        }
+        self.tree = tree;
+        let pressed = match self.popup.as_mut() {
+            Some((m, _)) => m.draw(ui, &self.confirm, false, false),
+            None => None,
+        };
+        if let Some(confirm) = pressed {
+            out = self.press_popup(confirm).or(out);
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn form(f: Form) -> Account {
+        let (assets, _) = crate::frontend::testing::installed();
+        Account::new(&assets, f, "acc").expect("account layout")
+    }
+
+    #[test]
+    fn the_1_14d_email_rule() {
+        for ok in ["a@b.c", "me@mail.example.org", "x.y@d.co"] {
+            assert!(valid_email(ok), "{ok}");
+        }
+        for bad in ["", "abc", "@b.c", "a@.c", "a@b.", "a@bc", "a.b@c"] {
+            assert!(!valid_email(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn change_password_checks_in_the_1_14d_order() {
+        let mut a = form(Form::ChangePassword);
+        assert_eq!((a.text(0), a.focus), ("acc", 1));
+        let popup = |a: &mut Account, vals: [&str; 4]| {
+            for (i, v) in vals.iter().enumerate() {
+                a.set_text(i, v);
+            }
+            let e = a.submit();
+            let p = a.popup_prompt().map(str::to_string);
+            a.press_popup(true);
+            (e, p)
+        };
+        assert_eq!(popup(&mut a, ["a", "old", "new1", "new1"]).1.as_deref(), Some("@stratleasttwochars"));
+        assert_eq!(popup(&mut a, ["acc", "old", "new1", "NEW2"]).1.as_deref(), Some("@strpassnotmatch"));
+        assert_eq!(popup(&mut a, ["acc", "old", "n", "n"]).1.as_deref(), Some("@strpassmorethantwochars"));
+        let (e, p) = popup(&mut a, ["acc", "old", "New1", "new1"]);
+        assert_eq!(p, None);
+        let Some(AccountEvent::Submit(r)) = e else { panic!("{e:?}") };
+        assert_eq!(r, Request::ChangePassword { account: "acc".into(), old_password: "old".into(), new_password: "New1".into() });
+        let dbg = format!("{r:?} {a:?}");
+        assert!(!dbg.contains("old\"") && !dbg.contains("New1"), "{dbg}");
+        // Cancel: back to Account Settings, whose Cancel closes
+        assert_eq!(a.cancel(), None);
+        assert_eq!(a.form, Form::Menu);
+        assert_eq!(a.cancel(), Some(AccountEvent::Close));
+    }
+
+    #[test]
+    fn email_forms_show_ok_only_when_valid_and_skip_asks_first() {
+        let mut a = form(Form::ChangeEmail);
+        a.set_text(1, "old@mail.com");
+        a.set_text(2, "new@mail.com");
+        assert!(!a.can_submit());
+        a.set_text(3, "nex@mail.com");
+        assert!(a.can_submit());
+        assert_eq!(a.submit(), None);
+        assert_eq!(a.popup_prompt(), Some("@strRebindEmailMismatch"));
+        a.press_popup(true);
+        a.set_text(2, "old@mail.com");
+        a.set_text(3, "old@mail.com");
+        assert_eq!(a.submit(), None);
+        assert_eq!(a.popup_prompt(), Some("@strRebindEmailNoChange"));
+        a.press_popup(true);
+        a.set_text(0, "ac");
+        assert!(!a.can_submit(), "the account name needs more than two characters");
+        let mut b = form(Form::BindEmail);
+        assert_eq!((b.inputs.len(), b.text(0)), (2, ""));
+        assert!(!b.can_submit());
+        b.set_text(0, "me@mail.com");
+        assert_eq!(b.submit(), None);
+        assert_eq!(b.popup_prompt(), Some("@strAccountBindEmailMismatch"));
+        b.press_popup(true);
+        b.set_text(1, "me@mail.com");
+        assert_eq!(b.submit(), Some(AccountEvent::Submit(Request::Register("me@mail.com".into()))));
+        // DON'T REGISTER: CANCEL goes back, CONTINUE skips
+        assert_eq!(b.cancel(), None);
+        assert_eq!(b.popup_prompt(), Some("@strAccountBindAreYouSureDontBind"));
+        assert_eq!(b.key(TextKey::Escape), None);
+        assert_eq!((b.popup_prompt(), b.form), (None, Form::BindEmail));
+        b.cancel();
+        assert_eq!(b.press_popup(true), Some(AccountEvent::Submit(Request::Skip)));
+        // an answer box closes the form on OK
+        let mut g = form(Form::GetNewPassword);
+        g.set_text(1, "me@mail.com");
+        assert!(matches!(g.submit(), Some(AccountEvent::Submit(Request::GetNewPassword { .. }))));
+        g.busy = true;
+        assert_eq!(g.answer(Some("@strAccountRecoverDone")), None);
+        assert_eq!(g.key(TextKey::Enter), Some(AccountEvent::Close));
+    }
+
+    /// The authored layout names installed sprites and keys; a frame of each form is dumped.
+    #[test]
+    fn installed_widgets_and_frames() {
+        use crate::frontend::testing;
+        use crate::ui::UiState;
+        let (assets, mut fonts) = testing::installed();
+        let t = layout(&assets).expect("account layout");
+        for n in &t.nodes {
+            if let Some(f) = n.str("filename") {
+                assert!(assets.sheet(f).is_some(), "{}: sprite {f} is not installed", n.name);
+            }
+            for key in ["text", "textString"] {
+                if let Some(k) = n.str(key).and_then(|s| s.strip_prefix('@')) {
+                    assert_ne!(assets.text(&format!("@{k}")), k, "{}: key {k} is not installed", n.name);
+                }
+            }
+        }
+        let (w, h) = (1920, 1080);
+        let mut st = UiState::default();
+        for f in [Form::Menu, Form::ChangePassword, Form::GetNewPassword, Form::ChangeEmail, Form::BindEmail] {
+            let mut a = Account::new(&assets, f, "acc").expect("account layout");
+            if f == Form::BindEmail {
+                a.set_text(0, "me@mail.com");
+                a.cancel();
+            }
+            let list = testing::frames(&assets, &mut fonts, &mut st, &[testing::idle()], w, h, |ui, _| {
+                a.draw(ui, &[]);
+            });
+            let _ = testing::dump(&format!("account-{}.png", f.group()), &list, &fonts, w, h);
+        }
+    }
+}

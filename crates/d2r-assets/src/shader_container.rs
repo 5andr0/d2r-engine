@@ -1,0 +1,233 @@
+//! Original D2R shader resource (`data/hd/shaders/<stage>_<family>.bin`) reader.
+//!
+//! Layout (SHAD / TXT[ / SYM[ / SHMD / PRM[ / BTCD chunk tables; every chunk header is seven
+//! u32 words `tag, a, count, b, table_offset, payload_offset, total_bytes`) and the permutation
+//! selection follow the original resource callback (STATIC + EMULATED):
+//!
+//! * key = sum over SYM records in physical order of `ordinal(requested value) * multiplier`,
+//!   the multiplier being the product of the value counts of the earlier SYM records;
+//! * with P the PRM[ start, `record = P + u32(P+0x14) + u32(P + u32(P+0x10) + 4*key)`;
+//! * the BTCD payload is `record + u32(record+0x14) .. record + u32(record+0x18)`: a 56-byte
+//!   prefix (u32 +48 = DXBC length) followed by the complete DXBC container.
+//!
+//! Only the form measured there is accepted (one SHMD holding one indexed PRM[); every other
+//! header form is a format error, not guessed.
+use crate::{Error, Result};
+
+const PREFIX: usize = 56;
+
+fn bad(s: &str) -> Error {
+    Error(format!("shader resource: {s}"))
+}
+
+fn u32_at(d: &[u8], at: usize) -> Result<u32> {
+    d.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).ok_or_else(|| bad("truncated"))
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    count: usize,
+    a: u32,
+    table: usize,
+    payload: usize,
+    total: usize,
+}
+
+fn header(d: &[u8], start: usize, end: usize, tag: &[u8; 4]) -> Result<Header> {
+    if start + 28 > end || end > d.len() || &d[start..start + 4] != tag {
+        return Err(bad(&format!("expected {} at {start:#x}", String::from_utf8_lossy(tag))));
+    }
+    let w = |i: usize| u32_at(d, start + 4 * i).map(|v| v as usize);
+    let h = Header { a: u32_at(d, start + 4)?, count: w(2)?, table: w(4)?, payload: w(5)?, total: w(6)? };
+    if !(28 <= h.table && h.table <= h.payload && h.payload <= h.total) || start + h.total > end {
+        return Err(bad("chunk bounds"));
+    }
+    Ok(h)
+}
+
+#[derive(Clone, Debug)]
+pub struct Symbol {
+    pub name: String,
+    pub values: Vec<String>,
+    pub multiplier: u32,
+}
+
+pub struct ShaderResource<'a> {
+    data: &'a [u8],
+    pub symbols: Vec<Symbol>,
+    prm: usize,
+    prm_header: Header,
+}
+
+impl<'a> ShaderResource<'a> {
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        let top = header(data, 0, data.len(), b"SHAD")?;
+        if top.total != data.len() {
+            return Err(bad("unaccounted file bytes"));
+        }
+        let (mut p, mut strings, mut symbols, mut prm) = (top.payload, Vec::<String>::new(), Vec::new(), None);
+        let mut multiplier = 1u32;
+        for _ in 0..top.count {
+            let tag: [u8; 4] = data.get(p..p + 4).ok_or_else(|| bad("truncated"))?.try_into().unwrap();
+            let h = header(data, p, data.len(), &tag)?;
+            let end = p + h.total;
+            match &tag {
+                b"TXT[" => {
+                    let offs: Vec<usize> =
+                        (0..h.count).map(|i| u32_at(data, p + h.table + 4 * i).map(|v| p + h.payload + v as usize)).collect::<Result<_>>()?;
+                    for (i, &a) in offs.iter().enumerate() {
+                        let b = offs.get(i + 1).copied().unwrap_or(end).min(end);
+                        let s = data.get(a..b).ok_or_else(|| bad("string bounds"))?;
+                        let z = s.iter().position(|&c| c == 0).ok_or_else(|| bad("unterminated string"))?;
+                        strings.push(String::from_utf8_lossy(&s[..z]).into_owned());
+                    }
+                }
+                b"SYM[" => {
+                    let mut c = p + h.payload;
+                    for _ in 0..h.count {
+                        let s = header(data, c, end, b"SYM ")?;
+                        let name = strings.get(s.a as usize).ok_or_else(|| bad("symbol name index"))?.clone();
+                        let values = (0..s.count)
+                            .map(|i| u32_at(data, c + s.payload + 4 * i).and_then(|v| strings.get(v as usize).cloned().ok_or_else(|| bad("symbol value index"))))
+                            .collect::<Result<Vec<_>>>()?;
+                        symbols.push(Symbol { name, multiplier, values: values.clone() });
+                        multiplier = multiplier.checked_mul(values.len().max(1) as u32).ok_or_else(|| bad("permutation count overflow"))?;
+                        c += s.total;
+                    }
+                }
+                b"SHMD" => {
+                    if prm.is_some() || h.count != 1 {
+                        return Err(bad("unsupported SHMD form (one SHMD holding one PRM[ only)"));
+                    }
+                    let c = p + h.payload;
+                    prm = Some((c, header(data, c, end, b"PRM[")?));
+                }
+                _ => return Err(bad(&format!("unknown chunk {}", String::from_utf8_lossy(&tag)))),
+            }
+            p = end;
+        }
+        let (prm, prm_header) = prm.ok_or_else(|| bad("no SHMD/PRM["))?;
+        Ok(Self { data, symbols, prm, prm_header })
+    }
+
+    pub fn permutation_count(&self) -> usize {
+        self.prm_header.count
+    }
+
+    /// Original request key from `(symbol, value)` pairs; unnamed symbols take ordinal 0.
+    pub fn key(&self, request: &[(&str, &str)]) -> Result<u32> {
+        key_of(&self.symbols, request)
+    }
+
+    /// Complete DXBC container of permutation `key` (original PRM[ table selection).
+    pub fn dxbc(&self, key: u32) -> Result<&'a [u8]> {
+        dxbc_of(self.data, self.prm, self.prm_header, key)
+    }
+}
+
+fn key_of(symbols: &[Symbol], request: &[(&str, &str)]) -> Result<u32> {
+    let mut key = 0u32;
+    for (name, value) in request {
+        let s = symbols.iter().find(|s| s.name == *name).ok_or_else(|| bad(&format!("no symbol {name}")))?;
+        let o = s.values.iter().position(|v| v == value).ok_or_else(|| bad(&format!("{name} has no value {value}")))?;
+        key += o as u32 * s.multiplier;
+    }
+    Ok(key)
+}
+
+fn dxbc_of<'a>(d: &'a [u8], p: usize, h: Header, key: u32) -> Result<&'a [u8]> {
+    if key as usize >= h.count {
+        return Err(bad(&format!("permutation {key} outside 0..{}", h.count)));
+    }
+    let record = p + h.payload + u32_at(d, p + h.table + 4 * key as usize)? as usize;
+    if record + 28 > p + h.total || &d[record..record + 4] != b"BTCD" {
+        return Err(bad("BTCD record"));
+    }
+    let (a, b) = (record + u32_at(d, record + 0x14)? as usize, record + u32_at(d, record + 0x18)? as usize);
+    if a + PREFIX > b || b > p + h.total {
+        return Err(bad("BTCD payload bounds"));
+    }
+    let len = u32_at(d, a + 48)? as usize;
+    let code = &d[a + PREFIX..b];
+    if code.len() != len || code.len() < 32 || &code[..4] != b"DXBC" || u32_at(code, 24)? as usize != len {
+        return Err(bad("DXBC span"));
+    }
+    Ok(code)
+}
+
+/// Owned, pre-parsed `ShaderResource` backed by `Arc<[u8]>` so repeated permutation lookups
+/// do not re-parse `SHAD` / `TXT[` / `SYM[` / `SHMD` / `PRM[` headers.
+pub struct OwnedShaderResource {
+    data: std::sync::Arc<[u8]>,
+    pub symbols: Vec<Symbol>,
+    prm: usize,
+    prm_header: Header,
+}
+
+impl OwnedShaderResource {
+    pub fn parse(data: std::sync::Arc<[u8]>) -> Result<Self> {
+        let r = ShaderResource::parse(&data)?;
+        Ok(Self { symbols: r.symbols, prm: r.prm, prm_header: r.prm_header, data })
+    }
+
+    pub fn key(&self, request: &[(&str, &str)]) -> Result<u32> {
+        key_of(&self.symbols, request)
+    }
+
+    pub fn dxbc(&self, key: u32) -> Result<&[u8]> {
+        dxbc_of(&self.data, self.prm, self.prm_header, key)
+    }
+}
+
+#[cfg(test)]
+mod storage_tests {
+    /// CPU test against the installed storage (needs D2R_GAME_FILES + CascLib): the DXBC
+    /// containers the renderer used to read from captured files are the original PRM[
+    /// selections of the installed resources.
+    #[test]
+    #[ignore]
+    fn captured_dxbc_are_original_permutations() {
+        use sha2::{Digest, Sha256};
+        crate::gamefiles::require();
+        let rows: &[(&str, u32, &str)] = &[
+            ("data/hd/shaders/vs_terrain.bin", 0, "2c12f546abbf316623b09f3d102e5f341cf910ec0e74abd2852b6473f5fd8cfc"),
+            ("data/hd/shaders/hs_terrain_h.bin", 0, "eb5e004bdad33b588e7af8676bd92b42a258c8ae60617fa3672b6c1424a95197"),
+            ("data/hd/shaders/ds_terrain_d.bin", 0, "f2d609f0b8fb85018cdb8426a90ce9070d142db79b44c1a82937976eebc2f8c0"),
+            ("data/hd/shaders/ps_terrain.bin", 0, "6bf62d4eb835f430734fef9ef1474e4a25ea667ca8d149932e8ee8cb5dbbee37"),
+            ("data/hd/shaders/vs_models_v.bin", 0, "86f4e86f236d3c5ae512733c3d54e319f08e6c8c299057eebbb3b6708e262340"),
+            ("data/hd/shaders/ps_models_p.bin", 0, "7a396f77cfddbd13aec8f29a33bc1a3262a557fca37dcb8ada0fa97458b5fd1d"),
+            ("data/hd/shaders/vs_models_v.bin", 1, "73fc27a632d87206f46ad99562fd0bb8b93e337f18c91c0e67592673439cce5f"),
+            ("data/hd/shaders/ps_foliage_p.bin", 1, "a3e7889bda18585cbc5ddb1f9fa7aecc21e63347816c27ddd19bff51ab49fdcf"),
+            ("data/hd/shaders/vs_grass_visibility_v.bin", 0, "b39b1faa0603830f5f4f76315a63edba35c6f57829be9c321caff66bc245c1fa"),
+            ("data/hd/shaders/ps_grass_visibility_p.bin", 0, "e76a442eff51bd6cf6b7d5cdba93f31f4c9f82a7a7eda250491785daf3dcfd99"),
+            ("data/hd/shaders/ps_grass_lighting_p.bin", 0, "332a05da3da2717fcca68ae5dacde3beeee3e7412d39a21bf0e6727188495ae3"),
+            ("data/hd/shaders/vs_transparent_resolve.bin", 0, "a23789185ad92ecd1f4fda84538b3e114498e0d3d68da36dcff0c3a81ca9a177"),
+            ("data/hd/shaders/ps_transparent_resolve.bin", 0, "37c94a4e28eae010f720e258267f9035b8b9fcfe83c3ffa5486eadddfac4364c"),
+            ("data/hd/shaders/ps_models_shadows_p.bin", 0, "be1975491388c4ac9fe72b9c93e3c6f76e4703548c10b05bfcf4001da392c544"),
+            ("data/hd/shaders/ps_models_shadows_p.bin", 1, "5478df4aa1ef19c230c64ecf8ff18bad98d7b31747ece99725ed34f1d8353725"),
+            ("data/hd/shaders/ps_models_shadows_p.bin", 2, "de2070f8c2e7c2e03cfe1eeb768c47638d0c536d095bb4914d8166e75374737d"),
+            ("data/hd/shaders/ps_models_shadows_p.bin", 3, "2946e2136437173303c2176aa385269b1d8698cf0255dc59addddb3f984cfaa8"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 0, "96445be965831da8ff4e6970bfb36d5568ac93d3060a9aa70055a9abdfdcef69"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 1, "d4d1cfb7abd86d83129702234308c728b9bc59850247e44273a236ff9c354adb"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 2, "d2434a022245d8fbe232382adcb76cad55cdcc4453770e19d1e813be3490f131"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 3, "84414e6ecd4c8db6b42b1df0ad402f77272899fb69303f0c16299924ac77fa7e"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 4, "6301c1740ffeb9d8b0a8069262d5d1d84402d08d455e09e3919dfe5086622e1d"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 5, "6301c1740ffeb9d8b0a8069262d5d1d84402d08d455e09e3919dfe5086622e1d"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 6, "443d3ac606bb6a616de1c8cb28a63ba38f32c030f4bf20ba5298f00bf96ca921"),
+            ("data/hd/shaders/vs_models_shadows_v.bin", 7, "443d3ac606bb6a616de1c8cb28a63ba38f32c030f4bf20ba5298f00bf96ca921"),
+        ];
+        for &(rel, key, sha) in rows {
+            let code = crate::gamefiles::shader_permutation(rel, key).unwrap();
+            let got: String = Sha256::digest(&code).iter().map(|b| format!("{b:02x}")).collect();
+            assert_eq!(got, sha, "{rel} key {key}");
+        }
+        // Original request keys of the foliage pair (selection936 evidence).
+        let g = crate::gamefiles::active().unwrap();
+        let vs = g.read("data/hd/shaders/vs_models_v.bin").unwrap();
+        let vs = super::ShaderResource::parse(&vs).unwrap();
+        assert_eq!(vs.key(&[("COLORS", "1"), ("SKINNING_MODE", "0")]).unwrap(), 1);
+        let ps = g.read("data/hd/shaders/ps_foliage_p.bin").unwrap();
+        let ps = super::ShaderResource::parse(&ps).unwrap();
+        assert_eq!(ps.key(&[("ALPHA_BLEND", "1"), ("ALPHA_THRESHOLD", "0")]).unwrap(), 1);
+    }
+}

@@ -1,0 +1,477 @@
+// Viewer options use the scroll and table geometry of videooptionspanelhd.json.
+// The rows, labels, states and tooltips are specific to the viewer.
+// Each switch takes effect at startup. See d2r_options::viewer for environment overrides.
+{
+    "type": "ViewerOptionsPanel", "name": "ViewerOptionsPanel",
+    "importFields": ["priority", "rect", "anchor"],
+    "fields": {},
+    "children": [
+        {
+            "type": "ImageWidget", "name": "ScrollBarBackground",
+            "importFields": ["rect", "anchor", "filename"],
+            "fields": {},
+            "children": [
+                {
+                    "type": "ScrollControllerWidget", "name": "ScrollController",
+                    "importFields": ["rect", "anchor", "upArrowFilepath", "downArrowFilepath", "barFilepath", "viewName", "wheelScrollSound", "buttonScrollSound"],
+                    "fields": {}
+                }
+            ]
+        },
+        {
+            "type": "ScrollViewWidget", "name": "ScrollView",
+            "importFields": ["fitToParent", "scrollControllerName"],
+            "fields": {},
+            "children": [
+                {
+                    "type": "TableWidget", "name": "OptionsTable",
+                    "importFields": ["columns", "rowHeight"],
+                    "fields": {},
+                    "children": [
+                        {
+                            "type": "TableRowWidget", "name": "Row Display",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Display",
+                                    "fields": { "text": "Display", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } },
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Hud",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "HudText", "fields": { "text": "Text Overlay", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "Hud",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.hud",
+                                        "tooltipString": "The viewer's text lines (frame rate, keys, status) at the top left. Key H shows or hides them too.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row FreeFly",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "FreeFly",
+                                    "fields": { "text": "Free Fly Camera", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } },
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row FlySpeed",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "FlySpeedText", "fields": { "text": "Fly Speed", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "FlySpeed",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "focusIndicatorPadding": "$OptionsSliderFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsSliderFocusIndicatorFilename",
+                                        "isHorizontal": true,
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "viewer.fly_speed",
+                                        "range": [ 1, 600 ],
+                                        "increment": 1,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "tooltipString": "Free fly speed in HD units per second (the character runs at about 28). The wheel and the + / - keys change it too.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row FlyFast",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "FlyFastText", "fields": { "text": "Fast Multiplier", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "FlyFast",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "focusIndicatorPadding": "$OptionsSliderFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsSliderFocusIndicatorFilename",
+                                        "isHorizontal": true,
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "viewer.fly_fast_multiplier",
+                                        "range": [ 1, 20 ],
+                                        "increment": 1,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "tooltipString": "Speed factor while Shift is held in free fly.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row MouseSensitivity",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "MouseSensitivityText", "fields": { "text": "Mouse Sensitivity", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "MouseSensitivity",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "focusIndicatorPadding": "$OptionsSliderFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsSliderFocusIndicatorFilename",
+                                        "isHorizontal": true,
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "viewer.mouse_sensitivity",
+                                        "range": [ 10, 500 ],
+                                        "increment": 1,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "tooltipString": "Free fly mouse look, in percent of the viewer default (0.12 degrees per mouse count).",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row FlyFov",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "FlyFovText", "fields": { "text": "Field of View", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "SettingsSliderWidget", "name": "FlyFov",
+                                    "fields": {
+                                        "rect": "$OptionsSliderRect",
+                                        "focusIndicatorPadding": "$OptionsSliderFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsSliderFocusIndicatorFilename",
+                                        "isHorizontal": true,
+                                        "indicatorFilepath": "PauseMenu\\HorizontalIndicator",
+                                        "optionId": "viewer.fly_fov",
+                                        "range": [ 20, 120 ],
+                                        "increment": 1,
+                                        "background": "$SettingsSliderBackground",
+                                        "leftButton": "$SettingsSliderLeftButtonFields",
+                                        "rightButton": "$SettingsSliderRightButtonFields",
+                                        "valueText": "$SettingsSliderValueFields",
+                                        "tooltipString": "Vertical field of view of the free fly and chase cameras in degrees. The original on-foot camera keeps the game's own view.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Sound",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "Sound",
+                                    "fields": { "text": "Sound", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } },
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Audio",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "AudioText", "fields": { "text": "Sound On", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "Audio",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.audio",
+                                        "tooltipString": "All viewer sound: effects, music and the loading screen sound. Off = silent run.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Audio3D",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "Audio3DText", "fields": { "text": "3D Positional Sound", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "Audio3D",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.audio_3d",
+                                        "tooltipString": "Sound effects are placed around the listener. Off = every voice is centred.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AudioSteam",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "AudioSteamText", "fields": { "text": "Steam Audio", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "AudioSteam",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.audio_steam",
+                                        "applies": "next start",
+                                        "tooltipString": "Positioned sounds through Steam Audio (needs phonon.dll beside the exe).",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AudioSteamOutput",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "AudioSteamOutputText", "fields": { "text": "Steam Audio Output", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "AudioSteamOutput",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "Headphones", "Speakers" ],
+                                        "values": [ "headphones", "speakers" ],
+                                        "optionId": "viewer.audio_steam_output",
+                                        "applies": "next start",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Headphones: HRTF. Speakers: stereo panning.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row AudioCompressor",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "AudioCompressorText", "fields": { "text": "Sound Compressor", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "AudioCompressor",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.audio_compressor",
+                                        "tooltipString": "Keeps loud moments from clipping when many sounds play at once.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Music",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "MusicText", "fields": { "text": "Music", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "Music",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.music",
+                                        "tooltipString": "The act music while walking.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row MonstersTitle",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "MonstersTitle",
+                                    "fields": { "text": "Monsters", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } },
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Monsters",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "MonstersText", "fields": { "text": "Monsters", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "Monsters",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.monsters",
+                                        "applies": "next start",
+                                        "tooltipString": "Monsters spawn around the character while walking. Off = nothing spawns.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row MonsterMode",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "MonsterModeText", "fields": { "text": "Monster Spawn", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "MonsterMode",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "Game Lists", "Cows Only", "All Kinds (Showcase)" ],
+                                        "values": [ "game", "cows", "all" ],
+                                        "optionId": "viewer.monster_mode",
+                                        "applies": "next start",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Which monsters spawn: the level's own lists, only cows, or every supported kind. Key C changes it while playing.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row MonsterDensity",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "MonsterDensityText", "fields": { "text": "Monster Density", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "MonsterDensity",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "x1", "x2", "x4", "x8" ],
+                                        "values": [ "1", "2", "4", "8" ],
+                                        "optionId": "viewer.monster_density",
+                                        "applies": "next start",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "How many monster groups spawn. Key B changes it while playing.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row Difficulty",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "DifficultyText", "fields": { "text": "@GameListDifficulty", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "Difficulty",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "Viewer Mix", "@strCreateGameNormalText", "@strCreateGameNightmareText", "@strCreateGameHellText" ],
+                                        "values": [ "viewer", "normal", "nightmare", "hell" ],
+                                        "optionId": "viewer.difficulty",
+                                        "applies": "next start",
+                                        "pending": "nothing reads it yet",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "Game difficulty for the map, monsters and skill rules (difficultylevels.txt and the monster tables). Viewer Mix = the viewer today: Normal tables, Static Field with the Hell floor.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row StartUp",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "StartUp",
+                                    "fields": { "text": "Start-up", "style": "$StyleSettingsTitle" },
+                                    "children": [
+                                        { "type": "ImageWidget", "name": "Divider", "fields": { "rect": "$OptionsDividerRect", "filename": "PauseMenu\\Divider" } },
+                                    ]
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row LoadingScreen",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "LoadingScreenText", "fields": { "text": "Loading Screen", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "CarouselWidget", "name": "LoadingScreen",
+                                    "fields": {
+                                        "rect": "$OptionsCarouselRect",
+                                        "focusIndicatorPadding": "$OptionsCarouselFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsCarouselFocusIndicatorFilename",
+                                        "states": [ "Fit to Window", "Corner (game placement)", "Off" ],
+                                        "values": [ "fit", "corner", "off" ],
+                                        "optionId": "viewer.loading_screen",
+                                        "applies": "next start",
+                                        "wrapAround": false,
+                                        "fontType": "8ptE",
+                                        "style": "$StyleSettingsCarousel",
+                                        "enabledColor": "$CarouselEnabledColor",
+                                        "disabledColor": "$CarouselDisabledColor",
+                                        "tooltipString": "The loading screen while the map is prepared: fitted to the window, at the game's own small corner placement, or off.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row IntroVideo",
+                            "children": [
+                                { "type": "TextBoxWidget", "name": "IntroVideoText", "fields": { "text": "Intro Video", "style": "$StyleSettingsText" } },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "IntroVideo",
+                                    "fields": {
+                                        "rect": "$OptionsToggleRect",
+                                        "sound": "cursor_menu_select_hd",
+                                        "focusIndicatorPadding": "$OptionsToggleFocusIndicatorPadding",
+                                        "focusIndicatorFilename": "$OptionsToggleFocusIndicatorFilename",
+                                        "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox",
+                                        "optionId": "viewer.intro_video",
+                                        "applies": "next start",
+                                        "tooltipString": "The logo movie on the loading screen at start.",
+                                        "tooltipStyle": { "showAfterDelay": true },
+                                    }
+                                },
+                            ]
+                        },
+                    ]
+                },
+            ]
+        },
+    ]
+}

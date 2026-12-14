@@ -1,0 +1,2 @@
+/* Local release-source build, without an invented upstream VCS suffix. */
+#define VKD3D_VCS_ID ""

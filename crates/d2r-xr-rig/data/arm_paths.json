@@ -1,0 +1,27 @@
+{
+  "note": "vrhands synthetic arm target paths (AUTHORED test data). at: right-wrist target relative to the shoulder in the hero body frame (x right, y forward, z up) in arm lengths (upper arm + forearm = 1); the left arm mirrors x. fingers / palm: hand directions in the body frame (default fingers forward, palm inward).",
+  "paths": [
+    {"name": "reach_forward", "label": "reach forward and back", "keys": [
+      {"t": 0.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]},
+      {"t": 1.5, "at": [0.0, 0.97, -0.05]},
+      {"t": 2.5, "at": [0.0, 0.97, -0.05]},
+      {"t": 4.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]}]},
+    {"name": "reach_up", "label": "reach up overhead and down", "keys": [
+      {"t": 0.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]},
+      {"t": 1.5, "at": [0.1, 0.25, 0.9], "fingers": [0, 0.2, 1]},
+      {"t": 2.5, "at": [0.1, 0.25, 0.9], "fingers": [0, 0.2, 1]},
+      {"t": 4.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]}]},
+    {"name": "cross_body", "label": "cross-body reach to the other shoulder", "keys": [
+      {"t": 0.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]},
+      {"t": 1.5, "at": [-0.55, 0.45, 0.0], "fingers": [-1, 0.2, 0], "palm": [0, -1, 0]},
+      {"t": 2.5, "at": [-0.55, 0.45, 0.0], "fingers": [-1, 0.2, 0], "palm": [0, -1, 0]},
+      {"t": 4.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]}]},
+    {"name": "unreachable", "label": "unreachable target (clamped): far forward, then too close", "keys": [
+      {"t": 0.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]},
+      {"t": 1.5, "at": [0.0, 1.6, 0.0]},
+      {"t": 2.5, "at": [0.0, 1.6, 0.0]},
+      {"t": 3.5, "at": [0.02, 0.05, 0.0]},
+      {"t": 4.5, "at": [0.02, 0.05, 0.0]},
+      {"t": 6.0, "at": [0.05, 0.35, -0.55], "fingers": [0, 0.6, -0.8]}]}
+  ]
+}

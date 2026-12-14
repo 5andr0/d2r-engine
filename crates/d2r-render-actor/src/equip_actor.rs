@@ -1,0 +1,472 @@
+//! equip round 3: child module of `map_actor` (private fields of the actor types).
+//!
+//! - [`ModelInstances::copy`]: a held item set's copy for one unit or one colour. The copy draws with its own
+//!   root16 (its colour) and, for a skinned item, its own pose; the immutable resources stay shared: the uploaded
+//!   textures (the per-device view cache) and the template's index buffers, and for a rigid item also its vertex
+//!   buffers. A skinned copy owns only its vertex buffers (the pose written each frame).
+//! - [`BodyTint`]: one colour on armor parts (UnitPart `torso`, `legs`, `rarm`, `larm`, `special1`,
+//!   `special2`; D2MOO `INVENTORY_GetItemSaveGfxInfo` gives the body armor's colour to all six). A second
+//!   [`ActorGpu`] over the actor's own geometry draws those groups with `ps_models_p` key 104 and the colour
+//!   root16; the actor's key-0 draw skips them.
+//! - [`BodyTints`]: one [`BodyTint`] per colour of the unit's parts (each part with the selector
+//!   of the item that fills it, `tint::body_groups`); used by the other player units and the avatar.
+//! - [`ActorSet::add_clips`]: the look's action clips, decoded after its locomotion was drawn, become the
+//!   set's full clip list (one copy: the shared set, no rebind).
+//! - [`ModelInstances::record_with`]: a copy's staged draws with another pipeline (the ethereal
+//!   layer depth row).
+use super::*;
+
+impl ActorSet {
+    /// The clip list the poses read: the full list once [`Self::add_clips`] ran, else the loaded clips.
+    pub fn clips_now(&self) -> &std::sync::Arc<Vec<(String, d2r_animation::Animation)>> {
+        self.full_clips.get().unwrap_or(&self.clips)
+    }
+
+    /// The bundle this set's clips came from (`<entity dir>/animation/combined.animations`).
+    #[cfg_attr(not(test), allow(dead_code))] // The runtime takes clientmove's second-stage actor
+    pub fn bundle_path(&self) -> &str {
+        &self.bundle_path
+    }
+
+    /// Decodes `clips` from `bundle` (bytes of [`Self::bundle_path`]) and makes them part of the set's clip list
+    /// (once per set). Returns the clips the install lacks with their errors. A clip already loaded is kept.
+    #[cfg_attr(not(test), allow(dead_code))] // The runtime takes clientmove's second-stage actor
+    pub fn add_clips(&self, bundle: &[u8], clips: &[&str]) -> Result<BTreeMap<String, String>> {
+        let now = self.clips_now();
+        let mut all: Vec<(String, d2r_animation::Animation)> = now.iter().map(|(n, a)| (n.clone(), a.clone())).collect();
+        let mut missing = BTreeMap::new();
+        for &clip in clips {
+            if all.iter().any(|(n, _)| n == clip) {
+                continue;
+            }
+            let decoded = d2r_animation::decode::read_animation(&mut Reader::new(bundle)?, clip)
+                .map_err(Error::from)
+                .and_then(|animation| {
+                    need(animation.duration.is_finite() && animation.duration > 0., "original clip duration")?;
+                    Ok(animation)
+                });
+            match decoded {
+                Ok(animation) => all.push((clip.to_owned(), animation)),
+                Err(error) => {
+                    missing.insert(clip.to_owned(), error.to_string());
+                }
+            }
+        }
+        self.full_clips.set(std::sync::Arc::new(all)).map_err(|_| bad("the set's action clips were added already"))?;
+        Ok(missing)
+    }
+
+    /// The UnitPart name of each drawn mesh (load order), when the residency tags cover every mesh.
+    pub(crate) fn mesh_parts(&self) -> Option<Vec<&str>> {
+        (self.preview_sources.meshes.len() == self.meshes.len()).then(|| self.preview_sources.meshes.iter().map(|(p, _)| p.as_str()).collect())
+    }
+}
+
+impl PlayerActor {
+    /// equip: the skin worker holds the clip list of its start; after [`ActorSet::add_clips`] the next
+    /// per-frame skin starts a new one (the frame thread skins meanwhile).
+    #[allow(dead_code)] // int merge: the runtime takes clientmove's second-stage actor instead
+    pub(crate) fn clips_changed(&mut self) {
+        self.skin_worker = None;
+    }
+}
+
+fn clone_pose(pose: &ActorPose) -> ActorPose {
+    ActorPose {
+        meshes: pose.meshes.iter().map(|m| ActorMesh { name: m.name.clone(), raw20: m.raw20.clone(), indices: m.indices.clone(), groups: m.groups.clone() }).collect(),
+        textures: pose.textures.clone(),
+        root_rotation: pose.root_rotation,
+        receipt: pose.receipt.clone(),
+    }
+}
+
+fn geometry(device: &wgpu::Device, pose: &ActorPose) -> Vec<(wgpu::Buffer, wgpu::Buffer)> {
+    use wgpu::util::DeviceExt;
+    pose.meshes.iter().map(|m| {
+        let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1300 shared item raw20"), contents: &m.raw20, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
+        let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1300 shared item u32 indices"), contents: bytemuck_u32(&m.indices), usage: wgpu::BufferUsages::INDEX });
+        (vb, ib)
+    }).collect()
+}
+
+impl ModelInstances {
+    /// An unbound copy of this set (same models, poses and texture payloads) for one unit or one colour. The template
+    /// keeps (or makes) its geometry and shares it: `own_vertices` = false shares the vertex and index buffers (a
+    /// rigid item), true gives the copy its own vertex buffers over the shared index buffers (a skinned item, whose
+    /// pose is written into them each frame).
+    pub fn copy(&mut self, device: &wgpu::Device, own_vertices: bool) -> Self {
+        use wgpu::util::DeviceExt;
+        if self.device.as_ref() != Some(device) {
+            // The template binds on this device at its next stage (its stage resets on a new device).
+            self.device = Some(device.clone());
+            for m in &mut self.models {
+                m.gpu = None;
+                m.views = None;
+                m.donor = None;
+                m.shared = None;
+            }
+        }
+        let mut models = Vec::with_capacity(self.models.len());
+        for m in &mut self.models {
+            let shared = match (&m.shared, &m.gpu) {
+                (Some(s), _) => s.clone(),
+                (None, Some(g)) => g.vbs.clone(),
+                (None, None) => geometry(device, &m.pose),
+            };
+            m.shared = Some(shared.clone());
+            let geometry = if own_vertices {
+                shared.iter().zip(&m.pose.meshes).map(|((_, ib), mesh)| {
+                    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1300 unit item raw20"), contents: &mesh.raw20, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST });
+                    (vb, ib.clone())
+                }).collect()
+            } else {
+                shared
+            };
+            models.push(InstancedModel { path: m.path.clone(), pose: clone_pose(&m.pose), mesh_layers: m.mesh_layers.clone(), views: None, gpu: None, donor: None, tail_id: None, staged: vec![], shared: Some(geometry), raw20_gen: 0, glass: m.glass.clone() });
+        }
+        Self { device: Some(device.clone()), models, tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: self.worn_masks_ready, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() }
+    }
+
+    /// draws the staged instances (as [`Self::record`]) with `pipeline` in place of the bound one (None: the
+    /// bound one). The ethereal layer depth row uses the bound copy's groups and buffers. Returns the draws recorded.
+    pub fn record_with(&self, pass: &mut wgpu::RenderPass<'_>, pipeline: Option<&wgpu::RenderPipeline>) -> usize {
+        let mut n = 0;
+        for m in &self.models {
+            let Some(g) = &m.gpu else { continue };
+            for &(off, root0, mask, _) in &m.staged {
+                if mask == 0 {
+                    continue;
+                }
+                let r0 = root0.unwrap_or(off);
+                pass.set_pipeline(pipeline.unwrap_or(&g.pipeline));
+                for d in &g.draws {
+                    if mask != u32::MAX && m.mesh_layers.get(d.mesh).copied().unwrap_or(u32::MAX) & mask == 0 {
+                        continue;
+                    }
+                    let (vb, ib) = &g.vbs[d.mesh];
+                    pass.set_bind_group(0, g.palettes.get(d.mesh).map_or(&g.group0, |p| &p.1), &[r0, off]);
+                    pass.set_bind_group(1, &d.group1, &[off; 4]);
+                    pass.set_vertex_buffer(0, vb.slice(..));
+                    pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                    pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    /// Batch evidence of the shared geometry: (meshes, vertex buffers shared, index buffers shared) between this
+    /// copy and `other` (the same buffer objects, wgpu identity).
+    pub fn shares_geometry(&self, other: &Self) -> (usize, usize, usize) {
+        let mine: Vec<&(wgpu::Buffer, wgpu::Buffer)> = self.models.iter().flat_map(|m| m.shared.iter().flatten()).collect();
+        let theirs: Vec<&(wgpu::Buffer, wgpu::Buffer)> = other.models.iter().flat_map(|m| m.shared.iter().flatten()).collect();
+        let n = mine.len().min(theirs.len());
+        let v = mine.iter().zip(&theirs).filter(|(a, b)| a.0 == b.0).count();
+        let i = mine.iter().zip(&theirs).filter(|(a, b)| a.1 == b.1).count();
+        (n, v, i)
+    }
+}
+
+/// loadperf Report 83: zero-alloc steady-state `BodyTints::stage` + root16 dirty skip
+/// and zero-alloc scratch reuse in `weaponcast::Held::stage`.
+/// Off: `D2R_ACTOR_TINT_WEAPON_FAST=0`.
+pub const ACTOR_TINT_WEAPON_FAST_ENV: &str = "D2R_ACTOR_TINT_WEAPON_FAST";
+
+pub fn actor_tint_weapon_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| actor_tint_weapon_fast_for(std::env::var(ACTOR_TINT_WEAPON_FAST_ENV).ok().as_deref()))
+}
+
+pub fn actor_tint_weapon_fast_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+/// The armor parts' colour draw of one unit: a key-104 [`ActorGpu`] over the actor's own vertex buffers.
+pub struct BodyTint {
+    gpu: ActorGpu,
+    /// The actor's bind it was made over (`PlayerActor::rebinds`) and its set.
+    rebinds: u64,
+    set: usize,
+    selector: (u32, u32),
+    parts: Vec<&'static str>,
+    /// (mesh, first index) of the tinted draws and of the other draws.
+    pub tinted: Vec<(usize, u32)>,
+    untinted: Vec<(usize, u32)>,
+    /// Batch 16A: when true, this unit-state
+    /// tint (`cold` / `freeze` / `poison`) covers ALL actor meshes including `skin_skip` (suppressing
+    /// the untinted `SkinGpu` pass).
+    full_body: bool,
+    /// Reused CPU skin output for the cold draw over a GPU-skinned actor.
+    cold_raw20: Vec<Vec<u8>>,
+    /// loadperf Report 83: last written 1,536-byte tinted root16 slice (skip identical GPU writes).
+    last_r16: Option<[u8; 1536]>,
+    pub receipt: Value,
+}
+
+// The installed ColdFrozen shift is shared by cold and freeze. Only the full-body
+// state selector can request this route. Ordinary item selectors keep their geometry.
+fn cold_needs_raw20(skin4: bool, full_body: bool, selector: (u32, u32)) -> bool {
+    skin4 && full_body && selector == (u32::MAX, 108)
+}
+
+fn cold_mesh_matches(raw28_bytes: u64, index_bytes: u64, mesh: &ActorMesh) -> bool {
+    mesh.raw20.len() % 20 == 0
+        && raw28_bytes == (mesh.raw20.len() / 20) as u64 * 28
+        && index_bytes == mesh.indices.len() as u64 * 4
+}
+
+impl PlayerActor {
+    /// Key 104 is paired with the raw20 vertex shader. On a key-4 actor only the
+    /// index buffers can be shared. Keep its original raw28 and palettes untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn bind_tint_geometry(
+        &self, g: &ActorGpu, device: &wgpu::Device, pipeline: &StandardPipeline,
+        ring: &BankRing, pose: &ActorPose, bank: &[u8],
+        views: &[(String, wgpu::TextureView)], cold_pose: bool,
+    ) -> Result<ActorGpu> {
+        use wgpu::util::DeviceExt;
+        if !cold_pose {
+            return g.bind_preview_shared_geometry(device, pipeline, ring, pose, bank, &self.donor_images, views, &pipeline.lights, &self.set, None);
+        }
+        need(g.vbs.len() == pose.meshes.len() && g.vbs.iter().zip(&pose.meshes)
+            .all(|((vb, ib), m)| cold_mesh_matches(vb.size(), ib.size(), m)), "cold tint actor mesh layout")?;
+        let geometry: Vec<_> = g.vbs.iter().zip(&pose.meshes).map(|((_, ib), mesh)| {
+            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("equip cold posed raw20"),
+                contents: &mesh.raw20,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            });
+            (vb, ib.clone())
+        }).collect();
+        ActorGpu::bind_views_with_t13(device, pipeline, ring, pose, g.source_bank.clone(), bank,
+            &self.donor_images, views, &pipeline.lights, None, &self.set.emissive.draws, Some(&geometry), None)
+    }
+
+    /// The actor updates only its bone palettes on key 4. Refresh the tint pose
+    /// even when the colour constants have not changed.
+    fn update_cold_pose(&self, t: &mut BodyTint, queue: &wgpu::Queue) -> Result<()> {
+        self.set.skin_into_key(&self.pose_key_now()?, &mut t.cold_raw20)?;
+        t.gpu.write_vertices(queue, &t.cold_raw20)
+    }
+
+    /// Stages the armor parts' colour draw after [`Self::stage_owned_terrain`] of this frame: binds it on the first
+    /// frame (and after the actor bound again, a set swap or a new colour), then writes its root16 from this frame's
+    /// bank (`bank`, the actor's) with the colour rows (`tint`: `equip_tint::apply_tint_root16`). Returns
+    /// whether the parts draw tinted this frame. `parts`: the UnitPart names the colour covers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_body_tint(
+        &self,
+        slot: &mut Option<BodyTint>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &StandardPipeline,
+        ring: &BankRing,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        tint: &dyn Fn(&mut [u8]) -> std::result::Result<(), String>,
+        tint_root16: &dyn Fn(&mut [u8]) -> std::result::Result<(), String>,
+        selector: (u32, u32),
+        parts: &[&'static str],
+        full_body: bool,
+    ) -> Result<bool> {
+        let (Some(g), Some(_)) = (&self.gpu, self.staged) else { return Ok(false) };
+        let set = std::sync::Arc::as_ptr(&self.set) as usize;
+        let fresh = slot.as_ref().is_some_and(|t| t.rebinds == self.rebinds && t.set == set && t.selector == selector && t.parts == parts && t.full_body == full_body);
+        let cold_pose = cold_needs_raw20(g.is_skin4(), full_body, selector);
+        if fresh && cold_pose {
+            self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound body tint"))?, queue)?;
+        }
+        if fresh && crate::map_actor::actor_fast_stage_on() {
+            if let Some(cached) = self.cached_bank().filter(|c| c.len() >= 17 * 1536) {
+                let mut r16 = [0u8; 1536];
+                r16.copy_from_slice(&cached[16 * 1536..17 * 1536]);
+                tint_root16(&mut r16).map_err(bad)?;
+                let t = slot.as_mut().ok_or_else(|| bad("bound body tint"))?;
+                if !(actor_tint_weapon_fast_on() && t.last_r16.as_ref() == Some(&r16)) {
+                    t.gpu.write_root16_slice(queue, &r16)?;
+                    t.last_r16 = Some(r16);
+                }
+                return Ok(!t.tinted.is_empty());
+            }
+        }
+        let mut b = match self.cached_bank() {
+            Some(cached) => cached.to_vec(),
+            None => bank(&g.source_bank)?,
+        };
+        tint(&mut b).map_err(bad)?;
+        if !fresh {
+            *slot = None;
+            let names = self.set.mesh_parts().ok_or_else(|| bad("no UnitPart residency of the set's meshes"))?;
+            let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
+            let pose = self.set.pose_key(&self.pose_key_now()?)?;
+            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose)?;
+            let (tinted, untinted): (Vec<(usize, u32)>, Vec<(usize, u32)>) = if full_body {
+                (gpu.draws.iter().map(|d| (d.mesh, d.first)).collect(), Vec::new())
+            } else {
+                gpu.draws.iter().map(|d| (d.mesh, d.first)).partition(|(m, first)| {
+                    names.get(*m).is_some_and(|n| parts.contains(n))
+                        && pose.meshes[*m].groups.iter().find(|g| g.first_index == *first)
+                            .and_then(|g| g.maps.get("MaskTexture"))
+                            .is_some_and(|path| views.iter().any(|(uploaded, _)| uploaded == path))
+                })
+            };
+            let receipt = json!({"selector": selector, "parts": parts, "fullBody": full_body, "tintedDraws": tinted.len(), "otherDraws": untinted.len(),
+                "meshes": tinted.iter().map(|(m, f)| format!("{} {} @{f}", names[*m], self.set.meshes[*m].name)).collect::<Vec<_>>()});
+            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: parts.to_vec(), tinted, untinted, full_body, cold_raw20: Vec::new(), last_r16: None, receipt });
+        }
+        let t = slot.as_mut().ok_or_else(|| bad("bound body tint"))?;
+        t.gpu.write_root16(queue, &b)?;
+        if b.len() >= 17 * 1536 {
+            let mut r16 = [0u8; 1536];
+            r16.copy_from_slice(&b[16 * 1536..17 * 1536]);
+            t.last_r16 = Some(r16);
+        } else {
+            t.last_r16 = None;
+        }
+        Ok(!t.tinted.is_empty())
+    }
+
+    /// Stages a full-body status tint (chill/freeze 108, poison 104) across ALL body draws of `self`
+    /// using `ps_models_p#104` with mask floor `1.0` (`max(t13, 1.0) == 1.0`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_state_tint(
+        &self,
+        slot: &mut Option<BodyTint>,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &StandardPipeline,
+        ring: &BankRing,
+        bank: &dyn Fn(&[u8]) -> Result<Vec<u8>>,
+        tint: &dyn Fn(&mut [u8]) -> std::result::Result<(), String>,
+        selector: (u32, u32),
+    ) -> Result<bool> {
+        let (Some(g), Some(_)) = (&self.gpu, self.staged) else { return Ok(false) };
+        let set = std::sync::Arc::as_ptr(&self.set) as usize;
+        let mut b = bank(&g.source_bank)?;
+        tint(&mut b).map_err(bad)?;
+        let fresh = slot.as_ref().is_some_and(|t| t.rebinds == self.rebinds && t.set == set && t.selector == selector && t.parts.is_empty());
+        let cold_pose = cold_needs_raw20(g.is_skin4(), true, selector);
+        if fresh && cold_pose {
+            self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound state tint"))?, queue)?;
+        }
+        if !fresh {
+            *slot = None;
+            let views = self.views.as_ref().ok_or_else(|| bad("uploaded actor textures"))?;
+            let pose = self.set.pose_key(&self.pose_key_now()?)?;
+            let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose)?;
+            let tinted: Vec<(usize, u32)> = gpu.draws.iter().map(|d| (d.mesh, d.first)).collect();
+            let receipt = json!({"stateShift": selector.1, "tintedDraws": tinted.len()});
+            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, cold_raw20: Vec::new(), last_r16: None, receipt });
+        }
+        let t = slot.as_ref().ok_or_else(|| bad("bound state tint"))?;
+        t.gpu.write_root16(queue, &b)?;
+        Ok(!t.tinted.is_empty())
+    }
+
+    /// [`Self::record`] with the armor parts drawn by `tints` (each staged this frame, one colour each) instead of the
+    /// key-0 body draw. When a whole-unit colour state (`full_body`) is active, ALL body and skin meshes draw
+    /// through the tinted key-104 pipeline (`mask_floor = 1.0`) and the untinted `self.skin` pass is skipped.
+    pub fn record_tinted(&self, pass: &mut wgpu::RenderPass<'_>, tints: &[&BodyTint]) {
+        let tints: Vec<&BodyTint> = tints.iter().copied().filter(|t| !t.tinted.is_empty()).collect();
+        if tints.is_empty() {
+            self.record(pass);
+            return;
+        }
+        if bench_draw::enabled() {
+            bench_draw::colour(self, |trace| self.record_tints(pass, &tints, trace));
+        } else {
+            self.record_tints(pass, &tints, &mut ());
+        }
+    }
+
+    fn record_tints(&self, pass: &mut wgpu::RenderPass<'_>, tints: &[&BodyTint], trace: &mut impl bench_draw::Draws) {
+        if let (Some(g), Some(off)) = (&self.gpu, self.staged) {
+            if let Some(full) = tints.iter().copied().find(|t| t.full_body) {
+                full.gpu.record_body(pass, off, off, &[], "full_tint", trace);
+                #[cfg(feature = "map-shadow")]
+                if let Some(h) = &self.hair {
+                    h.record_hair(pass, trace);
+                }
+                return;
+            }
+            let mut skip = self.skin_skip.clone();
+            for t in tints {
+                skip.extend(&t.tinted);
+            }
+            g.record_body(pass, off, off, &skip, "body", trace);
+            #[cfg(feature = "map-shadow")]
+            if let Some(s) = &self.skin {
+                s.record_skin(pass, &[], trace);
+            }
+            #[cfg(feature = "map-shadow")]
+            if let Some(h) = &self.hair {
+                h.record_hair(pass, trace);
+            }
+            for t in tints {
+                let mut other = self.skin_skip.clone();
+                other.extend(&t.untinted);
+                t.gpu.record_body(pass, off, off, &other, "tint", trace);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cold_tint_tests {
+    use super::*;
+
+    #[test]
+    fn hero_cold_only_converts_gpu_whole_body() {
+        let cold = (u32::MAX, 108);
+        assert!(cold_needs_raw20(true, true, cold));
+        assert!(!cold_needs_raw20(false, true, cold));
+        assert!(!cold_needs_raw20(true, false, cold));
+        assert!(!cold_needs_raw20(true, true, (1, 108)));
+        for other in [73, 100, 103, 104, 106, 107] {
+            assert!(!cold_needs_raw20(true, true, (u32::MAX, other)));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed Sorceress assets (D2R_GAME_FILES)"]
+    fn hero_cold_sorceress_pose_and_indices_follow_the_actor() {
+        let game = d2r_assets::gamefiles::require();
+        let mut src = d2r_assets::source::ExtractedFolder::new(game.mirror()).unwrap();
+        let mut actor = PlayerActor::sorceress(&mut src).unwrap();
+        let mut refreshed = Vec::new();
+        let mut first = None;
+        let mut changed = false;
+        for frame in 0..4 {
+            actor.set_player([frame as f32, 0.0, 0.0], frame > 0, 1.0 / 30.0);
+            let key = actor.pose_key_now().unwrap();
+            let pose = actor.set.pose_key(&key).unwrap();
+            actor.set.skin_into_key(&key, &mut refreshed).unwrap();
+            assert!(!pose.meshes.is_empty());
+            assert_eq!(pose.meshes.len(), actor.set.meshes.len());
+            assert_eq!(pose.meshes.len(), refreshed.len());
+            for ((mesh, source), posed) in pose.meshes.iter().zip(actor.set.meshes.iter()).zip(&refreshed) {
+                let raw28 = source.raw28.as_ref().expect("key-4 mesh");
+                assert!(cold_mesh_matches(raw28.len() as u64, source.indices.len() as u64 * 4, mesh));
+                assert_eq!(mesh.name, source.name);
+                assert!(mesh.indices == source.indices, "index order for {}", mesh.name);
+                assert!(mesh.indices.iter().all(|&i| (i as usize) < source.vertices.len()));
+                assert!(mesh.raw20 == *posed, "stale or different vertices for {}", mesh.name);
+            }
+            changed |= first.get_or_insert_with(|| refreshed.clone()).as_slice() != refreshed.as_slice();
+        }
+        assert!(changed, "the running pose must differ from the idle bind");
+    }
+
+    #[test]
+    fn hero_cold_requires_matching_vertex_and_index_counts() {
+        let mut mesh = ActorMesh {
+            name: String::new(), raw20: vec![0; 60], indices: vec![0, 1, 2], groups: Vec::new(),
+        };
+        assert!(cold_mesh_matches(84, 12, &mesh));
+        assert!(!cold_mesh_matches(60, 12, &mesh));
+        assert!(!cold_mesh_matches(112, 12, &mesh));
+        assert!(!cold_mesh_matches(84, 8, &mesh));
+        mesh.raw20.push(0);
+        assert!(!cold_mesh_matches(84, 12, &mesh));
+    }
+}

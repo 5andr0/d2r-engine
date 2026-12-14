@@ -1,0 +1,3 @@
+[submodule "shader-compiler-spirv-headers"]
+	path = support/shader-compiler/upstream/SPIRV-Headers
+	url = https://github.com/KhronosGroup/SPIRV-Headers.git

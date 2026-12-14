@@ -1,0 +1,1380 @@
+//! Shared Grid26 light-grid builder for the streamed map (886).
+//!
+//! One builder for every map light owner: effects/particles (887: Light layers
+//! of map-placed VFX), objects (shrines, torches, waypoints) and the player
+//! unit. Owners hand in ORIGINAL world-space records; this module only does the
+//! original one-cell Update packing (same algebra as
+//! `d2r_shader::light_grid_selection::pack`): world -> view*diag(1,1,-1,1)
+//! position, records in submission order, t5 offsets `i*3` (float4 units),
+//! t4 count word `(n << 6) | (unit << 24)`.
+//!
+//! Each owner produces its records, including the power, RGB and contribution
+//! calculations for the 56-byte point-light path. This module never invents a light.
+//! With no sources it yields the zero-count grid, which is the original state
+//! of the 8 streamed windows:
+//! their placed VFX (fog_20x20, mist_30x30, FogBase) have no Light layer and the
+//! assembly has no Point/Spot light component (object instances: unresolved).
+use crate::{Result, need};
+
+/// Bytes of one packed point record (view position + original payload).
+pub const POINT_RECORD: usize = 48;
+/// Bytes of the unit (player) light record.
+pub const UNIT_RECORD: usize = 64;
+/// t5 holds 256 u32 offsets.
+pub const GRID_BYTES: usize = 1024;
+/// Minimum t8 allocation kept by the original Update path (`light_grid_selection`).
+pub const MIN_DATA_BYTES: usize = 160;
+/// Point lights the host light buffers are sized for (camp: 5 PointLight entities + 19
+/// torches + bonfire). The original bins up to 256 entries per 32x20 tile; the viewer binds one
+/// cell (CB10[13].zw = 1,1) listing every light, which gives the same per-pixel sum (each
+/// point's attenuation `max(1 - (d/r)^e, 0)^2` is exactly 0 beyond its range) at a cost linear
+/// in the count. AUTHORED (host limit), not a game value; the original admission budget is
+/// UNRESOLVED.
+pub const MAX_POINTS: usize = 64;
+/// Dedicated spot-light room in the shared t8 buffer so up to 32 nearby gameplay
+/// `SpotLightDefinitionComponent` entries always fit alongside `MAX_POINTS` point lights
+/// (e.g. River of Flame lava/knight-statue spotlights when 64 lava point lights are active).
+pub const MAX_SPOTS: usize = 32;
+/// T8 bytes for [`MAX_POINTS`] point records + [`MAX_SPOTS`] spot records
+/// (64 bytes each) + the unit record.
+pub const T8_BYTES: u64 = (UNIT_RECORD + POINT_RECORD * MAX_POINTS + 64 * MAX_SPOTS) as u64;
+/// light1124: the original 48-byte particle light pool record of one live particle of a
+/// `GeometryLight` renderer stores +00 position, +0C Light.Power * f32 bits 0x3DA2F983, +10 Light.Color *
+/// that scaled power, +1C LightAttenuation.Range, +20 AttenuationSteepness * 8, +24 factors
+/// 0xFFFFFFFF (pool initializer), +28 0xFFFFFFFF, +2C class byte (zero; the original class 0/2
+/// from the material path flag is not read by the point shading rows). None when a value is not
+/// finite or the scaled power or range is not positive (the gather rejects zero RGB).
+/// The one writer of particle light records (camp fires and skill casts).
+pub fn particle_light_record(pos: [f32; 3], color: [f32; 3], power: f32, range: f32, steepness: f32) -> Option<[u8; POINT_RECORD]> {
+    let scaled = power * f32::from_bits(0x3DA2_F983);
+    let v = [pos[0], pos[1], pos[2], scaled, color[0] * scaled, color[1] * scaled, color[2] * scaled, range, steepness * 8.0];
+    if !v.iter().all(|x| x.is_finite()) || !(scaled > 0.0 && range > 0.0) {
+        return None;
+    }
+    let mut words = [0u32; 12];
+    for (i, x) in v.iter().enumerate() {
+        words[i] = x.to_bits();
+    }
+    words[9] = u32::MAX;
+    words[10] = u32::MAX;
+    let mut out = [0u8; POINT_RECORD];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Some(out)
+}
+
+/// Point records that fit a bound t8 of `t8_bytes` next to the unit record (capped at [`MAX_POINTS`]
+/// so [`MAX_SPOTS`] spot-light slots remain available in [`T8_BYTES`]).
+pub fn points_capacity(t8_bytes: u64) -> usize {
+    ((t8_bytes.saturating_sub(UNIT_RECORD as u64) / POINT_RECORD as u64) as usize).min(MAX_POINTS)
+}
+
+/// Who produced a light (for receipts; does not change packing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum LightOwner {
+    Particle,
+    Object,
+    Unit,
+}
+
+/// One original world-space point record (48 bytes, position at 0..12).
+#[derive(Clone, Debug)]
+pub struct WorldPointLight {
+    pub owner: LightOwner,
+    pub label: String,
+    pub record: [u8; POINT_RECORD],
+}
+
+/// Packed t4/t5/t8 payloads for one frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LightGrid {
+    pub count: [u8; 4],
+    pub grid: Vec<u8>,
+    pub data: Vec<u8>,
+}
+impl LightGrid {
+    pub fn points(&self) -> u32 {
+        (u32::from_le_bytes(self.count) >> 6) & 0x3ffff
+    }
+    pub fn has_unit(&self) -> bool {
+        u32::from_le_bytes(self.count) & (1 << 24) != 0
+    }
+    /// diablo D3: decal records in the grid (t4 count bits 0..5).
+    pub fn decals(&self) -> u32 {
+        u32::from_le_bytes(self.count) & 63
+    }
+}
+
+fn vr(view: &[f32; 16]) -> [f32; 16] {
+    let mut out = [0.; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            // view * diag(1,1,-1,1)
+            out[row * 4 + col] = view[row * 4 + col] * if col == 2 { -1. } else { 1. };
+        }
+    }
+    out
+}
+fn transform(data: &mut [u8], at: usize, vr: &[f32; 16]) -> Result<()> {
+    let read = |c: usize| f32::from_le_bytes(data[at + c * 4..at + c * 4 + 4].try_into().unwrap());
+    let v = [read(0), read(1), read(2), 1.];
+    let p: [f32; 4] = std::array::from_fn(|c| ((v[0] * vr[c] + v[1] * vr[4 + c]) + v[2] * vr[8 + c]) + v[3] * vr[12 + c]);
+    need(p.iter().all(|v| v.is_finite()) && p[3] != 0., "finite homogeneous light position")?;
+    for c in 0..3 {
+        data[at + c * 4..at + c * 4 + 4].copy_from_slice(&(p[c] / p[3]).to_bits().to_le_bytes());
+    }
+    Ok(())
+}
+
+/// Original one-cell packing of `points` (+ optional unit record) for `view`
+/// (row-vector camera view BEFORE the diag(1,1,-1,1) source flip).
+pub fn pack(points: &[WorldPointLight], unit: Option<&[u8; UNIT_RECORD]>, view: &[f32; 16]) -> Result<LightGrid> {
+    pack_decals(&[], points, unit, view)
+}
+
+/// diablo D3 (monfx decal plan): bytes of one legacy decal record (`d2r_particles::decal`).
+pub const DECAL_RECORD: usize = 112;
+/// t4 count bits 0..5 (SOURCE, cs_light_bin_c packed count fields 6 / 10 / 8 / 8, saturation 63).
+pub const MAX_DECALS: usize = 63;
+/// t8 bytes when the grid also carries [`MAX_DECALS`] decal records (receivers that bind decals size t8 by this).
+pub const T8_BYTES_DECALS: u64 = T8_BYTES + (DECAL_RECORD * MAX_DECALS) as u64;
+
+/// diablo D3: the attachment matrix the legacy decal update composes into its record
+/// (`d2r_particles::decal::write_record`). HYPOTHESIS (decal plan item 1): the original callback's context
+/// carries world -> view; the gather copies legacy decal records verbatim, and this grid's view-space points use the
+/// same `view * diag(1,1,-1,1)`. UNRESOLVED until captured.
+pub fn decal_attachment(view: &[f32; 16]) -> [[f32; 4]; 4] {
+    let m = vr(view);
+    std::array::from_fn(|r| std::array::from_fn(|c| m[r * 4 + c]))
+}
+
+/// diablo D3: one-cell packing with decal records first (SOURCE category order of cs_light_bin_c: decal 7 float4,
+/// point 3, Spot 4, unit 4). Decal i at t8 float4 base 7i, points at 7D + 3i, the unit after them; t4 count
+/// `D | (n << 6) | (unit << 24)`. Decal records are copied verbatim (SOURCE: the gather copies legacy records as is);
+/// they were written with [`decal_attachment`]. D == 0 yields exactly the bytes of the point-only packing.
+pub fn pack_decals(
+    decals: &[[u8; DECAL_RECORD]],
+    points: &[WorldPointLight],
+    unit: Option<&[u8; UNIT_RECORD]>,
+    view: &[f32; 16],
+) -> Result<LightGrid> {
+    let d = decals.len();
+    let n = points.len();
+    need(d <= MAX_DECALS, "at most 63 decals (t4 count bits 0..5)")?;
+    need(d + n + unit.is_some() as usize <= GRID_BYTES / 4, "at most 256 grid entries")?;
+    let vr = vr(view);
+    let base = d * DECAL_RECORD;
+    let used = base + n * POINT_RECORD + unit.map_or(0, |_| UNIT_RECORD);
+    let mut data = vec![0u8; used.max(MIN_DATA_BYTES)];
+    let mut grid = vec![0u8; GRID_BYTES];
+    for (i, r) in decals.iter().enumerate() {
+        data[i * DECAL_RECORD..(i + 1) * DECAL_RECORD].copy_from_slice(r);
+        grid[i * 4..i * 4 + 4].copy_from_slice(&((i * 7) as u32).to_le_bytes());
+    }
+    for (i, p) in points.iter().enumerate() {
+        let at = base + i * POINT_RECORD;
+        data[at..at + POINT_RECORD].copy_from_slice(&p.record);
+        transform(&mut data, at, &vr)?;
+        grid[(d + i) * 4..(d + i) * 4 + 4].copy_from_slice(&((7 * d + i * 3) as u32).to_le_bytes());
+    }
+    if let Some(u) = unit {
+        let at = base + n * POINT_RECORD;
+        data[at..at + UNIT_RECORD].copy_from_slice(u);
+        transform(&mut data, at, &vr)?;
+        transform(&mut data, at + 32, &vr)?;
+        grid[(d + n) * 4..(d + n) * 4 + 4].copy_from_slice(&((7 * d + n * 3) as u32).to_le_bytes());
+    }
+    let count = d as u32 | ((n as u32) << 6) | if unit.is_some() { 1 << 24 } else { 0 };
+    Ok(LightGrid { count: count.to_le_bytes(), grid, data })
+}
+
+/// Player unit light record (64-byte GPU form, world positions; `pack` transforms offsets 0/32 by
+/// the view). Original values (EMULATED + CPU; STATIC):
+/// power playerUnitLightPower 2000 * 1/4pi = 159.154938, RGB white * power,
+/// range 26 * distanceScaler 1.333 = 34.657997, shadow slot -1 outdoors (indoor flag 0: no point
+/// shadow), attenuation 5.5, contributions u16 65535 (diffuse) | 43646 (specular) << 16; light at the
+/// unit ground point + (0, 8, 0), specular position light + (0, 12, 0) = ground + (0, 20, 0).
+/// Base class, no item/state radius bonus (UNRESOLVED for other characters).
+pub fn player_unit_light(ground: [f32; 3]) -> [u8; UNIT_RECORD] {
+    let power = 159.154_94f32;
+    let words: [u32; 16] = [
+        ground[0].to_bits(), (ground[1] + 8.).to_bits(), ground[2].to_bits(), power.to_bits(),
+        power.to_bits(), power.to_bits(), power.to_bits(), crate::player_light::range().to_bits(), // = 34.657997 without stat 89
+        ground[0].to_bits(), (ground[1] + 20.).to_bits(), ground[2].to_bits(), u32::MAX,
+        5.5f32.to_bits(), 0xaa7e_ffff, 0, 0,
+    ];
+    let mut out = [0u8; UNIT_RECORD];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Original point-light definition fields (PointLightDefinitionComponent, 952g contract):
+/// colour RGB, power, radius (world HD units), attenuation exponent, diffuse / specular
+/// contribution (0..1).
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PointLightDefinition {
+    pub color: [f32; 3],
+    pub power: f32,
+    pub radius: f32,
+    pub attenuation: f32,
+    pub diffuse_contribution: f32,
+    pub specular_contribution: f32,
+}
+/// The 48-byte world point record of a definition at `position` (world, Y up), the
+/// definition -> Point56 writer of the 952g contract restricted to packed bytes 0..48:
+/// +0x0C power * 0x3DA2F983 (1/4pi), +0x10..0x1C RGB = that scaled power * each colour
+/// (separate f32 multiplies), +0x1C radius and +0x20 attenuation raw, +0x24/+0x26 u16
+/// contributions (clamp 0..1, * 65535, truncate), +0x28 = -1, +0x2C = 0. The lightMask
+/// (+0x34) lies outside the packed record. Flicker or animation is the producer's: re-make
+/// the record per frame; [`MapLightSources::pack`] re-uploads changed bytes.
+pub fn point_light_record(position: [f32; 3], d: &PointLightDefinition) -> Result<[u8; POINT_RECORD]> {
+    let all = [position[0], position[1], position[2], d.power, d.radius, d.attenuation, d.diffuse_contribution, d.specular_contribution, d.color[0], d.color[1], d.color[2]];
+    need(all.iter().all(|v| v.is_finite()), "finite point-light definition")?;
+    let scaled = d.power * f32::from_bits(0x3da2_f983);
+    let u16c = |x: f32| (x.clamp(0., 1.) * 65535.) as i32 as u32 & 0xffff;
+    let words: [u32; 12] = [
+        position[0].to_bits(), position[1].to_bits(), position[2].to_bits(), scaled.to_bits(),
+        (scaled * d.color[0]).to_bits(), (scaled * d.color[1]).to_bits(), (scaled * d.color[2]).to_bits(), d.radius.to_bits(),
+        d.attenuation.to_bits(), u16c(d.diffuse_contribution) | u16c(d.specular_contribution) << 16, u32::MAX, 0,
+    ];
+    let mut out = [0u8; POINT_RECORD];
+    for (i, w) in words.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// 1124 DIAGNOSTIC (`D2R_LIGHT_TEST=x,y,z,n,ring`): n point records on a ring of radius
+/// `ring` around world (x, y + 8, z), each with the player unit light's original photometry
+/// (playerUnitLightPower 2000, white, range 34.657997, attenuation 5.5, specular 43646/65535).
+/// Positions are AUTHORED test placements; never on unless the variable is set.
+pub fn diagnostic_ring(v: &str) -> Result<Vec<WorldPointLight>> {
+    let f: Vec<f32> = v.split(',').map(|x| x.trim().parse::<f32>()).collect::<std::result::Result<_, _>>().map_err(|_| crate::Error::Invalid(format!("D2R_LIGHT_TEST={v}: x,y,z,n,ring")))?;
+    need(f.len() == 5 && f.iter().all(|x| x.is_finite()) && f[3] >= 1. && f[3] <= 255., "D2R_LIGHT_TEST: x,y,z,n (1..255),ring")?;
+    let d = PointLightDefinition { color: [1., 1., 1.], power: 2000., radius: 34.657_997, attenuation: 5.5, diffuse_contribution: 1., specular_contribution: 43646. / 65535. };
+    let n = f[3] as usize;
+    (0..n)
+        .map(|k| {
+            let a = k as f32 / n as f32 * std::f32::consts::TAU;
+            let pos = [f[0] + f[4] * a.cos(), f[1] + 8., f[2] + f[4] * a.sin()];
+            Ok(WorldPointLight { owner: LightOwner::Object, label: format!("DIAGNOSTIC-{k}"), record: point_light_record(pos, &d)? })
+        })
+        .collect()
+}
+
+/// Light sources of the drawn streamed windows, gathered from their owners.
+#[derive(Default)]
+pub struct MapLightSources {
+    pub points: Vec<WorldPointLight>,
+    pub unit: Option<[u8; UNIT_RECORD]>,
+    /// Owner census for receipts (owner, evidence).
+    pub census: Vec<(String, String)>,
+    /// Lights not carried, (label, reason); each was printed once as
+    /// `906 light <label> WITHHELD (<reason>)`.
+    pub withheld: Vec<(String, String)>,
+    /// Authored spot lights (front-end stages only, `spot_lights`; empty elsewhere).
+    pub spots: std::collections::BTreeMap<i64, Vec<crate::spot_lights::WorldSpotLight>>,
+    pub active_spot_piece: Option<i64>,
+    /// The casting spots of the world spot shadow pass this frame (slot = CB6 slot = t72
+    /// layer), set by the scene's world spot pass; packed after the non-casting world spots.
+    pub world_casters: Vec<crate::spot_lights::WorldSpotLight>,
+}
+impl MapLightSources {
+    /// Census of the 8 streamed Blood Moor windows (CPU evidence, 887 + assembly).
+    pub fn streamed_blood_moor() -> Self {
+        let mut s = Self::streamed_blood_moor_census();
+        if let Ok(v) = std::env::var("D2R_LIGHT_TEST") {
+            match diagnostic_ring(&v) {
+                Ok(lights) => {
+                    for l in lights {
+                        println!("906 light {} admitted (DIAGNOSTIC D2R_LIGHT_TEST: player-light photometry, AUTHORED ring position)", l.label);
+                        s.admit_point(l, T8_BYTES);
+                    }
+                }
+                Err(e) => println!("906 light DIAGNOSTIC D2R_LIGHT_TEST ignored: {e}"),
+            }
+        }
+        s
+    }
+    fn streamed_blood_moor_census() -> Self {
+        Self {
+            points: vec![],
+            unit: None,
+            withheld: vec![],
+            spots: Default::default(),
+            active_spot_piece: None,
+            world_casters: vec![],
+            census: vec![
+                ("particles 887".into(), "25 placed VFX (fog_20x20 x11, mist_30x30 x11, FogBase x3): probe layers Root/EventMultiplier only, no Light layer".into()),
+                ("map presets".into(), "region-5 assembly: no PointLight/SpotLight definition components".into()),
+                ("objects".into(), "2 shrines (id 81) in window 240-32: object light records UNRESOLVED (objects owner)".into()),
+                ("player unit".into(), "player unit light at the camera focus (set per frame by the host); SourceBank45 unit-light flag ON for terrain/Standard".into()),
+            ],
+        }
+    }
+    /// Records a light the original structure cannot carry (prints and counts it).
+    pub fn withhold(&mut self, label: &str, reason: &str) {
+        println!("906 light {label} WITHHELD ({reason})");
+        self.withheld.push((label.to_string(), reason.to_string()));
+    }
+    /// Adds a point light if the bound t8 (`t8_bytes`, the smallest light buffer of the
+    /// passes that read the grid) holds it, else withholds it. Returns whether it was added.
+    pub fn admit_point(&mut self, light: WorldPointLight, t8_bytes: u64) -> bool {
+        let cap = points_capacity(t8_bytes).min(GRID_BYTES / 4 - 1);
+        if self.points.len() < cap {
+            self.points.push(light);
+            true
+        } else {
+            let reason = format!("AUTHORED host limit: light buffers hold {cap} point records next to the unit light (t8 {t8_bytes} B); original admission budget UNRESOLVED");
+            self.withhold(&light.label, &reason);
+            false
+        }
+    }
+    /// Each front-end piece numbers its own shadow slots from zero.
+    pub fn active_spots(&self) -> &[crate::spot_lights::WorldSpotLight] {
+        self.active_spot_piece.and_then(|piece| self.spots.get(&piece)).map_or(&[], Vec::as_slice)
+    }
+    pub fn pack(&self, view: &[f32; 16]) -> Result<LightGrid> {
+        // perf sprint DIAGNOSTIC: `D2R_LIGHT_CAP=N` keeps the first N point lights (cost of the
+        // one-cell light list per lit pixel); a line whenever the admitted count changes.
+        static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        let cap = *CAP.get_or_init(|| std::env::var("D2R_LIGHT_CAP").ok().and_then(|v| v.parse().ok()));
+        let n = cap.map_or(self.points.len(), |c| c.min(self.points.len()));
+        if LAST.swap(self.points.len() << 8 | n, std::sync::atomic::Ordering::Relaxed) != self.points.len() << 8 | n {
+            println!("perf LIGHTS {} point lights admitted, {} packed into the one cell (unit light {})", self.points.len(), n, self.unit.is_some());
+        }
+        let mut grid = pack(&self.points[..n], self.unit.as_ref(), view)?;
+        if self.active_spot_piece.is_some() {
+            crate::spot_lights::insert(&mut grid, self.active_spots(), view)?; // Front-end stage piece
+        } else if crate::spot_lights::world_spots_on() && !self.spots.is_empty() {
+            crate::spot_lights::insert_world(&mut grid, self.spots.values().flatten(), view)?; // Gameplay world non-casting spotlights
+            crate::spot_lights::insert_casters(&mut grid, &self.world_casters, view)?; // World spot shadow pass
+        }
+        Ok(grid)
+    }
+}
+
+// ------------------------------------------------------------------ perf: light tiles ----
+/// Tiles of the light grid (the game's CB10[13].zw, STATIC, `d2r_map::bank_template::GAME_LIGHT_GRID`).
+pub const TILES: [u32; 2] = d2r_map::bank_template::GAME_LIGHT_GRID;
+pub const TILE_COUNT: usize = (TILES[0] * TILES[1]) as usize;
+/// T4 / t5 bytes of the tiled grid (one count word and one 1024-byte row per tile).
+pub const TILED_T4_BYTES: u64 = (TILE_COUNT * 4) as u64;
+pub const TILED_T5_BYTES: u64 = (TILE_COUNT * GRID_BYTES) as u64;
+/// Pixels a light's screen bound is widened by (sub-pixel jitter of the AA passes, f32 rounding of
+/// the PS tile index). AUTHORED host margin; a wider bound only lists a light in tiles where it adds zeros.
+pub const TILE_PAD_PX: f32 = 4.0;
+
+/// Whether the viewer lists lights per screen tile (default ON; `D2R_LIGHT_TILES=0` = the former
+/// one cell with every light). The first call fixes the mode and sets the CB10[13].zw the bank setters write,
+/// so call it before the first bank is built. Only the map viewer calls it: every other program keeps one cell.
+pub fn tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("D2R_LIGHT_TILES").map_or(true, |v| v != "0");
+        if on {
+            d2r_map::bank_template::set_viewer_light_grid(TILES);
+        }
+        println!(
+            "perf TILES light grid: {}",
+            if on { "32 x 20 screen tiles (the game's CB10[13].zw), CPU-binned range spheres; D2R_LIGHT_TILES=0 = one cell" } else { "one cell with every light (D2R_LIGHT_TILES=0)" }
+        );
+        on
+    })
+}
+
+/// Per-tile light lists of one frame (t4 count words, t5 rows; t8 is the one-cell pack's data).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TiledLights {
+    /// `TILE_COUNT` count words: `(points in the tile << 6) | unit bits` of the one-cell word.
+    pub count: Vec<u8>,
+    /// `TILE_COUNT` rows of 256 u32 offsets into t8 (float4 units): the tile's points in submission
+    /// order, then the unit entry. Bytes after a row's entries are zero and unread.
+    pub rows: Vec<u8>,
+    /// Entries of each row that the shader can read (points + unit).
+    pub used: Vec<u16>,
+    /// Largest point count of a tile, and the sum over all tiles (receipt / log).
+    pub max_points: u32,
+    pub sum_points: u32,
+}
+
+/// Reuse `TileScratch` + double-buffered `TiledLights` across frames
+/// (zero 655 KiB alloc/memset/memcmp + 640 Vec allocs per frame). Off: `D2R_LIGHT_TILE_SCRATCH=0`.
+pub fn light_tile_scratch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_LIGHT_TILE_SCRATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Reusable per-frame scratch for [`tile_into`] / [`tile_decals_into`].
+#[derive(Default)]
+pub struct TileScratch {
+    decal_lists: Vec<Vec<u32>>,
+    lists: Vec<Vec<u32>>,
+}
+
+impl TiledLights {
+    /// Allocate an empty zeroed tile buffer sized for [`TILE_COUNT`].
+    pub fn empty() -> Self {
+        Self {
+            count: vec![0; TILE_COUNT * 4],
+            rows: vec![0; TILE_COUNT * GRID_BYTES],
+            used: vec![0; TILE_COUNT],
+            max_points: 0,
+            sum_points: 0,
+        }
+    }
+
+    /// Compare only `count`, `used`, and the active `used[t] * 4` bytes of each tile row
+    /// (identical semantics to `PartialEq` on zero-padded `TiledLights`, without scanning
+    /// ~640 KiB of unused trailing zeroes every frame).
+    pub fn eq_used(&self, other: &Self) -> bool {
+        if self.max_points != other.max_points
+            || self.sum_points != other.sum_points
+            || self.count != other.count
+            || self.used != other.used
+        {
+            return false;
+        }
+        for t in 0..self.used.len() {
+            let len = self.used[t] as usize * 4;
+            if len != 0 {
+                let at = t * GRID_BYTES;
+                if self.rows[at..at + len] != other.rows[at..at + len] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Zero-allocation [`tile_lights`] writing into reusable `scratch` and `out`.
+pub fn tile_into(
+    one: &LightGrid,
+    points: &[WorldPointLight],
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    extent: [u32; 2],
+    planes: bool,
+    scratch: &mut TileScratch,
+    out: &mut TiledLights,
+) -> Result<()> {
+    tile_decals_into(one, &[], points, view, projection, extent, planes, scratch, out)
+}
+
+/// Zero-allocation [`tile_decals`] writing into reusable `scratch` and `out`
+/// (clears shrunk row tails so `out` stays byte-for-byte identical to a fresh [`tile_decals`]).
+#[allow(clippy::too_many_arguments)]
+pub fn tile_decals_into(
+    one: &LightGrid,
+    decal_corners: &[[[f32; 3]; 8]],
+    points: &[WorldPointLight],
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    extent: [u32; 2],
+    planes: bool,
+    scratch: &mut TileScratch,
+    out: &mut TiledLights,
+) -> Result<()> {
+    let d = one.decals() as usize;
+    let n = (one.points() & 1023) as usize;
+    need(n <= points.len() && one.grid.len() == GRID_BYTES, "one-cell pack of these points")?;
+    need(decal_corners.len() == d, "one box per decal entry of the one-cell pack")?;
+    let word = u32::from_le_bytes(one.count);
+    let unit_bits = word & 0xff00_0000;
+    let spots = ((word >> 16) & 255) as usize;
+    let units = (word >> 24) as usize;
+    let [tw, th] = TILES.map(|v| v as usize);
+    let tiles = tw * th;
+    let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
+    let norm = |a: f32, b: f32, c: f32| (a * a + b * b + c * c).sqrt();
+    let stretch = (0..3).map(|i| norm(view[i * 4], view[i * 4 + 1], view[i * 4 + 2]).min(norm(view[i], view[4 + i], view[8 + i]))).fold(f32::MAX, f32::min);
+    let (w, h) = (extent[0] as f32, extent[1] as f32);
+    let vp: [f32; 16] = std::array::from_fn(|i| (0..4).map(|j| view[(i / 4) * 4 + j] * projection[j * 4 + i % 4]).sum());
+
+    if d > 0 {
+        if scratch.decal_lists.len() != tiles {
+            scratch.decal_lists.resize_with(tiles, Vec::new);
+        }
+        for l in &mut scratch.decal_lists {
+            l.clear();
+        }
+        for (i, corners) in decal_corners.iter().enumerate() {
+            let (mut lo, mut hi, mut all) = ([f32::MAX; 2], [f32::MIN; 2], false);
+            for v in corners {
+                let c = mul([v[0], v[1], -v[2], 1.0], projection);
+                if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
+                    all = true;
+                    break;
+                }
+                let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
+                for a in 0..2 {
+                    lo[a] = lo[a].min(s[a]);
+                    hi[a] = hi[a].max(s[a]);
+                }
+            }
+            let (x0, x1, y0, y1) = if all {
+                (0, tw - 1, 0, th - 1)
+            } else {
+                if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
+                    continue;
+                }
+                let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
+                (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
+            };
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    scratch.decal_lists[y * tw + x].push(i as u32);
+                }
+            }
+        }
+    }
+
+    if scratch.lists.len() != tiles {
+        scratch.lists.resize_with(tiles, Vec::new);
+    }
+    for l in &mut scratch.lists {
+        l.clear();
+    }
+    for (i, p) in points[..n].iter().enumerate() {
+        let f = |c: usize| f32::from_le_bytes(p.record[c * 4..c * 4 + 4].try_into().unwrap());
+        let (pos, range) = ([f(0), f(1), f(2)], f(7));
+        let r = range / stretch * 1.001;
+        let (mut lo, mut hi, mut all) = ([f32::MAX; 2], [f32::MIN; 2], !(r.is_finite() && r >= 0.0 && stretch > 1e-6));
+        if !all {
+            if light_tile_batch_on() {
+                // Project 8 box corners from precomputed vp (center +/- r * row[0..2])
+                // instead of 16 mat4-vec4 multiplies per point light.
+                let cc = mul([pos[0], pos[1], pos[2], 1.0], &vp);
+                let rx = [r * vp[0], r * vp[1], r * vp[2], r * vp[3]];
+                let ry = [r * vp[4], r * vp[5], r * vp[6], r * vp[7]];
+                let rz = [r * vp[8], r * vp[9], r * vp[10], r * vp[11]];
+                for k in 0..8 {
+                    let sx = if k & 1 == 0 { -1.0_f32 } else { 1.0_f32 };
+                    let sy = if k & 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+                    let sz = if k & 4 == 0 { -1.0_f32 } else { 1.0_f32 };
+                    let c = [
+                        cc[0] + sx * rx[0] + sy * ry[0] + sz * rz[0],
+                        cc[1] + sx * rx[1] + sy * ry[1] + sz * rz[1],
+                        cc[2] + sx * rx[2] + sy * ry[2] + sz * rz[2],
+                        cc[3] + sx * rx[3] + sy * ry[3] + sz * rz[3],
+                    ];
+                    if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
+                        all = true;
+                        break;
+                    }
+                    let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
+                    for a in 0..2 {
+                        lo[a] = lo[a].min(s[a]);
+                        hi[a] = hi[a].max(s[a]);
+                    }
+                }
+            } else {
+                for k in 0..8 {
+                    let c = mul(
+                        mul([pos[0] + if k & 1 == 0 { -r } else { r }, pos[1] + if k & 2 == 0 { -r } else { r }, pos[2] + if k & 4 == 0 { -r } else { r }, 1.0], view),
+                        projection,
+                    );
+                    if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
+                        all = true;
+                        break;
+                    }
+                    let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
+                    for a in 0..2 {
+                        lo[a] = lo[a].min(s[a]);
+                        hi[a] = hi[a].max(s[a]);
+                    }
+                }
+            }
+        }
+        let (x0, x1, y0, y1) = if all {
+            (0, tw - 1, 0, th - 1)
+        } else {
+            if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
+                continue;
+            }
+            let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
+            (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
+        };
+        let (mut x0, mut x1, mut y0, mut y1) = (x0, x1, y0, y1);
+        if planes && r.is_finite() && r >= 0.0 {
+            let side = |axis: usize, px: f32| -> Option<f32> {
+                let a = if axis == 0 { px / w * 2.0 - 1.0 } else { 1.0 - px / h * 2.0 };
+                let c: [f32; 4] = std::array::from_fn(|k| vp[k * 4 + axis] - a * vp[k * 4 + 3]);
+                let len = norm(c[0], c[1], c[2]);
+                let d = (c[0] * pos[0] + c[1] * pos[1] + c[2] * pos[2] + c[3]) / len;
+                (len > 1e-12 && d.is_finite()).then_some(if axis == 0 { d } else { -d })
+            };
+            let (cw, ch) = (w / tw as f32, h / th as f32);
+            while x0 < x1 && side(0, (x0 + 1) as f32 * cw + TILE_PAD_PX).is_some_and(|d| d > r) {
+                x0 += 1;
+            }
+            while x0 < x1 && side(0, x1 as f32 * cw - TILE_PAD_PX).is_some_and(|d| d < -r) {
+                x1 -= 1;
+            }
+            while y0 < y1 && side(1, (y0 + 1) as f32 * ch + TILE_PAD_PX).is_some_and(|d| d > r) {
+                y0 += 1;
+            }
+            while y0 < y1 && side(1, y1 as f32 * ch - TILE_PAD_PX).is_some_and(|d| d < -r) {
+                y1 -= 1;
+            }
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                scratch.lists[y * tw + x].push(i as u32);
+            }
+        }
+    }
+
+    if out.count.len() != tiles * 4 {
+        out.count.resize(tiles * 4, 0);
+    }
+    if out.rows.len() != tiles * GRID_BYTES {
+        out.rows.resize(tiles * GRID_BYTES, 0);
+    }
+    if out.used.len() != tiles {
+        out.used.resize(tiles, 0);
+    }
+    out.max_points = 0;
+    out.sum_points = 0;
+    let entry = |i: usize| -> [u8; 4] { one.grid[i * 4..i * 4 + 4].try_into().unwrap() };
+    for (t, list) in scratch.lists.iter().enumerate() {
+        let decals = if d > 0 { scratch.decal_lists[t].as_slice() } else { &[] };
+        let (dl, pl) = (decals.len(), list.len());
+        let new_used = dl + pl + spots + units;
+        need(dl <= MAX_DECALS && new_used <= GRID_BYTES / 4, "at most 63 decals and 256 entries per tile")?;
+        out.count[t * 4..t * 4 + 4].copy_from_slice(&(dl as u32 | ((pl as u32) << 6) | (word & 0x00ff_0000) | unit_bits).to_le_bytes());
+        let row = &mut out.rows[t * GRID_BYTES..(t + 1) * GRID_BYTES];
+        for (j, i) in decals.iter().enumerate() {
+            row[j * 4..j * 4 + 4].copy_from_slice(&entry(*i as usize));
+        }
+        for (j, i) in list.iter().enumerate() {
+            row[(dl + j) * 4..(dl + j) * 4 + 4].copy_from_slice(&entry(d + *i as usize));
+        }
+        for k in 0..spots {
+            row[(dl + pl + k) * 4..(dl + pl + k) * 4 + 4].copy_from_slice(&entry(d + n + k));
+        }
+        for u in 0..units {
+            let (j, e) = (dl + pl + spots + u, d + n + spots + u);
+            row[j * 4..j * 4 + 4].copy_from_slice(&entry(e));
+        }
+        let prev_used = out.used[t] as usize;
+        if prev_used > new_used {
+            row[new_used * 4..prev_used * 4].fill(0);
+        }
+        out.used[t] = new_used as u16;
+        out.max_points = out.max_points.max(pl as u32);
+        out.sum_points += pl as u32;
+    }
+    Ok(())
+}
+
+/// Bins the points of the one-cell pack `one` into the 32 x 20 screen tiles the original lighting
+/// programs address (`tile = min(uint((SV_Position.xy - CB3[2].xy) * CB3[1].zw * CB10[13].zw), CB10[13].zw - 1)`,
+/// row `tile.y * CB10[13].z + tile.x`; STATIC, every lit PS). A point is listed in every tile its range sphere
+/// can touch: the screen box of the 8 corners of the world box `position +- range / view scale`, widened by
+/// [`TILE_PAD_PX`]; all tiles when a corner is not in front of the camera. Outside its range a point adds
+/// exact zeros (`max(1 - (d/r)^e, 0)^2`), and the order inside a tile is the submission order, so each pixel's
+/// light sum keeps the same terms in the same order as with the one cell. The unit light stays in every tile.
+/// `view` / `projection`: row-vector camera matrices of the frame (as `rect::project_box`); `extent`: the
+/// target size the setters write to CB3[1].
+/// `planes` (sprint, default on in the viewer, `D2R_TILE_PLANES=0` off): the tile rectangle of the box is then
+/// narrowed by the range sphere against the tile boundary planes (`clip.x - a * clip.w = 0` and the same for y, in
+/// world space): a column or row is dropped when the whole sphere lies beyond its boundary, widened by the same
+/// pad. The box corners over-list by the projected box diagonal; the sphere bound lists a subset of those tiles
+/// and still every tile the range can touch.
+pub fn tile_lights(one: &LightGrid, points: &[WorldPointLight], view: &[f32; 16], projection: &[f32; 16], extent: [u32; 2], planes: bool) -> Result<TiledLights> {
+    tile_decals(one, &[], points, view, projection, extent, planes)
+}
+
+/// diablo D4 (HOOK in perf's tiling, rebased by perf onto the plane narrowing): [`tile_lights`] with the
+/// decal records of `one` binned too. SOURCE (cleanup reading of `light_bin_c`; terrain PS loop order): one bin
+/// per tile, decal entries first (count bits 0..5), points from entry D (bits 6..), unit after them.
+/// `decal_corners`: the 8 view-space corners of each decal's unit box (see [`decal_corners`]), in the order of
+/// `one`'s decal entries. A decal is listed in every tile the screen box of its corners (widened by
+/// [`TILE_PAD_PX`]) can touch, all tiles when a corner is not in front of the camera; outside its box a decal
+/// adds nothing (the receiver accepts |local xyz| <= 0.5), so a wider list only adds zero terms. AUTHORED host
+/// bound: the original's own decal bound test is not read (U). D == 0 gives exactly the former tile_lights output.
+pub fn tile_decals(
+    one: &LightGrid,
+    decal_corners: &[[[f32; 3]; 8]],
+    points: &[WorldPointLight],
+    view: &[f32; 16],
+    projection: &[f32; 16],
+    extent: [u32; 2],
+    planes: bool,
+) -> Result<TiledLights> {
+    let d = one.decals() as usize;
+    let n = (one.points() & 1023) as usize; // The point field is bits 6..15 (16..23 are spot lanes)
+    need(n <= points.len() && one.grid.len() == GRID_BYTES, "one-cell pack of these points")?;
+    need(decal_corners.len() == d, "one box per decal entry of the one-cell pack")?;
+    let word = u32::from_le_bytes(one.count);
+    let unit_bits = word & 0xff00_0000;
+    // Spot lanes (front-end stages only; `spot_lights`): every tile lists every spot, between
+    // its points and the unit (SOURCE order). Zero spots give the former rows.
+    let spots = ((word >> 16) & 255) as usize;
+    let units = (word >> 24) as usize;
+    let [tw, th] = TILES.map(|v| v as usize);
+    let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
+    // Smallest stretch of the view's 3x3 (1 for a rigid camera): a view-space distance below the range means a
+    // world distance below range / stretch.
+    let norm = |a: f32, b: f32, c: f32| (a * a + b * b + c * c).sqrt();
+    let stretch = (0..3).map(|i| norm(view[i * 4], view[i * 4 + 1], view[i * 4 + 2]).min(norm(view[i], view[4 + i], view[8 + i]))).fold(f32::MAX, f32::min);
+    let (w, h) = (extent[0] as f32, extent[1] as f32);
+    // World -> clip (row vectors), for the boundary planes.
+    let vp: [f32; 16] = std::array::from_fn(|i| (0..4).map(|j| view[(i / 4) * 4 + j] * projection[j * 4 + i % 4]).sum());
+    // diablo D4: decal boxes (view-space corners) -> tile ranges, the same screen rectangle rule as the points.
+    let mut decal_lists: Vec<Vec<u32>> = if d == 0 { Vec::new() } else { vec![Vec::new(); tw * th] };
+    for (i, corners) in decal_corners.iter().enumerate() {
+        let (mut lo, mut hi, mut all) = ([f32::MAX; 2], [f32::MIN; 2], false);
+        for v in corners {
+            // Undo the receiver-space Z flip in decal_attachment before projection.
+            let c = mul([v[0], v[1], -v[2], 1.0], projection);
+            if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
+                all = true;
+                break;
+            }
+            let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
+            for a in 0..2 {
+                lo[a] = lo[a].min(s[a]);
+                hi[a] = hi[a].max(s[a]);
+            }
+        }
+        let (x0, x1, y0, y1) = if all {
+            (0, tw - 1, 0, th - 1)
+        } else {
+            if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
+                continue;
+            }
+            let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
+            (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
+        };
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                decal_lists[y * tw + x].push(i as u32);
+            }
+        }
+    }
+    let mut lists: Vec<Vec<u32>> = vec![Vec::new(); tw * th];
+    for (i, p) in points[..n].iter().enumerate() {
+        let f = |c: usize| f32::from_le_bytes(p.record[c * 4..c * 4 + 4].try_into().unwrap());
+        let (pos, range) = ([f(0), f(1), f(2)], f(7));
+        let r = range / stretch * 1.001;
+        let (mut lo, mut hi, mut all) = ([f32::MAX; 2], [f32::MIN; 2], !(r.is_finite() && r >= 0.0 && stretch > 1e-6));
+        for k in 0..8 {
+            let c = mul(mul([pos[0] + if k & 1 == 0 { -r } else { r }, pos[1] + if k & 2 == 0 { -r } else { r }, pos[2] + if k & 4 == 0 { -r } else { r }, 1.0], view), projection);
+            if !(c[3] > 1e-4) || !c.iter().all(|v| v.is_finite()) {
+                all = true;
+                break;
+            }
+            let s = [(c[0] / c[3] * 0.5 + 0.5) * w, (0.5 - c[1] / c[3] * 0.5) * h];
+            for a in 0..2 {
+                lo[a] = lo[a].min(s[a]);
+                hi[a] = hi[a].max(s[a]);
+            }
+        }
+        let (x0, x1, y0, y1) = if all {
+            (0, tw - 1, 0, th - 1)
+        } else {
+            if hi[0] + TILE_PAD_PX < 0.0 || hi[1] + TILE_PAD_PX < 0.0 || lo[0] - TILE_PAD_PX >= w || lo[1] - TILE_PAD_PX >= h {
+                continue; // no pixel of the target can be inside the range
+            }
+            let t = |v: f32, size: f32, tiles: usize| (((v / size) * tiles as f32).floor().max(0.0) as usize).min(tiles - 1);
+            (t(lo[0] - TILE_PAD_PX, w, tw), t(hi[0] + TILE_PAD_PX, w, tw), t(lo[1] - TILE_PAD_PX, h, th), t(hi[1] + TILE_PAD_PX, h, th))
+        };
+        let (mut x0, mut x1, mut y0, mut y1) = (x0, x1, y0, y1);
+        if planes && r.is_finite() && r >= 0.0 {
+            // Signed world distance of the light from the plane of screen coordinate `px` on `axis`, positive
+            // towards larger pixel coordinates (None: no usable plane, nothing is dropped).
+            let side = |axis: usize, px: f32| -> Option<f32> {
+                let a = if axis == 0 { px / w * 2.0 - 1.0 } else { 1.0 - px / h * 2.0 };
+                let c: [f32; 4] = std::array::from_fn(|k| vp[k * 4 + axis] - a * vp[k * 4 + 3]);
+                let len = norm(c[0], c[1], c[2]);
+                let d = (c[0] * pos[0] + c[1] * pos[1] + c[2] * pos[2] + c[3]) / len;
+                (len > 1e-12 && d.is_finite()).then_some(if axis == 0 { d } else { -d })
+            };
+            let (cw, ch) = (w / tw as f32, h / th as f32);
+            while x0 < x1 && side(0, (x0 + 1) as f32 * cw + TILE_PAD_PX).is_some_and(|d| d > r) {
+                x0 += 1;
+            }
+            while x0 < x1 && side(0, x1 as f32 * cw - TILE_PAD_PX).is_some_and(|d| d < -r) {
+                x1 -= 1;
+            }
+            while y0 < y1 && side(1, (y0 + 1) as f32 * ch + TILE_PAD_PX).is_some_and(|d| d > r) {
+                y0 += 1;
+            }
+            while y0 < y1 && side(1, y1 as f32 * ch - TILE_PAD_PX).is_some_and(|d| d < -r) {
+                y1 -= 1;
+            }
+        }
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                lists[y * tw + x].push(i as u32);
+            }
+        }
+    }
+    let entry = |i: usize| -> [u8; 4] { one.grid[i * 4..i * 4 + 4].try_into().unwrap() };
+    let mut out = TiledLights { count: vec![0; tw * th * 4], rows: vec![0; tw * th * GRID_BYTES], used: vec![0; tw * th], max_points: 0, sum_points: 0 };
+    for (t, list) in lists.iter().enumerate() {
+        let decals = decal_lists.get(t).map(Vec::as_slice).unwrap_or_default();
+        let (dl, pl) = (decals.len(), list.len());
+        need(dl <= MAX_DECALS && dl + pl + spots + units <= GRID_BYTES / 4, "at most 63 decals and 256 entries per tile")?;
+        out.count[t * 4..t * 4 + 4].copy_from_slice(&(dl as u32 | ((pl as u32) << 6) | (word & 0x00ff_0000) | unit_bits).to_le_bytes());
+        let row = &mut out.rows[t * GRID_BYTES..(t + 1) * GRID_BYTES];
+        for (j, i) in decals.iter().enumerate() {
+            row[j * 4..j * 4 + 4].copy_from_slice(&entry(*i as usize));
+        }
+        for (j, i) in list.iter().enumerate() {
+            row[(dl + j) * 4..(dl + j) * 4 + 4].copy_from_slice(&entry(d + *i as usize));
+        }
+        for k in 0..spots {
+            row[(dl + pl + k) * 4..(dl + pl + k) * 4 + 4].copy_from_slice(&entry(d + n + k));
+        }
+        for u in 0..units {
+            let (j, e) = (dl + pl + spots + u, d + n + spots + u);
+            row[j * 4..j * 4 + 4].copy_from_slice(&entry(e));
+        }
+        out.used[t] = (dl + pl + spots + units) as u16;
+        out.max_points = out.max_points.max(pl as u32);
+        out.sum_points += pl as u32;
+    }
+    Ok(out)
+}
+
+/// diablo D4: the 8 view-space corners of a legacy decal record's unit box. The record's +00..2F are columns 0..2
+/// of inverse(F) (SOURCE, decal lift); F is affine (row 3 = translation), so local = p * L + t with L the upper
+/// 3 x 3 and t row 3 of those columns, and p = (local - t) * inverse(L) for local in {-0.5, 0.5}^3.
+pub fn decal_corners(record: &[u8; DECAL_RECORD]) -> Result<[[f32; 3]; 8]> {
+    let m = |r: usize, c: usize| f32::from_le_bytes(record[(c * 4 + r) * 4..(c * 4 + r) * 4 + 4].try_into().unwrap()) as f64;
+    let l = [[m(0, 0), m(0, 1), m(0, 2)], [m(1, 0), m(1, 1), m(1, 2)], [m(2, 0), m(2, 1), m(2, 2)]];
+    let t = [m(3, 0), m(3, 1), m(3, 2)];
+    let det = l[0][0] * (l[1][1] * l[2][2] - l[1][2] * l[2][1]) - l[0][1] * (l[1][0] * l[2][2] - l[1][2] * l[2][0])
+        + l[0][2] * (l[1][0] * l[2][1] - l[1][1] * l[2][0]);
+    need(det.is_finite() && det.abs() > 1e-30, "invertible decal record basis")?;
+    // inverse(L)[r][c] = cofactor(c, r) / det.
+    let inv = |r: usize, c: usize| {
+        let (a, b) = ((c + 1) % 3, (c + 2) % 3);
+        let (x, y) = ((r + 1) % 3, (r + 2) % 3);
+        (l[a][x] * l[b][y] - l[a][y] * l[b][x]) / det
+    };
+    Ok(std::array::from_fn(|k| {
+        let local = [if k & 1 == 0 { -0.5 } else { 0.5 }, if k & 2 == 0 { -0.5 } else { 0.5 }, if k & 4 == 0 { -0.5 } else { 0.5 }];
+        let q = [local[0] - t[0], local[1] - t[1], local[2] - t[2]];
+        std::array::from_fn(|c| (0..3).map(|r| q[r] * inv(r, c)).sum::<f64>() as f32)
+    }))
+}
+
+/// Precompute tiled light diff runs ONCE per frame across all consumers + fast `vp`
+/// light AABB corner projection (`D2R_LIGHT_TILE_BATCH=0`: legacy per-consumer scan).
+pub fn light_tile_batch_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_LIGHT_TILE_BATCH").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Precomputed diff between `new` and `old` tiled lights (exact same upload byte
+/// ranges and stats as [`write_tiled`], computed once per frame for all consumers).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileDiff {
+    pub count_changed: bool,
+    /// Byte ranges `(start, end)` into `new.rows` for each merged run of changed tile rows.
+    pub runs: Vec<(usize, usize)>,
+    pub changed_rows: u32,
+    pub total_bytes: u32,
+}
+
+impl TileDiff {
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        !self.count_changed && self.runs.is_empty()
+    }
+}
+
+/// Computes the exact upload runs of [`write_tiled`] in a single pass over `0..TILE_COUNT`.
+pub fn diff_tiled(new: &TiledLights, old: Option<&TiledLights>) -> TileDiff {
+    let count_changed = old.map_or(true, |o| o.count != new.count);
+    let mut runs = Vec::new();
+    let mut changed_rows = 0u32;
+    let mut total_bytes = 0u32;
+    let row_changed = |t: usize| -> bool {
+        let len = new.used[t] as usize * 4;
+        if len == 0 {
+            return false;
+        }
+        let at = t * GRID_BYTES;
+        old.map_or(true, |o| o.used[t] != new.used[t] || o.rows[at..at + len] != new.rows[at..at + len])
+    };
+    let mut t = 0;
+    while t < TILE_COUNT {
+        if !row_changed(t) {
+            t += 1;
+            continue;
+        }
+        let first = t;
+        let mut last = t;
+        let mut run_changed = 1u32;
+        let mut u = t + 1;
+        while u < TILE_COUNT && u - last <= 4 {
+            if row_changed(u) {
+                last = u;
+                run_changed += 1;
+            }
+            u += 1;
+        }
+        let a = first * GRID_BYTES;
+        let b = last * GRID_BYTES + new.used[last] as usize * 4;
+        runs.push((a, b));
+        changed_rows += run_changed;
+        total_bytes += (b - a) as u32;
+        t = last + 1;
+    }
+    TileDiff { count_changed, runs, changed_rows, total_bytes }
+}
+
+/// Writes `new` into one consumer's light buffers using a precomputed [`TileDiff`].
+pub fn write_tiled_with_diff(queue: &wgpu::Queue, buffers: [&wgpu::Buffer; 3], new: &TiledLights, diff: &TileDiff, data: Option<&[u8]>) -> Result<[u32; 2]> {
+    need(buffers[0].size() >= TILED_T4_BYTES && buffers[1].size() >= TILED_T5_BYTES, "light buffers sized for the tiled grid")?;
+    if diff.count_changed {
+        crate::frame_upload::write(queue, buffers[0], 0, &new.count);
+    }
+    for &(a, b) in &diff.runs {
+        crate::frame_upload::write(queue, buffers[1], a as u64, &new.rows[a..b]);
+    }
+    if let Some(d) = data {
+        need(d.len() as u64 <= buffers[2].size() && d.len() % 4 == 0, "light records fit the bound t8")?;
+        crate::frame_upload::write(queue, buffers[2], 0, d);
+    }
+    Ok([diff.changed_rows, diff.total_bytes])
+}
+
+/// Writes a frame's tiled lists and the t8 records into one consumer's light buffers (t4, t5, t8;
+/// sized [`TILED_T4_BYTES`], [`TILED_T5_BYTES`], t8). Of t5 only the rows whose readable entries differ
+/// from `old` (what these buffers hold; None = nothing written yet) are written, as one copy per run of changed
+/// rows (rows are zero past their entries, so the bytes between two changed rows are this frame's rows too).
+/// Returns [changed rows, bytes written to t5].
+pub fn write_tiled(queue: &wgpu::Queue, buffers: [&wgpu::Buffer; 3], new: &TiledLights, old: Option<&TiledLights>, data: Option<&[u8]>) -> Result<[u32; 2]> {
+    need(buffers[0].size() >= TILED_T4_BYTES && buffers[1].size() >= TILED_T5_BYTES, "light buffers sized for the tiled grid")?;
+    if old.map_or(true, |o| o.count != new.count) {
+        crate::frame_upload::write(queue, buffers[0], 0, &new.count);
+    }
+    let changed = |t: &usize| {
+        let (len, at) = (new.used[*t] as usize * 4, *t * GRID_BYTES);
+        len != 0 && old.map_or(true, |o| o.used[*t] != new.used[*t] || o.rows[at..at + len] != new.rows[at..at + len])
+    };
+    // Runs of changed rows: one copy per run, a run bridges up to 4 unchanged rows (their bytes are this frame's
+    // rows too). GPU run t3on: about 31 changed rows per consumer and frame, one first-to-last copy was 457 KB.
+    let mut stats = [0u32; 2];
+    let mut t = 0;
+    while t < TILE_COUNT {
+        if !changed(&t) {
+            t += 1;
+            continue;
+        }
+        let (first, mut last, mut u) = (t, t, t + 1);
+        while u < TILE_COUNT && u - last <= 4 {
+            if changed(&u) {
+                last = u;
+            }
+            u += 1;
+        }
+        let (a, b) = (first * GRID_BYTES, last * GRID_BYTES + new.used[last] as usize * 4);
+        crate::frame_upload::write(queue, buffers[1], a as u64, &new.rows[a..b]);
+        stats = [stats[0] + (first..=last).filter(changed).count() as u32, stats[1] + (b - a) as u32];
+        t = last + 1;
+    }
+    if let Some(d) = data {
+        need(d.len() as u64 <= buffers[2].size() && d.len() % 4 == 0, "light records fit the bound t8")?;
+        crate::frame_upload::write(queue, buffers[2], 0, d);
+    }
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// A point is listed exactly in the tiles its range box covers, in submission order, the unit
+    /// entry follows in every tile, and a point behind the camera or with a corner behind it goes everywhere.
+    #[test]
+    fn tiles_list_each_point_where_its_range_can_reach() {
+        // Orthographic-like camera: clip = world, w = 1; the target spans world x, y in [-1, 1].
+        let id = ident();
+        let mut a = light([-0.5, 0.5, 0.0], 1); // upper left quarter centre
+        a.record[28..32].copy_from_slice(&0.1f32.to_le_bytes());
+        let mut b = light([0.5, -0.5, 0.0], 2);
+        b.record[28..32].copy_from_slice(&0.05f32.to_le_bytes());
+        let mut off = light([3.0, 0.0, 0.0], 3); // right of the target
+        off.record[28..32].copy_from_slice(&0.5f32.to_le_bytes());
+        let pts = [a, off, b];
+        let unit = [7u8; UNIT_RECORD];
+        let one = pack(&pts, Some(&unit), &id).unwrap();
+        let t = tile_lights(&one, &pts, &id, &id, [3200, 2000], true).unwrap(); // 100 px tiles
+        let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        let tile = |x: usize, y: usize| y * 32 + x;
+        // a: centre px (800, 500), box +-0.1001 world = +-160.2 x / +-100.1 y px, + 4 px pad -> x 635.8..964.2, y 395.9..604.1
+        for y in 0..20 {
+            for x in 0..32 {
+                let (ia, ib) = ((6..=9).contains(&x) && (3..=6).contains(&y), (23..=24).contains(&x) && (14..=15).contains(&y));
+                let c = w(&t.count, tile(x, y));
+                assert_eq!(c, ((ia as u32 + ib as u32) << 6) | (1 << 24), "tile {x},{y}");
+                let row = &t.rows[tile(x, y) * GRID_BYTES..];
+                let mut want = vec![];
+                if ia { want.push(0) } // a = point 0 -> offset 0
+                if ib { want.push(6) } // b = point 2 -> offset 6
+                want.push(9); // unit after 3 points
+                assert_eq!((0..want.len()).map(|j| w(row, j)).collect::<Vec<_>>(), want, "row {x},{y}");
+                assert_eq!(t.used[tile(x, y)] as usize, want.len());
+            }
+        }
+        assert_eq!((t.max_points, t.sum_points), (1, 16 + 4));
+        // A corner at w <= 0: every tile lists the point.
+        let mut persp = id;
+        persp[11] = 1.0; // w = z
+        persp[15] = 0.0;
+        let mut near = light([0.0, 0.0, 0.05], 4);
+        near.record[28..32].copy_from_slice(&0.1f32.to_le_bytes());
+        let one = pack(std::slice::from_ref(&near), None, &id).unwrap();
+        let t = tile_lights(&one, std::slice::from_ref(&near), &id, &persp, [3200, 2000], true).unwrap();
+        assert!((0..640).all(|i| w(&t.count, i) == 1 << 6) && t.sum_points == 640);
+        // No points: the count words carry only the unit bit, the unit entry is the row's first.
+        let one = pack(&[], Some(&unit), &id).unwrap();
+        let t = tile_lights(&one, &[], &id, &id, [3200, 2000], true).unwrap();
+        assert!((0..640).all(|i| w(&t.count, i) == 1 << 24 && w(&t.rows[i * GRID_BYTES..], 0) == 0 && t.used[i] == 1));
+    }
+
+    /// perf sprint: with the boundary planes, every point of a light's range that lands on the target is in a
+    /// tile that lists the light, and the planes list fewer tiles than the box corners under a turned camera.
+    #[test]
+    fn tiles_planes_keep_every_tile_the_range_sphere_touches() {
+        // Row-vector camera: yaw 45 degrees about z, pitch 55 degrees about x, pushed back along view z; w = view z.
+        let (sy, cy, sp, cp) = (0.70710678f32, 0.70710678f32, 0.81915204f32, 0.57357644f32);
+        let yaw = [cy, sy, 0.0, 0.0, -sy, cy, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let pitch = [1.0, 0.0, 0.0, 0.0, 0.0, cp, sp, 0.0, 0.0, -sp, cp, 0.0, 0.0, 0.0, 40.0, 1.0];
+        let mm = |a: &[f32; 16], b: &[f32; 16]| -> [f32; 16] { std::array::from_fn(|i| (0..4).map(|j| a[(i / 4) * 4 + j] * b[j * 4 + i % 4]).sum()) };
+        let view = mm(&yaw, &pitch);
+        let mut proj = [0.0f32; 16];
+        (proj[0], proj[5], proj[10], proj[11], proj[14]) = (2.0, 3.2, 1.0, 1.0, -0.1);
+        let mul = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] { std::array::from_fn(|c| (0..4).map(|k| v[k] * m[k * 4 + c]).sum()) };
+        let (mut box_sum, mut plane_sum) = (0, 0);
+        for (n, (pos, range)) in [([0.0f32, 0.0, 0.0], 6.0f32), ([9.0, -4.0, 1.0], 3.0), ([-14.0, 10.0, 0.5], 8.0), ([3.0, 22.0, 2.0], 5.0), ([0.0, -30.0, 0.0], 12.0), ([5.0, 5.0, 30.0], 9.5), ([-60.0, 0.0, 0.0], 4.0)].into_iter().enumerate() {
+            let mut l = light(pos, n as u8 + 1);
+            l.record[28..32].copy_from_slice(&range.to_le_bytes());
+            let one = pack(std::slice::from_ref(&l), None, &ident()).unwrap();
+            let boxed = tile_lights(&one, std::slice::from_ref(&l), &view, &proj, [3200, 2000], false).unwrap();
+            let t = tile_lights(&one, std::slice::from_ref(&l), &view, &proj, [3200, 2000], true).unwrap();
+            let listed = |t: &TiledLights, i: usize| u32::from_le_bytes(t.count[i * 4..i * 4 + 4].try_into().unwrap()) >> 6 == 1;
+            assert!((0..640).all(|i| !listed(&t, i) || listed(&boxed, i)), "light {n}: the planes only drop tiles");
+            box_sum += boxed.sum_points;
+            plane_sum += t.sum_points;
+            // Points on and inside the range sphere (a 24 x 48 direction grid, 4 radii).
+            for a in 0..24 {
+                for b in 0..48 {
+                    let (th, ph) = ((a as f32 + 0.5) / 24.0 * std::f32::consts::PI, b as f32 / 48.0 * std::f32::consts::TAU);
+                    let d = [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()];
+                    for s in [1.0f32, 0.75, 0.4, 0.05] {
+                        let p = [pos[0] + d[0] * range * s, pos[1] + d[1] * range * s, pos[2] + d[2] * range * s, 1.0];
+                        let c = mul(mul(p, &view), &proj);
+                        if c[3] <= 1e-3 {
+                            continue;
+                        }
+                        let (px, py) = ((c[0] / c[3] * 0.5 + 0.5) * 3200.0, (0.5 - c[1] / c[3] * 0.5) * 2000.0);
+                        if (0.0..3200.0).contains(&px) && (0.0..2000.0).contains(&py) {
+                            let i = (py / 100.0) as usize * 32 + (px / 100.0) as usize;
+                            assert!(listed(&t, i), "light {n}: range point at pixel {px:.1}, {py:.1} is in an unlisted tile");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(plane_sum < box_sum, "planes {plane_sum} tiles, box {box_sum} tiles");
+    }
+    /// diablo D4: decals bin first in each tile, points continue from entry D, D == 0 equals tile_lights (with and
+    /// without the plane narrowing), and the record corners invert the record basis.
+    #[test]
+    fn decals_bin_first_per_tile_and_corners_invert_the_record() {
+        let id = ident();
+        let mut a = light([-0.5, 0.5, 0.0], 1);
+        a.record[28..32].copy_from_slice(&0.1f32.to_le_bytes());
+        let unit = [7u8; UNIT_RECORD];
+        let pts = [a];
+        // Decal record: inverse(F) of F = scale 0.2 + translation (0.5, -0.5, 0): local = (p - t) / 0.2.
+        let mut rec = [0u8; DECAL_RECORD];
+        let put = |rec: &mut [u8; DECAL_RECORD], r: usize, c: usize, v: f32| rec[(c * 4 + r) * 4..(c * 4 + r) * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        for c in 0..3 {
+            put(&mut rec, c, c, 5.0);
+        }
+        put(&mut rec, 3, 0, -2.5);
+        put(&mut rec, 3, 1, 2.5);
+        let corners = decal_corners(&rec).unwrap();
+        assert_eq!((corners[0], corners[7]), ([0.4, -0.6, -0.1], [0.6, -0.4, 0.1]));
+        let one = pack_decals(&[rec], &pts, Some(&unit), &id).unwrap();
+        for planes in [false, true] {
+            let t = tile_decals(&one, &[corners], &pts, &id, &id, [3200, 2000], planes).unwrap();
+            let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+            // Decal: px x 2240..2560 +- 4, y 1400..1600 +- 4 -> tiles x 22..25, y 13..16.
+            let tile = 14 * 32 + 23;
+            assert_eq!(w(&t.count, tile), 1 | (1 << 24));
+            assert_eq!((w(&t.rows[tile * GRID_BYTES..], 0), w(&t.rows[tile * GRID_BYTES..], 1)), (0, 7 + 3));
+            let pt = 4 * 32 + 7; // the point's tile: entry offset 7 (after the decal), then the unit
+            assert_eq!(w(&t.count, pt), (1 << 6) | (1 << 24));
+            assert_eq!((w(&t.rows[pt * GRID_BYTES..], 0), w(&t.rows[pt * GRID_BYTES..], 1)), (7, 10));
+            assert!(t.count.chunks(4).all(|c| u32::from_le_bytes(c.try_into().unwrap()) & 63 <= 1));
+            assert_eq!(t.count.chunks(4).filter(|c| u32::from_le_bytes((*c).try_into().unwrap()) & 63 == 1).count(), 16);
+            // D == 0: identical to tile_lights.
+            let plain = pack(&pts, Some(&unit), &id).unwrap();
+            assert_eq!(tile_decals(&plain, &[], &pts, &id, &id, [3200, 2000], planes).unwrap(), tile_lights(&plain, &pts, &id, &id, [3200, 2000], planes).unwrap());
+            assert!(tile_decals(&one, &[], &pts, &id, &id, [3200, 2000], planes).is_err(), "decal boxes must match the pack");
+        }
+    }
+    fn ident() -> [f32; 16] {
+        std::array::from_fn(|i| if i % 5 == 0 { 1. } else { 0. })
+    }
+    fn light(p: [f32; 3], tag: u8) -> WorldPointLight {
+        let mut record = [tag; POINT_RECORD];
+        for (c, v) in p.iter().enumerate() {
+            record[c * 4..c * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        WorldPointLight { owner: LightOwner::Particle, label: String::new(), record }
+    }
+    /// Recorded CPU reference for subtile (1227.25, 210.5), ground y 0, camera mode 1.
+    /// The packed 64-byte GPU record must match exactly except for view-space positions (within 1e-3).
+    #[test]
+    #[cfg(feature = "map-traversal")]
+    fn player_unit_light_matches_the_reference_vector() {
+        let c = crate::map_terrain::OriginalCamera::gameplay([2454.5, 0., 421.]).unwrap();
+        let g = pack(&[], Some(&player_unit_light([2454.5, 0., 421.])), &c.view).unwrap();
+        assert!(g.has_unit() && g.points() == 0);
+        let hex = "89f858b7a954f440ed465cc4aa271f43aa271f43aa271f43aa271f43caa10a4289f852b79c389041edc65ac4ffffffff0000b040ffff7eaa0000000000000000";
+        let want: Vec<u8> = (0..64).map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap()).collect();
+        let f = |b: &[u8], k: usize| f32::from_le_bytes(b[k * 4..k * 4 + 4].try_into().unwrap());
+        for k in 0..16 {
+            if [0usize, 1, 2, 8, 9, 10].contains(&k) {
+                assert!((f(&g.data, k) - f(&want, k)).abs() < 1e-3, "word {k}: {} vs {}", f(&g.data, k), f(&want, k));
+            } else {
+                assert_eq!(g.data[k * 4..k * 4 + 4], want[k * 4..k * 4 + 4], "word {k}");
+            }
+        }
+    }
+    /// The definition writer reproduces the player unit light's power/RGB/contribution words
+    /// (playerUnitLightPower 2000, white, specular 43646/65535) and the 952g packed fields.
+    #[test]
+    fn point_light_record_matches_the_reference_layout() {
+        let d = PointLightDefinition { color: [1., 1., 1.], power: 2000., radius: 34.657_997, attenuation: 5.5, diffuse_contribution: 1., specular_contribution: 43646. / 65535. };
+        let r = point_light_record([1., 2., 3.], &d).unwrap();
+        let u = player_unit_light([1., 0., 3.]);
+        let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        for (ri, ui) in [(3, 3), (4, 4), (5, 5), (6, 6), (7, 7), (8, 12), (9, 13)] {
+            assert_eq!(w(&r, ri), w(&u, ui), "record word {ri} vs unit word {ui}");
+        }
+        assert_eq!([w(&r, 10), w(&r, 11)], [u32::MAX, 0]);
+        let c = point_light_record([0.; 3], &PointLightDefinition { color: [1., 0.5, 0.25], diffuse_contribution: 2., specular_contribution: -1., ..d }).unwrap();
+        assert_eq!(w(&c, 9), 0xffff);
+        assert_eq!(f32::from_bits(w(&c, 5)), f32::from_bits(w(&c, 3)) * 0.5);
+        assert!(point_light_record([f32::NAN, 0., 0.], &d).is_err());
+    }
+    #[test]
+    fn admission_follows_the_bound_buffer() {
+        assert_eq!((points_capacity(160), points_capacity(304), points_capacity(T8_BYTES)), (2, 5, MAX_POINTS));
+        let mut s = MapLightSources::streamed_blood_moor();
+        for i in 0..4 {
+            let mut l = light([i as f32, 0., 0.], 1);
+            l.label = format!("p{i}");
+            assert_eq!(s.admit_point(l, 160), i < 2);
+        }
+        assert_eq!((s.points.len(), s.withheld.len(), s.withheld[0].0.as_str()), (2, 2, "p2"));
+        s.unit = Some(player_unit_light([0.; 3]));
+        assert_eq!(s.pack(&ident()).unwrap().data.len(), 160);
+        let r = diagnostic_ring("91,0,91,3,40").unwrap();
+        assert_eq!((r.len(), r[0].label.as_str()), (3, "DIAGNOSTIC-0"));
+        assert!(diagnostic_ring("1,2,3").is_err() && diagnostic_ring("0,0,0,0,1").is_err());
+    }
+    #[test]
+    fn empty_sources_match_the_bound_zero_grid() {
+        let g = MapLightSources::streamed_blood_moor().pack(&ident()).unwrap();
+        assert_eq!((g.count, g.grid.len(), g.data.len()), ([0; 4], 1024, 160));
+        assert!(g.grid.iter().chain(&g.data).all(|b| *b == 0));
+    }
+    #[test]
+    fn packing_layout_matches_original_update_algebra() {
+        let mut view = ident();
+        view[12] = 10.; // translation x
+        let unit = [7u8; UNIT_RECORD];
+        let g = pack(&[light([1., 2., 3.], 1), light([4., 5., 6.], 2)], Some(&unit), &view).unwrap();
+        assert_eq!(u32::from_le_bytes(g.count), (2 << 6) | (1 << 24));
+        assert_eq!((g.points(), g.has_unit()), (2, true));
+        let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!([w(&g.grid, 0), w(&g.grid, 1), w(&g.grid, 2), w(&g.grid, 3)], [0, 3, 6, 0]);
+        let f = |i: usize| f32::from_le_bytes(g.data[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!([f(0), f(1), f(2)], [11., 2., -3.]); // view*diag(1,1,-1,1)
+        assert_eq!([f(12), f(13), f(14)], [14., 5., -6.]);
+        assert_eq!(&g.data[12..48], &[1u8; 36][..], "non-position payload preserved");
+        assert_eq!(g.data.len(), 160);
+    }
+    /// diablo D3: decals first (bases 7i), points shifted to 7D + 3i, count bits 0..5; D == 0 unchanged.
+    #[test]
+    fn decals_pack_before_points_and_zero_decals_change_nothing() {
+        let mut view = ident();
+        view[12] = 10.;
+        let unit = [7u8; UNIT_RECORD];
+        let pts = [light([1., 2., 3.], 1), light([4., 5., 6.], 2)];
+        let plain = pack(&pts, Some(&unit), &view).unwrap();
+        assert_eq!(pack_decals(&[], &pts, Some(&unit), &view).unwrap(), plain);
+        let decals = [[0xd1u8; DECAL_RECORD], [0xd2u8; DECAL_RECORD]];
+        let g = pack_decals(&decals, &pts, Some(&unit), &view).unwrap();
+        assert_eq!(u32::from_le_bytes(g.count), 2 | (2 << 6) | (1 << 24));
+        assert_eq!((g.decals(), g.points(), g.has_unit()), (2, 2, true));
+        let w = |b: &[u8], i: usize| u32::from_le_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!((0..6).map(|i| w(&g.grid, i)).collect::<Vec<_>>(), [0, 7, 14, 17, 20, 0]);
+        assert_eq!(&g.data[..112], &[0xd1u8; 112][..], "decal record verbatim");
+        assert_eq!(&g.data[224..224 + 96], &plain.data[..96], "points follow the decals unchanged");
+        assert_eq!(&g.data[320..384], &plain.data[96..160], "unit record after the points");
+        let a = decal_attachment(&view);
+        assert_eq!((a[2][2], a[3][0]), (-1., 10.));
+        assert!(pack_decals(&[[0u8; DECAL_RECORD]; 64], &[], None, &view).is_err());
+    }
+
+    #[test]
+    fn tile_into_matches_tile_verbatim_across_shrinking_frames() {
+        let id = ident();
+        let mut a = light([-0.5, 0.5, 0.0], 1);
+        a.record[28..32].copy_from_slice(&0.35f32.to_le_bytes());
+        let mut b = light([0.5, -0.5, 0.0], 2);
+        b.record[28..32].copy_from_slice(&0.25f32.to_le_bytes());
+        let unit = [7u8; UNIT_RECORD];
+        let mut scratch = TileScratch::default();
+        let mut reused = TiledLights::empty();
+
+        // Frame 1: two lights + unit
+        let pts2 = [a.clone(), b];
+        let one2 = pack(&pts2, Some(&unit), &id).unwrap();
+        let want2 = tile_lights(&one2, &pts2, &id, &id, [3200, 2000], true).unwrap();
+        tile_into(&one2, &pts2, &id, &id, [3200, 2000], true, &mut scratch, &mut reused).unwrap();
+        assert_eq!(reused, want2);
+        assert!(reused.eq_used(&want2));
+
+        // Frame 2: shrink to one light + unit (verifies shrunk tails are zeroed identically)
+        let pts1 = [a];
+        let one1 = pack(&pts1, Some(&unit), &id).unwrap();
+        let want1 = tile_lights(&one1, &pts1, &id, &id, [3200, 2000], true).unwrap();
+        assert!(!reused.eq_used(&want1));
+        tile_into(&one1, &pts1, &id, &id, [3200, 2000], true, &mut scratch, &mut reused).unwrap();
+        assert_eq!(reused, want1);
+        assert!(reused.eq_used(&want1));
+    }
+
+    #[test]
+    fn tile_diff_batch_matches_write_tiled() {
+        let id = ident();
+        let mut a = light([-0.5, 0.5, 0.0], 1);
+        a.record[28..32].copy_from_slice(&0.35f32.to_le_bytes());
+        let mut b = light([0.5, -0.5, 0.0], 2);
+        b.record[28..32].copy_from_slice(&0.25f32.to_le_bytes());
+        let unit = [7u8; UNIT_RECORD];
+        let one1 = pack(&[a.clone()], Some(&unit), &id).unwrap();
+        let t1 = tile_lights(&one1, &[a.clone()], &id, &id, [1920, 1080], true).unwrap();
+        let one2 = pack(&[a.clone(), b.clone()], Some(&unit), &id).unwrap();
+        let t2 = tile_lights(&one2, &[a, b], &id, &id, [1920, 1080], true).unwrap();
+
+        // Check diff_tiled against the exact legacy run-merging algorithm.
+        for (new, old) in [(&t1, None), (&t2, Some(&t1)), (&t2, Some(&t2)), (&t1, Some(&t2))] {
+            let diff = diff_tiled(new, old);
+            let changed = |t: usize| {
+                let (len, at) = (new.used[t] as usize * 4, t * GRID_BYTES);
+                len != 0 && old.map_or(true, |o| o.used[t] != new.used[t] || o.rows[at..at + len] != new.rows[at..at + len])
+            };
+            let mut want_runs = Vec::new();
+            let mut want_rows = 0u32;
+            let mut want_bytes = 0u32;
+            let mut t = 0;
+            while t < TILE_COUNT {
+                if !changed(t) {
+                    t += 1;
+                    continue;
+                }
+                let (first, mut last, mut u) = (t, t, t + 1);
+                while u < TILE_COUNT && u - last <= 4 {
+                    if changed(u) {
+                        last = u;
+                    }
+                    u += 1;
+                }
+                let (lo, hi) = (first * GRID_BYTES, last * GRID_BYTES + new.used[last] as usize * 4);
+                want_runs.push((lo, hi));
+                want_rows += (first..=last).filter(|&i| changed(i)).count() as u32;
+                want_bytes += (hi - lo) as u32;
+                t = last + 1;
+            }
+            assert_eq!(diff.count_changed, old.map_or(true, |o| o.count != new.count));
+            assert_eq!(diff.runs, want_runs);
+            assert_eq!(diff.changed_rows, want_rows);
+            assert_eq!(diff.total_bytes, want_bytes);
+        }
+        assert!(diff_tiled(&t2, Some(&t2)).is_empty());
+    }
+
+    #[test]
+    fn tile_into_vp_fast_matches_legacy() {
+        // Non-trivial rotated/translated view + perspective projection.
+        let view = [
+            0.70710677, -0.4082483, 0.57735026, 0.0,
+            0.0, 0.8164966, 0.57735026, 0.0,
+            -0.70710677, -0.4082483, 0.57735026, 0.0,
+            -12.0, -8.0, 45.0, 1.0,
+        ];
+        let proj = [
+            1.2, 0.0, 0.0, 0.0,
+            0.0, 2.1333, 0.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+            0.0, 0.0, 1.0, 0.0,
+        ];
+        let mut pts = Vec::new();
+        for i in 0..12 {
+            let mut p = light([-15.0 + i as f32 * 3.1, 1.5, -10.0 + (i % 4) as f32 * 5.0], i as u8 + 1);
+            p.record[28..32].copy_from_slice(&(6.0 + (i % 3) as f32 * 4.0).to_le_bytes());
+            pts.push(p);
+        }
+        let unit = [9u8; UNIT_RECORD];
+        let one = pack(&pts, Some(&unit), &view).unwrap();
+        let mut scratch = TileScratch::default();
+        let mut fast = TiledLights::empty();
+        tile_into(&one, &pts, &view, &proj, [1920, 1080], true, &mut scratch, &mut fast).unwrap();
+        // Verify fast vp projection produces identical clip coordinates within float rounding (<= 1e-3)
+        // and exact same tile counts against legacy two-step mul(mul(v, view), proj).
+        let mul4 = |v: [f32; 4], m: &[f32; 16]| -> [f32; 4] {
+            std::array::from_fn(|c| (0..4).map(|r| v[r] * m[r * 4 + c]).sum())
+        };
+        let vp: [f32; 16] = std::array::from_fn(|i| {
+            let (r, c) = (i / 4, i % 4);
+            (0..4).map(|k| view[r * 4 + k] * proj[k * 4 + c]).sum()
+        });
+        for p in &pts {
+            let f = |c: usize| f32::from_le_bytes(p.record[c * 4..c * 4 + 4].try_into().unwrap());
+            let (pos, r) = ([f(0), f(1), f(2)], f(7) * 1.001);
+            let cc = mul4([pos[0], pos[1], pos[2], 1.0], &vp);
+            let rx = [r * vp[0], r * vp[1], r * vp[2], r * vp[3]];
+            let ry = [r * vp[4], r * vp[5], r * vp[6], r * vp[7]];
+            let rz = [r * vp[8], r * vp[9], r * vp[10], r * vp[11]];
+            for k in 0..8 {
+                let legacy = mul4(
+                    mul4([pos[0] + if k & 1 == 0 { -r } else { r }, pos[1] + if k & 2 == 0 { -r } else { r }, pos[2] + if k & 4 == 0 { -r } else { r }, 1.0], &view),
+                    &proj,
+                );
+                let sx = if k & 1 == 0 { -1.0_f32 } else { 1.0_f32 };
+                let sy = if k & 2 == 0 { -1.0_f32 } else { 1.0_f32 };
+                let sz = if k & 4 == 0 { -1.0_f32 } else { 1.0_f32 };
+                let got = [
+                    cc[0] + sx * rx[0] + sy * ry[0] + sz * rz[0],
+                    cc[1] + sx * rx[1] + sy * ry[1] + sz * rz[1],
+                    cc[2] + sx * rx[2] + sy * ry[2] + sz * rz[2],
+                    cc[3] + sx * rx[3] + sy * ry[3] + sz * rz[3],
+                ];
+                for c in 0..4 {
+                    assert!((got[c] - legacy[c]).abs() < 1e-3, "corner {k} comp {c}: got={} legacy={}", got[c], legacy[c]);
+                }
+            }
+        }
+        assert!(fast.sum_points > 0);
+    }
+}

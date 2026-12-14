@@ -1,0 +1,36 @@
+# Keep target flags separate from host build scripts and procedural macros.
+# Cargo resolves this to the actual host, including Apple Silicon macOS.
+[build]
+target = "host-tuple"
+
+# The official prebuilt rusty_v8 Windows archive uses the static MSVC runtime.
+# Other targets keep their native runtime defaults.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+rustdocflags = ["-C", "target-feature=+crt-static"]
+
+# Only while editing a fork (checkouts in d2/forks/). Paths are relative to this repository.
+# A [patch.crates-io] entry here overrides the git pins in the manifest's [patch.crates-io] block.
+# Uncomment the whole group of one fork: a fork's crates depend on each other by path, so mixing a
+# local and a git-pinned crate of the same fork builds two copies of the shared crates.
+# Cargo warns about entries this workspace does not use (rusty_alloc in d2r-engine, the iridia crates
+# in d2r-client and d2r-es); the warnings are harmless.
+# After editing: commit and push to the fork's d2r branch (head commit message with [skip ci]),
+# bump the rev in d2r-engine, d2r-client and d2r-es, and comment these lines again.
+#
+# [patch.crates-io]
+# # 5andr0/wgpu
+# naga = { path = "../forks/wgpu/naga" }
+# naga-types = { path = "../forks/wgpu/naga-types" }  # d2r-engine only
+# wgpu = { path = "../forks/wgpu/wgpu" }
+# wgpu-core = { path = "../forks/wgpu/wgpu-core" }
+# wgpu-hal = { path = "../forks/wgpu/wgpu-hal" }
+# wgpu-types = { path = "../forks/wgpu/wgpu-types" }
+# # 5andr0/iridia
+# iridia = { path = "../forks/iridia/iridia" }
+# iridia-dxbc = { path = "../forks/iridia/iridia-dxbc" }
+# iridia-ir = { path = "../forks/iridia/iridia-ir" }
+# # 5andr0/primase-naga
+# primase-naga = { path = "../forks/primase-naga" }
+# # 5andr0/rusty_alloc
+# rusty_alloc = { path = "../forks/rusty_alloc/crates/rusty_alloc" }

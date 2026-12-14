@@ -1,0 +1,1091 @@
+//! ui key bindings: every viewer command with two bindings (Key 1 / Key 2), any keyboard key,
+//! mouse button or wheel direction, saved as JSON.
+//!
+//! The viewer's existing key handling stays unchanged: [`Bindings::remap`] turns the physical
+//! input of a frame into the input the old code expects (each command's `legacy` input), so the
+//! defaults reproduce today's behaviour exactly and a rebinding moves the command.
+//! - Key names: the game's `keybinds.json` strings (`KeyLButton` "Mouse 1", `KeyWheelUp`, ...;
+//!   letters and digits as themselves) SOURCE.
+//! - Command names: the game's `Cfg*` strings where the game has the same command (Skill 1-8,
+//!   Select Previous / Next Skill, Automap, Swap Weapons, Move Up / Down / Left / Right); AUTHORED English for
+//!   viewer commands.
+//! - Controls tab order ([`key_rows`]): the game's key-menu commands ([`GAME_COMMANDS`]) first, each bound to the
+//!   viewer command with that `game_name`; a game command the viewer lacks is not listed even though
+//!   [`all_key_rows`] includes unsupported commands. The viewer's own commands follow.
+//! - Conflict rule (HYPOTHESIS, a STATIC read is open): binding an input that another command (or
+//!   the other slot) already uses clears it there; a command with both slots empty shows "None" in
+//!   `allUnboundColor` red (SOURCE colour, keybindingmenuhd.json).
+//! - Defaults: today's keys (no F keys; the F1-F8 / F9 aliases stay as hidden pass-through keys).
+use serde_json::{json, Value};
+
+/// The original game commands and key file for the standalone client (semantic lookup).
+pub mod game_keys;
+
+/// The key bindings document (in the options storage, `d2r_options`; file `keybindings1192.json`).
+pub const DOC: &str = "keybindings.json";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Input {
+    /// Windows virtual-key code
+    Key(u16),
+    /// 1 left, 2 right, 3 middle, 4 / 5 side buttons (the game's "Mouse 1".."Mouse 5")
+    Mouse(u8),
+    WheelUp,
+    WheelDown,
+    /// Shift held + a keyboard key (Windows virtual-key code): Shift+M minimap layout, Shift+P / Shift+L back
+    /// (part B 2026-11-22). A chord binding is HOST POLICY: whether the game's key menu takes modifier chords is
+    /// UNRESOLVED.
+    ShiftKey(u16),
+}
+
+/// Windows virtual-key codes of Shift (either, left, right).
+pub const VK_SHIFTS: [u16; 3] = [0x10, 0xA0, 0xA1];
+
+pub use d2r_options::gameplay::SKILL_BINDING_SLOTS;
+
+// Viewer dispatch codes for Skill 9–16, from the reserved virtual-key range before NUMLOCK.
+// A configured physical binding routes here. F9 remains available to the existing recorder.
+const VK_SKILL9: u16 = 0x88;
+
+pub fn extended_skill_slot(vk: usize) -> Option<u8> {
+    (usize::from(VK_SKILL9)..usize::from(VK_SKILL9) + SKILL_BINDING_SLOTS - 8)
+        .contains(&vk).then(|| (vk - usize::from(VK_SKILL9) + 9) as u8)
+}
+
+impl Input {
+    /// Stable token in the JSON file.
+    pub fn token(&self) -> String {
+        match self {
+            Input::Key(vk) => format!("key:{vk:#04x}"),
+            Input::Mouse(b) => format!("mouse:{b}"),
+            Input::WheelUp => "wheel:up".into(),
+            Input::WheelDown => "wheel:down".into(),
+            Input::ShiftKey(vk) => format!("shift+key:{vk:#04x}"),
+        }
+    }
+    pub fn from_token(t: &str) -> Option<Input> {
+        if let Some(rest) = t.strip_prefix("shift+") {
+            return match Input::from_token(rest)? {
+                Input::Key(vk) if !VK_SHIFTS.contains(&vk) => Some(Input::ShiftKey(vk)),
+                _ => None,
+            };
+        }
+        let (k, v) = t.split_once(':')?;
+        match k {
+            "key" => u16::from_str_radix(v.trim_start_matches("0x"), 16).ok().map(Input::Key),
+            "mouse" => v.parse().ok().filter(|b| (1..=5).contains(b)).map(Input::Mouse),
+            "wheel" if v == "up" => Some(Input::WheelUp),
+            "wheel" if v == "down" => Some(Input::WheelDown),
+            _ => None,
+        }
+    }
+    /// The game's string key for the input's name (`keybinds.json`), or the literal character.
+    pub fn name_key(&self) -> NameKey {
+        let s = |k: &'static str| NameKey::Str(k);
+        match *self {
+            Input::Mouse(1) => s("KeyLButton"),
+            Input::Mouse(2) => s("KeyRButton"),
+            Input::Mouse(3) => s("KeyMButton"),
+            Input::Mouse(4) => s("Key4Button"),
+            Input::Mouse(5) => s("Key5Button"),
+            Input::Mouse(_) => NameKey::Lit("?".into()),
+            Input::WheelUp => s("KeyWheelUp"),
+            Input::WheelDown => s("KeyWheelDown"),
+            Input::ShiftKey(vk) => NameKey::Shift(Box::new(Input::Key(vk).name_key())),
+            Input::Key(vk) => match vk {
+                0x30..=0x39 | 0x41..=0x5A => NameKey::Lit((vk as u8 as char).to_string()),
+                0x08 => s("KeyBack"),
+                0x09 => s("KeyTab"),
+                0x0D => s("KeyReturn"),
+                0x10 | 0xA0 | 0xA1 => s("KeyShift"),
+                0x11 | 0xA2 | 0xA3 => s("KeyControl"),
+                0x12 | 0xA4 | 0xA5 => s("KeyMenu"),
+                0x13 => s("KeyPause"),
+                0x14 => s("KeyCapital"),
+                0x1B => s("KeyEscape"),
+                0x20 => s("KeySpace"),
+                0x21 => s("KeyPrior"),
+                0x22 => s("KeyNext"),
+                0x23 => s("KeyEnd"),
+                0x24 => s("KeyHome"),
+                0x25 => s("KeyLeft"),
+                0x26 => s("KeyUp"),
+                0x27 => s("KeyRight"),
+                0x28 => s("KeyDown"),
+                0x2C => s("KeySnapshot"),
+                0x2D => s("KeyInsert"),
+                0x2E => s("KeyDelete"),
+                0x5B => s("KeyLWin"),
+                0x5C => s("KeyRWin"),
+                0x5D => s("KeyApps"),
+                0x60..=0x69 => NameKey::Num(vk - 0x60),
+                0x6A => s("KeyMultiply"),
+                0x6B => s("KeyAdd"),
+                0x6C => s("KeySeparator"),
+                0x6D => s("KeySubtract"),
+                0x6E => s("KeyDecimal"),
+                0x6F => s("KeyDivide"),
+                0x70..=0x87 => NameKey::F(vk - 0x6F),
+                0x90 => s("KeyNumLock"),
+                0x91 => s("KeyScroll"),
+                0xBA => s("KeySemicolon"),
+                0xBB => s("KeyEqual"),
+                0xBC => s("KeyComma"),
+                0xBD => s("KeyMinus"),
+                0xBE => s("KeyPeriod"),
+                0xBF => s("KeySlash"),
+                0xC0 => s("KeyTilde"),
+                0xDB => s("KeyLBracket"),
+                0xDC => s("KeyBackslash"),
+                0xDD => s("KeyRBracket"),
+                0xDE => s("KeyApostrophe"),
+                _ => NameKey::Lit(format!("{vk:#04x}")),
+            },
+        }
+    }
+}
+
+pub enum NameKey {
+    Str(&'static str),
+    Lit(String),
+    /// KeyNumPad<n>
+    Num(u16),
+    /// KeyF<n>
+    F(u16),
+    /// "Shift + <key>" (the game's KeyShift name; the " + " joint is AUTHORED)
+    Shift(Box<NameKey>),
+}
+
+impl NameKey {
+    pub fn resolve(&self, strings: &dyn Fn(&str) -> Option<String>) -> String {
+        match self {
+            NameKey::Str(k) => strings(k).unwrap_or_else(|| k.trim_start_matches("Key").to_string()),
+            NameKey::Lit(s) => s.clone(),
+            NameKey::Num(n) => strings(&format!("KeyNumPad{n}")).unwrap_or_else(|| format!("Num Pad {n}")),
+            NameKey::F(n) => strings(&format!("KeyF{n}")).unwrap_or_else(|| format!("F{n}")),
+            NameKey::Shift(k) => format!("{} + {}", NameKey::Str("KeyShift").resolve(strings), k.resolve(strings)),
+        }
+    }
+}
+
+/// How the old code consumes a command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// edge: a press event (the old code matches the key in its pressed list)
+    Press,
+    /// level: the old code reads the key's held state every frame (movement keys)
+    Held,
+}
+
+pub struct Command {
+    pub id: &'static str,
+    /// the game's string key (`Cfg*`) when it has the same command, else None
+    pub game_name: Option<&'static str>,
+    /// AUTHORED English name (used when `game_name` is None or missing)
+    pub name: &'static str,
+    pub kind: Kind,
+    /// what today's code reacts to (emitted when a binding of this command fires)
+    pub legacy: Input,
+    /// other inputs today's code also reacts to for this command (default Key 2 when listed)
+    pub defaults: [Option<Input>; 2],
+}
+
+const fn k(vk: u16) -> Option<Input> {
+    Some(Input::Key(vk))
+}
+const fn sk(vk: u16) -> Option<Input> {
+    Some(Input::ShiftKey(vk))
+}
+
+// These host commands are dispatched by the client. Never reserve or synthesize a viewer key.
+const NO_VIEWER_INPUT: Input = Input::Key(0);
+
+/// The viewer's commands (main.rs key loop, skillbar, automap, orbfly, weaponcast,
+/// vis_event, record, nr). Order = list order in the Controls tab.
+pub const COMMANDS: &[Command] = &[
+    Command { id: "skill1", game_name: Some("CfgSkill1"), name: "Skill 1", kind: Kind::Press, legacy: Input::Key(0x31), defaults: [k(0x31), None] },
+    Command { id: "skill2", game_name: Some("CfgSkill2"), name: "Skill 2", kind: Kind::Press, legacy: Input::Key(0x32), defaults: [k(0x32), None] },
+    Command { id: "skill3", game_name: Some("CfgSkill3"), name: "Skill 3", kind: Kind::Press, legacy: Input::Key(0x33), defaults: [k(0x33), None] },
+    Command { id: "skill4", game_name: Some("CfgSkill4"), name: "Skill 4", kind: Kind::Press, legacy: Input::Key(0x34), defaults: [k(0x34), None] },
+    Command { id: "skill5", game_name: Some("CfgSkill5"), name: "Skill 5", kind: Kind::Press, legacy: Input::Key(0x35), defaults: [k(0x35), None] },
+    Command { id: "skill6", game_name: Some("CfgSkill6"), name: "Skill 6", kind: Kind::Press, legacy: Input::Key(0x36), defaults: [k(0x36), None] },
+    Command { id: "skill7", game_name: Some("CfgSkill7"), name: "Skill 7", kind: Kind::Press, legacy: Input::Key(0x37), defaults: [k(0x37), None] },
+    Command { id: "skill8", game_name: Some("CfgSkill8"), name: "Skill 8", kind: Kind::Press, legacy: Input::Key(0x38), defaults: [k(0x38), None] },
+    Command { id: "skill9", game_name: Some("CfgSkill9"), name: "Skill 9", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 0), defaults: [None, None] },
+    Command { id: "skill10", game_name: Some("CfgSkill10"), name: "Skill 10", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 1), defaults: [None, None] },
+    Command { id: "skill11", game_name: Some("CfgSkill11"), name: "Skill 11", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 2), defaults: [None, None] },
+    Command { id: "skill12", game_name: Some("CfgSkill12"), name: "Skill 12", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 3), defaults: [None, None] },
+    Command { id: "skill13", game_name: Some("CfgSkill13"), name: "Skill 13", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 4), defaults: [None, None] },
+    Command { id: "skill14", game_name: Some("CfgSkill14"), name: "Skill 14", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 5), defaults: [None, None] },
+    Command { id: "skill15", game_name: Some("CfgSkill15"), name: "Skill 15", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 6), defaults: [None, None] },
+    Command { id: "skill16", game_name: Some("CfgSkill16"), name: "Skill 16", kind: Kind::Press, legacy: Input::Key(VK_SKILL9 + 7), defaults: [None, None] },
+    Command { id: "skill_prev", game_name: Some("Cfgskillup"), name: "Select Previous Skill", kind: Kind::Press, legacy: Input::Key(0x26), defaults: [k(0x26), Some(Input::WheelUp)] },
+    Command { id: "skill_next", game_name: Some("Cfgskilldown"), name: "Select Next Skill", kind: Kind::Press, legacy: Input::Key(0x28), defaults: [k(0x28), Some(Input::WheelDown)] },
+    Command { id: "avatar", game_name: None, name: "Switch Avatar", kind: Kind::Press, legacy: Input::Key(0x56), defaults: [k(0x56), None] },
+    Command { id: "weapons", game_name: Some("Cfgswapweapons"), name: "Swap Weapons", kind: Kind::Press, legacy: Input::Key(0x47), defaults: [k(0x47), None] },
+    Command { id: "automap", game_name: Some("CfgAutoMap"), name: "Automap", kind: Kind::Press, legacy: Input::Key(0x4D), defaults: [k(0x4D), None] },
+    // automap `key(vk, shift)`: Shift+M = next layout (part B)
+    Command { id: "automap_layout", game_name: None, name: "Automap Layout", kind: Kind::Press, legacy: Input::ShiftKey(0x4D), defaults: [sk(0x4D), None] },
+    Command { id: "hud", game_name: None, name: "Show / Hide Text Overlay", kind: Kind::Press, legacy: Input::Key(0x48), defaults: [k(0x48), None] },
+    Command { id: "terror", game_name: None, name: "Terror Zone", kind: Kind::Press, legacy: Input::Key(0x54), defaults: [k(0x54), None] },
+    Command { id: "record", game_name: None, name: "Start / Stop Recording", kind: Kind::Press, legacy: Input::Key(0x4B), defaults: [k(0x4B), None] },
+    Command { id: "nr", game_name: None, name: "DLSS Neural Rendering", kind: Kind::Press, legacy: Input::Key(0x4E), defaults: [k(0x4E), None] },
+    // dlsskeys nrkeys `key(vk, shift)`: P / L next, Shift+P / Shift+L back (part B)
+    Command { id: "nr_preset", game_name: None, name: "DLSS Preset Next", kind: Kind::Press, legacy: Input::Key(0x50), defaults: [k(0x50), None] },
+    Command { id: "nr_preset_prev", game_name: None, name: "DLSS Preset Previous", kind: Kind::Press, legacy: Input::ShiftKey(0x50), defaults: [sk(0x50), None] },
+    Command { id: "nr_style", game_name: None, name: "DLSS Style Next", kind: Kind::Press, legacy: Input::Key(0x4C), defaults: [k(0x4C), None] },
+    Command { id: "nr_style_prev", game_name: None, name: "DLSS Style Previous", kind: Kind::Press, legacy: Input::ShiftKey(0x4C), defaults: [sk(0x4C), None] },
+    Command { id: "zoom_in", game_name: None, name: "Zoom In", kind: Kind::Press, legacy: Input::Key(0x21), defaults: [k(0x21), k(0x5A)] },
+    Command { id: "zoom_out", game_name: None, name: "Zoom Out", kind: Kind::Press, legacy: Input::Key(0x22), defaults: [k(0x22), k(0x58)] },
+    Command { id: "view", game_name: None, name: "Original Game View", kind: Kind::Press, legacy: Input::Key(0x24), defaults: [k(0x24), k(0x4F)] },
+    // camera: the game's "Zoom" command (SOURCE string Cfgzoom, key
+    // command 57); viewer key J (camera zoom::VK_VIEWER, HOST POLICY; the game's default F is Free Fly (Camera)
+    // here). Press, not Held: main.rs takes the down edge from the pressed list and the release from the legacy
+    // key's held state, and only a Press command gives both
+    Command { id: "zoom", game_name: Some("Cfgzoom"), name: "Zoom", kind: Kind::Press, legacy: Input::Key(0x4A), defaults: [k(0x4A), None] },
+    Command { id: "fly", game_name: None, name: "Free Fly", kind: Kind::Press, legacy: Input::Key(0x09), defaults: [k(0x09), None] },
+    Command { id: "fly_toggle", game_name: None, name: "Free Fly (Camera)", kind: Kind::Held, legacy: Input::Key(0x46), defaults: [k(0x46), None] },
+    // on foot these move the character (main.rs `play.walk` direction, HUD "WASD RUN"), in Free Fly they fly
+    Command { id: "fly_forward", game_name: Some("CfgMoveUp"), name: "Move Up / Fly Forward", kind: Kind::Held, legacy: Input::Key(0x57), defaults: [k(0x57), None] },
+    Command { id: "fly_back", game_name: Some("CfgMoveDown"), name: "Move Down / Fly Back", kind: Kind::Held, legacy: Input::Key(0x53), defaults: [k(0x53), None] },
+    Command { id: "fly_left", game_name: Some("CfgMoveLeft"), name: "Move Left / Fly Left", kind: Kind::Held, legacy: Input::Key(0x41), defaults: [k(0x41), None] },
+    Command { id: "fly_right", game_name: Some("CfgMoveRight"), name: "Move Right / Fly Right", kind: Kind::Held, legacy: Input::Key(0x44), defaults: [k(0x44), None] },
+    Command { id: "fly_up", game_name: None, name: "Fly Up", kind: Kind::Held, legacy: Input::Key(0x20), defaults: [k(0x20), k(0x45)] },
+    Command { id: "fly_down", game_name: None, name: "Fly Down", kind: Kind::Held, legacy: Input::Key(0x11), defaults: [k(0x11), k(0x51)] },
+    // not the game's Run (walk -> run while held): the viewer runs on foot without it; Shift multiplies the fly and
+    // camera speed (main.rs `fast_multiplier`)
+    Command { id: "fly_fast", game_name: None, name: "Move / Fly Fast", kind: Kind::Held, legacy: Input::Key(0x10), defaults: [k(0x10), None] },
+    Command { id: "fly_faster", game_name: None, name: "Fly Speed Up", kind: Kind::Press, legacy: Input::Key(0xBB), defaults: [k(0xBB), k(0x6B)] },
+    Command { id: "fly_slower", game_name: None, name: "Fly Speed Down", kind: Kind::Press, legacy: Input::Key(0xBD), defaults: [k(0xBD), k(0x6D)] },
+    Command { id: "camera_reset", game_name: None, name: "Reset Camera", kind: Kind::Press, legacy: Input::Key(0x52), defaults: [k(0x52), None] },
+    Command { id: "spawn_mode", game_name: None, name: "Monster Spawn Mode", kind: Kind::Press, legacy: Input::Key(0x43), defaults: [k(0x43), None] },
+    Command { id: "spawn_density", game_name: None, name: "Monster Density", kind: Kind::Press, legacy: Input::Key(0x42), defaults: [k(0x42), None] },
+    Command { id: "reset", game_name: None, name: "Reset States, Casts, Monsters (Test)", kind: Kind::Press, legacy: Input::Key(0x08), defaults: [k(0x08), None] }, // AUTHORED test key
+    // ui: the game's Party Screen and Mercenary Screen rows (key file ids 2 / 54, `game_keys::KEY_FILE_ROWS`).
+    // The viewer has no such screens: unbound and hidden in its Controls list ([`HOST_ROWS`]); the connected client
+    // binds them (its defaults P / O, the installed default key file) so its list names the keys it dispatches.
+    Command { id: "party", game_name: Some("CfgParty"), name: "Party Screen", kind: Kind::Press, legacy: Input::Key(0x50), defaults: [None, None] },
+    Command { id: "hireling", game_name: Some("Cfghireling"), name: "Mercenary Screen", kind: Kind::Press, legacy: Input::Key(0x4F), defaults: [None, None] },
+    Command { id: "loot_filter", game_name: Some("LootFilterOpenHotkey"), name: "Loot Filter Screen", kind: Kind::Press, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+    Command { id: "show_items_unfiltered", game_name: Some("CfgShowItemsUnfiltered"), name: "Show Items (Unfiltered)", kind: Kind::Held, legacy: NO_VIEWER_INPUT, defaults: [None, None] },
+];
+
+/// ui: commands that only a host (the connected client) uses: hidden from the viewer's own Controls list
+/// ([`key_rows_for`]). A file written before such a row existed gives the row its host default, and that input leaves
+/// the viewer-only rows (`game_name` None) that held it (HOST POLICY: the game's own default key wins over a viewer
+/// convenience key, so the list never names one key twice).
+pub const HOST_ROWS: [&str; 4] = ["party", "hireling", "loot_filter", "show_items_unfiltered"];
+
+pub fn command(id: &str) -> Option<&'static Command> {
+    COMMANDS.iter().find(|c| c.id == id)
+}
+
+/// The game's Controls page, in the game's order (cleanup STATIC read of the key binding panel): the
+/// expansion array of command ids, one row per id, labels = the `Cfg*` string keys (read at run time from
+/// `keybinds.json` / `ui.json`). [`SPACER`] = the array's spacer id: no row text, one empty row height; the game draws
+/// no group heading. Zoom and Legacy Toggle follow the array (SOURCE). Loot Filter Screen and Show Items (Unfiltered)
+/// appear only when a game-state byte is 3 (its meaning UNRESOLVED; HYPOTHESIS: the newest content level in the observed game).
+/// Both are listed. Not on the game's page: Micromap (`CfgMiniMap`), Screen Shot (`CfgSnapshot`), Use Belt
+/// 5-12, `CfgSay7` (the page uses `CfgSay7X`).
+pub const GAME_COMMANDS: &[&str] = &[
+    "CfgCharacter", "CfgInventory", "CfgOpenCube", "CfgParty", "Cfghireling", "CfgMessageLog", "CfgQuestLog", "CfgHelp",
+    "LootFilterOpenHotkey", SPACER,
+    "CfgSkillTree", "CfgSkillPick", "CfgSkill1", "CfgSkill2", "CfgSkill3", "CfgSkill4", "CfgSkill5", "CfgSkill6", "CfgSkill7",
+    "CfgSkill8", "CfgSkill9", "CfgSkill10", "CfgSkill11", "CfgSkill12", "CfgSkill13", "CfgSkill14", "CfgSkill15", "CfgSkill16",
+    "Cfgskillup", "Cfgskilldown", SPACER,
+    "CfgBeltShow", "CfgBelt1", "CfgBelt2", "CfgBelt3", "CfgBelt4", "Cfgswapweapons", SPACER,
+    "CfgChat", "CfgRun", "CfgRunLock", "CfgStandStill", "CfgForceMove", "CfgMoveUp", "CfgMoveRight", "CfgMoveDown",
+    "CfgMoveLeft", "CfgShowItems", "CfgShowItemsUnfiltered", "CfgTogglePortraits", SPACER,
+    "CfgAutoMap", "CfgAutoMapCenter", "CfgAutoMapFade", "CfgAutoMapParty", "CfgAutoMapNames", "CfgToggleminimap", SPACER,
+    "CfgSay0", "CfgSay1", "CfgSay2", "CfgSay3", "CfgSay4", "CfgSay5", "CfgSay6", "CfgSay7X", SPACER,
+    "CfgCycleStashLeft", "CfgCycleStashRight", SPACER,
+    "CfgClearScreen", "Cfgcleartextmsg", "Cfgzoom", "CfgToggleRenderer",
+];
+/// The spacer entry of [`GAME_COMMANDS`] (the game's spacer id: one empty row).
+pub const SPACER: &str = "";
+
+/// One row of the Controls tab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyRow {
+    /// a viewer command (index into [`COMMANDS`]), with two key cells
+    Cmd(usize),
+    /// a game command the viewer has no action for yet (its `Cfg*` string key)
+    Missing(&'static str),
+    /// one empty row (the game's spacer between groups; also before the viewer's own commands, HOST POLICY)
+    Spacer,
+    /// the start of the viewer's own commands (AUTHORED heading)
+    Viewer,
+}
+
+/// The Controls tab filters [`all_key_rows`] to omit [`KeyRow::Missing`].
+/// It also trims leading spacers and collapses consecutive ones.
+/// A game command comes back when a viewer command names it (`game_name`).
+pub fn key_rows() -> Vec<KeyRow> {
+    key_rows_for(false)
+}
+
+/// ui: [`key_rows`] for the viewer (`host` false: the [`HOST_ROWS`] are left out) or a host (every row; a
+/// row the host cannot use stays listed with its note).
+pub fn key_rows_for(host: bool) -> Vec<KeyRow> {
+    let shown = |ci: usize| host || !HOST_ROWS.contains(&COMMANDS[ci].id);
+    let mut rows: Vec<KeyRow> = Vec::new();
+    for r in all_key_rows() {
+        match r {
+            KeyRow::Missing(_) => {}
+            KeyRow::Cmd(ci) if !shown(ci) => {}
+            KeyRow::Spacer if rows.last().is_none_or(|l| *l == KeyRow::Spacer) => {}
+            r => rows.push(r),
+        }
+    }
+    while rows.last() == Some(&KeyRow::Spacer) {
+        rows.pop();
+    }
+    rows
+}
+
+/// Every Controls row: [`GAME_COMMANDS`] in the game's order with its spacer rows, then a spacer, [`KeyRow::Viewer`]
+/// and the commands the game does not have, in [`COMMANDS`] order (HOST POLICY: after the game's rows; the heading is
+/// AUTHORED, the game has none). Every command appears exactly once.
+pub fn all_key_rows() -> Vec<KeyRow> {
+    let mut rows: Vec<KeyRow> = GAME_COMMANDS
+        .iter()
+        .map(|g| match *g {
+            SPACER => KeyRow::Spacer,
+            g => COMMANDS.iter().position(|c| c.game_name == Some(g)).map_or(KeyRow::Missing(g), KeyRow::Cmd),
+        })
+        .collect();
+    rows.push(KeyRow::Spacer);
+    rows.push(KeyRow::Viewer);
+    rows.extend((0..COMMANDS.len()).filter(|&ci| !COMMANDS[ci].game_name.is_some_and(|g| GAME_COMMANDS.contains(&g))).map(KeyRow::Cmd));
+    rows
+}
+
+/// The two bindings of every command.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bindings {
+    pub slots: Vec<[Option<Input>; 2]>,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Bindings { slots: COMMANDS.iter().map(|c| c.defaults).collect() }
+    }
+}
+
+impl Bindings {
+    pub fn get(&self, cmd: usize, slot: usize) -> Option<Input> {
+        self.slots.get(cmd).and_then(|s| s[slot.min(1)])
+    }
+
+    /// Binds `input` to (cmd, slot); clears it wherever else it is bound (HYPOTHESIS conflict rule).
+    /// Returns the (command, slot) pairs that were cleared.
+    pub fn assign(&mut self, cmd: usize, slot: usize, input: Input) -> Vec<(usize, usize)> {
+        let mut cleared = Vec::new();
+        for (c, s) in self.slots.iter_mut().enumerate() {
+            for (i, x) in s.iter_mut().enumerate() {
+                if *x == Some(input) && !(c == cmd && i == slot) {
+                    *x = None;
+                    cleared.push((c, i));
+                }
+            }
+        }
+        if let Some(s) = self.slots.get_mut(cmd) {
+            s[slot.min(1)] = Some(input);
+        }
+        cleared
+    }
+
+    pub fn clear(&mut self, cmd: usize, slot: usize) {
+        if let Some(s) = self.slots.get_mut(cmd) {
+            s[slot.min(1)] = None;
+        }
+    }
+
+    pub fn unbound(&self, cmd: usize) -> bool {
+        self.slots.get(cmd).is_some_and(|s| s[0].is_none() && s[1].is_none())
+    }
+
+    /// First configured label per slot, using Key 2 when Key 1 is clear.
+    pub fn skill_key_labels(&self, strings: impl Fn(&str) -> Option<String>) -> [Option<String>; SKILL_BINDING_SLOTS] {
+        std::array::from_fn(|i| {
+            let id = format!("skill{}", i + 1);
+            let cmd = COMMANDS.iter().position(|c| c.id == id)?;
+            let key = self.get(cmd, 0).or_else(|| self.get(cmd, 1))?;
+            Some(key.name_key().resolve(&strings).to_uppercase())
+        })
+    }
+
+    /// Whether the physical gameplay mouse button is assigned to a command.
+    pub fn claims_mouse(&self, button: u8) -> bool {
+        self.slots.iter().any(|slot| slot.contains(&Some(Input::Mouse(button))))
+    }
+
+    /// Explicit skill edits in Controls take precedence over fallback gameplay panel shortcuts.
+    /// Apply the same Shift-chord choice as the frame remapper before testing a key.
+    pub fn claims_skill_remap(&self, input: Input, shift: bool) -> bool {
+        let input = match input {
+            Input::Key(0x1b) => return false,
+            Input::Key(vk) if shift && self.slots.iter().any(|s| s.contains(&Some(Input::ShiftKey(vk)))) => {
+                Input::ShiftKey(vk)
+            }
+            _ => input,
+        };
+        self.slots.iter().zip(COMMANDS).take(SKILL_BINDING_SLOTS)
+            .any(|(slots, command)| *slots != command.defaults && slots.contains(&Some(input)))
+    }
+
+    pub fn to_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for (c, s) in COMMANDS.iter().zip(&self.slots) {
+            m.insert(c.id.into(), json!([s[0].map(|i| i.token()), s[1].map(|i| i.token())]));
+        }
+        json!({ "ui": "key bindings (Key 1, Key 2) of the d2rvs viewer", "version": 1, "bindings": Value::Object(m) })
+    }
+
+    /// Unknown commands are ignored. A command missing from the file (added after the file was written) gets its
+    /// defaults, except an input that a command in the file already uses: the user's binding wins (HOST POLICY).
+    pub fn from_json(v: &Value) -> Self {
+        Self::from_json_over(v, Bindings::default())
+    }
+
+    /// [`Self::from_json`] over another product's defaults (`base`: the rows a file leaves out).
+    pub fn from_json_over(v: &Value, base: Bindings) -> Self {
+        let mut b = base;
+        if let Some(m) = v.get("bindings").and_then(Value::as_object) {
+            let mut present = vec![false; COMMANDS.len()];
+            for (ci, c) in COMMANDS.iter().enumerate() {
+                if let Some(Value::Array(a)) = m.get(c.id) {
+                    present[ci] = true;
+                    for slot in 0..2 {
+                        b.slots[ci][slot] = a.get(slot).and_then(Value::as_str).and_then(Input::from_token);
+                    }
+                }
+            }
+            // ui: a host row the file does not have yet takes its default from the viewer-only rows
+            // ([`HOST_ROWS`] note); the rule below then keeps it.
+            let missing: Vec<usize> = (0..COMMANDS.len()).filter(|&ci| !present[ci] && HOST_ROWS.contains(&COMMANDS[ci].id)).collect();
+            for ci in missing {
+                let own: Vec<Input> = b.slots[ci].iter().flatten().copied().collect();
+                for oi in (0..COMMANDS.len()).filter(|&oi| present[oi] && COMMANDS[oi].game_name.is_none()) {
+                    for x in b.slots[oi].iter_mut() {
+                        if x.is_some_and(|i| own.contains(&i)) {
+                            *x = None;
+                        }
+                    }
+                }
+                present[ci] = true;
+            }
+            let used: Vec<Input> = b.slots.iter().zip(&present).filter(|(_, p)| **p).flat_map(|(s, _)| s.iter().flatten().copied()).collect();
+            for (ci, p) in present.iter().enumerate() {
+                if !p {
+                    for x in b.slots[ci].iter_mut() {
+                        if x.is_some_and(|i| used.contains(&i)) {
+                            *x = None;
+                        }
+                    }
+                }
+            }
+        }
+        b
+    }
+
+    /// The document text (unreadable text = the defaults).
+    pub fn from_text(text: &str) -> Self {
+        Self::from_text_over(text, Bindings::default())
+    }
+
+    /// [`Self::from_text`] over another product's defaults (unreadable text = `base`).
+    pub fn from_text_over(text: &str, base: Bindings) -> Self {
+        serde_json::from_str::<Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).map(|v| Bindings::from_json_over(&v, base.clone())).unwrap_or(base)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = serde_json::to_string_pretty(&self.to_json()).unwrap_or_default();
+        s.push('\n');
+        s
+    }
+
+    /// Physical input of one frame -> the input today's code expects, including
+    /// unbound wheel input for the free-fly camera.
+    pub fn remap(&self, phys: &Phys) -> Remapped {
+        self.remap_gameplay(phys, true)
+    }
+
+    /// On foot, only assigned wheel directions can reach the skill bar.
+    pub fn remap_gameplay(&self, phys: &Phys, free_fly: bool) -> Remapped {
+        let mut out = Remapped { keys: [false; 256], pressed: Vec::new(), wheel: 0, mouse_pressed: Vec::new() };
+        // inputs any command uses today (so a rebound default stops working at its old place)
+        let mut legacy_keys = [false; 256];
+        // keys whose old handler reads Shift (a Shift chord command exists for them: M, P, L)
+        let mut shift_read = [false; 256];
+        for c in COMMANDS {
+            if c.legacy == NO_VIEWER_INPUT { continue; }
+            if let Some(v) = key_of(c.legacy) {
+                legacy_keys[v & 0xFF] = true;
+            }
+            if let Input::ShiftKey(v) = c.legacy {
+                shift_read[v as usize & 0xFF] = true;
+            }
+            for d in c.defaults.iter().flatten() {
+                if let Some(v) = key_of(*d) {
+                    legacy_keys[v & 0xFF] = true;
+                }
+            }
+        }
+        let mut bound_keys = [false; 256];
+        let mut chord_bound = [false; 256];
+        let mut wheel_bound = [false; 2];
+        let mut mouse_bound = [false; 6];
+        for (c, s) in COMMANDS.iter().zip(&self.slots) {
+            if c.legacy == NO_VIEWER_INPUT { continue; }
+            for i in s.iter().flatten() {
+                match i {
+                    Input::Key(v) => bound_keys[*v as usize & 0xFF] = true,
+                    Input::ShiftKey(v) => {
+                        bound_keys[*v as usize & 0xFF] = true;
+                        chord_bound[*v as usize & 0xFF] = true;
+                    }
+                    Input::WheelUp => wheel_bound[0] = true,
+                    Input::WheelDown => wheel_bound[1] = true,
+                    Input::Mouse(b) => mouse_bound[(*b as usize).min(5)] = true,
+                }
+            }
+        }
+        let shift = VK_SHIFTS.iter().any(|&v| phys.keys[v as usize]);
+        // a key pressed with Shift held goes to its Shift chord when one is bound, else to the plain key
+        let chord = |v: usize| shift && chord_bound[v & 0xFF];
+        // Shift as the old handlers must see it: Some(true) after a chord command, Some(false) after a plain
+        // command on a Shift-reading key (a rebound "preset next" pressed while running stays "next")
+        let mut force_shift: Option<bool> = None;
+        // The old F1–F8 aliases remain available for untouched slots. A saved remap or clear
+        // takes ownership of its slot, so the former alias no longer fires silently.
+        for (c, slots) in COMMANDS.iter().zip(&self.slots) {
+            if let Input::Key(v @ 0x31..=0x38) = c.legacy {
+                legacy_keys[usize::from(v + 0x3f)] = *slots != c.defaults;
+            }
+        }
+        let passthrough = |vk: usize| !legacy_keys[vk & 0xFF] && !bound_keys[vk & 0xFF];
+        for vk in 0..256 {
+            if passthrough(vk) {
+                out.keys[vk] = phys.keys[vk];
+            }
+        }
+        for &vk in &phys.pressed {
+            if passthrough(vk) {
+                out.pressed.push(vk);
+            }
+        }
+        // Unassigned wheel input still moves the free-fly camera.
+        let active_wheel_is_bound = (phys.wheel > 0 && wheel_bound[0]) || (phys.wheel < 0 && wheel_bound[1]);
+        let wheel_through = if free_fly && !active_wheel_is_bound { phys.wheel } else { 0 };
+        for b in &phys.mouse_pressed {
+            if !mouse_bound[(*b as usize).min(5)] {
+                out.mouse_pressed.push(*b);
+            }
+        }
+        for (ci, c) in COMMANDS.iter().enumerate() {
+            if c.legacy == NO_VIEWER_INPUT { continue; }
+            let s = &self.slots[ci];
+            let held = s.iter().flatten().any(|i| match i {
+                Input::Key(v) => phys.keys[*v as usize & 0xFF] && !chord(*v as usize),
+                Input::ShiftKey(v) => phys.keys[*v as usize & 0xFF] && chord(*v as usize),
+                Input::Mouse(b) => phys.mouse_held.get(*b as usize).copied().unwrap_or(false),
+                Input::WheelUp => c.kind == Kind::Held && phys.wheel > 0,
+                Input::WheelDown => c.kind == Kind::Held && phys.wheel < 0,
+            });
+            let presses: i32 = s
+                .iter()
+                .flatten()
+                .map(|i| match i {
+                    Input::Key(v) => phys.pressed.iter().filter(|&&p| p == *v as usize && !chord(p)).count() as i32,
+                    Input::ShiftKey(v) => phys.pressed.iter().filter(|&&p| p == *v as usize && chord(p)).count() as i32,
+                    Input::Mouse(b) => phys.mouse_pressed.iter().filter(|&&p| p == *b).count() as i32,
+                    Input::WheelUp => phys.wheel.max(0),
+                    Input::WheelDown => (-phys.wheel).max(0),
+                })
+                .sum();
+            match c.legacy {
+                Input::Key(v) => {
+                    if held {
+                        out.keys[v as usize & 0xFF] = true;
+                    }
+                    if c.kind == Kind::Press {
+                        for _ in 0..presses {
+                            out.pressed.push(v as usize);
+                        }
+                        if presses > 0 && shift_read[v as usize & 0xFF] {
+                            force_shift = Some(false);
+                        }
+                    }
+                }
+                Input::ShiftKey(v) => {
+                    for _ in 0..presses {
+                        out.pressed.push(v as usize);
+                    }
+                    if presses > 0 {
+                        force_shift = Some(true);
+                    }
+                }
+                Input::WheelUp => out.wheel += presses,
+                Input::WheelDown => out.wheel -= presses,
+                Input::Mouse(b) => {
+                    for _ in 0..presses {
+                        out.mouse_pressed.push(b);
+                    }
+                }
+            }
+        }
+        // the wheel's own default use (skill prev / next on foot, fly zoom) stays the old code's:
+        // a wheel direction bound to Select Previous / Next Skill passes as wheel, not as a key.
+        let prev = COMMANDS.iter().position(|c| c.id == "skill_prev");
+        let next = COMMANDS.iter().position(|c| c.id == "skill_next");
+        for (cmd, dir, input) in [(prev, 1, Input::WheelUp), (next, -1, Input::WheelDown)] {
+            if let Some(ci) = cmd {
+                if self.slots[ci].contains(&Some(input)) {
+                    let n = if dir > 0 { phys.wheel.max(0) } else { (-phys.wheel).max(0) };
+                    // undo the key presses added above for the wheel, give it back as wheel
+                    for _ in 0..n {
+                        if let Some(p) = out.pressed.iter().rposition(|&p| Some(p) == key_of(COMMANDS[ci].legacy)) {
+                            out.pressed.remove(p);
+                        }
+                    }
+                    out.wheel += dir * n;
+                }
+            }
+        }
+        out.wheel += wheel_through;
+        if let Some(f) = force_shift {
+            out.keys[0x10] = f;
+        }
+        out
+    }
+}
+
+/// HUD key marks (`{X}` in the viewer's HUD rows, hudkeys markup) and the commands they name: (mark text, the
+/// binding slot the mark shows by default, commands). A mark is rewritten only when one of its commands is bound
+/// differently from its defaults, so the default HUD text stays exactly as the owners wrote it. Marks for inputs
+/// that are not commands (WHEEL, RMB, LEFT CLICK/HOLD, RMB+WHEEL, ESC) stay as written.
+pub const HUD_MARKS: &[(&str, usize, &[&str])] = &[
+    ("WASD", 0, &["fly_forward", "fly_left", "fly_back", "fly_right"]),
+    ("Z/X", 1, &["zoom_in", "zoom_out"]),
+    ("+/-", 0, &["fly_faster", "fly_slower"]),
+    ("UP/DOWN", 0, &["skill_prev", "skill_next"]),
+    ("1-8", 0, &["skill1", "skill2", "skill3", "skill4", "skill5", "skill6", "skill7", "skill8"]),
+    ("O", 1, &["view"]),
+    ("F", 0, &["fly_toggle"]),
+    ("M", 0, &["automap"]),
+    ("H", 0, &["hud"]),
+    ("K", 0, &["record"]),
+    ("N", 0, &["nr"]),
+    ("P", 0, &["nr_preset"]),
+    ("L", 0, &["nr_style"]),
+    ("V", 0, &["avatar"]),
+    ("G", 0, &["weapons"]),
+];
+
+impl Bindings {
+    /// The HUD text of one command: its binding in `slot`, else its other binding, else the game's "None"
+    /// (`KeyNone`), upper case as the HUD rows are.
+    pub fn hud_label(&self, cmd: usize, slot: usize, strings: &dyn Fn(&str) -> Option<String>) -> String {
+        let i = self.get(cmd, slot).or_else(|| self.get(cmd, 1 - slot.min(1)));
+        match i {
+            Some(i) => i.name_key().resolve(strings),
+            None => strings("KeyNone").unwrap_or_else(|| "None".into()),
+        }
+        .to_uppercase()
+    }
+
+    /// Rewrites the `{X}` key marks of a HUD row to the bound keys ([`HUD_MARKS`]). Several commands under one mark:
+    /// single characters run together as the mark does ("WASD"), anything longer is joined with "/".
+    pub fn hud_keys(&self, line: &str, strings: &dyn Fn(&str) -> Option<String>) -> String {
+        // one pass over the marks, so a rewritten mark is never read again as another mark
+        let mut out = String::with_capacity(line.len());
+        let mut rest = line;
+        while let Some(open) = rest.find('{') {
+            let Some(len) = rest[open..].find('}') else { break };
+            let mark = &rest[open + 1..open + len];
+            out.push_str(&rest[..open]);
+            out.push('{');
+            out.push_str(&self.hud_mark(mark, strings).unwrap_or_else(|| mark.to_string()));
+            out.push('}');
+            rest = &rest[open + len + 1..];
+        }
+        out.push_str(rest);
+        out
+    }
+
+    /// The text for one mark, or None to keep it ([`HUD_MARKS`]).
+    fn hud_mark(&self, mark: &str, strings: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        let (_, slot, cmds) = HUD_MARKS.iter().find(|m| m.0 == mark)?;
+        let idx: Vec<usize> = cmds.iter().filter_map(|id| COMMANDS.iter().position(|c| c.id == *id)).collect();
+        if idx.iter().all(|&ci| self.slots[ci] == COMMANDS[ci].defaults) {
+            return None;
+        }
+        let labels: Vec<String> = idx.iter().map(|&ci| self.hud_label(ci, *slot, strings)).collect();
+        let joint = if labels.iter().all(|l| l.chars().count() == 1) && !mark.contains('/') { "" } else { "/" };
+        Some(labels.join(joint))
+    }
+}
+
+/// The keyboard key of an input (a Shift chord's key too).
+fn key_of(i: Input) -> Option<usize> {
+    match i {
+        Input::Key(v) | Input::ShiftKey(v) => Some(v as usize),
+        _ => None,
+    }
+}
+
+/// Physical input of a frame (window messages).
+pub struct Phys {
+    pub keys: [bool; 256],
+    pub pressed: Vec<usize>,
+    pub wheel: i32,
+    /// index 1..=5
+    pub mouse_held: [bool; 6],
+    pub mouse_pressed: Vec<u8>,
+}
+
+impl Default for Phys {
+    fn default() -> Self {
+        Phys { keys: [false; 256], pressed: Vec::new(), wheel: 0, mouse_held: [false; 6], mouse_pressed: Vec::new() }
+    }
+}
+
+pub struct Remapped {
+    pub keys: [bool; 256],
+    pub pressed: Vec<usize>,
+    /// wheel notches for the old code (+ = up)
+    pub wheel: i32,
+    pub mouse_pressed: Vec<u8>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn phys(pressed: &[usize]) -> Phys {
+        let mut p = Phys::default();
+        for &k in pressed {
+            p.keys[k] = true;
+            p.pressed.push(k);
+        }
+        p
+    }
+
+    #[test]
+    fn defaults_reproduce_todays_keys() {
+        let b = Bindings::default();
+        for c in COMMANDS {
+            for d in c.defaults.iter().flatten() {
+                if let Input::Key(v) = d {
+                    let r = b.remap(&phys(&[*v as usize]));
+                    if c.kind == Kind::Press {
+                        assert!(r.pressed.contains(&(key_of(c.legacy).unwrap())), "{} via {v:#x}", c.id);
+                    }
+                    assert!(r.keys[key_of(c.legacy).unwrap()], "{} held via {v:#x}", c.id);
+                }
+            }
+        }
+        // no default needs an F key
+        assert!(COMMANDS.iter().flat_map(|c| c.defaults.iter().flatten()).all(|i| !matches!(i, Input::Key(0x70..=0x87))));
+        // unknown keys and the F-key aliases pass through
+        let r = b.remap(&phys(&[0x70, 0x1B]));
+        assert_eq!(r.pressed, vec![0x70, 0x1B]);
+        // the wheel keeps its old use
+        let mut p = Phys::default();
+        p.wheel = 2;
+        assert_eq!(b.remap(&p).wheel, 2);
+        assert!(b.remap(&p).pressed.is_empty());
+    }
+
+    #[test]
+    fn key_rows_list_the_game_commands_first_and_every_command_once() {
+        let rows = all_key_rows();
+        assert_eq!(rows.len(), GAME_COMMANDS.len() + 2 + COMMANDS.iter().filter(|c| c.game_name.is_none()).count());
+        for ci in 0..COMMANDS.len() {
+            assert_eq!(rows.iter().filter(|r| **r == KeyRow::Cmd(ci)).count(), 1, "{}", COMMANDS[ci].id);
+        }
+        for c in COMMANDS.iter().filter_map(|c| c.game_name) {
+            assert!(GAME_COMMANDS.contains(&c), "{c} is a game key-menu command");
+        }
+        let at = |id: &str| rows.iter().position(|r| *r == KeyRow::Cmd(COMMANDS.iter().position(|c| c.id == id).unwrap())).unwrap();
+        // cleanup STATIC order: Character first, groups split by one spacer, Zoom / Legacy Toggle last
+        assert_eq!(rows[0], KeyRow::Missing("CfgCharacter"));
+        assert_eq!(rows[9], KeyRow::Spacer);
+        assert_eq!(at("skill1"), 12);
+        assert_eq!(at("skill9"), 20);
+        assert_eq!(at("skill16"), 27);
+        assert!(at("weapons") < at("fly_forward") && at("fly_forward") < at("automap") && at("automap") < at("zoom"));
+        assert_eq!(rows[GAME_COMMANDS.len() - 1], KeyRow::Missing("CfgToggleRenderer"));
+        assert_eq!(at("zoom"), GAME_COMMANDS.len() - 2);
+        assert_eq!(GAME_COMMANDS.iter().filter(|g| **g != SPACER).count(), 67, "65 rows + the two byte-3 rows");
+        assert_eq!(GAME_COMMANDS.iter().filter(|g| **g == SPACER).count(), 7);
+        assert!(!GAME_COMMANDS.iter().any(|g| ["CfgMiniMap", "CfgSnapshot", "CfgBelt5", "CfgSay7"].contains(g)), "not on the game's page");
+        assert_eq!(&rows[GAME_COMMANDS.len()..GAME_COMMANDS.len() + 2], &[KeyRow::Spacer, KeyRow::Viewer]);
+        assert!(at("avatar") > GAME_COMMANDS.len());
+        assert!(rows.contains(&KeyRow::Missing("CfgRun")) && rows.contains(&KeyRow::Missing("CfgRunLock")));
+    }
+
+    /// The Controls list omits unsupported commands; no spacer at the top or
+    /// doubled; every viewer command once; the game order and the Viewer heading stay.
+    #[test]
+    fn key_rows_hide_the_commands_the_viewer_lacks() {
+        let rows = key_rows();
+        assert!(!rows.iter().any(|r| matches!(r, KeyRow::Missing(_))));
+        assert_ne!(rows.first(), Some(&KeyRow::Spacer));
+        assert!(rows.windows(2).all(|w| !(w[0] == KeyRow::Spacer && w[1] == KeyRow::Spacer)));
+        for ci in 0..COMMANDS.len() {
+            // ui: the host-only rows are left out of the viewer's list and listed once for a host.
+            let viewer = usize::from(!HOST_ROWS.contains(&COMMANDS[ci].id));
+            assert_eq!(rows.iter().filter(|r| **r == KeyRow::Cmd(ci)).count(), viewer, "{}", COMMANDS[ci].id);
+            assert_eq!(key_rows_for(true).iter().filter(|r| **r == KeyRow::Cmd(ci)).count(), 1, "host {}", COMMANDS[ci].id);
+        }
+        let all: Vec<KeyRow> = all_key_rows().into_iter().filter(|r| rows.contains(r) && *r != KeyRow::Spacer).collect();
+        assert_eq!(all, rows.iter().copied().filter(|r| *r != KeyRow::Spacer).collect::<Vec<_>>(), "the game order stays");
+        let v = rows.iter().position(|r| *r == KeyRow::Viewer).unwrap();
+        assert_eq!(rows[v - 1], KeyRow::Spacer);
+    }
+
+    #[test]
+    fn rebinding_moves_the_command_and_clears_the_conflict() {
+        let mut b = Bindings::default();
+        let skill1 = COMMANDS.iter().position(|c| c.id == "skill1").unwrap();
+        let automap = COMMANDS.iter().position(|c| c.id == "automap").unwrap();
+        // M (automap) onto Skill 1 Key 2: automap loses M
+        let cleared = b.assign(skill1, 1, Input::Key(0x4D));
+        assert_eq!(cleared, vec![(automap, 0)]);
+        assert!(b.unbound(automap));
+        let r = b.remap(&phys(&[0x4D]));
+        assert_eq!(r.pressed, vec![0x31]);
+        // automap's old key is no longer delivered as M
+        assert!(!r.pressed.contains(&0x4D));
+        // a mouse side button onto Record
+        let rec = COMMANDS.iter().position(|c| c.id == "record").unwrap();
+        b.assign(rec, 1, Input::Mouse(4));
+        let mut p = Phys::default();
+        p.mouse_pressed.push(4);
+        p.mouse_held[4] = true;
+        let r = b.remap(&p);
+        assert_eq!(r.pressed, vec![0x4B]);
+        assert!(r.mouse_pressed.is_empty());
+        // the wheel onto Zoom In: wheel up zooms, no wheel reaches the skill selection
+        let zin = COMMANDS.iter().position(|c| c.id == "zoom_in").unwrap();
+        b.assign(zin, 1, Input::WheelUp);
+        let mut p = Phys::default();
+        p.wheel = 1;
+        let r = b.remap(&p);
+        assert_eq!((r.wheel, r.pressed.clone()), (0, vec![0x21]));
+    }
+
+    fn ci(id: &str) -> usize {
+        COMMANDS.iter().position(|c| c.id == id).unwrap()
+    }
+
+    /// Shift+M / Shift+P / Shift+L reach the old handlers as before (key + Shift), the plain keys without Shift.
+    #[test]
+    fn shift_chords_keep_todays_keys_and_move_when_rebound() {
+        let mut b = Bindings::default();
+        // Shift+M: M with Shift (automap next layout); plain M: M without the chord
+        let r = b.remap(&phys(&[0x10, 0x4D]));
+        assert_eq!(r.pressed, vec![0x4D]);
+        assert!(r.keys[0x10], "Shift+M arrives with Shift");
+        let r = b.remap(&phys(&[0x4D]));
+        assert_eq!((r.pressed.clone(), r.keys[0x10]), (vec![0x4D], false));
+        // Shift+P = preset back, P = preset next; Shift+1 still selects skill 1 (no chord bound on 1)
+        let r = b.remap(&phys(&[0x10, 0x50]));
+        assert!(r.pressed.contains(&0x50) && r.keys[0x10]);
+        let r = b.remap(&phys(&[0x10, 0x31]));
+        assert!(r.pressed.contains(&0x31));
+        // preset next onto J: J pressed while running (Shift held) is still "next" (Shift forced off this frame)
+        b.assign(ci("nr_preset"), 0, Input::Key(0x4A));
+        let r = b.remap(&phys(&[0x10, 0x4A]));
+        assert_eq!((r.pressed.clone(), r.keys[0x10]), (vec![0x50], false));
+        // P alone no longer does anything; Shift+P still goes back
+        assert!(b.remap(&phys(&[0x50])).pressed.is_empty());
+        assert!(b.remap(&phys(&[0x10, 0x50])).pressed.contains(&0x50));
+        // the layout cycle onto a mouse button: M + Shift for the old handler
+        b.assign(ci("automap_layout"), 0, Input::Mouse(5));
+        let mut p = Phys::default();
+        p.mouse_pressed.push(5);
+        let r = b.remap(&p);
+        assert_eq!((r.pressed.clone(), r.keys[0x10]), (vec![0x4D], true));
+        // Shift+M is free now: it reaches plain M (automap show / hide) as the chord is unbound
+        let r = b.remap(&phys(&[0x10, 0x4D]));
+        assert_eq!(r.pressed, vec![0x4D]);
+        // tokens and names
+        assert_eq!(Input::ShiftKey(0x4D).token(), "shift+key:0x4d");
+        assert_eq!(Input::from_token("shift+key:0x4d"), Some(Input::ShiftKey(0x4D)));
+        assert_eq!(Input::from_token("shift+key:0x10"), None, "Shift + Shift is no chord");
+        assert_eq!(Input::from_token("shift+mouse:1"), None);
+        assert_eq!(Input::ShiftKey(0x4D).name_key().resolve(&|k| (k == "KeyShift").then(|| "Shift".to_string())), "Shift + M");
+    }
+
+    #[test]
+    fn skill_remaps_take_precedence_over_old_aliases_and_leave_f9_available() {
+        let mut b = Bindings::default();
+        b.assign(ci("skill1"), 0, Input::Key(0x55));
+        b.clear(ci("skill2"), 0);
+        b.assign(ci("skill9"), 1, Input::Key(0x70));
+        let b = Bindings::from_text(&b.to_text());
+        let r = b.remap_gameplay(&phys(&[0x70, 0x71, 0x72, 0x78]), false);
+        assert_eq!(r.pressed, [0x72, 0x78, usize::from(VK_SKILL9)]);
+        assert!(r.keys[usize::from(VK_SKILL9)] && !r.keys[0x31] && !r.keys[0x32]);
+        assert_eq!(b.remap_gameplay(&phys(&[0x55]), false).pressed, [0x31]);
+        assert_eq!(extended_skill_slot(0x78), None);
+        assert_eq!(extended_skill_slot(usize::from(VK_SKILL9)), Some(9));
+        assert_eq!(extended_skill_slot(usize::from(VK_SKILL9 + 7)), Some(16));
+        assert!(Bindings::from_text(r#"{"version":1,"bindings":{"skill1":["key:0x31",null]}}"#).unbound(ci("skill9")));
+    }
+
+    #[test]
+    fn explicit_skill_remaps_take_precedence_over_fallback_panel_shortcuts() {
+        let mut b = Bindings::default();
+        let character = Input::Key(0x43);
+        assert!(!b.claims_skill_remap(character, false));
+        b.assign(ci("skill9"), 0, Input::ShiftKey(0x43));
+        b.assign(ci("skill16"), 1, Input::Mouse(1));
+        let b = Bindings::from_text(&b.to_text());
+        assert!(!b.claims_skill_remap(character, false));
+        assert!(b.claims_skill_remap(character, true));
+        assert!(!b.claims_skill_remap(Input::Key(0x1b), true));
+        assert!(b.claims_skill_remap(Input::Mouse(1), false) && b.claims_mouse(1));
+
+        let mut phys = phys(&[0x10, 0x43]);
+        phys.mouse_pressed = vec![1, 2];
+        phys.mouse_held[1] = true;
+        let routed = b.remap_gameplay(&phys, false);
+        assert_eq!(routed.pressed, [usize::from(VK_SKILL9), usize::from(VK_SKILL9 + 7)]);
+        assert_eq!(routed.mouse_pressed, [2]);
+    }
+
+    #[test]
+    fn clearing_skill_wheel_stops_selection_and_preserves_free_fly_camera() {
+        let mut b = Bindings::default();
+        let mut p = Phys::default();
+        p.wheel = 2;
+        assert_eq!(b.remap_gameplay(&p, false).wheel, 2);
+
+        b.clear(ci("skill_prev"), 1);
+        let b = Bindings::from_text(&b.to_text());
+        let on_foot = b.remap_gameplay(&p, false);
+        assert_eq!(on_foot.wheel, 0);
+        assert!(on_foot.pressed.is_empty());
+        assert_eq!(b.remap_gameplay(&p, true).wheel, 2);
+
+        p.wheel = -2;
+        assert_eq!(b.remap_gameplay(&p, false).wheel, -2);
+    }
+
+    #[test]
+    fn skill_slot_bindings_route_only_the_selected_input() {
+        let mut b = Bindings::default();
+        b.assign(ci("skill2"), 1, Input::ShiftKey(0x31));
+        b.assign(ci("skill3"), 1, Input::Mouse(5));
+        b.assign(ci("skill4"), 0, Input::WheelDown);
+        b.assign(ci("fly_up"), 1, Input::WheelUp);
+        let b = Bindings::from_text(&b.to_text());
+
+        let plain = b.remap_gameplay(&phys(&[0x31]), false);
+        assert_eq!(plain.pressed, vec![0x31]);
+        assert!(plain.keys[0x31] && !plain.keys[0x32]);
+
+        let chord = b.remap_gameplay(&phys(&[0x10, 0x31]), false);
+        assert_eq!(chord.pressed, vec![0x32]);
+        assert!(chord.keys[0x32] && !chord.keys[0x31]);
+
+        let mut p = Phys::default();
+        p.mouse_pressed.push(5);
+        p.mouse_held[5] = true;
+        p.wheel = -1;
+        let routed = b.remap_gameplay(&p, false);
+        assert_eq!(routed.pressed, vec![0x33, 0x34]);
+        assert!(routed.keys[0x33] && !routed.keys[0x34]);
+        assert!(routed.mouse_pressed.is_empty());
+        assert_eq!(routed.wheel, 0);
+
+        let wheel = Phys { wheel: 1, ..Phys::default() };
+        let routed = b.remap_gameplay(&wheel, true);
+        assert!(routed.keys[0x20], "a wheel notch triggers a held binding for this frame");
+        assert_eq!(routed.wheel, 0);
+        assert!(!b.remap_gameplay(&Phys::default(), true).keys[0x20]);
+    }
+
+    /// A file written before P / L / Shift+M were commands: those get their defaults unless the user's file
+    /// already uses the key elsewhere (the user's binding wins).
+    #[test]
+    fn older_file_keeps_user_keys_over_new_defaults() {
+        let v = serde_json::json!({ "bindings": { "skill3": ["key:0x50", null], "hud": ["key:0x48", null] } });
+        let b = Bindings::from_json(&v);
+        assert_eq!(b.get(ci("skill3"), 0), Some(Input::Key(0x50)));
+        assert!(b.unbound(ci("nr_preset")), "P stays with Skill 3");
+        assert_eq!(b.get(ci("nr_preset_prev"), 0), Some(Input::ShiftKey(0x50)));
+        assert_eq!(b.get(ci("nr_style"), 0), Some(Input::Key(0x4C)));
+        assert_eq!(b.get(ci("automap_layout"), 0), Some(Input::ShiftKey(0x4D)));
+        // a file that has the command keeps exactly what it says
+        let v = serde_json::json!({ "bindings": { "nr_preset": [null, null] } });
+        assert!(Bindings::from_json(&v).unbound(ci("nr_preset")));
+    }
+
+    /// The HUD rows print the bound keys; default bindings leave the owners' text untouched.
+    #[test]
+    fn hud_marks_follow_the_bindings() {
+        let none = |_: &str| None;
+        let row = "{WASD} RUN  {Z/X} ZOOM  {O} ORIGINAL VIEW  {F} FLY  {M} MAP  {H} HUD  {ESC} MENU";
+        let mut b = Bindings::default();
+        assert_eq!(b.hud_keys(row, &none), row);
+        assert_eq!(b.hud_keys("DLSS 5  {N} TOGGLE  {P} PRESET  {L} STYLE", &none), "DLSS 5  {N} TOGGLE  {P} PRESET  {L} STYLE");
+        b.assign(ci("hud"), 0, Input::Key(0x4A));
+        b.assign(ci("fly_left"), 0, Input::Key(0x25));
+        b.assign(ci("zoom_in"), 1, Input::WheelUp);
+        let s = |k: &str| match k {
+            "KeyLeft" => Some("Left".to_string()),
+            "KeyWheelUp" => Some("Wheel Up".to_string()),
+            _ => None,
+        };
+        assert_eq!(b.hud_keys(row, &s), "{W/LEFT/S/D} RUN  {WHEEL UP/X} ZOOM  {O} ORIGINAL VIEW  {F} FLY  {M} MAP  {J} HUD  {ESC} MENU");
+        // P rebound to L's key (style loses L): each mark is read once, a rewritten mark is not rewritten again
+        let mut b = Bindings::default();
+        b.assign(ci("nr_preset"), 0, Input::Key(0x4C));
+        assert_eq!(b.hud_keys("{P} PRESET  {L} STYLE", &none), "{L} PRESET  {NONE} STYLE");
+        // an unbound command shows the game's None
+        let mut b = Bindings::default();
+        b.clear(ci("record"), 0);
+        assert_eq!(b.hud_keys("{K} REC", &|k| (k == "KeyNone").then(|| "None".into())), "{NONE} REC");
+        // unknown and unterminated marks stay
+        assert_eq!(b.hud_keys("{RMB} CAST {X", &none), "{RMB} CAST {X");
+    }
+
+    #[test]
+    fn loot_controls_use_game_rows_without_viewer_dispatch() {
+        let host = key_rows_for(true);
+        let mut b = Bindings::default();
+        for (id, label) in [("loot_filter", "LootFilterOpenHotkey"), ("show_items_unfiltered", "CfgShowItemsUnfiltered")] {
+            let ci = COMMANDS.iter().position(|c| c.id == id).unwrap();
+            let ri = GAME_COMMANDS.iter().position(|&key| key == label).unwrap();
+            assert_eq!(all_key_rows()[ri], KeyRow::Cmd(ci));
+            assert_eq!(host.iter().filter(|&&r| r == KeyRow::Cmd(ci)).count(), 1);
+            assert!(!key_rows().contains(&KeyRow::Cmd(ci)));
+            assert!(b.unbound(ci));
+            b.assign(ci, 0, Input::Key(0xdc));
+            let out = b.remap(&phys(&[0xdc]));
+            assert_eq!(out.pressed, [0xdc]);
+            assert!(out.keys[0xdc] && !out.keys[0]);
+        }
+    }
+
+    #[test]
+    fn json_round_trip() {
+        let mut b = Bindings::default();
+        b.assign(0, 1, Input::Mouse(5));
+        b.assign(3, 0, Input::WheelDown);
+        b.clear(5, 0);
+        let v = b.to_json();
+        let back = Bindings::from_json(&serde_json::from_slice(&serde_json::to_vec(&v).unwrap()).unwrap());
+        assert_eq!(back, b);
+        assert_eq!(Bindings::from_text(&b.to_text()), b);
+        assert_eq!(Bindings::from_text("not json"), Bindings::default());
+        for t in ["key:0x41", "mouse:3", "wheel:up", "wheel:down"] {
+            assert_eq!(Input::from_token(t).unwrap().token(), t);
+        }
+    }
+}

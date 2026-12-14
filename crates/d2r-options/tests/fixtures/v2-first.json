@@ -1,0 +1,8 @@
+{
+  "format": "d2rvs-options",
+  "options": {
+    "audio.music": 35,
+    "audio.sound": 80
+  },
+  "version": 2
+}

@@ -1,0 +1,186 @@
+// Bestiary coordinates use layout units from the top left of the options window frame.
+// The frame is anchored at $SettingsPanelAnchorRect. Widget references use installed art and styles.
+// - list rows, row selector border, search box and scroll bar: joingamepanelhd.json (GamesList template
+//   "Lobby\JoinGame\JoinGame_Slats", "JoinGameSelector" border colour, "GamesListScrollBar");
+// - drop-downs: DropdownListWidget art "PANEL/DropdownTile_*" (dividers: AUTHORED, drawn as gold text rows);
+// - slider, carousel and check box: the options panels' SettingsSlider*, OptionsCarouselRect, OptionsToggleRect.
+{
+    "type": "BestiaryPanel", "name": "BestiaryPanel",
+    "fields": { "fitToParent": true },
+    "children": [
+        { "type": "RectangleWidget", "name": "Background", "fields": { "fitToScreen": true, "color": [ 0.0, 0.0, 0.0, 0.7 ] } },
+        {
+            "type": "Widget", "name": "Anchor",
+            "fields": { "anchor": { "x": 0.5, "y": 0.5 }, "rect": "$SettingsPanelAnchorRect" },
+            "children": [
+                { "type": "ImageWidget", "name": "Window", "fields": { "filename": "\\PANEL\\Options\\FrontEndOptionsBG" } },
+                { "type": "TextBoxWidget", "name": "Title", "fields": { "rect": { "x": 0, "y": 45, "width": 1950, "height": 103 }, "text": "Bestiary", "style": "$StyleTitleBlock" } },
+                { "type": "ButtonWidget", "name": "CloseButton", "fields": { "rect": { "x": 1868, "y": 8 }, "filename": "PANEL\\closebtn_4x", "hoveredFrame": 3, "sound": "cursor_close_window_hd" } },
+
+                // ---- left column: search, filter, list
+                {
+                    "type": "TextBoxWidget", "name": "SearchTitle",
+                    "fields": {
+                        "rect": { "x": 110, "y": 180, "width": 298, "height": 44 },
+                        "text": "Search",
+                        "style": { "fontColor": "$FontColorGoldYellow", "pointSize": "$XMediumFontSize", "spacing": "$ReducedSpacing", "dropShadow": "$DefaultDropShadow", "alignment": { "v": "center" } },
+                    },
+                },
+                {
+                    "type": "InputTextBoxWidget", "name": "SearchInput",
+                    "fields": {
+                        "rect": { "x": 110, "y": 228, "width": 298, "height": 54 },
+                        "filename": "Lobby\\JoinGame\\JoinGame_Slats",
+                        "focusBorderColor": [ 0.84, 0.73, 0.48, 1.0 ],
+                        "maxStringLength": 30,
+                        "textInset": 14,
+                        "style": { "fontColor": "$FontColorWhite", "pointSize": "$SmallFontSize", "alignment": { "h": "left", "v": "center" }, "dropShadow": "$DefaultDropShadow" },
+                        "hintColor": "$FontColorLightGray",
+                        "hintText": "Search a name",
+                    },
+                },
+                {
+                    "type": "DropdownListWidget", "name": "FilterDropdown",
+                    "fields": {
+                        "rect": { "x": 110, "y": 296, "width": 298, "height": 54 },
+                        "left": "PANEL/DropdownTile_Left", "center": "PANEL/DropdownTile_Center", "right": "PANEL/DropdownTile_Right",
+                        "itemHeight": 43,
+                        "pressedFrame": 1, "disabledFrame": 2, "hoveredFrame": 3,
+                        "text/style": { "pointSize": "$MediumFontSize", "alignment": { "h": "center", "v": "center" } },
+                        "textColor": "$FontColorLightGold",
+                        "hoveredTextColor": "$FontColorWhite",
+                        "dividerColor": "$FontColorGoldYellow",
+                    },
+                },
+                {
+                    "type": "TextBoxWidget", "name": "CountText",
+                    "fields": {
+                        "rect": { "x": 110, "y": 356, "width": 298, "height": 42 },
+                        "style": { "fontColor": "$FontColorLightGray", "pointSize": "$SmallFontSize", "dropShadow": "$DefaultDropShadow", "alignment": { "h": "left", "v": "center" } },
+                    },
+                },
+                {
+                    "type": "ListWidget", "name": "MonsterList",
+                    "fields": {
+                        "rect": { "x": 110, "y": 404, "width": 298, "height": 1134 },
+                        "rowFilename": "Lobby\\JoinGame\\JoinGame_Slats",
+                        "rowHeight": 54,
+                        "selectorBorderColor": [ 0.84, 0.73, 0.48, 1.0 ],
+                        "textInset": 8,
+                        "bossFlagHeight": 36,
+                        "style": { "fontColor": "$FontColorWhite", "pointSize": 18, "spacing": "$MinimumSpacing", "alignment": { "h": "left", "v": "center" }, "dropShadow": "$DefaultDropShadow" },
+                    },
+                },
+                {
+                    "type": "ScrollControllerWidget", "name": "MonsterListScrollBar",
+                    "fields": {
+                        "rect": { "x": 414, "y": 404, "width": 30, "height": 1134 },
+                        "upArrowFilepath": "FrontEnd\\HD\\Final\\FrontEnd_ScrollUpBtn",
+                        "downArrowFilepath": "FrontEnd\\HD\\Final\\FrontEnd_ScrollDownBtn",
+                        "barFilepath": "FrontEnd\\HD\\Final\\FrontEnd_ScrollIndicator",
+                        "wheelScrollAmount": 108,
+                        "buttonScrollAmount": 54,
+                        "buttonScrollDelayMS": 100,
+                    },
+                },
+
+                { "type": "ButtonWidget", "name": "HeroShowcase", "fields": { "rect": { "x": 110, "y": 1554, "width": 298, "height": 54 }, "filename": "Lobby\\JoinGame\\JoinGame_Slats", "style": "$StyleSettingsText" } },
+
+                // ---- right column: name, render view, drop-downs, difficulty, terror zone, info text
+                { "type": "TextBoxWidget", "name": "NameText", "fields": { "rect": { "x": 470, "y": 176, "width": 1330, "height": 70 }, "style": "$StyleSettingsTitle" } },
+                {
+                    "type": "TextBoxWidget", "name": "SubText",
+                    "fields": {
+                        "rect": { "x": 470, "y": 246, "width": 1330, "height": 42 },
+                        "style": { "fontColor": "$FontColorLightGray", "pointSize": "$SmallFontSize", "dropShadow": "$DefaultDropShadow", "alignment": { "h": "left", "v": "center" } },
+                    },
+                },
+                {
+                    "type": "RectangleWidget", "name": "RenderView",
+                    "fields": { "rect": { "x": 470, "y": 300, "width": 950, "height": 1200 }, "color": [ 0.0, 0.0, 0.0, 0.85 ], "borderColor": [ 0.84, 0.73, 0.48, 1.0 ] },
+                },
+                {
+                    "type": "TextBoxWidget", "name": "AnimTitle",
+                    "fields": { "rect": { "x": 1450, "y": 300, "width": 350, "height": 40 }, "text": "Animation", "style": "$StyleSettingsText" },
+                },
+                { "type": "DropdownListWidget", "name": "AnimDropdown", "fields": { "rect": { "x": 1450, "y": 342, "width": 350, "height": 54 } } },
+                {
+                    "type": "TextBoxWidget", "name": "WeaponTitle",
+                    "fields": { "rect": { "x": 1450, "y": 416, "width": 350, "height": 40 }, "text": "Weapon", "style": "$StyleSettingsText" },
+                },
+                { "type": "DropdownListWidget", "name": "WeaponDropdown", "fields": { "rect": { "x": 1450, "y": 458, "width": 350, "height": 54 } } },
+                {
+                    "type": "TextBoxWidget", "name": "SoundsTitle",
+                    "fields": { "rect": { "x": 1450, "y": 532, "width": 350, "height": 40 }, "text": "Sounds", "style": "$StyleSettingsText" },
+                },
+                { "type": "DropdownListWidget", "name": "SoundsDropdown", "fields": { "rect": { "x": 1450, "y": 574, "width": 350, "height": 54 } } },
+                {
+                    "type": "TextBoxWidget", "name": "StageTitle",
+                    "fields": { "rect": { "x": 1450, "y": 648, "width": 350, "height": 40 }, "text": "Preview stage", "style": "$StyleSettingsText" },
+                },
+                { "type": "DropdownListWidget", "name": "StageDropdown", "fields": { "rect": { "x": 1450, "y": 690, "width": 350, "height": 54 } } },
+                { "type": "ToggleButtonWidget", "name": "NrToggle", "fields": { "rect": { "x": 1450, "y": 764, "width": 70, "height": 70 }, "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox" } },
+                { "type": "TextBoxWidget", "name": "NrTitle", "fields": { "rect": { "x": 1524, "y": 764, "width": 276, "height": 70 }, "text": "DLSS 5.0", "style": "$StyleSettingsText" } },
+                { "type": "ToggleButtonWidget", "name": "NrStabilizationToggle", "fields": { "rect": { "x": 1450, "y": 836, "width": 70, "height": 70 } } },
+                { "type": "TextBoxWidget", "name": "NrStabilizationTitle", "fields": { "rect": { "x": 1524, "y": 836, "width": 276, "height": 70 }, "text": "Stabilization", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "NrProfileSlider", "fields": { "rect": { "x": 1450, "y": 910, "width": 350, "height": 96 }, "text": "NR Profile", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "NrStyleSlider", "fields": { "rect": { "x": 1450, "y": 1009, "width": 350, "height": 96 }, "text": "NR Style", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "MonsterLightBrightness", "fields": { "rect": { "x": 1450, "y": 1108, "width": 350, "height": 96 }, "text": "Monster Brightness", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "MonsterLightDistance", "fields": { "rect": { "x": 1450, "y": 1207, "width": 350, "height": 96 }, "text": "Light Distance", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "MapLightBrightness", "fields": { "rect": { "x": 1450, "y": 1306, "width": 350, "height": 96 }, "text": "Map Brightness", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "MapLightReflections", "fields": { "rect": { "x": 1450, "y": 1404, "width": 350, "height": 96 }, "text": "Map Reflections", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "PreviewEffectsVolume", "fields": { "text": "Effects Volume", "style": "$StyleSettingsText" } },
+                { "type": "SettingsSliderWidget", "name": "PreviewAmbienceVolume", "fields": { "text": "Ambience Volume", "style": "$StyleSettingsText" } },
+                {
+                    "type": "Widget", "name": "DifficultyPlayers",
+                    "fields": { "rect": { "x": 470, "y": 0, "width": 880, "height": 72 }, "style": "$StyleSettingsCarousel", "enabledColor": "$FontColorLightGold" },
+                },
+                {
+                    "type": "ToggleButtonWidget", "name": "TerrorToggle",
+                    "fields": { "rect": { "x": 470, "y": 90, "width": 70, "height": 70 }, "filename": "Lobby\\CreateGame\\CreateGame_AdvancedCheckbox" },
+                },
+                {
+                    "type": "TextBoxWidget", "name": "TerrorTitle",
+                    "fields": { "rect": { "x": 560, "y": 90, "width": 560, "height": 70 }, "text": "Terror zone level", "style": "$StyleSettingsText" },
+                },
+                { "type": "SettingsSliderWidget", "name": "TerrorSlider", "fields": { "rect": { "x": 1130, "y": 90, "width": 600, "height": 72 } } },
+                { "type": "CarouselWidget", "name": "HeraldSelector", "fields": { "rect": { "x": 1390, "y": 0, "width": 400, "height": 72 }, "style": "$StyleSettingsCarousel" } },
+                // the scrolling content column (name, render view, drop-downs, info page) and the stat inputs column
+                // as a strip at the top of the stats block (its children's y values are offsets from the top of that block)
+                { "type": "Widget", "name": "ContentView", "fields": { "rect": { "x": 470, "y": 176, "width": 1330, "height": 1362 } } },
+                { "type": "Widget", "name": "StatsInputs", "fields": { "rect": { "x": 470, "y": 0, "width": 1330, "height": 180 } } },
+                {
+                    "type": "TextBoxWidget", "name": "InfoText",
+                    "fields": {
+                        "rect": { "x": 470, "y": 1530, "width": 1330, "height": 1000 },
+                        "headStyle": { "fontColor": "$FontColorGoldYellow", "pointSize": "$XMediumFontSize", "dropShadow": "$DefaultDropShadow", "alignment": { "h": "left", "v": "center" } },
+                        "style": { "fontColor": "$FontColorWhite", "pointSize": "$SmallFontSize", "alignment": { "h": "left", "v": "center" } },
+                        "labelColor": "$FontColorBeige",
+                        "dimColor": "$FontColorLightGray",
+                        "goodColor": "$FontColorGreen",
+                        "badColor": "$FontColorRed",
+                        "unknownColor": "$FontColorOrange",
+                        "labelWidth": 300,
+                        "lineHeight": 36,
+                        "cellPadding": 14,
+                        "tableBorderColor": [ 0.55, 0.47, 0.32, 1.0 ],
+                        "tableHeadColor": [ 0.17, 0.14, 0.09, 0.95 ],
+                        "tableRowColor": [ 0.03, 0.03, 0.03, 0.7 ],
+                    },
+                },
+                {
+                    "type": "ScrollControllerWidget", "name": "ContentScrollBar",
+                    "fields": {
+                        "rect": { "x": 1810, "y": 176, "width": 30, "height": 1362 },
+                        "upArrowFilepath": "FrontEnd\\HD\\Final\\FrontEnd_ScrollUpBtn",
+                        "downArrowFilepath": "FrontEnd\\HD\\Final\\FrontEnd_ScrollDownBtn",
+                        "barFilepath": "FrontEnd\\HD\\Final\\FrontEnd_ScrollIndicator",
+                        "wheelScrollAmount": 108,
+                        "buttonScrollAmount": 36,
+                        "buttonScrollDelayMS": 100,
+                    },
+                },
+            ]
+        },
+    ]
+}

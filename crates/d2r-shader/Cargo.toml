@@ -1,0 +1,20 @@
+[package]
+name = "d2r-shader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# The viewer's in-process conversion, profile registry and caches. The translator program
+# builds without it: it needs only the Terrain sources, the token reader and the shared helpers.
+default = ["in-process"]
+in-process = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+libloading.workspace = true
+naga.workspace = true

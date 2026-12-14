@@ -1,0 +1,9 @@
+[package]
+name = "d2r-modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Module framework (init graph with phases, parallel inits, dependency waits, failure isolation, timing); the game binaries own the roots (pure std)"
+
+[dependencies]

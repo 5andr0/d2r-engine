@@ -1,0 +1,258 @@
+[package]
+name = "d2r-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# terrain ring B2: the pinned SDK dxcompiler.dll called directly (DXIL of the terrain cache CS with
+# -Od, compiled once on the CPU). Same versions and features wgpu-hal already uses.
+windows = { version = "0.62", default-features = false, features = ["Win32_Graphics_Direct3D_Dxc", "Win32_Graphics_Direct3D12"], optional = true }
+windows-core = { version = "0.62", default-features = false, optional = true }
+libloading = { version = "0.8", optional = true }
+wgpu = { workspace = true, optional = true }
+# bundles D1: the patched wgpu-hal's per-thread hal call timing (timeline, timing only).
+wgpu-hal = { version = "=30.0.1", default-features = false, optional = true }
+naga.workspace = true
+# profiling Part O: sink for wgpu-hal / wgpu-core log lines (names a failing D3D12 allocation).
+log = "0.4"
+# profiling (Part O heap tracer): Rust v0 symbol names of the call sites (906 HEAPBIG).
+rustc-demangle = "0.1"
+sha2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+structured-zstd.workspace = true
+thiserror.workspace = true
+glam.workspace = true
+bytemuck.workspace = true
+png.workspace = true
+# Every layer below the world host (d2r-render-core up to d2r-render-skills), re-exported here.
+d2r-render-skills = { path = "../d2r-render-skills" }
+d2r-assets = { path = "../d2r-assets" }
+d2r-audio = { path = "../d2r-audio", optional = true }
+# In-game overlay UI framework (pause menu, options window) in map-viewer.
+d2r-ui = { path = "../d2r-ui", features = ["gpu"], optional = true }
+d2r-bestiary = { path = "../d2r-bestiary", optional = true }
+# gameplay: play layer (collision grid, authored exp-orb mechanic) in map-viewer.
+d2r-game = { path = "../d2r-game" }
+d2r-animation = { path = "../d2r-animation" }
+d2r-motion = { path = "../d2r-motion" }
+# The VR session layer (the client-vr harness; OpenXR only with the openxr feature).
+d2r-xr = { path = "../d2r-xr" }
+d2r-particles = { path = "../d2r-particles" }
+d2r-quality = { path = "../d2r-quality" }
+d2r-shader = { path = "../d2r-shader" }
+# pretrans: GPL-free shader API (cross-process calls into dxbc-shader-translator); aliased to the
+# d2r_shader_iridia / d2r_iridia_terrain names (the GPL crates are never linked in process).
+d2r-shader-client = { path = "../d2r-shader-client", optional = true }
+d2r-map = { path = "../d2r-map" }
+# optional DLSS Neural Rendering owner (official NGX SDK supplied at build time via D2R_NGX_SDK).
+d2r-ngx-nr = { path = "../d2r-ngx-nr", optional = true }
+d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }
+
+[features]
+# Allows the crossing fixture to retain the authored start piece's render frame.
+hybrid-crossing-fixture = ["map-viewer", "d2r-render-skills/hybrid-crossing-fixture"]
+default = []
+gpu = ["dep:wgpu", "dep:wgpu-hal", "d2r-render-skills/gpu"]
+vulkan = ["gpu", "d2r-render-skills/vulkan"]
+
+# Original-shader translation through the shader client (particles, liquids).
+iridia-adapter = ["gpu", "shader-client", "wgpu/spirv", "wgpu/naga-ir", "d2r-render-skills/iridia-adapter"]
+# pretrans: the shader API names resolve to d2r-shader-client (translations run in dxbc-shader-translator).
+shader-client = ["dep:d2r-shader-client", "d2r-render-skills/shader-client"]
+# Streamed-map traversal domains under the map viewer. Standard props use the
+# Standard668 SPIR-V payloads (naga IR input); they declare FloatControls2, which
+# the patched naga/wgpu-hal crates (the `d2r` branches of our forks, workspace [patch.crates-io]) accept.
+map-traversal = ["gpu", "shader-client", "wgpu/naga-ir", "d2r-render-skills/map-traversal"]
+# Map-placed original particle effects streamed with the traversal windows.
+map-particles = ["map-traversal", "iridia-adapter", "d2r-render-skills/map-particles"]
+# Streamed-map directional shadows: original caster pair via create_pair, t39-physical terrain receiver.
+map-shadow = ["map-traversal", "iridia-adapter", "d2r-render-skills/map-shadow"]
+# Original PPR (projected planar reflection) family over the streamed windows.
+map-reflections = ["map-traversal", "iridia-adapter", "d2r-render-skills/map-reflections"]
+# Original Foliage23 streamed-map domain. Unqualified adapter build; no draw admission.
+map-foliage = ["iridia-adapter", "d2r-render-skills/map-foliage"]
+# Requires the Iridia precision compiler lineage (prepare_precise_spirv).
+map-foliage-precise = ["map-foliage", "d2r-render-skills/map-foliage-precise"]
+# Terrain+foliage scene on the terrain module and precise stage.
+map-scene = ["map-foliage-precise", "map-traversal", "d2r-render-skills/map-scene"]
+# Original display/post chain for streamed-map frames: Iridia controlled
+# lift of the original display DXBC on raw wgpu.
+map-display = ["gpu", "shader-client", "wgpu/spirv", "dep:windows", "dep:windows-core", "dep:libloading", "d2r-render-skills/map-display"]
+# Original atmosphere apply pass: original atmosphere_apply pairs after bloom.
+map-atmosphere = ["map-display", "map-traversal", "d2r-render-skills/map-atmosphere"]
+# DLSS Neural Rendering on the final display frame (D2R_DLSS_NR=188a|188b|165 at run time).
+dlss-nr = ["map-display", "dep:d2r-ngx-nr", "d2r-render-skills/dlss-nr"]
+# DLSS Super Resolution (NGX feature 1, the game's own nvngx_dlss.dll); OFF unless D2R_DLSS_SR
+dlss-sr = ["map-display", "dep:d2r-ngx-sr", "d2r-render-skills/dlss-sr"]
+# Interactive streamed-map viewer: authored free-fly camera over the
+# traversal domains, the display chain, atmosphere, shadows,
+# reflections and particles; window, headless and CPU replay modes.
+map-viewer = ["map-traversal", "map-display", "map-atmosphere", "map-shadow", "map-reflections", "map-particles", "map-scene", "dep:d2r-ui", "dep:d2r-bestiary", "d2r-render-skills/map-viewer"]
+# video: in-engine recording in map-viewer (GPU NV12 readback piped into an external ffmpeg).
+map-record = ["map-viewer", "d2r-render-skills/map-record"]
+# audio: skill sounds and level ambience in map-viewer (bin module audio.rs)
+map-audio = ["map-viewer", "dep:d2r-audio", "d2r-audio/device", "d2r-audio/steam-audio", "d2r-render-skills/map-audio"]
+# Retail skill-hover display math (`map_units::retail_display`, Sorceress damage lines from the
+# viewer's retail tables). OFF by default: ES builds and the connected client must not enable it (guard test
+# d2r-es/tests/retail_boundary.rs). Opt-in only for the retained retail reference viewer.
+retail-display = ["d2r-render-skills/retail-display"]
+# The live OpenXR session in client-vr (XR_KHR_D3D12_enable on the renderer's device). OFF by
+# default: normal builds compile and link no OpenXR code. The lib test build compiles it through the dev-dependency below.
+openxr = ["map-viewer", "d2r-xr/openxr"]
+
+[[bin]]
+name = "client-casts"
+path = "src/bin/client-casts.rs"
+required-features = ["map-viewer"]
+
+# barbarian (CL1.barbarian): every Barbarian skill through the connected client host path, headless batch
+[[bin]]
+name = "client-barbarian"
+path = "src/bin/client-barbarian.rs"
+required-features = ["map-viewer"]
+
+# The world effects for the local hero of every class, headless batch
+[[bin]]
+name = "client-class-fx"
+path = "src/bin/client-class-fx.rs"
+required-features = ["map-viewer"]
+
+# Skill effect frame strips at a fixed 60 Hz step (Meteor, Ice Bolt, Glacial Spike, Corpse Explosion), headless batch
+[[bin]]
+name = "client-skills-vfx"
+path = "src/bin/client-skills-vfx.rs"
+required-features = ["map-viewer"]
+
+[[test]]
+name = "client_skills_vfx"
+path = "src/bin/client-skills-vfx.rs"
+harness = false
+required-features = ["map-viewer"]
+
+# monster sequences: monster SQ drawn by the server's used skill (Option A), headless batch
+[[bin]]
+name = "client-monster-sq"
+path = "src/bin/client-monster-sq.rs"
+required-features = ["map-viewer"]
+
+# Server monsters' cast overlays and detached SpawnVFX positions, headless batch
+[[bin]]
+name = "client-cast-overlay"
+path = "src/bin/client-cast-overlay.rs"
+required-features = ["map-viewer"]
+
+# Siege Beast Stomp with its camera shake, the riding imp and the death, headless batch
+[[bin]]
+name = "client-stomp"
+path = "src/bin/client-stomp.rs"
+required-features = ["map-viewer"]
+
+# The connected hero's walk / run / neutral clips and foot slide, headless batch
+# Harrogath: Harrogath unit placement (unit ray), camera, pointer and hireling, before/after in one headless launch
+[[bin]]
+name = "client-npc-label"
+path = "src/bin/client-npc-label.rs"
+required-features = ["map-viewer"]
+
+[[bin]]
+name = "client-harrogath"
+path = "src/bin/client-harrogath.rs"
+required-features = ["map-viewer"]
+
+# Grass and Clutter sway continuity across window boundaries, headless batch
+[[bin]]
+name = "client-grass"
+path = "src/bin/client-grass.rs"
+required-features = ["map-viewer"]
+
+# Camp grass parity stills (seed + level + subtile views, variants in one launch), headless
+[[bin]]
+name = "client-camp"
+path = "src/bin/client-camp.rs"
+required-features = ["map-viewer"]
+
+[[bin]]
+name = "client-walk"
+path = "src/bin/client-walk.rs"
+required-features = ["map-viewer"]
+
+# Other player units of the connected world (duo walk / run / death / corpse), headless batch
+[[bin]]
+name = "client-other-players"
+path = "src/bin/client-other-players.rs"
+required-features = ["map-viewer"]
+
+# HD door mode clips on the server object path, headless batch
+[[bin]]
+name = "client-doors"
+path = "src/bin/client-doors.rs"
+required-features = ["map-viewer"]
+
+# VR hand, finger and arm layer videos per hero class, headless batch
+[[bin]]
+name = "client-vr-hands"
+path = "src/bin/client-vr-hands.rs"
+required-features = ["map-viewer"]
+
+# First-person stereo VR frames per hero class (replayed input, simulated runtime clock; OpenXR with
+# the openxr feature), headless batch
+[[bin]]
+name = "client-vr"
+path = "src/bin/client-vr.rs"
+required-features = ["map-viewer"]
+
+# The run / walk stop of every hero class (other player units), headless batch
+[[bin]]
+name = "client-stops"
+path = "src/bin/client-stops.rs"
+required-features = ["map-viewer"]
+
+# The classic turn law on an other player (8-step and 32-step run turns), headless sheet
+[[bin]]
+name = "client-turns"
+path = "src/bin/client-turns.rs"
+required-features = ["map-viewer"]
+
+# The connected heroes wear the server-reported items and cast in their weapon family, headless batch
+[[bin]]
+name = "client-equip"
+path = "src/bin/client-equip.rs"
+required-features = ["map-viewer"]
+
+# The realm screens' 3D stages (character create / select), headless batch
+[[bin]]
+name = "frontend-stage"
+path = "src/bin/frontend-stage.rs"
+required-features = ["map-viewer"]
+
+# Act I void-window batch (before/after the zero-stamp build) on the client host path.
+[[bin]]
+name = "client-map-windows"
+path = "src/bin/client-map-windows.rs"
+required-features = ["map-viewer"]
+
+# order 3: ambient effects that read the camera, probe camera vs host view, several levels in one launch.
+[[bin]]
+name = "client-ambient"
+path = "src/bin/client-ambient.rs"
+required-features = ["map-viewer"]
+
+# Every level planned and its windows produced through the client's generated source.
+[[bin]]
+name = "levels-cover"
+path = "src/bin/levels-cover.rs"
+required-features = ["map-viewer"]
+
+# Hero footstep surface VFX batch (walk / run on path, mud, grass).
+[[bin]]
+name = "client-footprint"
+path = "src/bin/client-footprint.rs"
+required-features = ["map-viewer"]
+
+# vrphase3: the lib test build (t-render) compiles the OpenXR session code too (dev-dependency features apply only
+# to test builds), so the CPU tests and the VR GPU harness reach it without changing normal builds.
+[dev-dependencies]
+d2r-xr = { path = "../d2r-xr", features = ["openxr"] }

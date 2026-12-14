@@ -1,0 +1,3 @@
+# Preserve every reviewed source, metadata and license byte on every checkout.
+# Shell source already has LF; no content transformation is needed here.
+* -text -filter -ident -working-tree-encoding

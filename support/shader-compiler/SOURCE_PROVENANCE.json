@@ -1,0 +1,56 @@
+{
+  "schema": 2,
+  "vkd3d_version": "2.1",
+  "upstream_source_url": "https://dl.winehq.org/vkd3d/source/vkd3d-2.1.tar.xz",
+  "upstream_archive_sha256": "7510146aff2adfb4ae07ab890701a607e5ff7c66e57100cfc9f630ec92eeda6a",
+  "vkd3d_official_git": "https://gitlab.winehq.org/wine/vkd3d.git",
+  "vkd3d_release_tag": "vkd3d-2.1",
+  "vkd3d_release_tag_object": "9b8ae2fea75b427ad019e878edbcf1a89cfc8b93",
+  "vkd3d_release_commit": "fb7f9ff3c1f8d972ee6f1b8c6a92caf6c8ba1e10",
+  "all_upstream_files": 483,
+  "upstream_source_storage": "Acquired build dependency, not committed library source; all483 archive file bytes retained unchanged",
+  "acquisition_script": "AcquireSources.cmake",
+  "default_dependency_root": "<build>/_deps/shader-compiler-source",
+  "spirv_headers_git": "https://github.com/KhronosGroup/SPIRV-Headers.git",
+  "spirv_headers_submodule_name": "shader-compiler-spirv-headers",
+  "spirv_headers_submodule_path": "support/shader-compiler/upstream/SPIRV-Headers",
+  "spirv_headers_declared_commit": "6efe5ae6b7c6ad29da3f2cc3f164b9c3d72b78b1",
+  "spirv_headers_files": 2,
+  "spirv_license_files": 1,
+  "spirv_materialized_bytes": "Pristine LF Git blobs; exact known legacyCRLF local checkouts may be restored to LF only in new staging. Original checkout inputs are never modified.",
+  "spirv_byte_pins": [
+    {
+      "path": "LICENSE",
+      "upstream_sha256": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613",
+      "upstream_bytes": 23503,
+      "legacy_crlf_sha256": "841a6e68e16bfc98db8eca98d7002d4f2b508c56ce865fd6f1726be30ed489eb",
+      "legacy_crlf_bytes": 24005
+    },
+    {
+      "path": "include/spirv/unified1/GLSL.std.450.h",
+      "upstream_sha256": "d18a932ee97c268a57e33134651d554dbe71a5654b975e89e9e9487fa59ac9df",
+      "upstream_bytes": 3087,
+      "legacy_crlf_sha256": "057b8f4286a9ba6f208b47ee381dbf2775bae0d5208caba7166dfc5e7438c60e",
+      "legacy_crlf_bytes": 3202
+    },
+    {
+      "path": "include/spirv/unified1/spirv.h",
+      "upstream_sha256": "89d2d87a097c2d6bca8422586122d5c1c5fee51adcc7faea4ada066a347896ce",
+      "upstream_bytes": 327909,
+      "legacy_crlf_sha256": "13bacb13f7eb32a7a4cd219dc6a81579fcbc9072f66f036ee38621b5f4466512",
+      "legacy_crlf_bytes": 333640
+    }
+  ],
+  "vendor_hash_inventory": "VENDOR_SHA256SUMS",
+  "hash_inventory_scope": "486 dependency files below the selected acquired source root, not tracked vendor files",
+  "compiler_license": "LGPL-2.1-or-later",
+  "retained_notices": [
+    "notices/COPYING.vkd3d",
+    "notices/LICENSE.vkd3d",
+    "notices/LICENSE.SPIRV-Headers"
+  ],
+  "restricted_module": "19 upstream C inputs plus unchanged authored guard with3 explicit aborts; hash-gated DXBC_TPF clients only, not full HLSL compiler",
+  "source_delivery": "Preserve exact upstream source, notices and authored glue when meeting LGPL obligations; URLs/submodule links alone do not complete a distribution/source-offer plan.",
+  "native_binaries_included": false,
+  "game_data_included": false
+}

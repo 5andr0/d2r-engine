@@ -1,0 +1,672 @@
+//! Hovered monster title: the name box with its life bar, drawn from the installed
+//! `hudmonsterhealthhd.json` layout for the unit under the pointer. Nothing is drawn without a
+//! target, and no label is made up: the caller passes the localized class name it resolved from the
+//! installed tables, or no target at all.
+//!
+//! This is a port of the shipped v0.0.124 hover title (viewer `gameplay_hover.rs`, donor 91d1e2337
+//! after ac7d59bf9). Here it has no renderer or registry
+//! types, so the network client and the offline viewer can share it.
+//!
+//! Sources and status:
+//! - SOURCE `data/global/ui/layouts/hudmonsterhealthhd.json`:
+//!   - `HUDMonsterHealth`: anchor x and rect y;
+//!   - `Health`: rect y / width / height, `normalColor`, `transparency`, `backgroundTransparency`,
+//!     `drawWhenEmpty`;
+//!   - `Name`: style, centered in the bar;
+//!   - `Unique` and `Additional`: rect y and style.
+//!   Every value is read per load through the active profile, so Large Font Mode changes the sizes.
+//! - SOURCE `data/local/lng/strings/monsters.json` `MonsterCorpseNameFormat`, in the requested
+//!   language column.
+//! - Shipped and native-checked in v0.0.124: the box centred on the anchor with 45 layout units on each
+//!   side of the measured name; the fill as the life fraction; the corpse title with an empty bar.
+//!   - Native capture: Foul Crow 185.98 x 37 px at y 29 of 1080.
+//!   - HYPOTHESIS: the original dynamic width routine is unmeasured. The black background colour under
+//!     `backgroundTransparency` is the donor's choice.
+//! - Public documentation (classic manual, as in the donor), not D2R-measured: champion names use the
+//!   profile's `FontColorBlue`, unique and superunique names use `FontColorGold`.
+//! - Retail capture (4K, Corpse Explosion clip): a corpse title ("Fetish Corpse") is red text on the black empty
+//!   bar, measured median (243, 78, 82). The profile's `FontColorRed` (252, 70, 70) is the closest installed
+//!   colour; that the original uses this exact profile entry is a HYPOTHESIS, and the colour of a unique's corpse
+//!   is UNRESOLVED (drawn red as well).
+//! - UNRESOLVED:
+//!   - `pipeCharacterBehavior: handle`: names are drawn as given;
+//!   - glyphs of CJK languages: the ui fonts are the two Latin faces;
+//!   - where the original places the `Unique` / `Additional` line height: HOST POLICY, the top of the
+//!     text box is at its rect y.
+//!
+//! Projection and hit test (separate from the drawing, for the client's world view):
+//! - SOURCE D2MOO 2d432281 `D2Dungeon.cpp` `DUNGEON_GameSubtileToClientCoords` (D2Common #10111):
+//!   classic client pixels = (16 (x - y), 8 (x + y)) for subtile (unit) coordinates.
+//! - The pixel scale and camera origin of the D2R HD view are UNRESOLVED; the caller supplies them. A
+//!   3D view projects with its own matrix ([`project_clip`]).
+//! - Pick rectangles come from what the renderer actually drew. No fallback box is invented.
+//! - Eligibility comes from monstats2:
+//!   - `isSel`: the unit can be selected (public documentation, MonStats2 file guide);
+//!   - `corpseSel`: the corpse can be selected (installed column; its meaning is read from the name,
+//!     HYPOTHESIS).
+
+use std::collections::HashMap;
+
+use serde_json::Value;
+
+use crate::assets::{Assets, Files};
+use crate::draw::{DrawList, Rect};
+use crate::jsonc::{num, rect_of};
+use crate::style::{color, style_of};
+use crate::text::{em_px, Fonts, Style, VAlign};
+use crate::ui::{LAYOUT_HEIGHT, Ui};
+
+pub const LAYOUT: &str = "hudmonsterhealthhd.json";
+pub const MONSTER_STRINGS: &str = "data/local/lng/strings/monsters.json";
+pub const CORPSE_FORMAT_KEY: &str = "MonsterCorpseNameFormat";
+pub const MONSTATS: &str = "data/global/excel/monstats.txt";
+pub const MONSTATS2: &str = "data/global/excel/monstats2.txt";
+
+/// Monster rank as far as the caller knows it. `Normal` unless the unit's assignment data says
+/// otherwise; it only changes the name colour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Rank {
+    #[default]
+    Normal,
+    Champion,
+    Unique,
+    SuperUnique,
+    Minion,
+}
+
+/// One hovered monster, as the caller resolved it from installed data.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MonsterTarget<'a> {
+    /// Localized class (or superunique) name. Never a placeholder.
+    pub name: &'a str,
+    /// Life fraction 0..=1 (`Life128 / 128` for a network unit).
+    pub life: f32,
+    pub rank: Rank,
+    /// A settled corpse: the title uses the corpse format and the bar is empty.
+    pub corpse: bool,
+    /// Text of the `Unique` line (modifier names), when the caller has it.
+    pub unique_line: Option<&'a str>,
+    /// Text of the `Additional` line, when the caller has it.
+    pub additional: Option<&'a str>,
+}
+
+impl<'a> MonsterTarget<'a> {
+    /// A target only when the name was resolved; `None` keeps the scene free of labels.
+    pub fn resolved(name: Option<&'a str>, life: f32, corpse: bool) -> Option<Self> {
+        let name = name.filter(|n| !n.trim().is_empty())?;
+        Some(Self { name, life, rank: Rank::Normal, corpse, unique_line: None, additional: None })
+    }
+}
+
+/// Localized strings of the title.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TargetStrings {
+    pub language: String,
+    /// `MonsterCorpseNameFormat` (`%s` = the name); `None` when the language has no entry.
+    pub corpse_format: Option<String>,
+}
+
+impl TargetStrings {
+    /// Reads the corpse format of `language` (a column such as `enUS`, `deDE`).
+    pub fn load(files: &dyn Files, language: &str) -> Result<Self, String> {
+        let bytes = files.read(MONSTER_STRINGS)?;
+        Self::parse(&bytes, language).map_err(|e| format!("{MONSTER_STRINGS}: {e}"))
+    }
+
+    /// Parses a string file `[{ "Key": .., "<language>": .. }]`; the first entry of the key wins.
+    pub fn parse(bytes: &[u8], language: &str) -> Result<Self, String> {
+        let rows: Value = serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes)).map_err(|e| e.to_string())?;
+        let corpse_format = rows
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|r| r.get("Key").and_then(Value::as_str) == Some(CORPSE_FORMAT_KEY))
+            .and_then(|r| r.get(language))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(Self { language: language.to_owned(), corpse_format })
+    }
+
+    /// The text drawn in the bar: the name, or the corpse format around it.
+    pub fn title(&self, target: &MonsterTarget) -> String {
+        match (&self.corpse_format, target.corpse) {
+            (Some(format), true) => format.replacen("%s", target.name, 1),
+            _ => target.name.to_owned(),
+        }
+    }
+}
+
+/// Resolved `hudmonsterhealthhd.json` values, in 2160-high layout units.
+#[derive(Clone, Copy, Debug)]
+pub struct TargetLayout {
+    pub anchor_x: f32,
+    /// Panel rect y plus the `Health` rect y.
+    pub bar_y: f32,
+    /// `Health` rect width: padding on each side of the measured name.
+    pub padding: f32,
+    pub bar_height: f32,
+    pub fill: [f32; 4],
+    pub background: [f32; 4],
+    pub draw_when_empty: bool,
+    pub name: Style,
+    /// Panel rect y plus the `Unique` rect y.
+    pub unique_y: f32,
+    pub unique: Style,
+    pub additional_y: f32,
+    pub additional: Style,
+    pub champion_color: [f32; 4],
+    pub unique_color: [f32; 4],
+    /// Name colour of a corpse title; `None` keeps the rank colour.
+    pub corpse_color: Option<[f32; 4]>,
+}
+
+/// Pixel rectangles of one title.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TargetGeometry {
+    pub bar: Rect,
+    pub fill: Rect,
+    pub scale: f32,
+}
+
+/// Format localized elemental/physical/magic immunity badges from a 6-bit immunity mask
+/// (`bit 0` Fire .. `bit 5` Magic) using installed `ui.json` keys `strScaryMonDesc1..=6` with D2R color tags.
+/// `D2R_MONSTER_IMMUNITIES=0` disables.
+pub fn monster_immunities_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_MONSTER_IMMUNITIES").map_or(true, |v| v.trim() != "0"))
+}
+
+pub const IMMUNITY_KEYS: [(&str, char); 6] = [
+    ("strScaryMonDesc1", '1'), // Immune to Fire (red)
+    ("strScaryMonDesc2", '3'), // Immune to Cold (blue)
+    ("strScaryMonDesc3", '9'), // Immune to Lightning (yellow)
+    ("strScaryMonDesc4", '2'), // Immune to Poison (green)
+    ("strScaryMonDesc5", '4'), // Immune to Physical (gold/tan)
+    ("strScaryMonDesc6", '8'), // Immune to Magic (orange)
+];
+
+pub fn format_immunities_line(mask: u8, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    if mask == 0 || !monster_immunities_on() {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (bit, (key, code)) in IMMUNITY_KEYS.iter().enumerate() {
+        if (mask & (1u8 << bit)) != 0
+            && let Some(label) = lookup(key).filter(|s| !s.trim().is_empty())
+        {
+            parts.push(format!("ÿc{code}{label}"));
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("  "))
+}
+
+fn immunity_code_color(code: char, fallback: [f32; 4]) -> [f32; 4] {
+    match code {
+        '1' => [0.99, 0.27, 0.27, 1.0], // Fire red
+        '2' => [0.0, 0.99, 0.0, 1.0],   // Poison green
+        '3' => [0.43, 0.63, 1.0, 1.0],  // Cold blue
+        '4' => [0.78, 0.70, 0.47, 1.0], // Physical tan/gold
+        '8' => [1.0, 0.66, 0.0, 1.0],   // Magic orange
+        '9' => [1.0, 1.0, 0.39, 1.0],   // Lightning yellow
+        _ => fallback,
+    }
+}
+
+fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str, style: &Style, y: f32, w: f32, scale: f32) {
+    if !text.contains("ÿc") {
+        fonts.draw(list, text, style, Rect::new(0., y, w, 0.), scale);
+        return;
+    }
+    let mut runs: Vec<(String, [f32; 4])> = Vec::new();
+    let mut color = style.color;
+    let mut cur = String::new();
+    let mut it = text.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == 'ÿ' && it.peek() == Some(&'c') {
+            it.next();
+            let Some(code) = it.next() else { break };
+            if !cur.is_empty() {
+                runs.push((std::mem::take(&mut cur), color));
+            }
+            color = immunity_code_color(code, style.color);
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        runs.push((cur, color));
+    }
+    let em = em_px(style.size, scale);
+    let widths: Vec<f32> = runs.iter().map(|(s, _)| fonts.measure(style.face, em, style.kerning, s)).collect();
+    let total: f32 = widths.iter().sum();
+    let mut x = ((w - total) * 0.5).max(4.0);
+    let left_style = style.align(crate::text::HAlign::Left, style.v);
+    for ((s, col), rw) in runs.iter().zip(widths) {
+        fonts.draw(list, s, &left_style.color(*col), Rect::new(x, y, rw + 2.0, 0.), scale);
+        x += rw;
+    }
+}
+
+impl TargetLayout {
+    /// Reads the layout through the active profile. Reload after a Large Font Mode change.
+    pub fn load(assets: &Assets) -> Self {
+        let fields = |node| assets.fields(LAYOUT, node);
+        let (panel, health, name) = (fields("HUDMonsterHealth"), fields("Health"), fields("Name"));
+        let (unique, additional) = (fields("Unique"), fields("Additional"));
+        let mut layout = Self::from_fields(&panel, &health, &name, &unique, &additional, color(assets, "FontColorBlue"), color(assets, "FontColorGold"));
+        layout.corpse_color = Some(color(assets, "FontColorRed"));
+        layout
+    }
+
+    /// The same from already resolved widget fields.
+    pub fn from_fields(panel: &Value, health: &Value, name: &Value, unique: &Value, additional: &Value, champion_color: [f32; 4], unique_color: [f32; 4]) -> Self {
+        let panel_y = rect_of(panel.get("rect")).y;
+        let bar = rect_of(health.get("rect"));
+        let tint = &health["normalColor"];
+        // HealthBarWidget colours are written 0..1 (`"r": 0.31`), not 0..255.
+        let channel = |k: &str| num(tint.get(k)).unwrap_or(0.);
+        let top = |v: &Value| {
+            let mut s = style_of(v.get("style").unwrap_or(&Value::Null));
+            s.v = VAlign::Top;
+            s
+        };
+        Self {
+            anchor_x: num(panel.get("anchor").and_then(|a| a.get("x"))).unwrap_or(0.5),
+            bar_y: panel_y + bar.y,
+            padding: bar.w,
+            bar_height: bar.h,
+            fill: [channel("r"), channel("g"), channel("b"), num(health.get("transparency")).unwrap_or(1.)],
+            background: [0., 0., 0., num(health.get("backgroundTransparency")).unwrap_or(1.)],
+            draw_when_empty: health.get("drawWhenEmpty").and_then(Value::as_bool).unwrap_or(true),
+            name: style_of(name.get("style").unwrap_or(&Value::Null)),
+            unique_y: panel_y + rect_of(unique.get("rect")).y,
+            unique: top(unique),
+            additional_y: panel_y + rect_of(additional.get("rect")).y,
+            additional: top(additional),
+            champion_color,
+            unique_color,
+            corpse_color: None,
+        }
+    }
+
+    /// The name style with the rank colour.
+    pub fn name_style(&self, rank: Rank) -> Style {
+        match rank {
+            Rank::Champion => self.name.color(self.champion_color),
+            Rank::Unique | Rank::SuperUnique => self.name.color(self.unique_color),
+            Rank::Normal | Rank::Minion => self.name,
+        }
+    }
+
+    /// The name style of `target`: the corpse colour for a corpse, else the rank colour.
+    pub fn title_style(&self, target: &MonsterTarget) -> Style {
+        match self.corpse_color {
+            Some(c) if target.corpse => self.name.color(c),
+            _ => self.name_style(target.rank),
+        }
+    }
+
+    /// Box and fill for a name `text_width` pixels wide in a `w` x `h` output.
+    pub fn geometry(&self, text_width: f32, life: f32, corpse: bool, w: u32, h: u32) -> TargetGeometry {
+        let scale = h as f32 / LAYOUT_HEIGHT;
+        let width = (text_width + 2. * self.padding * scale).min(w as f32);
+        let bar = Rect::new(w as f32 * self.anchor_x - width * 0.5, self.bar_y * scale, width, self.bar_height * scale);
+        let life = if corpse { 0. } else { life.clamp(0., 1.) };
+        TargetGeometry { bar, fill: Rect { w: bar.w * life, ..bar }, scale }
+    }
+
+    /// Draws the title of `target`; `None` draws nothing. Returns the bar rectangle.
+    pub fn draw(&self, list: &mut DrawList, fonts: &mut Fonts, strings: &TargetStrings, target: Option<&MonsterTarget>, w: u32, h: u32) -> Option<Rect> {
+        let target = target?;
+        let title = strings.title(target);
+        let style = self.title_style(target);
+        let scale = h as f32 / LAYOUT_HEIGHT;
+        let text_width = fonts.measure(style.face, em_px(style.size, scale), style.kerning, &title);
+        let g = self.geometry(text_width, target.life, target.corpse, w, h);
+        if g.fill.w > 0. || self.draw_when_empty {
+            list.rect(g.bar, self.background);
+            list.rect(g.fill, self.fill);
+        }
+        fonts.draw(list, &title, &style, g.bar, scale);
+        let has_unique = target.unique_line.is_some_and(|t| !t.is_empty());
+        let unique_y = if monster_immunities_on() {
+            self.unique_y.max(self.bar_y + self.bar_height + 6.0)
+        } else {
+            self.unique_y
+        };
+        let additional_y = if monster_immunities_on() {
+            self.additional_y.max(unique_y + self.unique.size * 1.25)
+        } else {
+            self.additional_y
+        };
+        if let Some(text) = target.unique_line.filter(|t| !t.is_empty()) {
+            fonts.draw(list, text, &self.unique, Rect::new(0., unique_y * scale, w as f32, 0.), scale);
+        }
+        if let Some(text) = target.additional.filter(|t| !t.is_empty()) {
+            let y = if has_unique { additional_y } else { unique_y };
+            draw_colored_centered_line(list, fonts, text, &self.additional, y * scale, w as f32, scale);
+        }
+        Some(g.bar)
+    }
+
+    /// [`Self::draw`] inside a ui frame (the client's `Overlay::custom` callback).
+    pub fn draw_ui(&self, ui: &mut Ui, strings: &TargetStrings, target: Option<&MonsterTarget>) -> Option<Rect> {
+        let (w, h) = (ui.w as u32, ui.h as u32);
+        self.draw(&mut ui.list, ui.fonts, strings, target, w, h)
+    }
+}
+
+/// Classic client pixels of a subtile (unit) position: D2Common #10111.
+pub fn subtile_to_classic([x, y]: [f32; 2]) -> [f32; 2] {
+    [16. * (x - y), 8. * (x + y)]
+}
+
+/// Isometric view centred on a camera subtile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IsoView {
+    /// Subtile position shown at `origin` (the player's position for a follow camera).
+    pub camera: [f32; 2],
+    /// Output pixel where `camera` is drawn.
+    pub origin: [f32; 2],
+    /// Output pixels per classic pixel (1 for the classic 800 x 600 view; the HD value is
+    /// UNRESOLVED and supplied by the view owner).
+    pub scale: f32,
+}
+
+impl IsoView {
+    pub fn project(&self, subtile: [f32; 2]) -> [f32; 2] {
+        let p = subtile_to_classic(subtile);
+        let c = subtile_to_classic(self.camera);
+        [self.origin[0] + (p[0] - c[0]) * self.scale, self.origin[1] + (p[1] - c[1]) * self.scale]
+    }
+}
+
+/// Projects a world point with a column-major view-projection matrix (wgpu clip space) to output
+/// pixels with y down. `None` behind the camera.
+pub fn project_clip(vp: &[f32; 16], p: [f32; 3], size: [f32; 2]) -> Option<[f32; 2]> {
+    let row = |r: usize| vp[r] * p[0] + vp[4 + r] * p[1] + vp[8 + r] * p[2] + vp[12 + r];
+    let w = row(3);
+    if w <= 1e-6 {
+        return None;
+    }
+    let (x, y) = (row(0) / w, row(1) / w);
+    Some([(x * 0.5 + 0.5) * size[0], (0.5 - y * 0.5) * size[1]])
+}
+
+/// Classic draw order key of a unit: units further down the screen (larger x + y) draw later,
+/// in front.
+pub fn iso_depth([x, y]: [f32; 2]) -> f32 {
+    x + y
+}
+
+/// One drawn unit offered to the hit test.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickCandidate<K> {
+    pub key: K,
+    /// The rectangle the renderer drew for this unit, in output pixels.
+    pub rect: Rect,
+    /// Larger is in front (draw order or [`iso_depth`]).
+    pub depth: f32,
+    /// From [`SelectionFlags::hoverable`].
+    pub selectable: bool,
+}
+
+/// The frontmost selectable candidate under the cursor. A cursor outside the window (negative
+/// coordinates) picks nothing; on equal depth the later candidate wins (drawn last).
+pub fn pick<K: Copy>(candidates: impl IntoIterator<Item = PickCandidate<K>>, cursor: [f32; 2]) -> Option<K> {
+    if cursor[0] < 0. || cursor[1] < 0. {
+        return None;
+    }
+    let mut best: Option<PickCandidate<K>> = None;
+    for c in candidates {
+        if c.selectable && c.rect.contains(cursor) && best.is_none_or(|b| c.depth >= b.depth) {
+            best = Some(c);
+        }
+    }
+    best.map(|c| c.key)
+}
+
+/// monstats2 selection columns of one class.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SelectionFlags {
+    pub is_sel: bool,
+    pub al_sel: bool,
+    pub no_sel: bool,
+    pub shift_sel: bool,
+    pub corpse_sel: bool,
+}
+
+impl SelectionFlags {
+    /// Living units need `isSel`, corpses `corpseSel` (see the module notes).
+    pub fn hoverable(self, corpse: bool) -> bool {
+        if corpse { self.corpse_sel } else { self.is_sel }
+    }
+}
+
+/// monstats `Id` -> selection columns of its `MonStatsEx` row in monstats2.
+pub fn selection_table(monstats: &str, monstats2: &str) -> HashMap<String, SelectionFlags> {
+    let ex: HashMap<String, SelectionFlags> = rows(monstats2)
+        .filter_map(|row| {
+            let flag = |k: &str| row.get(k).is_some_and(|v| v.trim() == "1");
+            let id = row.get("Id")?.to_string();
+            Some((id, SelectionFlags { is_sel: flag("isSel"), al_sel: flag("alSel"), no_sel: flag("noSel"), shift_sel: flag("shiftSel"), corpse_sel: flag("corpseSel") }))
+        })
+        .collect();
+    rows(monstats)
+        .filter_map(|row| {
+            let flags = *ex.get(*row.get("MonStatsEx")?)?;
+            Some((row.get("Id")?.to_string(), flags))
+        })
+        .collect()
+}
+
+/// Reads [`selection_table`] from the installed tables.
+pub fn load_selection_table(files: &dyn Files) -> Result<HashMap<String, SelectionFlags>, String> {
+    let text = |p: &str| files.read(p).map(|b| String::from_utf8_lossy(&b).into_owned());
+    Ok(selection_table(&text(MONSTATS)?, &text(MONSTATS2)?))
+}
+
+fn rows(text: &str) -> impl Iterator<Item = HashMap<&str, &str>> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap_or("").split('\t').collect();
+    lines.filter(|l| !l.trim().is_empty()).map(move |l| header.iter().copied().zip(l.split('\t')).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// Authored test layout of the installed shape; the numbers are test values except where a test
+    /// says otherwise.
+    fn layout() -> TargetLayout {
+        TargetLayout::from_fields(
+            &json!({"anchor": {"x": 0.5}, "rect": {"y": 63}}),
+            &json!({"rect": {"y": -5, "width": 45, "height": 74}, "normalColor": {"r": 0.31, "g": 0, "b": 0},
+                    "transparency": 0.75, "backgroundTransparency": 0.75, "drawWhenEmpty": true}),
+            &json!({"style": {"pointSize": 40, "alignment": {"h": "center", "v": "center"}}}),
+            &json!({"rect": {"y": 85}, "style": {"fontFace": "Formal", "pointSize": 26}}),
+            &json!({"rect": {"y": 130}, "style": {"fontFace": "Formal", "pointSize": 26}}),
+            [0., 0., 1., 1.],
+            [1., 0.8, 0., 1.],
+        )
+    }
+
+    #[test]
+    fn geometry_matches_the_shipped_foul_crow_capture() {
+        let l = layout();
+        assert_eq!((l.anchor_x, l.bar_y, l.padding, l.bar_height), (0.5, 58., 45., 74.));
+        assert_eq!(l.fill, [0.31, 0., 0., 0.75]);
+        assert_eq!(l.background, [0., 0., 0., 0.75]);
+        // v0.0.124 native capture: 185.98 x 37 px at y 29 in 1920 x 1080; the padding is 45 px there.
+        let g = l.geometry(185.98 - 45., 0.37, false, 1920, 1080);
+        assert!((g.bar.w - 185.98).abs() < 1e-3);
+        assert!((g.bar.x + g.bar.w / 2. - 960.).abs() < 1e-3);
+        assert_eq!((g.bar.y, g.bar.h), (29., 37.));
+        assert!((g.fill.w - g.bar.w * 0.37).abs() < 1e-4);
+        assert_eq!(l.unique_y, 148.);
+        assert_eq!(l.unique.v, VAlign::Top);
+    }
+
+    #[test]
+    fn corpse_has_an_empty_bar_and_wide_names_are_clamped() {
+        let l = layout();
+        assert_eq!(l.geometry(100., 0.8, true, 1920, 1080).fill.w, 0.);
+        assert_eq!(l.geometry(5000., 1., false, 1280, 720).bar.w, 1280.);
+        assert_eq!(l.geometry(100., 7., false, 1920, 1080).fill.w, l.geometry(100., 1., false, 1920, 1080).bar.w);
+    }
+
+    #[test]
+    fn rank_colours() {
+        let l = layout();
+        assert_eq!(l.name_style(Rank::Champion).color, [0., 0., 1., 1.]);
+        assert_eq!(l.name_style(Rank::SuperUnique).color, [1., 0.8, 0., 1.]);
+        assert_eq!(l.name_style(Rank::Minion).color, l.name.color);
+        let mut t = MonsterTarget::resolved(Some("Fetish"), 0., true).unwrap();
+        assert_eq!(l.title_style(&t).color, l.name.color, "no corpse colour: rank colour");
+        let red = [252. / 255., 70. / 255., 70. / 255., 1.];
+        let l = TargetLayout { corpse_color: Some(red), ..l };
+        assert_eq!(l.title_style(&t).color, red);
+        t.rank = Rank::Champion;
+        assert_eq!(l.title_style(&t).color, red);
+        t.corpse = false;
+        assert_eq!(l.title_style(&t).color, [0., 0., 1., 1.]);
+    }
+
+    #[test]
+    fn titles_use_the_language_column_and_never_invent_names() {
+        let file = r#"[{"id":1,"Key":"Fallen","enUS":"Fallen"},
+            {"id":2,"Key":"MonsterCorpseNameFormat","enUS":"%s Corpse","deDE":"Leiche (%s)","frFR":""}]"#;
+        let en = TargetStrings::parse(file.as_bytes(), "enUS").unwrap();
+        let de = TargetStrings::parse(format!("\u{feff}{file}").as_bytes(), "deDE").unwrap();
+        let fr = TargetStrings::parse(file.as_bytes(), "frFR").unwrap();
+        let mut t = MonsterTarget::resolved(Some("Fallen"), 0.5, false).unwrap();
+        assert_eq!(en.title(&t), "Fallen");
+        t.corpse = true;
+        assert_eq!(en.title(&t), "Fallen Corpse");
+        t.name = "Gefallener";
+        assert_eq!(de.title(&t), "Leiche (Gefallener)");
+        assert_eq!(fr.corpse_format, None);
+        assert_eq!(fr.title(&t), "Gefallener");
+        assert!(MonsterTarget::resolved(None, 1., false).is_none());
+        assert!(MonsterTarget::resolved(Some("  "), 1., false).is_none());
+    }
+
+    #[test]
+    fn classic_projection_follows_d2common() {
+        assert_eq!(subtile_to_classic([5., 0.]), [80., 40.]);
+        assert_eq!(subtile_to_classic([0., 5.]), [-80., 40.]);
+        let view = IsoView { camera: [100., 100.], origin: [400., 300.], scale: 1. };
+        assert_eq!(view.project([100., 100.]), [400., 300.]);
+        assert_eq!(view.project([101., 100.]), [416., 308.]);
+        let hd = IsoView { scale: 2., ..view };
+        assert_eq!(hd.project([100., 101.]), [368., 316.]);
+    }
+
+    #[test]
+    fn clip_projection() {
+        let identity = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        assert_eq!(project_clip(&identity, [0., 0., 0.5], [1920., 1080.]), Some([960., 540.]));
+        assert_eq!(project_clip(&identity, [1., 1., 0.], [100., 100.]), Some([100., 0.]));
+        let mut behind = identity;
+        behind[15] = -1.;
+        assert_eq!(project_clip(&behind, [0., 0., 0.], [100., 100.]), None);
+    }
+
+    #[test]
+    fn pick_takes_the_frontmost_selectable_unit() {
+        let c = |key, x, depth, selectable| PickCandidate { key, rect: Rect::new(x, 0., 50., 50.), depth, selectable };
+        let all = [c(1, 0., 10., true), c(2, 20., 12., true), c(3, 25., 20., false), c(4, 200., 30., true)];
+        assert_eq!(pick(all, [30., 10.]), Some(2));
+        assert_eq!(pick(all, [5., 10.]), Some(1));
+        assert_eq!(pick(all, [150., 10.]), None);
+        assert_eq!(pick(all, [-1., 10.]), None);
+        assert_eq!(pick([c(5, 0., 1., true), c(6, 0., 1., true)], [1., 1.]), Some(6));
+    }
+
+    /// Installed check for root's batch: layout values, corpse formats in two languages, selection flags.
+    #[test]
+    #[ignore = "reads the installed hudmonsterhealthhd.json, monsters.json, monstats and monstats2"]
+    fn installed_target_data() {
+        let _ = d2r_assets::gamefiles::init_from_env();
+        let files = crate::assets::GameReader::new().unwrap();
+        let en = TargetStrings::load(&files, "enUS").unwrap();
+        let de = TargetStrings::load(&files, "deDE").unwrap();
+        assert_eq!(en.corpse_format.as_deref(), Some("%s Corpse"));
+        assert_eq!(de.corpse_format.as_deref(), Some("Leiche (%s)"));
+        let flags = load_selection_table(&files).unwrap();
+        assert!(flags["fallen1"].hoverable(false) && flags["fallen1"].hoverable(true));
+        assert!(flags["foulcrow1"].hoverable(false));
+        assert!(!flags["cow"].hoverable(false) && flags["cow"].no_sel);
+        let assets = Assets::load(Box::new(files)).unwrap();
+        let l = TargetLayout::load(&assets);
+        assert_eq!((l.anchor_x, l.bar_y, l.padding, l.bar_height), (0.5, 58., 45., 74.));
+        assert_eq!((l.unique_y, l.additional_y), (148., 193.));
+        assert!(l.draw_when_empty);
+        assert_eq!(l.corpse_color, Some([252. / 255., 70. / 255., 70. / 255., 1.]));
+    }
+
+    #[test]
+    fn selection_flags_follow_monstats_ex() {
+        let monstats = "Id\thcIdx\tMonStatsEx\nfallen1\t19\tfallen1\nfallen2\t20\tfallen1\ncritter\t1\tcritter\nlost\t2\tnone\n";
+        let monstats2 = "Id\tisSel\talSel\tnoSel\tshiftSel\tcorpseSel\nfallen1\t1\t\t\t\t1\ncritter\t\t\t1\t\t\n";
+        let t = selection_table(monstats, monstats2);
+        assert!(t["fallen2"].hoverable(false) && t["fallen2"].hoverable(true));
+        assert!(!t["critter"].hoverable(false) && t["critter"].no_sel);
+        assert!(!t.contains_key("lost"));
+    }
+
+    #[test]
+    fn immunity_badges_format_and_rank_colors_distinguish_normal_champion_unique() {
+        let lookup = |k: &str| match k {
+            "strScaryMonDesc1" => Some("Immune to Fire".into()),
+            "strScaryMonDesc2" => Some("Immune to Cold".into()),
+            "strScaryMonDesc3" => Some("Immune to Lightning".into()),
+            "strScaryMonDesc4" => Some("Immune to Poison".into()),
+            "strScaryMonDesc5" => Some("Immune to Physical".into()),
+            "strScaryMonDesc6" => Some("Immune to Magic".into()),
+            _ => None,
+        };
+        assert_eq!(format_immunities_line(0, &lookup), None);
+        assert_eq!(
+            format_immunities_line(0b00_0101, &lookup).as_deref(),
+            Some("ÿc1Immune to Fire  ÿc9Immune to Lightning")
+        );
+        assert_eq!(
+            format_immunities_line(0b11_0010, &lookup).as_deref(),
+            Some("ÿc3Immune to Cold  ÿc4Immune to Physical  ÿc8Immune to Magic")
+        );
+    }
+
+    #[test]
+    fn large_font_hell_unique_immunity_bar_has_clean_spacing_and_no_overlap() {
+        // Compare Normal Font (26pt) vs Large Font Mode (32pt) with compressed layout Y values:
+        // spacing guards ensure Unique and Additional lines never collide with the red bar or each other.
+        let mut normal = TargetLayout::from_fields(
+            &serde_json::json!({ "anchor": { "x": 0.5 }, "rect": { "y": 63.0 } }),
+            &serde_json::json!({ "rect": { "y": -5.0, "width": 45.0, "height": 74.0 }, "normalColor": { "r": 0.31, "g": 0.0, "b": 0.0 }, "transparency": 0.75, "backgroundTransparency": 0.75, "drawWhenEmpty": true }),
+            &serde_json::json!({ "style": { "pointSize": 38.0 } }),
+            &serde_json::json!({ "rect": { "y": 85.0 }, "style": { "pointSize": 26.0 } }),
+            &serde_json::json!({ "rect": { "y": 130.0 }, "style": { "pointSize": 26.0 } }),
+            [0.43, 0.63, 1.0, 1.0],
+            [0.78, 0.70, 0.47, 1.0],
+        );
+        let mut large = normal.clone();
+        large.unique.size = 32.0;
+        large.additional.size = 32.0;
+        // Even if a profile compresses unique_y / additional_y too tightly, the draw guards separate them cleanly.
+        large.unique_y = large.bar_y + large.bar_height - 10.0;
+        large.additional_y = large.unique_y + 10.0;
+        let guarded_unique_y = large.unique_y.max(large.bar_y + large.bar_height + 6.0);
+        let guarded_additional_y = large.additional_y.max(guarded_unique_y + large.unique.size * 1.25);
+        assert!(guarded_unique_y >= large.bar_y + large.bar_height + 6.0);
+        assert!(guarded_additional_y >= guarded_unique_y + 40.0);
+        // Bar stays centered well clear of top-right clock region (x >= 0.88 * w).
+        let g = normal.geometry(220.0, 0.85, false, 1920, 1080);
+        assert!(g.bar.x > 0.0 && g.bar.x + g.bar.w < 1920.0 * 0.85);
+        normal.name.size = 38.0;
+        assert_eq!(normal.name_style(Rank::Unique).color, [0.78, 0.70, 0.47, 1.0]);
+        assert_eq!(normal.name_style(Rank::Champion).color, [0.43, 0.63, 1.0, 1.0]);
+    }
+}

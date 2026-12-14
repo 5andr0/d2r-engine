@@ -1,0 +1,1888 @@
+//! The missiles of the server's trap
+//! monsters in the connected client.
+//!
+//! The trap is a server monster (monstats chargeboltsentry, lightningsentry, infernosentry, deathsentry,
+//! wakeofdestruction; AI AssassinSentry / DeathSentry). It attacks through the monster skill path, which sends `0x4C`
+//! (skill on a unit) or `0x4D` (skill at a point) and no missile packet, so the client draws the skill's missiles from
+//! that message, as for the hydra (`hydra::server`). The d2r-client trap watch pushes one [`TrapCast`]
+//! per message; [`trap_frame`] starts the program units at the trap's external unit.
+//!
+//! SOURCE (installed tables, read at the first cast of a skill and level):
+//! - skills.txt 306 BoltSentry: srvdofunc 17 (the Charged Bolt server function), srvmissilea sentrychargedbolt,
+//!   cltdofunc 23, calc1 `ln12 + skill('Shock Field'.blvl)/skill('Charged Bolt Sentry'.par6)`, Param1 5, Param2 0.
+//!   The bolts run the approved Charged Bolt 38 paths (`chargedbolt`: lanes, seeds, lifetime cap, heading).
+//!   The count drawn is the `ln12` term (skillcalc `par1+(lvl-1)*par2`, the level from the message). The Shock Field
+//!   term needs the trap owner's Shock Field base level, which the client is not sent for a monster: UNRESOLVED
+//!   (the drawn count is the lower bound).
+//! - skills.txt 313 sentry lightning: no srvdofunc, srvmissile sentrylightningbolt (Vel 30, Light 4, pCltDoFunc 8,
+//!   Range `10 + (lvl * 2)` evaluated at the message level): one straight missile from the trap toward the target,
+//!   the program's ribbon spanning the emission point and the moving owner (the lightning HYPOTHESIS).
+//! - skills.txt 324 death sentry ltng: srvmissile sentrylightningbolt2, the same row values and the same installed
+//!   program (Lightning.particles) as 313, drawn the same way.
+//! - skills.txt 281 Wake Of Destruction Sentry: srvdofunc 125 / cltdofunc 70 (`SKILLS_SrvDo125_WakeOfDestruction`,
+//!   `MISSMODE_SrvDo31_WakeOfDestructionMaker_BaalColdMaker`, pinned D2MOO classic source; D2R parity HYPOTHESIS).
+//!   `wake of destruction maker` (Vel 10, Range `25 + (lvl * 2)`) moves straight along `fwd`; on each subtile cell
+//!   crossing (`D2Common_10234`) it spawns two `wake of destruction` submissiles (Vel 8, Range 20) moving along
+//!   `+perp` and `-perp`. Both resolve via `ground_fire_small.json` `UnitSourceSkillFilterComponent`
+//!   `"Wake of Destruction Sentry"` to `vfx_ground_fire_small_WD.particles`.
+//! - skills.txt 311 mon inferno sentry: srvstfunc 53 / srvdofunc 95 / cltdofunc 77 (`SKILLS_SrvSt53_MonInferno`,
+//!   `SKILLS_SrvDo095_MonInferno`, pinned D2MOO classic source; D2R parity HYPOTHESIS). Fires `inferno sentry 1`
+//!   (Vel 12, `flamethrower.json` `"mon inferno sentry"` -> `vfx_flamethrower.particles`, offset `[0, 5, 0]`) every
+//!   `calc3` (3) ticks for `calc2` (`par1 + skill('Wake of Fire Sentry'.blvl)`) ticks, with each flame's range set to
+//!   `calc1` (`ln34/2 + skill('Wake of Fire Sentry'.blvl)`).
+//! - skills.txt 312 mon death sentry: srvdofunc 55 / cltdofunc 78 (`AITHINK_Fn_DeathSentry` sends `0x4C` with
+//!   `target_id` = the corpse unit). Spawns stationary `corpseexplosion` (`corpse_explode_guts.json` ->
+//!   `vfx_corpse_explosion.particles`, Range 13) at the target corpse position (`deathsentryexplode` /
+//!   `expansion_dethsentry_02.json` has no particle program in HD).
+//! - Not drawn (WITHHELD): 256 Shock Field / 262 Wake of Fire Sentry (player skills).
+//!
+//! HOST POLICY: the origin is the trap's external unit position (plan HD, its ground height); a unit target aims at
+//! that unit's external position, a point target at the trap position plus the message's act-HD offset from the trap.
+//! Damage, hits and sounds are the server's (not drawn here). New work, human approval none.
+//! Off: `D2R_TRAP_MISSILES=0`.
+
+use super::chargedbolt::{cell_centre_world, lanes, policies, charged_bolt_velocity, world_cell, ChargedPlan, LIFETIME_CAP};
+use super::{Fixed, Straight, EffectUnit};
+use crate::map_particles::cast::{hd_missile, int, json_of, tsv_rows, missile_unit_plan, Creation, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+use crate::map_particles::diablo::{classic_subtiles_per_frame, CLASSIC_HZ};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+pub const OFF_ENV: &str = "D2R_TRAP_MISSILES";
+pub const WAKE_OF_DESTRUCTION_SENTRY: u32 = 281;
+pub const BOLT_SENTRY: u32 = 306;
+pub const MON_INFERNO_SENTRY: u32 = 311;
+pub const MON_DEATH_SENTRY: u32 = 312;
+pub const SENTRY_LIGHTNING: u32 = 313;
+pub const DEATH_SENTRY_LIGHTNING: u32 = 324;
+pub const NECROMAGE_MISSILE: u32 = 338;
+pub const PACK_KEY_BASE: u32 = 0x1204_7000;
+/// Key base for Acts II-IV connected monster missile programs packed in `pack_plans`.
+pub const MONSTER_PACK_KEY_BASE: u32 = 0x1204_8000;
+/// Acts II-V & Act Boss monster missile rows whose HD `.particles` programs are packed for connected monster
+/// casts & ranged attacks (Act I rows `spike1`, `shafire1`, `cr_arrow1`, `skbowarrow1`, `bighead1`, `raven1..2`,
+/// `andypoisonbolt`, `andarielspray`, `skmage1..4` are already packed by `map_monster_missile::MISSILES`).
+pub const MONSTER_PACK_MISSILES: &[&str] = &[
+    "unholybolt1",
+    "vampirefireball",
+    "vampirefirewallmaker",
+    "vampiremeteorcenter",
+    "vampiremeteor",
+    "firehead",
+    "monsterlight",
+    "monglacialspike",
+    "poisonball",
+    "primepoisoncloud",
+    "fingermagespider",
+    "monbonespirit",
+    "mephisto",
+    "mephfrostnova",
+    "chargedstrikebolt",
+    "diablight",
+    "diabfire",
+    "diabwallmaker",
+    "diabwall",
+    "undeadmissile1",
+    "undeadmissile2",
+    "undeadmissile3",
+    "undeadmissile4",
+    "succubusmiss",
+    "goospit1",
+    "goospit2",
+    "goospit3",
+    "goospit4",
+    "goospit5",
+    "goosplat",
+    "viper_bonespear",
+    "willowisplightningbolt",
+    "fetishinferno1",
+    "megademoninferno",
+    "impinfernoflame1",
+    "impfireball",
+    "imp charged bolt",
+    "impmiss21",
+    "baal nova",
+    "baal inferno",
+    "baal cold maker",
+    "baal cold trail",
+    "baal spawn monsters",
+    "baalcorpseexplodeexpl",
+    "baalclonedeath",
+    "baalteleport",
+    "baal taunt lightning trail",
+    "baal taunt poison",
+    "blizzard1",
+    "blizzardexplode1",
+    "curseeffectred",
+    "cursedecrepify",
+    "curseweaken",
+    "corpseexplosion",
+    "frozenhorror arcticblast1",
+    "frozenhorror arcticblast2",
+    "vampirefirewall",
+    "coldarrow",
+    "firearrow",
+    "explodingarrow",
+    "freezingarrow",
+    "firebolt",
+    "chargedbolt",
+    "infernoflame1",
+    "iceblast",
+    "lightningbolt",
+    "glacialspike",
+    "frostnova",
+    "fireball",
+    "healing vortex",
+    "imp teleport",
+    "shout",
+    "battlecry",
+    "blowgun",
+    "highpriestlightning",
+    "curseamplifydamage",
+    "chainlightning",
+    "catapultchargedball on",
+    "catapultchargedball",
+    "catapult spike ball",
+    "catapult cold ball",
+    "catapult plague ball",
+    "catapult meteor ball",
+    "viper_fire",
+    "viper_poisjav",
+    "baallightningtrail",
+    "suicidecorpseexplode",
+    "suicideiceexplode",
+    "vine beast attack",
+];
+pub const TRAP_POLICY: &str = "move trap missiles: server trap monster 0x4C / 0x4D -> skills.txt missile from the trap's external unit (BoltSentry 306 = Charged Bolt 38 paths x calc1; sentry lightning 313 / death sentry ltng 324 = straight sentrylightningbolt(2); Wake Of Destruction Sentry 281 = straight maker + perpendicular submissiles on cell crossings; mon inferno sentry 311 = flamethrower stream every calc3 ticks for calc2 ticks with Range calc1; mon death sentry 312 = corpseexplosion at target corpse); HOST POLICY origin = trap external unit, synergy blvl = local player's hard rank; new work, approval none; D2R_TRAP_MISSILES=0 off";
+
+pub fn on() -> bool {
+    std::env::var(OFF_ENV).map_or(true, |v| v.trim() != "0")
+}
+
+/// One trap attack the server sent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrapCast {
+    /// Server id of the trap monster.
+    pub trap: u32,
+    pub skill: u32,
+    pub level: u8,
+    /// `0x4C` monster target (server id).
+    pub target: Option<u32>,
+    /// `0x4D` point (or a unit target without an external unit): act HD offset from the trap.
+    pub aim_delta_xz: Option<[f32; 2]>,
+}
+
+/// Connected non-trap monster cast (`0x4C`/`0x4D`) or ranged attack (`0x6C` `ATTACK1`/`ATTACK2`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MonsterProjectileKind {
+    SkillCast { skill: u32, level: u8 },
+    RangedAttack { monmode: u8 },
+}
+
+/// Queued connected monster projectile VFX event.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonsterProjectile {
+    pub monster: u32,
+    pub monstats: String,
+    pub kind: MonsterProjectileKind,
+    pub target: Option<u32>,
+    pub aim_delta_xz: Option<[f32; 2]>,
+}
+
+/// Model missile flight queued by a connected monster ranged attack (e.g. `cr_arrow1`, `skbowarrow1`, `raven1`, `blowgun`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct MonsterModelLaunch {
+    pub missile: String,
+    pub origin: [f32; 3],
+    pub dir: [f32; 3],
+    pub speed: f32,
+    pub life_s: f32,
+    pub delay_s: f32,
+}
+
+static QUEUE: Mutex<Vec<TrapCast>> = Mutex::new(Vec::new());
+static MONSTER_QUEUE: Mutex<Vec<MonsterProjectile>> = Mutex::new(Vec::new());
+static MONSTER_MODEL_LAUNCHES: Mutex<Vec<MonsterModelLaunch>> = Mutex::new(Vec::new());
+static MONSTER_TABLES: Mutex<Option<Result<Arc<MonsterTables>, String>>> = Mutex::new(None);
+static MONSTER_MISSILES_CACHE: Mutex<BTreeMap<(String, String), Option<MonsterMissileSpec>>> = Mutex::new(BTreeMap::new());
+static PLANS: Mutex<BTreeMap<(u32, u8), Result<Arc<TrapPlan>, String>>> = Mutex::new(BTreeMap::new());
+static LINES: Mutex<(u32, BTreeMap<u32, u32>)> = Mutex::new((0, BTreeMap::new()));
+/// The local player's hard (base) skill ranks by skill id (`blvl` in the skill calcs).
+static SKILL_ROWS: Mutex<Option<Arc<Vec<BTreeMap<String, String>>>>> = Mutex::new(None);
+static BLVL: Mutex<BTreeMap<u32, u8>> = Mutex::new(BTreeMap::new());
+
+/// The host's local player hard rank of `skill` (`None`: unknown). HOST POLICY: a trap is the local player's own
+/// (the trap's owner is not read from the server), so its `skill('X'.blvl)` terms read these ranks.
+pub fn set_local_blvl(skill: u32, blvl: Option<u8>) {
+    let mut g = BLVL.lock().unwrap_or_else(|e| e.into_inner());
+    match blvl {
+        Some(b) => g.insert(skill, b),
+        None => g.remove(&skill),
+    };
+}
+
+/// The `skill('A'.blvl)/skill('B'.par6)` term of BoltSentry calc1 (integer division as the classic calc; a zero
+/// divisor gives 0), from the skills rows and `blvl(id)`; `Err` when the calc has another shape or a name is unknown.
+pub fn blvl_term(calc: &str, rows: &[BTreeMap<String, String>], blvl: impl Fn(u32) -> Option<u8>) -> Result<i32, String> {
+    let c: String = calc.chars().filter(|c| !c.is_whitespace()).collect();
+    let rest = c.strip_prefix("ln12+").ok_or(format!("calc1 {calc:?}: not ln12 + term"))?;
+    let (a, b) = rest.split_once('/').ok_or(format!("calc1 {calc:?}: no divisor"))?;
+    let named = |t: &str, field: &str| -> Option<String> { Some(t.strip_prefix("skill('")?.strip_suffix(&format!("'.{field})"))?.to_string()) };
+    let (an, bn) = (named(a, "blvl").ok_or(format!("calc1 term {a:?}"))?, named(b, "par6").ok_or(format!("calc1 term {b:?}"))?);
+    // The calc was read without blanks, so the names compare without blanks.
+    let by_name = |n: &str| rows.iter().find(|r| r.get("skill").is_some_and(|v| v.replace(' ', "").eq_ignore_ascii_case(n)));
+    let ar = by_name(&an).ok_or(format!("skills.txt has no skill {an}"))?;
+    let br = by_name(&bn).ok_or(format!("skills.txt has no skill {bn}"))?;
+    let id = int(ar, "*Id").ok_or(format!("skills.txt {an} has no *Id"))? as u32;
+    let lv = i32::from(blvl(id).ok_or(format!("local hard rank of {an} ({id}) unknown"))?);
+    let div = int(br, "Param6").unwrap_or(0);
+    Ok(if div == 0 { 0 } else { lv / div })
+}
+
+pub fn push(c: TrapCast) {
+    if on() {
+        QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(c);
+    }
+}
+
+pub fn push_monster_projectile(m: MonsterProjectile) {
+    if on() {
+        let mut q = MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() < 256 {
+            q.push(m);
+        }
+    }
+}
+
+pub fn take_monster_model_launches() -> Vec<MonsterModelLaunch> {
+    std::mem::take(&mut *MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+pub fn reset() {
+    QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+#[derive(Clone, Debug)]
+pub enum TrapPlan {
+    /// BoltSentry (306): the Charged Bolt chain with the trap's count and missile row.
+    Charged { chain: ChargedPlan, plan: MissilePlan, unresolved: String, calc1: String, ln12: usize },
+    /// One straight missile toward the target (313 / 324).
+    Bolt(MissilePlan),
+    /// Wake Of Destruction Sentry (281): straight maker spawning two perpendicular fire waves per cell crossing.
+    Wake { maker: MissilePlan, wave: MissilePlan },
+    /// mon inferno sentry (311): flame stream repeating every `cadence` ticks for `base_duration + blvl` ticks.
+    Inferno { flame: MissilePlan, base_range: i32, base_duration: i32, cadence: i32, synergy_skill: u32 },
+    /// mon death sentry (312): stationary corpse explosion at the target corpse.
+    CorpseExplosion(MissilePlan),
+    /// NecromageMissile (338): Skeleton Mage elemental bolts (`necromage1..4` = pos, cld, fir, lht).
+    MageBolts(Box<[MissilePlan; 4]>),
+}
+
+/// Case-insensitive `UnitSourceSkillFilterComponent` selection (matches `firewall::source_program`
+/// so `"Wake Of Destruction Sentry"` in skills.txt selects `"Wake of Destruction Sentry"` in `ground_fire_small.json`,
+/// and `"mon inferno sentry"` selects its dedicated entity in `flamethrower.json`).
+fn source_program_icase(read: Read, map: &Value, missile: &str, skill_name: &str) -> Result<(String, String, [f32; 3]), String> {
+    let entity = hd_missile(map, missile).ok_or(format!("{MISSILES_JSON} has no entry for {missile}"))?;
+    let path = format!("data/hd/missiles/{entity}.json");
+    let def = json_of(read, &path)?;
+    let mut unfiltered = Vec::new();
+    let mut defaults = Vec::new();
+    let mut matching = Vec::new();
+    for e in def["entities"].as_array().into_iter().flatten() {
+        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
+        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
+        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
+        let t = of("TransformDefinitionComponent");
+        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| ["x", "y", "z"].map(|c| t[k][c].as_f64().unwrap_or(0.) as f32));
+        let q = t.map_or([0., 0., 0., 1.], |t| ["x", "y", "z", "w"].map(|c| t["orientation"][c].as_f64().unwrap_or(0.) as f32));
+        let pick = (file.to_string(), v3("position", [0.; 3]), q == [0., 0., 0., 1.] && v3("scale", [1.; 3]) == [1.; 3]);
+        match of("UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
+            None => unfiltered.push(pick),
+            Some("") => defaults.push(pick),
+            Some(s) if s.eq_ignore_ascii_case(skill_name) => matching.push(pick),
+            Some(_) => {}
+        }
+    }
+    let mut picks = unfiltered;
+    match matching.into_iter().next() {
+        Some(m) => picks.push(m),
+        None => picks.extend(defaults),
+    }
+    match picks.len() {
+        1 => {
+            let (program, offset, identity) = picks.remove(0);
+            if !identity {
+                return Err(format!("{path}: entity rotation/scale not ported"));
+            }
+            Ok((entity, program, offset))
+        }
+        0 => Err(format!("{path}: no program for {skill_name}")),
+        n => Err(format!("{path}: {n} programs for {skill_name}, selection UNRESOLVED")),
+    }
+}
+
+fn plan_row_icase(read: Read, map: &Value, m: &BTreeMap<String, String>, skill: u32, name: &str, range_frames: f32) -> Result<MissilePlan, String> {
+    let missile = m.get("Missile").cloned().unwrap_or_default();
+    let vel = int(m, "Vel").unwrap_or(0);
+    let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.0 };
+    let (entity, program, offset) = source_program_icase(read, map, &missile, name)?;
+    Ok(MissilePlan {
+        skill,
+        skill_name: name.to_string(),
+        creation: Creation::Single,
+        missile,
+        vel,
+        subtiles_per_frame: sub,
+        speed_world_per_s: sub * 2.0 * CLASSIC_HZ,
+        range_frames,
+        accel: int(m, "Accel").unwrap_or(0),
+        light: int(m, "Light"),
+        explosion: m.get("ExplosionMissile").filter(|v| !v.is_empty()).cloned(),
+        always_explode: int(m, "AlwaysExplode") == Some(1),
+        entity,
+        program,
+        offset,
+        track_transition: None,
+        subs: Vec::new(),
+        caster: None,
+        caster_withheld: None,
+    })
+}
+
+/// Pack plans registered with `class_plans` so every trap missile program (in particular
+/// `vfx_ground_fire_small_WD.particles` for Wake of Fire) is prepared into the session catalogue.
+pub fn pack_plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
+    if !on() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for skill in [WAKE_OF_DESTRUCTION_SENTRY, BOLT_SENTRY, MON_INFERNO_SENTRY, MON_DEATH_SENTRY, SENTRY_LIGHTNING, DEATH_SENTRY_LIGHTNING, NECROMAGE_MISSILE] {
+        match trap_plan(read, skill, 1) {
+            Ok(TrapPlan::MageBolts(bolts)) => {
+                for (i, bolt) in bolts.into_iter().enumerate() {
+                    out.push((PACK_KEY_BASE + skill + i as u32, Ok(bolt)));
+                }
+            }
+            Ok(p) => {
+                let plan = match p {
+                    TrapPlan::Charged { plan, .. } | TrapPlan::Bolt(plan) | TrapPlan::CorpseExplosion(plan) => plan,
+                    TrapPlan::Wake { maker, .. } => maker,
+                    TrapPlan::Inferno { flame, .. } => flame,
+                    TrapPlan::MageBolts(_) => unreachable!(),
+                };
+                out.push((PACK_KEY_BASE + skill, Ok(plan)));
+            }
+            Err(e) => out.push((PACK_KEY_BASE + skill, Err(e))),
+        }
+    }
+    // Pack additional Acts II-IV monster missile particle programs (skipping model-only / empty entities).
+    if let (Ok(m_bytes), Ok(map)) = (read(MISSILES_TXT), json_of(read, MISSILES_JSON)) {
+        let missiles = tsv_rows(&m_bytes);
+        for (i, &mname) in MONSTER_PACK_MISSILES.iter().enumerate() {
+            let Some(m) = missiles.iter().find(|r| r.get("Missile").is_some_and(|v| v.eq_ignore_ascii_case(mname))) else {
+                continue;
+            };
+            let frames = int(m, "Range").filter(|r| *r > 0).unwrap_or(40) as f32;
+            let key = MONSTER_PACK_KEY_BASE + i as u32;
+            if let Ok(plan) = monster_plan_row(read, &map, m, key, mname, frames) {
+                out.push((key, Ok(plan)));
+            }
+        }
+    }
+    out
+}
+
+/// Like [`source_program_icase`], but for multi-entity monster missiles picks the first matching/unfiltered/default
+/// `.particles` entity rather than refusing, and returns `Err` for model-only entities so they route to `modelmissile`.
+fn monster_source_program(read: Read, map: &Value, missile: &str, skill_name: &str) -> Result<(String, String, [f32; 3]), String> {
+    let entity = hd_missile(map, missile).ok_or_else(|| format!("{MISSILES_JSON} has no entry for {missile}"))?;
+    let path = format!("data/hd/missiles/{entity}.json");
+    let def = json_of(read, &path)?;
+    let mut unfiltered = Vec::new();
+    let mut defaults = Vec::new();
+    let mut matching = Vec::new();
+    for e in def["entities"].as_array().into_iter().flatten() {
+        let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
+        let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
+        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
+        let t = of("TransformDefinitionComponent");
+        let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| ["x", "y", "z"].map(|c| t[k][c].as_f64().unwrap_or(0.) as f32));
+        let pick = (file.to_string(), v3("position", [0.; 3]));
+        match of("UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
+            None => unfiltered.push(pick),
+            Some("") => defaults.push(pick),
+            Some(s) if !skill_name.is_empty() && s.eq_ignore_ascii_case(skill_name) => matching.push(pick),
+            Some(_) => {}
+        }
+    }
+    let chosen = matching.into_iter().next().or_else(|| defaults.into_iter().next()).or_else(|| unfiltered.into_iter().next());
+    let Some((program, offset)) = chosen else {
+        return Err(format!("{path}: no particle program for {missile}"));
+    };
+    Ok((entity, program, offset))
+}
+
+fn monster_plan_row(read: Read, map: &Value, m: &BTreeMap<String, String>, key: u32, skill_name: &str, range_frames: f32) -> Result<MissilePlan, String> {
+    let missile = m.get("Missile").cloned().unwrap_or_default();
+    let vel = int(m, "Vel").unwrap_or(0);
+    let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.0 };
+    let (entity, program, offset) = monster_source_program(read, map, &missile, skill_name)?;
+    Ok(MissilePlan {
+        skill: key,
+        skill_name: skill_name.to_string(),
+        creation: Creation::Single,
+        missile,
+        vel,
+        subtiles_per_frame: sub,
+        speed_world_per_s: sub * 2.0 * CLASSIC_HZ,
+        range_frames,
+        accel: int(m, "Accel").unwrap_or(0),
+        light: int(m, "Light"),
+        explosion: m.get("ExplosionMissile").filter(|v| !v.is_empty()).cloned(),
+        always_explode: int(m, "AlwaysExplode") == Some(1),
+        entity,
+        program,
+        offset,
+        track_transition: None,
+        subs: Vec::new(),
+        caster: None,
+        caster_withheld: None,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct MonAttackRow {
+    miss_a1: Option<String>,
+    miss_a2: Option<String>,
+    miss_c: Option<String>,
+    miss_s1: Option<String>,
+    miss_s2: Option<String>,
+    miss_s3: Option<String>,
+    miss_s4: Option<String>,
+    chain_offset: i32,
+}
+
+#[derive(Clone, Debug)]
+struct MonSkillRow {
+    name: String,
+    srvdofunc: i32,
+    srvmissile: Option<String>,
+    srvmissilea: Option<String>,
+    cltmissile: Option<String>,
+    cltmissilea: Option<String>,
+    param1: i32,
+    param2: i32,
+}
+
+#[derive(Clone, Debug)]
+struct MonsterTables {
+    monstats: BTreeMap<String, MonAttackRow>,
+    skills: BTreeMap<u32, MonSkillRow>,
+    missiles: BTreeMap<String, BTreeMap<String, String>>,
+    missiles_by_id: BTreeMap<i32, String>,
+    missiles_json: Value,
+}
+
+impl MonsterTables {
+    fn load(read: Read) -> Result<Self, String> {
+        let ms_rows = tsv_rows(&read("data/global/excel/monstats.txt")?);
+        let mut base_idx: BTreeMap<String, i32> = BTreeMap::new();
+        for (idx, r) in ms_rows.iter().enumerate() {
+            let Some(id) = r.get("Id").filter(|v| !v.is_empty()) else { continue };
+            let hc = int(r, "hcIdx").unwrap_or(idx as i32);
+            base_idx.insert(id.to_ascii_lowercase(), hc);
+        }
+        let mut monstats = BTreeMap::new();
+        for (idx, r) in ms_rows.iter().enumerate() {
+            let Some(id) = r.get("Id").filter(|v| !v.is_empty()) else { continue };
+            let lower = id.to_ascii_lowercase();
+            let hc = int(r, "hcIdx").unwrap_or(idx as i32);
+            let base = r.get("BaseId").filter(|v| !v.is_empty()).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| lower.clone());
+            let chain_offset = (hc - base_idx.get(&base).copied().unwrap_or(hc)).max(0);
+            let opt = |col: &str| r.get(col).map(|v| v.trim()).filter(|v| !v.is_empty() && *v != "0").map(str::to_ascii_lowercase);
+            monstats.insert(
+                lower,
+                MonAttackRow {
+                    miss_a1: opt("MissA1"),
+                    miss_a2: opt("MissA2"),
+                    miss_c: opt("MissC"),
+                    miss_s1: opt("MissS1"),
+                    miss_s2: opt("MissS2"),
+                    miss_s3: opt("MissS3"),
+                    miss_s4: opt("MissS4"),
+                    chain_offset,
+                },
+            );
+        }
+        let sk_rows = tsv_rows(&read(SKILLS_TXT)?);
+        let mut skills = BTreeMap::new();
+        for r in sk_rows.iter() {
+            let Some(id) = int(r, "*Id").filter(|&i| i >= 0) else { continue };
+            let opt = |col: &str| r.get(col).map(|v| v.trim()).filter(|v| !v.is_empty()).map(str::to_ascii_lowercase);
+            skills.insert(
+                id as u32,
+                MonSkillRow {
+                    name: r.get("skill").cloned().unwrap_or_default(),
+                    srvdofunc: int(r, "srvdofunc").unwrap_or(0),
+                    srvmissile: opt("srvmissile"),
+                    srvmissilea: opt("srvmissilea"),
+                    cltmissile: opt("cltmissile"),
+                    cltmissilea: opt("cltmissilea"),
+                    param1: int(r, "Param1").unwrap_or(0),
+                    param2: int(r, "Param2").unwrap_or(0),
+                },
+            );
+        }
+        let m_rows = tsv_rows(&read(MISSILES_TXT)?);
+        let mut missiles = BTreeMap::new();
+        let mut missiles_by_id = BTreeMap::new();
+        for r in m_rows.iter() {
+            let Some(name) = r.get("Missile").filter(|v| !v.is_empty()) else { continue };
+            let lower = name.to_ascii_lowercase();
+            if let Some(id) = int(r, "*ID") {
+                missiles_by_id.insert(id, lower.clone());
+            }
+            missiles.insert(lower, r.clone());
+        }
+        let missiles_json = json_of(read, MISSILES_JSON)?;
+        Ok(Self { monstats, skills, missiles, missiles_by_id, missiles_json })
+    }
+
+    fn chained_missile(&self, base_missile: &str, offset: i32) -> String {
+        if offset > 0 {
+            if let Some(base_id) = self.missiles.get(base_missile).and_then(|r| int(r, "*ID")) {
+                // clamp chained `srvdofunc == 85` missiles (e.g. `unholybolt1..4` for Baal Wave 2
+                // `unraveler5` / Act V guest `unraveler6..9`, `shafire1..5` for `fallenshaman6..8`) within the
+                // same numbered family prefix so high `hcIdx - base_hcIdx` offsets never overshoot into
+                // unrelated missiles (`sanctuarycenter`, `magicarrow`).
+                let stem = base_missile.trim_end_matches(|c: char| c.is_ascii_digit());
+                let mut best = base_missile;
+                for step in 1..=offset {
+                    let Some(cand) = self.missiles_by_id.get(&(base_id + step)) else { break };
+                    if !stem.is_empty() && cand.starts_with(stem) && cand[stem.len()..].chars().all(|c| c.is_ascii_digit()) {
+                        best = cand.as_str();
+                    } else {
+                        break;
+                    }
+                }
+                return best.to_string();
+            }
+        }
+        base_missile.to_string()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum MonsterMissileSpec {
+    Particle(MissilePlan),
+    Model { missile: String, speed_world_per_s: f32, range_s: f32 },
+}
+
+fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &str, skill_name: &str, attack_scale: f32) -> Option<MonsterMissileSpec> {
+    let key = (missile_name.to_ascii_lowercase(), skill_name.to_ascii_lowercase());
+    {
+        let g = MONSTER_MISSILES_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = g.get(&key) {
+            return cached.clone();
+        }
+    }
+    let resolved = (|| -> Option<MonsterMissileSpec> {
+        let row = tables.missiles.get(&key.0)?;
+        let vel = int(row, "Vel").unwrap_or(0);
+        let range_frames = int(row, "Range").filter(|r| *r > 0).unwrap_or(35) as f32;
+        if let Ok(mut plan) = monster_plan_row(read, &tables.missiles_json, row, MONSTER_PACK_KEY_BASE, skill_name, range_frames) {
+            plan.speed_world_per_s *= attack_scale;
+            return Some(MonsterMissileSpec::Particle(plan));
+        }
+        // Fallback: model-only missile (e.g. `arrow.json` -> cr_arrow*, skbowarrow*, raven1; `blowdart` -> blowgun).
+        let entity = hd_missile(&tables.missiles_json, &key.0)?;
+        let def = json_of(read, &format!("data/hd/missiles/{entity}.json")).ok()?;
+        if super::modelmissile::model_entity(&def).is_ok() {
+            let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.75 };
+            let speed_world_per_s = sub * attack_scale * 2.0 * CLASSIC_HZ;
+            return Some(MonsterMissileSpec::Model { missile: key.0.clone(), speed_world_per_s, range_s: range_frames / CLASSIC_HZ });
+        }
+        None
+    })();
+    MONSTER_MISSILES_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, resolved.clone());
+    resolved
+}
+
+fn server_pose(id: u32) -> Option<([f32; 3], Option<f32>)> {
+    crate::map_external_units::with_external_units(|s| {
+        s.iter()
+            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, (u.pos, u.facing))))
+            .max_by_key(|(g, _)| *g)
+            .map(|(_, p)| p)
+    })
+}
+
+fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], delay_s: f32, label: String) -> EffectUnit {
+    let range_s = (plan.range_frames / CLASSIC_HZ).max(0.12);
+    EffectUnit {
+        program: plan.program.clone(),
+        anchor: origin,
+        delay_s,
+        life_s: range_s,
+        offset: plan.offset,
+        track: None,
+        missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+        motion: Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }),
+        running_for_life: false,
+        hide_at_end: false,
+        light: plan.light.is_some(),
+        label,
+        host_ints: Vec::new(),
+        seed: None,
+        policies: Vec::new(),
+    }
+}
+
+fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
+    let items: Vec<MonsterProjectile> = std::mem::take(&mut *MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+    if items.is_empty() || !on() {
+        return;
+    }
+    let tables = {
+        let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new));
+        match entry {
+            Ok(t) => t.clone(),
+            Err(_) => return,
+        }
+    };
+    for c in items {
+        let Some((origin, facing)) = server_pose(c.monster) else { continue };
+        let aim = c
+            .target
+            .and_then(server_pos)
+            .or_else(|| c.aim_delta_xz.map(|d| [origin[0] + d[0], origin[1], origin[2] + d[1]]))
+            .or_else(|| facing.map(|f| [origin[0] + f.cos() * 12.0, origin[1], origin[2] + f.sin() * 12.0]));
+        let Some(aim) = aim else { continue };
+        let (dx, dz) = (aim[0] - origin[0], aim[2] - origin[2]);
+        let len = dx.hypot(dz);
+        let dir = if len > 1e-4 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] };
+        let mon_lower = c.monstats.to_ascii_lowercase();
+        let mut units: Vec<EffectUnit> = Vec::new();
+        let mut models: Vec<MonsterModelLaunch> = Vec::new();
+        match c.kind {
+            MonsterProjectileKind::RangedAttack { monmode } => {
+                let Some(mon) = tables.monstats.get(&mon_lower) else { continue };
+                let Some(raw_mname) = (match monmode {
+                    4 => mon.miss_a1.as_deref(),
+                    5 => mon.miss_a2.as_deref(),
+                    7 => mon.miss_c.as_deref(),
+                    10 => mon.miss_s1.as_deref(),
+                    11 => mon.miss_s2.as_deref(),
+                    12 => mon.miss_s3.as_deref(),
+                    13 => mon.miss_s4.as_deref(),
+                    _ => None,
+                }) else {
+                    continue;
+                };
+                // Act V catapults declare `MissA1 = catapultchargedball on` (stationary loader marker, Vel=0);
+                // map each catapult variant (`catapult1..4`) to its launched boulder missile row.
+                let mname = if raw_mname.eq_ignore_ascii_case("catapultchargedball on") {
+                    match mon_lower.as_str() {
+                        "catapult2" => "catapult spike ball",
+                        "catapult3" => "catapult cold ball",
+                        "catapult4" => "catapult plague ball",
+                        _ => "catapultchargedball",
+                    }
+                } else {
+                    raw_mname
+                };
+                // Classic monster ranged attack release (~4 ticks = 0.16 s windup, velocity * 0.75 per D2MOO Missiles.cpp).
+                let delay_s = 4.0 / CLASSIC_HZ;
+                let Some(spec) = resolve_monster_missile(read, &tables, mname, "", 0.75) else { continue };
+                match spec {
+                    MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
+                    }
+                    MonsterMissileSpec::Particle(mut plan) => {
+                        if mon_lower.starts_with("catapult") && plan.speed_world_per_s <= 0.0 {
+                            let sub = classic_subtiles_per_frame(12);
+                            plan.speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
+                        }
+                        if mon_lower.starts_with("quillrat") {
+                            for (idx, spread) in [-0.14f32, 0.0, 0.14].into_iter().enumerate() {
+                                let (sa, ca) = spread.sin_cos();
+                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
+                                units.push(monster_straight_unit(&plan, origin, d, delay_s, format!("mon {} {mname} #{idx}", c.monster)));
+                            }
+                        } else {
+                            units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {mname}", c.monster)));
+                        }
+                    }
+                }
+            }
+            MonsterProjectileKind::SkillCast { skill, level } => {
+                // self/ally armor & enchant buffs (Frozen/Shiver/Chilling Armor, Enchant) do not fire
+                // their retaliation/secondary missile on cast (e.g. Chilling Armor 60 `srvmissile = icebolt`).
+                if matches!(skill, 40 | 50 | 52 | 60) {
+                    continue;
+                }
+                let Some(sk) = tables.skills.get(&skill) else { continue };
+                let chain_offset = tables.monstats.get(&mon_lower).map_or(0, |m| m.chain_offset);
+                let pick_missile = || -> Option<String> {
+                    // druid-skills3: srvdofunc 132 (`SKILLS_SrvDo132_ImpFireMissile`, D2MOO SkillDruid.cpp, public legacy
+                    // code reconstruction, 1.14d 0x005D2090) creates ONE missile, srvmissilea + the caster's monster chain
+                    // index (imp1..imp5 -> impmiss21..25).
+                    if matches!(sk.srvdofunc, 85 | 132) {
+                        return sk.srvmissilea.as_deref().map(|base| tables.chained_missile(base, chain_offset));
+                    }
+                    // Oblivion Knight DoomKnightMissile (335, srvdofunc 148): cycle all 4 elemental skulls.
+                    if sk.srvdofunc == 148 {
+                        static DK_ELEM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                        const DK_SKULLS: [&str; 4] = ["undeadmissile1", "undeadmissile2", "undeadmissile3", "undeadmissile4"];
+                        let idx = DK_ELEM.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % DK_SKULLS.len();
+                        return Some(DK_SKULLS[idx].to_string());
+                    }
+                    // DiabWall (197, CASC srvdofunc 102): prefer visible `diabwall` trail program.
+                    if matches!(sk.srvdofunc, 102 | 153) {
+                        return Some("diabwall".to_string());
+                    }
+                    // Baal Teleport (329) & Baal Clone Teleport (331, CASC srvdofunc 98): teleport burst at origin.
+                    if matches!(sk.srvdofunc, 98 | 151) {
+                        return Some(if skill == 331 { "baalclonedeath" } else { "baalteleport" }.to_string());
+                    }
+                    // Baal Taunt (284) names invisible `baal taunt control`; emit `baal taunt poison` burst.
+                    if skill == 284 {
+                        return Some("baal taunt poison".to_string());
+                    }
+                    // Baal Corpse Explode (285, srvdofunc 141) has empty missile columns; emit `baalcorpseexplodeexpl`.
+                    if skill == 285 {
+                        return Some("baalcorpseexplodeexpl".to_string());
+                    }
+                    // Fire Wall skills (`VampireFirewall` 170, `PrimeFirewall` 188, `CountessFirewall` 321,
+                    // `Fire Wall` 51, CASC srvdofunc 24): resolve visible `vampirefirewall` flame pillars.
+                    if sk.srvdofunc == 24 {
+                        return Some("vampirefirewall".to_string());
+                    }
+                    // Mephisto Blizzard (59) & Hierophant MonBlizzard (205, CASC srvdofunc 28):
+                    // `blizzardcenter` / `monblizcenter` are null in missiles.json; use `blizzard1`.
+                    if matches!(skill, 59 | 205) {
+                        return Some("blizzard1".to_string());
+                    }
+                    sk.srvmissile
+                        .clone()
+                        .or_else(|| sk.srvmissilea.clone())
+                        .or_else(|| sk.cltmissile.clone())
+                        .or_else(|| sk.cltmissilea.clone())
+                };
+                let Some(mname) = pick_missile() else { continue };
+                let spec = resolve_monster_missile(read, &tables, &mname, &sk.name, 1.0).or_else(|| {
+                    // When the server missile is a logic-only invisible carrier (e.g. Druid Vine skills 294/307/325:
+                    // `plague vines` / `recycler delay` / `vine recycler delay` -> null), fall back to `cltmissile`/`cltmissilea`
+                    // (e.g. `vine beast attack` -> `expansion_pod_attack_1` -> `vfx_vine_beast_attack1.particles`).
+                    let clt = sk.cltmissile.as_deref().or(sk.cltmissilea.as_deref())?;
+                    if clt.eq_ignore_ascii_case(&mname) {
+                        return None;
+                    }
+                    resolve_monster_missile(read, &tables, clt, &sk.name, 1.0)
+                });
+                let Some(spec) = spec else { continue };
+                match spec {
+                    MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s: 0.0 });
+                    }
+                    MonsterMissileSpec::Particle(plan) => match sk.srvdofunc {
+                        // Nova rings (PrimeIceNova 190, MephFrostNova 346, DiabFire 195, Baal Nova 316, Frost Nova 44, Nova 48, Poison Nova 92)
+                        // and PrimePoisonNova (192, srvdofunc 99: `primepoisoncloud` has Vel=0 in CASC, so expand stationary
+                        // clouds into 2 concentric rings around Mephisto instead of stacking 32 clouds at `[0,0]`).
+                        22 | 99 => {
+                            if sk.srvdofunc == 99 && plan.speed_world_per_s <= 0.0 {
+                                let life_s = (plan.range_frames / CLASSIC_HZ).max(1.2);
+                                for (ring_idx, (radius, count, delay_s)) in [(6.0f32, 6usize, 0.0f32), (12.0f32, 10usize, 0.12f32)].into_iter().enumerate() {
+                                    for i in 0..count {
+                                        let a = (i as f32) * std::f32::consts::TAU / (count as f32) + (ring_idx as f32) * 0.31;
+                                        let d = [a.cos(), 0.0, a.sin()];
+                                        let anchor = [origin[0] + d[0] * radius, origin[1], origin[2] + d[2] * radius];
+                                        units.push(EffectUnit {
+                                            program: plan.program.clone(),
+                                            anchor,
+                                            delay_s,
+                                            life_s,
+                                            offset: plan.offset,
+                                            track: None,
+                                            missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                            motion: Arc::new(Fixed { dir: d }),
+                                            running_for_life: false,
+                                            hide_at_end: false,
+                                            light: plan.light.is_some(),
+                                            label: format!("mon {} {} r{ring_idx}_{i}", c.monster, sk.name),
+                                            host_ints: Vec::new(),
+                                            seed: None,
+                                            policies: Vec::new(),
+                                        });
+                                    }
+                                }
+                            } else {
+                                const RING: usize = 32;
+                                for i in 0..RING {
+                                    let a = (i as f32) * std::f32::consts::TAU / (RING as f32);
+                                    let d = [a.cos(), 0.0, a.sin()];
+                                    units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} {} {i}", c.monster, sk.name)));
+                                }
+                            }
+                        }
+                        // Fire Wall line (`VampireFirewall` 170, `PrimeFirewall` 188, `CountessFirewall` 321,
+                        // `Fire Wall` 51, srvdofunc 24): 9 burning pillars perpendicular to caster->aim.
+                        24 => {
+                            let perp = [-dir[2], 0.0, dir[0]];
+                            let life_s = (plan.range_frames / CLASSIC_HZ).max(2.0);
+                            for idx in -4..=4i32 {
+                                let step = (idx as f32) * 2.0;
+                                let anchor = [aim[0] + perp[0] * step, aim[1], aim[2] + perp[2] * step];
+                                units.push(EffectUnit {
+                                    program: plan.program.clone(),
+                                    anchor,
+                                    delay_s: (idx.abs() as f32) * 0.04,
+                                    life_s,
+                                    offset: plan.offset,
+                                    track: None,
+                                    missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                    motion: Arc::new(Fixed { dir }),
+                                    running_for_life: false,
+                                    hide_at_end: false,
+                                    light: plan.light.is_some(),
+                                    label: format!("mon {} {} p{idx}", c.monster, sk.name),
+                                    host_ints: Vec::new(),
+                                    seed: None,
+                                    policies: Vec::new(),
+                                });
+                            }
+                        }
+                        // AndrialSpray (164): 9-frame sweeping poison cone.
+                        88 => {
+                            let csub = [(origin[0] / 2.0).round() as i64, (origin[2] / 2.0).round() as i64];
+                            let tsub = [(aim[0] / 2.0).round() as i64, (aim[2] / 2.0).round() as i64];
+                            for frame in 4..=12 {
+                                let off = crate::map_monster_missile::spray_offset(csub, tsub, frame);
+                                let (ox, oz) = (off[0] as f32, off[1] as f32);
+                                let n = ox.hypot(oz);
+                                let d = if n > 1e-4 { [ox / n, 0.0, oz / n] } else { dir };
+                                units.push(monster_straight_unit(&plan, origin, d, (frame - 4) as f32 / CLASSIC_HZ, format!("mon {} spray f{frame}", c.monster)));
+                            }
+                        }
+                        // Charged Bolt fan (PrimeBolt 186, ImpBolt 322, Charged Bolt 38).
+                        17 => {
+                            let count = (sk.param1 + (i32::from(level.max(1)) - 1) * sk.param2).clamp(3, 16) as usize;
+                            let spread_total = 0.65f32;
+                            for i in 0..count {
+                                let frac = if count <= 1 { 0.0 } else { (i as f32) / ((count - 1) as f32) - 0.5 };
+                                let a = frac * spread_total;
+                                let (sa, ca) = a.sin_cos();
+                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
+                                units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} {} {i}", c.monster, sk.name)));
+                            }
+                        }
+                        // Baal Cold Missiles (318, srvdofunc 139): wide Hoarfrost ice wedge.
+                        139 => {
+                            const WEDGE: usize = 9;
+                            let spread_total = 1.12f32;
+                            for i in 0..WEDGE {
+                                let frac = (i as f32) / ((WEDGE - 1) as f32) - 0.5;
+                                let a = frac * spread_total;
+                                let (sa, ca) = a.sin_cos();
+                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
+                                units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} {} {i}", c.monster, sk.name)));
+                            }
+                        }
+                        // Inferno / Mana Rift / Arctic Blast streams (Inferno 41, FetishInferno 178, Imp Inferno 282, Baal Inferno 317, MegademonInferno 319, Horror Arctic Blast 323).
+                        // druid-skills3: srvdofunc 132 (Imp Fire Missile 299) is not a stream: one missile per cast (D2MOO
+                        // `SKILLS_SrvDo132_ImpFireMissile`, a single `SKILLS_CreateMissileAtOffset`), the default arm below.
+                        19 | 95 | 126 => {
+                            for i in 0..8 {
+                                units.push(monster_straight_unit(&plan, origin, dir, (i as f32) * (2.0 / CLASSIC_HZ), format!("mon {} {} {i}", c.monster, sk.name)));
+                            }
+                        }
+                        // DiabLight (193): lightning hose stream.
+                        152 => {
+                            for i in 0..12 {
+                                units.push(monster_straight_unit(&plan, origin, dir, (i as f32) * (2.0 / CLASSIC_HZ), format!("mon {} diablight {i}", c.monster)));
+                            }
+                        }
+                        // DiabWall (197, CASC srvdofunc 102): 3-branch Firestorm trails fanning toward target.
+                        102 | 153 => {
+                            for (idx, a) in [-0.35f32, 0.0, 0.35].into_iter().enumerate() {
+                                let (sa, ca) = a.sin_cos();
+                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
+                                units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} diabwall {idx}", c.monster)));
+                            }
+                        }
+                        // Stationary ground bursts at target (Curse AoE 30/112, Nihlathak Corpse Explosion 55, Baal Taunt 284, Baal CE/Spawn 140/141/143)
+                        // or origin (Baal Teleport 329 / Imp Teleport 330 / Baal Clone Teleport 331 / Shout 138 / Battle Cry 146).
+                        30 | 55 | 98 | 112 | 140 | 141 | 143 | 151 if !matches!(skill, 138 | 146 | 330) => {
+                            let anchor = if matches!(sk.srvdofunc, 98 | 151) { origin } else { aim };
+                            units.push(EffectUnit {
+                                program: plan.program.clone(),
+                                anchor,
+                                delay_s: 0.0,
+                                life_s: (plan.range_frames / CLASSIC_HZ).max(0.45),
+                                offset: plan.offset,
+                                track: None,
+                                missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                motion: Arc::new(Fixed { dir }),
+                                running_for_life: false,
+                                hide_at_end: false,
+                                light: plan.light.is_some(),
+                                label: format!("mon {} {}", c.monster, sk.name),
+                                host_ints: Vec::new(),
+                                seed: None,
+                                policies: Vec::new(),
+                            });
+                        }
+                        // Baal Taunt (284, srvdofunc 28): stationary poison/lightning taunt burst at aim.
+                        28 if skill == 284 => {
+                            units.push(EffectUnit {
+                                program: plan.program.clone(),
+                                anchor: aim,
+                                delay_s: 0.0,
+                                life_s: (plan.range_frames / CLASSIC_HZ).max(0.6),
+                                offset: plan.offset,
+                                track: None,
+                                missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                motion: Arc::new(Fixed { dir }),
+                                running_for_life: false,
+                                hide_at_end: false,
+                                light: plan.light.is_some(),
+                                label: format!("mon {} {}", c.monster, sk.name),
+                                host_ints: Vec::new(),
+                                seed: None,
+                                policies: Vec::new(),
+                            });
+                        }
+                        // Mephisto Blizzard (59) & Hierophant MonBlizzard (205, srvdofunc 28): falling `blizzard1` shards around target aim.
+                        28 if matches!(skill, 59 | 205) => {
+                            let offsets = [
+                                [0.0f32, 0.0], [-4.5, -2.5], [4.5, -2.0], [-3.0, 4.0],
+                                [3.5, 3.5], [-6.0, 1.0], [5.5, -4.0], [0.5, -5.5],
+                            ];
+                            let shard_s = (plan.range_frames / CLASSIC_HZ).max(0.36);
+                            for (idx, [ox, oz]) in offsets.into_iter().enumerate() {
+                                let delay_s = (idx as f32) * 0.16;
+                                let anchor = [aim[0] + ox, aim[1], aim[2] + oz];
+                                units.push(EffectUnit {
+                                    program: plan.program.clone(),
+                                    anchor,
+                                    delay_s,
+                                    life_s: shard_s,
+                                    offset: plan.offset,
+                                    track: None,
+                                    missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                    motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                    running_for_life: false,
+                                    hide_at_end: false,
+                                    light: plan.light.is_some(),
+                                    label: format!("mon {} blizzard shard {idx}", c.monster),
+                                    host_ints: Vec::new(),
+                                    seed: None,
+                                    policies: Vec::new(),
+                                });
+                            }
+                        }
+                        // VampireMeteor (171): ground indicator at target + falling meteor impact.
+                        28 => {
+                            let ind_s = (plan.range_frames / CLASSIC_HZ).max(0.5);
+                            units.push(EffectUnit {
+                                program: plan.program.clone(),
+                                anchor: aim,
+                                delay_s: 0.0,
+                                life_s: ind_s,
+                                offset: plan.offset,
+                                track: None,
+                                missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                running_for_life: false,
+                                hide_at_end: false,
+                                light: plan.light.is_some(),
+                                label: format!("mon {} {} indicator", c.monster, sk.name),
+                                host_ints: Vec::new(),
+                                seed: None,
+                                policies: Vec::new(),
+                            });
+                            if let Some(MonsterMissileSpec::Particle(drop_plan)) = resolve_monster_missile(read, &tables, "vampiremeteor", &sk.name, 1.0) {
+                                units.push(EffectUnit {
+                                    program: drop_plan.program.clone(),
+                                    anchor: aim,
+                                    delay_s: ind_s,
+                                    life_s: (drop_plan.range_frames / CLASSIC_HZ).max(0.4),
+                                    offset: drop_plan.offset,
+                                    track: None,
+                                    missile_frames: Some((drop_plan.range_frames, CLASSIC_HZ)),
+                                    motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                    running_for_life: false,
+                                    hide_at_end: false,
+                                    light: drop_plan.light.is_some(),
+                                    label: format!("mon {} {} drop", c.monster, sk.name),
+                                    host_ints: Vec::new(),
+                                    seed: None,
+                                    policies: Vec::new(),
+                                });
+                            }
+                        }
+                        // ord32 / ord33: Imp Teleport (330, Nihlathak), Ancient Barbarian Shout (138), and
+                        // Act V Barbarian Hireling Battle Cry (146) stationary bursts at origin.
+                        _ if matches!(skill, 138 | 146 | 330) => {
+                            units.push(EffectUnit {
+                                program: plan.program.clone(),
+                                anchor: origin,
+                                delay_s: 0.0,
+                                life_s: (plan.range_frames / CLASSIC_HZ).max(0.45),
+                                offset: plan.offset,
+                                track: None,
+                                missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                motion: Arc::new(Fixed { dir }),
+                                running_for_life: false,
+                                hide_at_end: false,
+                                light: plan.light.is_some(),
+                                label: format!("mon {} {}", c.monster, sk.name),
+                                host_ints: Vec::new(),
+                                seed: None,
+                                policies: Vec::new(),
+                            });
+                        }
+                        // All other straight-flight monster skill projectiles (ShamanFire 160/355, UnHolyBolt 157/354,
+                        // AndyPoisonBolt 201, VampireFireball 169, VampireMissile 333, PrimeLightning 185, ZakarumLightning 332,
+                        // PrimeSpike 189, PrimePoisonball 191, FingerMageSpider 196, MonBoneSpirit 211, MephistoMissile 334,
+                        // DoomKnightMissile 335, MonFire/Cold/Exploding/FreezingArrow 340..343, SuccubusBolt 345, ShamanIce 348, etc.).
+                        _ => {
+                            units.push(monster_straight_unit(&plan, origin, dir, 0.0, format!("mon {} {}", c.monster, sk.name)));
+                        }
+                    },
+                }
+            }
+        }
+        if !models.is_empty() {
+            MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).extend(models);
+        }
+        let mut started = 0;
+        let total = units.len();
+        for unit in units {
+            if let Ok(fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+                s.casts.push(fx);
+                started += 1;
+            }
+        }
+        if started > 0 {
+            let log_key = match c.kind {
+                MonsterProjectileKind::SkillCast { skill, .. } => 0x10000 + skill,
+                MonsterProjectileKind::RangedAttack { monmode } => 0x20000 + u32::from(monmode),
+            };
+            line(log_key, || format!("monster {} ({}) {:?} ({:.1},{:.1})->({:.1},{:.1}): {started}/{total}", c.monster, c.monstats, c.kind, origin[0], origin[2], aim[0], aim[2]));
+        }
+    }
+}
+
+fn skill_row<'a>(rows: &'a [BTreeMap<String, String>], skill: u32) -> Result<&'a BTreeMap<String, String>, String> {
+    rows.iter().find(|r| int(r, "*Id") == Some(skill as i32)).ok_or(format!("skills.txt has no row {skill}"))
+}
+
+/// `a + (lvl * b)` (the installed missiles.txt Range of the sentry bolts), or a plain integer.
+pub fn range_at(text: &str, level: i32) -> Option<i32> {
+    let t: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(v) = t.parse::<i32>() {
+        return Some(v);
+    }
+    let (a, rest) = t.split_once("+(lvl*")?;
+    let b = rest.strip_suffix(')')?;
+    Some(a.parse::<i32>().ok()? + level * b.parse::<i32>().ok()?)
+}
+
+/// The plan of one trap skill at the message level; `Err` names why it is not drawn.
+pub fn trap_plan(read: Read, skill: u32, level: u8) -> Result<TrapPlan, String> {
+    let skills = tsv_rows(&read(SKILLS_TXT)?);
+    if let Ok(mut g) = SKILL_ROWS.lock() {
+        if g.is_none() {
+            *g = Some(Arc::new(skills.iter().cloned().collect()));
+        }
+    }
+    let s = skill_row(&skills, skill)?;
+    let name = s.get("skill").cloned().unwrap_or_default();
+    let missiles = tsv_rows(&read(MISSILES_TXT)?);
+    let map = json_of(read, MISSILES_JSON)?;
+    let level = i32::from(level.max(1));
+    let missile_row = |col: &str| -> Result<&BTreeMap<String, String>, String> {
+        let m = s.get(col).filter(|v| !v.is_empty()).ok_or(format!("skills.txt {skill} {name} has no {col}"))?;
+        missiles.iter().find(|r| r.get("Missile") == Some(m)).ok_or(format!("missiles.txt has no row {m}"))
+    };
+    match skill {
+        BOLT_SENTRY => {
+            if int(s, "srvdofunc") != Some(17) {
+                return Err(format!("skills.txt {skill} srvdofunc {:?}, the port covers 17", int(s, "srvdofunc")));
+            }
+            let calcs = tsv_rows(&read("data/global/excel/skillcalc.txt")?);
+            let ln12 = calcs.iter().find(|r| r.get("code").map(String::as_str) == Some("ln12")).and_then(|r| r.get("*Description")).map(|v| v.replace(' ', "")).unwrap_or_default();
+            if ln12 != "par1+(lvl-1)*par2" {
+                return Err(format!("skillcalc.txt ln12 {ln12:?}, the port covers par1+(lvl-1)*par2"));
+            }
+            let calc1 = s.get("calc1").cloned().unwrap_or_default();
+            let count = (int(s, "Param1").unwrap_or(0) + (level - 1) * int(s, "Param2").unwrap_or(0)).clamp(0, 24) as usize;
+            let m = missile_row("srvmissilea")?;
+            let mut plan = missile_unit_plan(read, &map, m, skill, &name, Creation::Single, 0)?;
+            let vel = int(m, "Vel").unwrap_or(0) + level * int(m, "VelLev").unwrap_or(0) / 8;
+            let range_frames = int(m, "Range").unwrap_or(0);
+            let chain = ChargedPlan {
+                skill_name: name.clone(),
+                level,
+                count,
+                missile: plan.missile.clone(),
+                vel,
+                stored_vel: charged_bolt_velocity(vel),
+                range_frames,
+                lifetime_ticks: (range_frames.max(0) as u32).min(LIFETIME_CAP),
+                light: int(m, "Light"),
+                entity: plan.entity.clone(),
+                program: plan.program.clone(),
+                offset: plan.offset,
+            };
+            plan.range_frames = chain.lifetime_ticks as f32;
+            let unresolved = format!("calc1 {calc1:?}: ln12 {count} + the owner's blvl term per cast (HOST POLICY: the local player's hard rank; ownership not read)");
+            Ok(TrapPlan::Charged { chain, plan, unresolved, calc1, ln12: count })
+        }
+        SENTRY_LIGHTNING | DEATH_SENTRY_LIGHTNING => {
+            let m = missile_row("srvmissile")?;
+            let range = m.get("Range").cloned().unwrap_or_default();
+            let frames = range_at(&range, level).ok_or(format!("missiles.txt {} Range {range:?} not evaluated", m.get("Missile").cloned().unwrap_or_default()))?;
+            // The row with its Range formula evaluated (missile_unit_plan reads an integer Range).
+            let mut row = m.clone();
+            row.insert("Range".into(), frames.to_string());
+            let mut plan = missile_unit_plan(read, &map, &row, skill, &name, Creation::Single, 0)?;
+            plan.range_frames = frames as f32;
+            Ok(TrapPlan::Bolt(plan))
+        }
+        WAKE_OF_DESTRUCTION_SENTRY => {
+            if int(s, "srvdofunc") != Some(125) || int(s, "cltdofunc") != Some(70) {
+                return Err(format!("skills.txt {skill} srvdofunc {:?} cltdofunc {:?}, expected 125 / 70", int(s, "srvdofunc"), int(s, "cltdofunc")));
+            }
+            let m = missile_row("srvmissilea")?;
+            let range = m.get("Range").cloned().unwrap_or_default();
+            let frames = range_at(&range, level).ok_or(format!("missiles.txt {} Range {range:?} not evaluated", m.get("Missile").cloned().unwrap_or_default()))?;
+            let sub_name = m.get("CltSubMissile1").or_else(|| m.get("SubMissile1")).filter(|v| !v.is_empty()).ok_or("wake of destruction maker has no SubMissile1")?;
+            let sm = missiles.iter().find(|r| r.get("Missile") == Some(sub_name)).ok_or(format!("missiles.txt has no row {sub_name}"))?;
+            let sub_frames = int(sm, "Range").filter(|r| *r > 0).ok_or(format!("missiles.txt {sub_name} has no Range"))?;
+            let maker = plan_row_icase(read, &map, m, skill, &name, frames as f32)?;
+            let wave = plan_row_icase(read, &map, sm, skill, &name, sub_frames as f32)?;
+            Ok(TrapPlan::Wake { maker, wave })
+        }
+        MON_INFERNO_SENTRY => {
+            if int(s, "srvstfunc") != Some(53) || int(s, "srvdofunc") != Some(95) {
+                return Err(format!("skills.txt {skill} srvstfunc {:?} srvdofunc {:?}, expected 53 / 95", int(s, "srvstfunc"), int(s, "srvdofunc")));
+            }
+            let m = missile_row("srvmissilea")?;
+            // calc1 = ln34/2 + skill('Wake of Fire Sentry'.blvl); calc2 = par1 + skill('Wake of Fire Sentry'.blvl); calc3 = 3.
+            let ln34 = int(s, "Param3").unwrap_or(40) + (level - 1) * int(s, "Param4").unwrap_or(0);
+            let base_range = (ln34 / 2).max(1);
+            let base_duration = int(s, "Param1").unwrap_or(15).max(1);
+            let cadence = int(s, "calc3").unwrap_or(3).max(1);
+            let synergy_skill = skills
+                .iter()
+                .find(|r| r.get("skill").is_some_and(|v| v.eq_ignore_ascii_case("Wake of Fire Sentry")))
+                .and_then(|r| int(r, "*Id"))
+                .unwrap_or(262) as u32;
+            let flame = plan_row_icase(read, &map, m, skill, &name, base_range as f32)?;
+            Ok(TrapPlan::Inferno { flame, base_range, base_duration, cadence, synergy_skill })
+        }
+        MON_DEATH_SENTRY => {
+            if int(s, "srvdofunc") != Some(55) || int(s, "cltdofunc") != Some(78) {
+                return Err(format!("skills.txt {skill} srvdofunc {:?} cltdofunc {:?}, expected 55 / 78", int(s, "srvdofunc"), int(s, "cltdofunc")));
+            }
+            let m = missile_row("cltmissilea")?;
+            let frames = int(m, "Range").filter(|r| *r > 0).ok_or("corpseexplosion has no Range")?;
+            let burst = plan_row_icase(read, &map, m, skill, &name, frames as f32)?;
+            Ok(TrapPlan::CorpseExplosion(burst))
+        }
+        NECROMAGE_MISSILE => {
+            let mut bolts = Vec::with_capacity(4);
+            for mname in ["necromage1", "necromage2", "necromage3", "necromage4"] {
+                let m = missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(mname))
+                    .ok_or_else(|| format!("missiles.txt has no row {mname}"))?;
+                let frames = int(m, "Range").filter(|r| *r > 0).unwrap_or(30);
+                bolts.push(plan_row_icase(read, &map, m, skill, &name, frames as f32)?);
+            }
+            Ok(TrapPlan::MageBolts(Box::new(bolts.try_into().map_err(|_| "expected 4 necromage bolts")?)))
+        }
+        _ => Err(format!("skills.txt {skill} {name} (srvdofunc {:?}, cltdofunc {:?}) is not ported", int(s, "srvdofunc"), int(s, "cltdofunc"))),
+    }
+}
+
+/// The program units of one trap cast from `origin` toward `aim` (plan HD world).
+pub fn trap_units(p: &TrapPlan, origin: [f32; 3], aim: [f32; 3], label: &str) -> Vec<EffectUnit> {
+    match p {
+        TrapPlan::Charged { chain, plan, calc1, ln12, .. } => {
+            let mut chain = chain.clone();
+            let term = BLVL.lock().ok().and_then(|g| {
+                let rows = SKILL_ROWS.lock().ok()?.clone()?;
+                blvl_term(calc1, &rows, |id| g.get(&id).copied()).ok()
+            });
+            chain.count = (*ln12 as i32 + term.unwrap_or(0)).clamp(0, 24) as usize;
+            let chain = &chain;
+            let anchor = cell_centre_world(world_cell(origin), origin[1]);
+            let policies = policies(chain);
+            lanes(chain, origin, aim)
+                .into_iter()
+                .map(|lane| {
+                    let n = lane.lane;
+                    EffectUnit {
+                        program: plan.program.clone(),
+                        anchor,
+                        delay_s: 0.0,
+                        life_s: lane.life_s(),
+                        offset: plan.offset,
+                        track: None,
+                        missile_frames: Some(chain.missile_frames()),
+                        motion: crate::classfx::charged_bolt_path::motion(lane, anchor, aim, chain.stored_vel),
+                        running_for_life: false,
+                        hide_at_end: false,
+                        light: true,
+                        label: format!("{label} {} {n}", chain.skill_name),
+                        policies: if n == 0 { policies.clone() } else { Vec::new() },
+                        host_ints: Vec::new(),
+                        seed: Some(n as u32 + 1),
+                    }
+                })
+                .collect()
+        }
+        TrapPlan::Bolt(plan) => {
+            let (dx, dz) = (aim[0] - origin[0], aim[2] - origin[2]);
+            let n = (dx * dx + dz * dz).sqrt();
+            let dir = if n > 1e-6 { [dx / n, 0.0, dz / n] } else { [0.0, 0.0, 1.0] };
+            let range_s = plan.range_frames / CLASSIC_HZ;
+            vec![EffectUnit {
+                program: plan.program.clone(),
+                anchor: origin,
+                delay_s: 0.0,
+                life_s: range_s,
+                offset: plan.offset,
+                track: None,
+                missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                motion: Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }),
+                running_for_life: false,
+                hide_at_end: false,
+                light: plan.light.is_some(),
+                label: format!("{label} {}", plan.skill_name),
+                host_ints: Vec::new(),
+                seed: None,
+                policies: Vec::new(),
+            }]
+        }
+        TrapPlan::Wake { maker, wave } => {
+            let (dx, dz) = (aim[0] - origin[0], aim[2] - origin[2]);
+            let n = (dx * dx + dz * dz).sqrt();
+            let fwd = if n > 1e-6 { [dx / n, 0.0, dz / n] } else { [0.0, 0.0, 1.0] };
+            let perp = [-fwd[2], 0.0, fwd[0]];
+            let maker_s = maker.range_frames / CLASSIC_HZ;
+            let wave_s = wave.range_frames / CLASSIC_HZ;
+            let mut units = vec![EffectUnit {
+                program: maker.program.clone(),
+                anchor: origin,
+                delay_s: 0.0,
+                life_s: maker_s,
+                offset: maker.offset,
+                track: None,
+                missile_frames: Some((maker.range_frames, CLASSIC_HZ)),
+                motion: Arc::new(Straight { dir: fwd, speed: maker.speed_world_per_s, range_s: maker_s }),
+                running_for_life: false,
+                hide_at_end: false,
+                light: maker.light.is_some(),
+                label: format!("{label} {} maker", maker.skill_name),
+                host_ints: Vec::new(),
+                seed: None,
+                policies: Vec::new(),
+            }];
+            let step_world = maker.speed_world_per_s / CLASSIC_HZ;
+            let mut last_cell = world_cell(origin);
+            let ticks = maker.range_frames.round().max(0.0) as u32;
+            for tick in 1..=ticks {
+                let d = step_world * tick as f32;
+                let pos = [origin[0] + fwd[0] * d, origin[1], origin[2] + fwd[2] * d];
+                let cell = world_cell(pos);
+                if cell != last_cell {
+                    last_cell = cell;
+                    let delay_s = tick as f32 / CLASSIC_HZ;
+                    for (side, dir) in [("L", perp), ("R", [-perp[0], 0.0, -perp[2]])] {
+                        units.push(EffectUnit {
+                            program: wave.program.clone(),
+                            anchor: pos,
+                            delay_s,
+                            life_s: wave_s,
+                            offset: wave.offset,
+                            track: None,
+                            missile_frames: Some((wave.range_frames, CLASSIC_HZ)),
+                            motion: Arc::new(Straight { dir, speed: wave.speed_world_per_s, range_s: wave_s }),
+                            running_for_life: false,
+                            hide_at_end: false,
+                            light: wave.light.is_some(),
+                            label: format!("{label} {} wave {tick}{side}", wave.skill_name),
+                            host_ints: Vec::new(),
+                            seed: None,
+                            policies: Vec::new(),
+                        });
+                    }
+                }
+            }
+            units
+        }
+        TrapPlan::Inferno { flame, base_range, base_duration, cadence, synergy_skill } => {
+            let (dx, dz) = (aim[0] - origin[0], aim[2] - origin[2]);
+            let n = (dx * dx + dz * dz).sqrt();
+            let dir = if n > 1e-6 { [dx / n, 0.0, dz / n] } else { [0.0, 0.0, 1.0] };
+            let blvl = BLVL.lock().ok().and_then(|g| g.get(synergy_skill).copied()).map(i32::from).unwrap_or(0);
+            let range_frames = (*base_range + blvl).max(1) as f32;
+            let duration_ticks = (*base_duration + blvl).max(1);
+            let step = (*cadence).max(1);
+            let range_s = range_frames / CLASSIC_HZ;
+            let mut units = Vec::new();
+            let mut tick = 0;
+            while tick < duration_ticks {
+                units.push(EffectUnit {
+                    program: flame.program.clone(),
+                    anchor: origin,
+                    delay_s: tick as f32 / CLASSIC_HZ,
+                    life_s: range_s,
+                    offset: flame.offset,
+                    track: None,
+                    missile_frames: Some((range_frames, CLASSIC_HZ)),
+                    motion: Arc::new(Straight { dir, speed: flame.speed_world_per_s, range_s }),
+                    running_for_life: false,
+                    hide_at_end: false,
+                    light: flame.light.is_some(),
+                    label: format!("{label} {} t{tick}", flame.skill_name),
+                    host_ints: Vec::new(),
+                    seed: None,
+                    policies: Vec::new(),
+                });
+                tick += step;
+            }
+            units
+        }
+        TrapPlan::CorpseExplosion(burst) => {
+            let range_s = burst.range_frames / CLASSIC_HZ;
+            vec![EffectUnit {
+                program: burst.program.clone(),
+                anchor: aim,
+                delay_s: 0.0,
+                life_s: range_s,
+                offset: burst.offset,
+                track: None,
+                missile_frames: Some((burst.range_frames, CLASSIC_HZ)),
+                motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                running_for_life: false,
+                hide_at_end: false,
+                light: burst.light.is_some(),
+                label: format!("{label} {}", burst.skill_name),
+                host_ints: Vec::new(),
+                seed: None,
+                policies: Vec::new(),
+            }]
+        }
+        TrapPlan::MageBolts(bolts) => {
+            let b = &bolts[0];
+            let dir = {
+                let (dx, dz) = (aim[0] - origin[0], aim[2] - origin[2]);
+                let len = dx.hypot(dz);
+                if len > 1e-4 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] }
+            };
+            let range_s = b.range_frames / CLASSIC_HZ;
+            vec![EffectUnit {
+                program: b.program.clone(),
+                anchor: origin,
+                delay_s: 0.0,
+                life_s: range_s,
+                offset: b.offset,
+                track: None,
+                missile_frames: Some((b.range_frames, CLASSIC_HZ)),
+                motion: Arc::new(Straight { dir, speed: b.speed_world_per_s, range_s }),
+                running_for_life: false,
+                hide_at_end: false,
+                light: b.light.is_some(),
+                label: format!("{label} {}", b.missile),
+                host_ints: Vec::new(),
+                seed: None,
+                policies: Vec::new(),
+            }]
+        }
+    }
+}
+
+/// Element index (`0=pos, 1=cld, 2=fir, 3=lht`) of a connected `necromage` external unit from its `0xAC` parts.
+fn necromage_element(id: u32) -> usize {
+    crate::map_external_units::with_external_units(|s| {
+        s.iter()
+            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u)))
+            .max_by_key(|(g, _)| *g)
+            .and_then(|(_, u)| u.parts.as_ref())
+            .and_then(|p| p.code("special4").or_else(|| p.code("special5")))
+            .map(|c| match c {
+                "pos" => 0,
+                "cld" => 1,
+                "fir" => 2,
+                "lht" => 3,
+                _ => 2,
+            })
+            .unwrap_or(2)
+    })
+}
+
+/// The external unit position of a server id (latest generation).
+fn server_pos(id: u32) -> Option<[f32; 3]> {
+    crate::map_external_units::with_external_units(|s| {
+        s.iter()
+            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u.pos)))
+            .max_by_key(|(g, _)| *g)
+            .map(|(_, p)| p)
+    })
+}
+
+fn line(skill: u32, text: impl FnOnce() -> String) {
+    let mut g = LINES.lock().unwrap_or_else(|e| e.into_inner());
+    let (total, per) = &mut *g;
+    let n = per.entry(skill).or_default();
+    *n += 1;
+    if *total < 60 && (*n <= 3 || n.is_power_of_two()) {
+        *total += 1;
+        println!("906 trap {}", text());
+    }
+}
+
+/// The queued trap casts and monster projectiles start their program units (`CastFx::equipment_fx`).
+pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path) {
+    let legacy = root_path.join(crate::map_particles::cast::EXTRACTED);
+    let read = |rel: &str| d2r_assets::gamefiles::read_under(&legacy, rel).map_err(|e| format!("{rel}: {e}"));
+    monster_projectiles_frame(s, root_path, &read);
+    super::andariel::frame(s, root_path, &read); // Andariel death control units
+    super::suicide::frame(s, root_path, &read); // Suicide minion explosion units
+    let casts: Vec<TrapCast> = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
+    if casts.is_empty() || !on() {
+        return;
+    }
+    for c in casts {
+        let plan = {
+            let mut g = PLANS.lock().unwrap_or_else(|e| e.into_inner());
+            g.entry((c.skill, c.level))
+                .or_insert_with(|| {
+                    let p = trap_plan(&read, c.skill, c.level).map(Arc::new);
+                    match &p {
+                        Ok(p) => match &**p {
+                            TrapPlan::Charged { chain, unresolved, .. } => println!("906 trap skill {} level {}: {} x{} {} lifetime {} ticks ({unresolved}); {TRAP_POLICY}", c.skill, c.level, chain.missile, chain.count, chain.program, chain.lifetime_ticks),
+                            TrapPlan::Bolt(b) => println!("906 trap skill {} level {}: {} -> {} Range {} frames, {} world/s; {TRAP_POLICY}", c.skill, c.level, b.missile, b.program, b.range_frames, b.speed_world_per_s),
+                            TrapPlan::Wake { maker, wave } => println!("906 trap skill {} level {}: {} ({} frames) + {} ({} frames) -> {}; {TRAP_POLICY}", c.skill, c.level, maker.missile, maker.range_frames, wave.missile, wave.range_frames, maker.program),
+                            TrapPlan::Inferno { flame, base_range, base_duration, cadence, .. } => println!("906 trap skill {} level {}: {} -> {} base range {} duration {} cadence {}; {TRAP_POLICY}", c.skill, c.level, flame.missile, flame.program, base_range, base_duration, cadence),
+                            TrapPlan::CorpseExplosion(b) => println!("906 trap skill {} level {}: {} -> {} Range {} frames; {TRAP_POLICY}", c.skill, c.level, b.missile, b.program, b.range_frames),
+                            TrapPlan::MageBolts(bolts) => println!("906 trap skill {} level {}: necromage1..4 -> {}..{}; {TRAP_POLICY}", c.skill, c.level, bolts[0].program, bolts[3].program),
+                        },
+                        Err(e) => println!("906 trap skill {} level {} WITHHELD ({e})", c.skill, c.level),
+                    }
+                    p
+                })
+                .clone()
+        };
+        let Ok(plan) = plan else { continue };
+        let Some(origin) = server_pos(c.trap) else {
+            line(c.skill, || format!("skill {} of trap {} not drawn: no external unit", c.skill, c.trap));
+            continue;
+        };
+        let aim = c.target.and_then(server_pos).or_else(|| c.aim_delta_xz.map(|d| [origin[0] + d[0], origin[1], origin[2] + d[1]]));
+        let Some(aim) = aim else {
+            line(c.skill, || format!("skill {} of trap {} not drawn: target {:?} has no position", c.skill, c.trap, c.target));
+            continue;
+        };
+        let label = format!("trap {}", c.trap);
+        let units = match &*plan {
+            TrapPlan::MageBolts(bolts) => {
+                let b = &bolts[necromage_element(c.trap).min(3)];
+                let dir = {
+                    let (dx, dz) = (aim[0] - origin[0], aim[2] - origin[2]);
+                    let len = dx.hypot(dz);
+                    if len > 1e-4 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] }
+                };
+                let range_s = b.range_frames / CLASSIC_HZ;
+                super::push_life(super::LifeEvent {
+                    skill: NECROMAGE_MISSILE,
+                    missile: b.missile.clone(),
+                    world: origin,
+                    life_s: range_s,
+                    after_cast_s: 0.0,
+                    program: b.program.clone(),
+                    live_end: false,
+                });
+                vec![EffectUnit {
+                    program: b.program.clone(),
+                    anchor: origin,
+                    delay_s: 0.0,
+                    life_s: range_s,
+                    offset: b.offset,
+                    track: None,
+                    missile_frames: Some((b.range_frames, CLASSIC_HZ)),
+                    motion: Arc::new(Straight { dir, speed: b.speed_world_per_s, range_s }),
+                    running_for_life: false,
+                    hide_at_end: false,
+                    light: b.light.is_some(),
+                    label: format!("{label} {}", b.missile),
+                    host_ints: Vec::new(),
+                    seed: None,
+                    policies: Vec::new(),
+                }]
+            }
+            _ => {
+                // emit authentic 3D `LifeEvent` / `HitEvent` audio for ALL Assassin trap attacks
+                // (Charged Bolt Sentry 306, Wake of Fire, Wake of Inferno 311, Death Sentry CE 312, Lightning Sentry 313).
+                match &*plan {
+                    TrapPlan::Charged { chain, .. } => {
+                        super::push_life(super::LifeEvent {
+                            skill: c.skill,
+                            missile: chain.missile.clone(),
+                            world: origin,
+                            life_s: (chain.lifetime_ticks as f32 / CLASSIC_HZ).max(0.1),
+                            after_cast_s: 0.0,
+                            program: chain.program.clone(),
+                            live_end: false,
+                        });
+                    }
+                    TrapPlan::Bolt(b) => {
+                        super::push_life(super::LifeEvent {
+                            skill: c.skill,
+                            missile: b.missile.clone(),
+                            world: origin,
+                            life_s: (b.range_frames / CLASSIC_HZ).max(0.1),
+                            after_cast_s: 0.0,
+                            program: b.program.clone(),
+                            live_end: false,
+                        });
+                    }
+                    TrapPlan::Wake { maker, .. } => {
+                        super::push_life(super::LifeEvent {
+                            skill: c.skill,
+                            missile: maker.missile.clone(),
+                            world: origin,
+                            life_s: (maker.range_frames / CLASSIC_HZ).max(0.2),
+                            after_cast_s: 0.0,
+                            program: maker.program.clone(),
+                            live_end: false,
+                        });
+                    }
+                    TrapPlan::Inferno { flame, base_range, base_duration, synergy_skill, .. } => {
+                        let blvl = BLVL.lock().ok().and_then(|g| g.get(synergy_skill).copied()).map(i32::from).unwrap_or(0);
+                        let life_s = ((*base_duration + *base_range + 2 * blvl).max(1) as f32 / CLASSIC_HZ).max(0.2);
+                        super::push_life(super::LifeEvent {
+                            skill: c.skill,
+                            missile: flame.missile.clone(),
+                            world: origin,
+                            life_s,
+                            after_cast_s: 0.0,
+                            program: flame.program.clone(),
+                            live_end: false,
+                        });
+                    }
+                    TrapPlan::CorpseExplosion(burst) => {
+                        // Death Sentry 312: `explodingarrowexp` (`explosion_medium_1`) + `skills.txt` 312 `prgsound` (`necromancer_corpseexp_1`).
+                        super::push_life(super::LifeEvent {
+                            skill: c.skill,
+                            missile: "explodingarrowexp".into(),
+                            world: aim,
+                            life_s: (burst.range_frames / CLASSIC_HZ).max(0.2),
+                            after_cast_s: 0.0,
+                            program: burst.program.clone(),
+                            live_end: false,
+                        });
+                        super::push_hit(super::HitEvent {
+                            skill: burst.skill_name.clone(),
+                            missile: burst.missile.clone(),
+                            after_cast_s: 0.0,
+                            world: aim,
+                            hit_sound: Some("necromancer_corpseexp_1".into()),
+                            wall: false,
+                        });
+                    }
+                    TrapPlan::MageBolts(_) => {}
+                }
+                trap_units(&plan, origin, aim, &label)
+            }
+        };
+        let n = units.len();
+        let mut started = 0;
+        for unit in units {
+            match super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+                Ok(fx) => {
+                    s.casts.push(fx);
+                    started += 1;
+                }
+                Err(e) => line(c.skill, || format!("skill {} unit not started: {e}", c.skill)),
+            }
+        }
+        line(c.skill, || format!("skill {} level {} trap {} at ({:.1}, {:.1}) -> ({:.1}, {:.1}): {started}/{n} units", c.skill, c.level, c.trap, origin[0], origin[2], aim[0], aim[2]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The installed game files (`D2R_GAME_FILES`).
+    fn read_game(rel: &str) -> Result<Vec<u8>, String> {
+        d2r_assets::gamefiles::require().read_io(rel).map_err(|e| format!("{rel}: {e}"))
+    }
+
+    #[test]
+    fn monster_pack_missiles_excludes_dummy_and_includes_bosses() {
+        assert!(!MONSTER_PACK_MISSILES.contains(&"mummy1"), "mummy1 is a 0-layer dummy");
+        for want in [
+            "willowisplightningbolt",
+            "baal nova",
+            "baal inferno",
+            "baal cold maker",
+            "baal cold trail",
+            "diablight",
+            "diabfire",
+            "diabwall",
+            "mephfrostnova",
+            "undeadmissile2",
+            "undeadmissile3",
+            "undeadmissile4",
+            "megademoninferno",
+        ] {
+            assert!(MONSTER_PACK_MISSILES.contains(&want), "missing {want}");
+        }
+    }
+
+    #[test]
+    fn sentry_range_formula() {
+        assert_eq!(range_at("10 +  (lvl *  2)", 3), Some(16));
+        assert_eq!(range_at("98", 7), Some(98));
+        assert_eq!(range_at("lvl*2", 1), None);
+    }
+
+    #[test]
+    #[ignore = "needs the installed tables (D2R_GAME_FILES)"]
+    fn installed_trap_plans() {
+        let read = |rel: &str| read_game(rel);
+        for (skill, level) in [(281u32, 3u8), (306, 3), (306, 20), (311, 3), (312, 3), (313, 3), (324, 3), (338, 3), (256, 3)] {
+            match trap_plan(&read, skill, level) {
+                Ok(p @ TrapPlan::Charged { .. }) => {
+                    let TrapPlan::Charged { chain, plan, unresolved, calc1, .. } = &p else { unreachable!() };
+                    println!("TRAP {skill} L{level}: charged {} x{} vel {} life {} program {} ({unresolved})", chain.missile, chain.count, chain.vel, chain.lifetime_ticks, plan.program);
+                    assert_eq!(chain.missile, "sentrychargedbolt");
+                    assert_eq!(chain.count, 5);
+                    let rows: Vec<_> = tsv_rows(&read(SKILLS_TXT).unwrap()).iter().cloned().collect();
+                    // Retail level 3: Shock Field (256) hard rank 3, Param6 3 -> +1 = 6 bolts.
+                    assert_eq!(blvl_term(calc1, &rows, |id| (id == 256).then_some(3)), Ok(1));
+                    // Preset hard rank 20 -> +6 = 11 bolts.
+                    assert_eq!(blvl_term(calc1, &rows, |id| (id == 256).then_some(20)), Ok(6));
+                    assert!(blvl_term(calc1, &rows, |_| None).is_err());
+                    set_local_blvl(256, Some(3));
+                    assert_eq!(trap_units(&p, [10.0, 0.0, 10.0], [30.0, 0.0, 10.0], "t").len(), 6);
+                    set_local_blvl(256, Some(20));
+                    assert_eq!(trap_units(&p, [10.0, 0.0, 10.0], [30.0, 0.0, 10.0], "t").len(), 11);
+                    set_local_blvl(256, None);
+                }
+                Ok(TrapPlan::Bolt(b)) => {
+                    println!("TRAP {skill} L{level}: bolt {} range {} speed {} program {}", b.missile, b.range_frames, b.speed_world_per_s, b.program);
+                    assert!(matches!(skill, 313 | 324), "{skill}");
+                    assert_eq!(b.range_frames, 10.0 + 2.0 * level as f32);
+                    let u = trap_units(&TrapPlan::Bolt(b), [0.0; 3], [10.0, 0.0, 0.0], "t");
+                    assert_eq!(u.len(), 1);
+                }
+                Ok(p @ TrapPlan::Wake { .. }) => {
+                    let TrapPlan::Wake { maker, wave } = &p else { unreachable!() };
+                    println!("TRAP {skill} L{level}: wake maker {} ({}f) + wave {} ({}f) -> {}", maker.missile, maker.range_frames, wave.missile, wave.range_frames, maker.program);
+                    assert_eq!(skill, WAKE_OF_DESTRUCTION_SENTRY);
+                    assert!(maker.program.ends_with("vfx_ground_fire_small_WD.particles"), "{}", maker.program);
+                    assert_eq!(maker.range_frames, 25.0 + 2.0 * level as f32);
+                    assert_eq!(wave.range_frames, 20.0);
+                    let u = trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t");
+                    assert!(u.len() >= 10 && u.len() % 2 == 1, "maker + symmetric L/R waves, got {}", u.len());
+                }
+                Ok(p @ TrapPlan::Inferno { .. }) => {
+                    let TrapPlan::Inferno { flame, base_range, base_duration, cadence, synergy_skill } = &p else { unreachable!() };
+                    println!("TRAP {skill} L{level}: inferno {} -> {} off {:?} base_r {} base_d {} cad {} syn {}", flame.missile, flame.program, flame.offset, base_range, base_duration, cadence, synergy_skill);
+                    assert_eq!(skill, MON_INFERNO_SENTRY);
+                    assert!(flame.program.ends_with("vfx_flamethrower.particles"), "{}", flame.program);
+                    assert_eq!(flame.offset, [0.0, 5.0, 0.0]);
+                    assert_eq!((*base_range, *base_duration, *cadence, *synergy_skill), (20, 15, 3, 262));
+                    set_local_blvl(262, Some(3));
+                    // Level 3 synergy: duration 18 ticks, cadence 3 -> ticks 0,3,6,9,12,15 = 6 bursts.
+                    assert_eq!(trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t").len(), 6);
+                    set_local_blvl(262, Some(20));
+                    // Level 20 synergy: duration 35 ticks, cadence 3 -> 12 bursts.
+                    assert_eq!(trap_units(&p, [0.0; 3], [20.0, 0.0, 0.0], "t").len(), 12);
+                    set_local_blvl(262, None);
+                }
+                Ok(p @ TrapPlan::CorpseExplosion(_)) => {
+                    let TrapPlan::CorpseExplosion(b) = &p else { unreachable!() };
+                    println!("TRAP {skill} L{level}: ce {} ({}f) -> {}", b.missile, b.range_frames, b.program);
+                    assert_eq!(skill, MON_DEATH_SENTRY);
+                    assert!(b.program.ends_with("vfx_corpse_explosion.particles"), "{}", b.program);
+                    let u = trap_units(&p, [0.0; 3], [14.0, 0.0, 8.0], "t");
+                    assert_eq!(u.len(), 1);
+                    assert_eq!(u[0].anchor, [14.0, 0.0, 8.0]);
+                }
+                Ok(p @ TrapPlan::MageBolts(_)) => {
+                    let TrapPlan::MageBolts(bolts) = &p else { unreachable!() };
+                    println!("TRAP {skill} L{level}: mage bolts {:?}", bolts.iter().map(|b| (&b.missile, &b.program)).collect::<Vec<_>>());
+                    assert_eq!(skill, NECROMAGE_MISSILE);
+                    assert_eq!(bolts.len(), 4);
+                    let u = trap_units(&p, [0.0; 3], [14.0, 0.0, 8.0], "t");
+                    assert_eq!(u.len(), 1);
+                }
+                Err(e) => {
+                    println!("TRAP {skill} L{level}: WITHHELD {e}");
+                    assert!(!matches!(skill, 281 | 306 | 311 | 312 | 313 | 324 | 338), "{skill}: {e}");
+                }
+            }
+        }
+        let packed = pack_plans(&read);
+        assert!(packed.len() >= 10, "expected >= 10 packed plans, got {}", packed.len());
+        assert!(packed.iter().all(|(_, r)| r.is_ok()), "{packed:?}");
+    }
+
+    /// verify CASC missile & srvdofunc parity for Act Bosses & iconic monsters (`DiabWall 197` srvdofunc 102,
+    /// `Baal Teleport 329` / `Baal Clone Teleport 331` srvdofunc 98, `PrimePoisonNova 192` srvdofunc 99, `Mephisto
+    /// Blizzard 59`, `NihlathakCorpseExplosion 351` srvdofunc 55, `Horror Arctic Blast 323`, `MonCurseCast 212`
+    /// srvdofunc 112, Sand Maggot `goospit1..5`, and Gloam `willowisp1` `MissC = willowisplightningbolt`).
+    #[test]
+    fn boss_monster_special_attacks() {
+        let game = d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let game = Mutex::new(game);
+        let read = |p: &str| game.lock().unwrap().read_raw(p).map_err(|e| format!("{p}: {}", e.0));
+        let tables = MonsterTables::load(&read).expect("MonsterTables");
+        assert_eq!(tables.skills.get(&197).map(|s| s.srvdofunc), Some(102), "DiabWall srvdofunc");
+        assert_eq!(tables.skills.get(&329).map(|s| s.srvdofunc), Some(98), "Baal Teleport srvdofunc");
+        assert_eq!(tables.skills.get(&331).map(|s| s.srvdofunc), Some(98), "Baal Clone Teleport srvdofunc");
+        assert_eq!(tables.skills.get(&192).map(|s| s.srvdofunc), Some(99), "PrimePoisonNova srvdofunc");
+        assert_eq!(tables.skills.get(&351).map(|s| s.srvdofunc), Some(55), "NihlathakCorpseExplosion srvdofunc");
+        assert_eq!(tables.skills.get(&212).map(|s| s.srvdofunc), Some(112), "MonCurseCast srvdofunc");
+        assert_eq!(
+            tables.monstats.get("willowisp1").and_then(|m| m.miss_c.as_deref()),
+            Some("willowisplightningbolt"),
+            "Gloam MissC"
+        );
+        for missile in [
+            "diabwall", "baalteleport", "baalclonedeath", "primepoisoncloud",
+            "blizzard1", "curseeffectred", "corpseexplosion",
+            "frozenhorror arcticblast1", "goospit1", "goospit2", "willowisplightningbolt",
+        ] {
+            let resolved = resolve_monster_missile(&read, &tables, missile, "", 1.0);
+            assert!(
+                matches!(resolved, Some(MonsterMissileSpec::Particle(_))),
+                "expected CASC particle plan for {missile}, got {resolved:?}"
+            );
+        }
+    }
+
+    /// druid-skills3 (user verdict 2026-12-11, Spirit of Barbs video: "it should only be one fireball"): Imp Fire
+    /// Missile (299) is srvdofunc 132, one missile per cast (D2MOO `SKILLS_SrvDo132_ImpFireMissile`), chained by the
+    /// caster's monster chain index; it is not an Inferno stream.
+    #[test]
+    fn imp_fire_missile_is_one_chained_missile() {
+        let game = d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let game = Mutex::new(game);
+        let read = |p: &str| game.lock().unwrap().read_raw(p).map_err(|e| format!("{p}: {}", e.0));
+        let tables = MonsterTables::load(&read).expect("MonsterTables");
+        let sk = tables.skills.get(&299).expect("skill 299");
+        assert_eq!(sk.srvdofunc, 132, "Imp Fire Missile");
+        assert_eq!(sk.srvmissilea.as_deref(), Some("impmiss21"));
+        let chain: Vec<(String, i32, String)> = ["imp1", "imp2", "imp3", "imp4", "imp5"]
+            .iter()
+            .map(|m| {
+                let o = tables.monstats.get(*m).map_or(-1, |r| r.chain_offset);
+                (m.to_string(), o, tables.chained_missile("impmiss21", o))
+            })
+            .collect();
+        println!("IMPFIRE chain {chain:?}");
+        for (i, (_, _, missile)) in chain.iter().enumerate() {
+            assert_eq!(missile, &format!("impmiss2{}", i + 1));
+        }
+        let resolved = resolve_monster_missile(&read, &tables, "impmiss21", "Imp Fire Missile", 1.0);
+        assert!(matches!(resolved, Some(MonsterMissileSpec::Particle(_))), "impmiss21: {resolved:?}");
+    }
+
+    /// Priority 1 & 2 CASC parity sweep across ALL Act Bosses, Vampires, Archers, Oblivion Knights,
+    /// and Farming Superuniques (`andarielspray`, `andypoisonbolt`, Mephisto, Diablo, Baal, `vampirefireball`,
+    /// `firehead`, `coldarrow`, `undeadmissile1..4`, `vampirefirewall`, `curseweaken`, `glacialspike`,
+    /// `frostnova`, `fireball`, `baalcorpseexplodeexpl`, `baal taunt poison`) + BE5.andariel-spray-trails
+    /// local `-Z` comet-trail orientation verification.
+    #[test]
+    fn boss_monster_superunique_and_andariel_spray_parity() {
+        let game = d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let game = Mutex::new(game);
+        let read = |p: &str| game.lock().unwrap().read_raw(p).map_err(|e| format!("{p}: {}", e.0));
+        let tables = MonsterTables::load(&read).expect("MonsterTables");
+
+        // Verify srvdofunc parity for Priority 1 & 2 boss/superunique skills.
+        assert_eq!(tables.skills.get(&164).map(|s| s.srvdofunc), Some(88), "AndrialSpray");
+        assert_eq!(tables.skills.get(&170).map(|s| s.srvdofunc), Some(24), "VampireFirewall");
+        assert_eq!(tables.skills.get(&188).map(|s| s.srvdofunc), Some(24), "PrimeFirewall");
+        assert_eq!(tables.skills.get(&321).map(|s| s.srvdofunc), Some(24), "CountessFirewall");
+        assert_eq!(tables.skills.get(&186).map(|s| s.srvdofunc), Some(17), "PrimeBolt");
+        assert_eq!(tables.skills.get(&192).map(|s| s.srvdofunc), Some(99), "PrimePoisonNova");
+        assert_eq!(tables.skills.get(&316).map(|s| s.srvdofunc), Some(22), "Baal Nova");
+        assert_eq!(tables.skills.get(&317).map(|s| s.srvdofunc), Some(95), "Baal Inferno");
+        assert_eq!(tables.skills.get(&318).map(|s| s.srvdofunc), Some(139), "Baal Cold Missiles");
+        assert_eq!(tables.skills.get(&285).map(|s| s.srvdofunc), Some(141), "Baal Corpse Explode");
+        assert_eq!(tables.skills.get(&335).map(|s| s.srvdofunc), Some(148), "DoomKnightMissile");
+
+        // Verify EVERY boss, iconic monster, and superunique missile resolves cleanly to a CASC particle plan.
+        let required = [
+            "andarielspray", "andypoisonbolt",
+            "monsterlight", "chargedstrikebolt", "primepoisoncloud", "mephisto", "mephfrostnova", "blizzard1",
+            "diablight", "diabfire", "diabwall", "vampirefirewall",
+            "baal nova", "baal inferno", "baal cold maker", "baalclonedeath", "baalcorpseexplodeexpl", "baal taunt poison",
+            "vampirefireball", "firehead", "coldarrow",
+            "undeadmissile1", "undeadmissile2", "undeadmissile3", "undeadmissile4",
+            "curseeffectred", "cursedecrepify", "curseweaken",
+            "corpseexplosion", "frozenhorror arcticblast1",
+            "glacialspike", "frostnova", "fireball",
+            "healing vortex", "imp teleport", "shout",
+        ];
+        for missile in required {
+            let resolved = resolve_monster_missile(&read, &tables, missile, "", 1.0);
+            assert!(
+                matches!(resolved, Some(MonsterMissileSpec::Particle(_))),
+                "ord28/ord32: expected CASC particle plan for {missile}, got {resolved:?}"
+            );
+        }
+        // verify Summoner is wired in EXTERNAL_CLIP_KINDS and its CASC cast timeline SpawnVFX loads.
+        assert!(
+            super::super::monfx::EXTERNAL_CLIP_KINDS.iter().any(|&(m, h)| m == "summoner" && h == "summoner"),
+            "ord32: summoner must be in EXTERNAL_CLIP_KINDS"
+        );
+        let sum_tl: Value = json_of(&read, &super::super::monfx::timelines_path("summoner")).expect("summoner timelines");
+        let (sum_clips, _) = super::super::monfx::kind_clips(&sum_tl);
+        assert!(
+            sum_clips.values().flat_map(|(evs, _)| evs).any(|e| e.program.contains("FX_Summoner_Cast_FX")),
+            "ord32: summoner cast SpawnVFX must resolve: {sum_clips:?}"
+        );
+
+        // BE5.andariel-spray-trails: verify `andariel_spell.particles` (`andarielspray`) runs with `native_axes: true`
+        // (local `-Z` orientation via `scene.orientation_f_norm_float3`, never `+Z` fallback) across 4 headings.
+        let MonsterMissileSpec::Particle(spray_plan) = resolve_monster_missile(&read, &tables, "andarielspray", "AndrialSpray", 1.0).unwrap() else {
+            panic!("andarielspray particle plan");
+        };
+        let raw = read(&spray_plan.program).expect("andariel_spell.particles");
+        let program = Arc::new(d2r_particles::pvm::EffectProgram::bind(&raw).expect("bind andariel_spell.particles"));
+        for dir in [[1.0f32, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0]] {
+            let cfg = d2r_particles::pvm::runtime::InstanceConfig {
+                seed: d2r_particles::pvm::runtime::SeedPolicy::Native { root_word: 7 },
+                slot_rule: d2r_particles::pvm::runtime::SlotRule::Native,
+                missile_frames: Some((spray_plan.range_frames, CLASSIC_HZ)),
+                native_axes: true,
+                ..Default::default()
+            };
+            let mut inst = crate::map_particles::cast::new_instance(program.clone(), cfg).expect("instance");
+            let q = crate::map_particles::diablo::heading_quat(dir);
+            let mut total_live = 0usize;
+            for step in 0..8 {
+                let t = step as f32 / 60.0;
+                let pos = [dir[0] * spray_plan.speed_world_per_s * t, 0.0, dir[2] * spray_plan.speed_world_per_s * t];
+                inst.set_owner_pose(pos, q);
+                inst.tick_frame(1.0 / 60.0).expect("tick");
+                total_live += (0..inst.pools.len()).map(|l| inst.alive(l)).sum::<usize>();
+            }
+            assert!(total_live > 0, "andariel_spell.particles produced live particles for dir {dir:?}");
+        }
+    }
+}

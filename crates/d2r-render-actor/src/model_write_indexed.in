@@ -1,0 +1,15 @@
+{
+    let m = self.models.get(model_idx).ok_or_else(|| bad("model index not loaded"))?;
+    let Some(g) = &m.gpu else { return Ok(0) };
+    for (slot, bytes) in indices.iter().zip(rows.iter()) {
+        if let Some(mesh_idx) = slot.standard {
+            let (vb, _) = g.vbs.get(mesh_idx).ok_or_else(|| bad(format!("{} mesh {mesh_idx}: not bound", m.path)))?;
+            crate::need(bytes.len() as u64 == vb.size(), "posed raw20 size of the bound mesh")?;
+            queue.write_buffer(vb, 0, bytes);
+        }
+        if let Some(gi) = slot.glass {
+            m.glass.write_index(queue, gi, bytes)?;
+        }
+    }
+    Ok(indices.len())
+}

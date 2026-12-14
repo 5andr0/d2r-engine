@@ -1,0 +1,13 @@
+[package]
+name = "d2r-particles"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+byteorder.workspace = true
+d2r-assets = { path = "../d2r-assets" }
