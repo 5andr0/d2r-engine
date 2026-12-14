@@ -2768,6 +2768,12 @@ impl WorldScene {
         let c = self.scene.cows.as_ref().or(self.cows_waiting.as_ref())?;
         Some(monstats.iter().map(|m| c.kind_state(m)).collect())
     }
+
+    /// Units actually staged and drawn by the monster renderer on the last frame, and new-unit
+    /// binds deferred by the per-stage bind budget on that frame.
+    pub fn monster_stage_counts(&self) -> (usize, usize) {
+        self.scene.cows.as_ref().map_or((0, 0), |c| (c.drawn_last_frame, c.binds_last.1))
+    }
 }
 
 impl crate::object_pick::actors::ServerObjectHost for WorldScene {

@@ -51,6 +51,17 @@ pub const ON_DEMAND_ENV: &str = "D2R_MONSTER_ON_DEMAND";
 /// Loader threads at once (HOST POLICY).
 pub const ON_DEMAND_JOBS: usize = 2;
 
+/// Concurrent loader cap: while no bank ring exists and no kind is adopted yet, load only one kind
+/// at a time so the first queued kind deterministically sizes `ring_windows` instead of racing two
+/// loaders with different `banks_per_unit` values.
+fn job_limit(ring_created: bool, adopted_kinds: usize) -> usize {
+    if !ring_created && adopted_kinds == 0 {
+        1
+    } else {
+        ON_DEMAND_JOBS
+    }
+}
+
 pub(super) type Reader = dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync;
 /// A loaded kind, its appearance registration (or why its masks are unavailable) and whether its job ran the
 /// warm-up (loadperf, module notes).
@@ -317,7 +328,8 @@ impl Cows {
                 Err(error) => self.withheld.push((monstats, error.into_reason())),
             }
         }
-        while d.jobs.len() < ON_DEMAND_JOBS {
+        let limit = job_limit(self.ring.is_some(), self.kinds.len());
+        while d.jobs.len() < limit {
             let Some((monstats, entity_path)) = d.queue.pop_front() else { break };
             let read = d.read.clone();
             let name = monstats.clone();
@@ -476,6 +488,29 @@ mod tests {
         // No retry, no substitute kind.
         assert!(matches!(c.request_kind("fallen1", "fallen1"), KindState::Withheld(_)));
         assert!(c.kind_names().is_empty());
+    }
+
+    #[test]
+    fn first_kind_loads_serially_for_deterministic_ring_sizing() {
+        assert_eq!(job_limit(false, 0), 1);
+        assert_eq!(job_limit(false, 1), ON_DEMAND_JOBS);
+        assert_eq!(job_limit(true, 0), ON_DEMAND_JOBS);
+        let (mut c, _) = Cows::load_kinds(&empty, vec![], 8);
+        c.enable_on_demand(empty, 8);
+        let path = |m: &str| format!("data/hd/character/enemy/{m}.json");
+        assert_eq!(c.preload_kind("zombie1", &path("zombie1")), KindState::Loading);
+        assert_eq!(c.preload_kind("fallen1", &path("fallen1")), KindState::Loading);
+        assert_eq!(c.preload_kind("quillrat1", &path("quillrat1")), KindState::Loading);
+        // Before any kind is adopted, poll_on_demand starts at most one loader job (first queued kind).
+        assert!(c.poll_on_demand().is_empty());
+        let d = c.on_demand.as_ref().unwrap();
+        assert_eq!(d.jobs.len(), 1);
+        assert!(d.jobs.contains_key("zombie1"));
+        assert_eq!(d.queue.len(), 2);
+        // If the first kind fails, the queue still advances through the remaining kinds.
+        assert!(matches!(settle(&mut c, "zombie1"), KindState::Withheld(_)));
+        assert!(matches!(settle(&mut c, "fallen1"), KindState::Withheld(_)));
+        assert!(matches!(settle(&mut c, "quillrat1"), KindState::Withheld(_)));
     }
 
     /// Loads installed fallen1 on demand from the installed game files.

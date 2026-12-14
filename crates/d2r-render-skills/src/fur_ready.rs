@@ -146,11 +146,11 @@ pub fn start_once(owner: &PreciseOwner, root: &Path, kinds: impl FnOnce() -> Vec
         return;
     }
     let now = Instant::now();
-    with(|m| {
-        for (k, _) in &jobs {
-            m.insert(k.clone(), Kind { state: State::Pending, queued_at: now, ready_at: None, prepare_ms: 0.0, held: HashMap::new(), reported: false });
-        }
-    });
+    // Skip kinds already claimed or prepared on a loader thread (`prepare_now`) so we never clobber Ready back to Pending.
+    let jobs = with(|m| claim_batch(m, jobs, now));
+    if jobs.is_empty() {
+        return;
+    }
     let owner = owned(owner);
     let root: PathBuf = root.to_path_buf();
     let names: Vec<&str> = jobs.iter().map(|(k, _)| k.as_str()).collect();
@@ -163,8 +163,11 @@ pub fn start_once(owner: &PreciseOwner, root: &Path, kinds: impl FnOnce() -> Vec
             let t0 = Instant::now();
             let r = (|| -> Result<FurReady, String> {
                 let key = programs_key(&set).ok_or("unresolved input: installed hair shader containers")?;
-                let p = match programs.get(&key) {
-                    Some(p) => p.clone(),
+                let p = match programs.get(&key).cloned().or_else(|| shared_programs(generation, &key)) {
+                    Some(p) => {
+                        programs.entry(key).or_insert_with(|| p.clone());
+                        p
+                    }
                     None => {
                         let _h = d2r_assets::hitch::span(format!("fur prepare {kind} programs"));
                         let shaders = set.shaders.as_ref().ok_or("unresolved input: installed hair shader containers")?;
@@ -243,6 +246,12 @@ fn claim_late(m: &mut HashMap<String, Kind>, kind: &str, now: Instant) -> bool {
     }
     m.insert(kind.to_owned(), Kind { state: State::Pending, queued_at: now, ready_at: None, prepare_ms: 0.0, held: HashMap::new(), reported: false });
     true
+}
+
+/// Pure (CPU-tested): claims only the unclaimed kinds of a batch for `start_once`, preserving any
+/// kind already pending, ready or failed from an earlier `prepare_now` and deduplicating the batch.
+fn claim_batch<T>(m: &mut HashMap<String, Kind>, jobs: Vec<(String, T)>, now: Instant) -> Vec<(String, T)> {
+    jobs.into_iter().filter(|(k, _)| claim_late(m, k, now)).collect()
 }
 
 /// Prepares one furred kind on the calling worker thread. [`start_once`] prepares the
@@ -414,6 +423,30 @@ mod tests {
     fn unqueued_kind_is_not_held() {
         assert!(!held("no-such-kind", 1));
         assert!(ready("no-such-kind").is_none());
+    }
+
+    /// `start_once` claims only unclaimed kinds and never clobbers a kind already pending or failed,
+    /// nor duplicates a kind appearing twice in one batch.
+    #[test]
+    fn start_once_batch_skips_already_claimed_kinds() {
+        let mut m = HashMap::new();
+        let now = Instant::now();
+        assert!(claim_late(&mut m, "zombie1", now));
+        assert!(claim_late(&mut m, "fallen1", now));
+        m.get_mut("fallen1").unwrap().state = State::Failed;
+        let kept = claim_batch(
+            &mut m,
+            vec![("zombie1".into(), 1), ("fallen1".into(), 2), ("brute1".into(), 3), ("brute1".into(), 4)],
+            now,
+        );
+        assert_eq!(kept, vec![("brute1".into(), 3)]);
+        assert!(matches!(m["zombie1"].state, State::Pending));
+        assert!(matches!(m["fallen1"].state, State::Failed));
+        assert!(matches!(m["brute1"].state, State::Pending));
+        let source = include_str!("fur_ready.rs");
+        let start = &source[source.find("pub fn start_once").expect("start_once")..source.find("static PROGRAMS:").expect("programs")];
+        assert!(start.contains("claim_batch("), "start_once filters already-claimed kinds");
+        assert!(start.contains("shared_programs(generation, &key)"), "start_once reuses shared programs prepared earlier");
     }
 }
 

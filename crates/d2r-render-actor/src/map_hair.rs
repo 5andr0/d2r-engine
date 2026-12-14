@@ -797,12 +797,17 @@ struct HairMeshGpu {
 /// Frame-bank roots copied into the hair programs' static CBs: (binding name, bank root).
 pub const HAIR_ROOTS: [(&str, usize); 6] = [("VS CB0", 0), ("VS CB3", 3), ("PS CB0", 14), ("PS CB1", 15), ("PS CB3", 17), ("PS CB10", 24)];
 
+#[cfg(feature = "map-shadow")]
+struct SharedHairMesh {
+    vb: wgpu::Buffer,
+    ib: wgpu::Buffer,
+    materials: Vec<wgpu::Buffer>,
+}
 /// This structure holds the part of a hair
 /// bind that depends only on the programs, the hair meshes' materials and the reflectance DDS (stage
-/// modules, layouts, the depth/opaque/weighted pipelines, the original samplers, the reflectance volumes
-/// and the null-SRV zero images). Immutable once created, so every unit of a kind shares one copy
-/// (`Arc`) and it can be created off the frame thread. The objects and their creation calls are those
-/// of the former single `HairGpu::bind`, which is now `new` + [`HairGpu::bind_shared`].
+/// modules, layouts, the depth/opaque/weighted pipelines, the original samplers, the reflectance volumes,
+/// immutable mesh vertex/index/material/draw-base buffers and the null-SRV zero images). Immutable once
+/// created, so every unit of a kind shares one copy (`Arc`) and it can be created off the frame thread.
 #[cfg(feature = "map-shadow")]
 pub struct HairShared {
     dvs: crate::precise_stage::StagePayload,
@@ -829,6 +834,8 @@ pub struct HairShared {
     volume_facts: Vec<Value>,
     fixture_bindings: Vec<u32>,
     zero: Vec<((crate::precise_stage::TexDim, bool), wgpu::Texture, wgpu::TextureView)>,
+    draw_word: wgpu::Buffer,
+    shared_meshes: Vec<SharedHairMesh>,
     /// Wall milliseconds of [`Self::new`] (diagnostic).
     pub create_ms: f64,
 }
@@ -1016,6 +1023,46 @@ impl HairShared {
             let v = t.create_view(&wgpu::TextureViewDescriptor { label: Some("1121 hair null-SRV zero view"), dimension: Some(vdim), ..Default::default() });
             zero.push((key, t, v));
         }
+        use wgpu::util::DeviceExt;
+        let draw_word = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hair draw base 0"),
+            contents: &d2r_shader::draw::uniform_bytes(0),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+        let shared_meshes: Vec<SharedHairMesh> = if !meshes.is_empty() && meshes.iter().all(|m| !m.raw28.is_empty() && !m.indices.is_empty()) {
+            meshes
+                .iter()
+                .map(|m| {
+                    let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("hair raw28"),
+                        contents: &m.raw28,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    let ib_bytes: Vec<u8> = m.indices.iter().flat_map(|i| i.to_le_bytes()).collect();
+                    let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("hair u32 indices"),
+                        contents: &ib_bytes,
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    let materials = m
+                        .groups
+                        .iter()
+                        .map(|g| {
+                            let mut cb = [0u8; 1536];
+                            cb[..96].copy_from_slice(&g.material.packed96);
+                            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("hair PS CB4 (StandardHair packed96)"),
+                                contents: &cb,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            })
+                        })
+                        .collect();
+                    SharedHairMesh { vb, ib, materials }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let hitch_span = d2r_assets::hitch::span("fur bind: validation scope");
         let popped = crate::map_terrain::pollster_block(scope.pop());
         drop(hitch_span);
@@ -1050,6 +1097,8 @@ impl HairShared {
             volume_facts,
             fixture_bindings,
             zero,
+            draw_word,
+            shared_meshes,
             create_ms: t0.elapsed().as_secs_f64() * 1e3,
         })
     }
@@ -1193,9 +1242,11 @@ impl HairGpu {
         };
         let donor_rows = colourisation_rows(&first_bank[16 * 1536..17 * 1536]);
         let root16 = hair_root16(&first_bank[16 * 1536..17 * 1536]);
-        let ps2 = uniform("1121 hair PS CB2 (steady root16, colourisation identity rows 0..17)", &root16);
-        let ps6 = uniform("1121 hair PS CB6 (donor source root 20)", &[0u8; 1536]);
-        let draw_word = uniform("1121 hair draw base 0", &d2r_shader::draw::uniform_bytes(0));
+        let ps2 = uniform("hair PS CB2 (steady root16, colourisation identity rows 0..17)", &root16);
+        let ps6 = uniform("hair PS CB6 (donor source root 20)", &[0u8; 1536]);
+        let draw_word = &sh.draw_word;
+        let shared_ready = sh.shared_meshes.len() == meshes.len()
+            && sh.shared_meshes.iter().zip(meshes).all(|(sm, m)| sm.materials.len() == m.groups.len());
 
         let zero_view = |k: ps::BindingKind| -> Option<&wgpu::TextureView> {
             let ps::BindingKind::Texture { dim, sample, .. } = k else { return None };
@@ -1205,10 +1256,15 @@ impl HairGpu {
         let mut gpu_meshes = vec![];
         let mut materials = vec![];
         let mut bound = vec![];
-        for m in meshes {
-            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1121 hair raw28"), contents: &m.raw28, usage: wgpu::BufferUsages::VERTEX });
-            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("1121 hair u32 indices"), contents: &m.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), usage: wgpu::BufferUsages::INDEX });
-            let palette = uniform("1121 hair CB2 palette", &vec![0u8; PALETTE_BYTES]);
+        for (mi, m) in meshes.iter().enumerate() {
+            let (vb, ib) = if shared_ready {
+                (sh.shared_meshes[mi].vb.clone(), sh.shared_meshes[mi].ib.clone())
+            } else {
+                let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hair raw28"), contents: &m.raw28, usage: wgpu::BufferUsages::VERTEX });
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("hair u32 indices"), contents: &m.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(), usage: wgpu::BufferUsages::INDEX });
+                (vb, ib)
+            };
+            let palette = uniform("hair CB2 palette", &vec![0u8; PALETTE_BYTES]);
             let vs_group = |layout: &wgpu::BindGroupLayout, bindings: &[ps::ReceiptBinding]| -> Result<wgpu::BindGroup> {
                 let mut e = vec![];
                 for r in bindings {
@@ -1222,7 +1278,7 @@ impl HairGpu {
                     };
                     e.push(wgpu::BindGroupEntry { binding: r.binding, resource });
                 }
-                Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1121 hair VS"), layout, entries: &e }))
+                Ok(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("hair VS"), layout, entries: &e }))
             };
             let vs_depth = vs_group(&dobj.bind_group_layouts[0], dvs.bindings())?;
             let vs_opaque = vs_group(&oobj.bind_group_layouts[0], ovs.bindings())?;
@@ -1231,12 +1287,19 @@ impl HairGpu {
                 _ => None,
             };
             let mut draws = vec![];
-            for g in &m.groups {
-                let material = uniform("1121 hair PS CB4 (StandardHair packed96)", &{
-                    let mut cb = vec![0u8; 1536];
+            for (gi, g) in m.groups.iter().enumerate() {
+                let owned_material = if shared_ready {
+                    None
+                } else {
+                    let mut cb = [0u8; 1536];
                     cb[..96].copy_from_slice(&g.material.packed96);
-                    cb
-                });
+                    Some(uniform("hair PS CB4 (StandardHair packed96)", &cb))
+                };
+                let material = if shared_ready {
+                    &sh.shared_meshes[mi].materials[gi]
+                } else {
+                    owned_material.as_ref().expect("fallback material")
+                };
                 let volume = volume_views.iter().find(|(p, _)| *p == g.material.reflectance).map(|(_, v)| v).ok_or_else(|| bad("reflectance volume"))?;
                 // Owned entries, so the PS7 group can be built once the host's t42 exists.
                 let ps_entries = |bindings: &[ps::ReceiptBinding]| -> Result<Vec<(u32, Res)>> {
@@ -1270,13 +1333,15 @@ impl HairGpu {
                     }
                     Ok(e)
                 };
-                let ps_group = |layout: &wgpu::BindGroupLayout, bindings: &[ps::ReceiptBinding]| -> Result<wgpu::BindGroup> { res_group(device, layout, &ps_entries(bindings)?, None, "1121 hair PS") };
+                let ps_group = |layout: &wgpu::BindGroupLayout, bindings: &[ps::ReceiptBinding]| -> Result<wgpu::BindGroup> { res_group(device, layout, &ps_entries(bindings)?, None, "hair PS") };
                 let ps_depth = ps_group(&dobj.bind_group_layouts[1], dfs.bindings())?;
                 let ps_opaque = ps_group(&oobj.bind_group_layouts[1], ofs.bindings())?;
                 let ps_weighted = if weighted_pipeline.is_some() { Some(ps_entries(wfs_bindings)?) } else { None };
                 bound.push(json!({"mesh": m.name, "first": g.first_index, "count": g.index_count, "maps": g.maps, "reflectance": g.material.reflectance, "values": g.material.values}));
                 draws.push(HairDraw { active: true, first: g.first_index, count: g.index_count, ps_depth, ps_opaque, ps_weighted });
-                materials.push(material);
+                if let Some(m) = owned_material {
+                    materials.push(m);
+                }
             }
             gpu_meshes.push(HairMeshGpu { vb, ib, palette, bones: m.palette.clone(), vs_depth, vs_opaque, vs_weighted, draws });
         }
@@ -1295,7 +1360,7 @@ impl HairGpu {
                 json!({"image": t, "declared": bound_regs.contains(&reg), "bound_as": if fixture_bindings.contains(&(reg + 32)) { "1x1 zero image (sealed null-SRV fixture; reads return 0)" } else { "not a fixture" }, "status": "map-domain binding unresolved (null-projected by the sealed actor177 capability)", "read_when": why})
             })
             .collect();
-        let mut static_buffers = vec![ps2, draw_word];
+        let mut static_buffers = vec![ps2];
         static_buffers.extend(materials);
         let receipt = json!({
             "programs": programs.receipt,
