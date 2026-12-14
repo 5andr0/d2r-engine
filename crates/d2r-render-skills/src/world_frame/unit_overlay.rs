@@ -159,7 +159,7 @@ pub const OVERLAY_ASSETS: [OverlayAsset; 47] = [
 /// `shrine_shimmer00` / `shrine_shimmer01` (57 / 58) and `bonearmor_back` (142) are empty HD entities (no program):
 /// nothing to draw.
 /// Off: `D2R_SHRINE_STATE_OVERLAYS=0`.
-pub const HOLDS: [OverlayAsset; 101] = [
+pub const HOLDS: [OverlayAsset; 107] = [
     // move (All 20 Paladin / Runeword / Unique / party auras: Infinity, Insight, Faith, Pride, Beast, Dream,
     // Dragon, Doom, Lawbringer, Phoenix, Exile, Harmony, Plague, etc.): states.txt aura underfoot rings.
     OverlayAsset { id: 3, name: "aura_resistfire", definition: "data/hd/overlays/paladin/aura_resistfire.json" },
@@ -284,6 +284,14 @@ pub const HOLDS: [OverlayAsset; 101] = [
     // Hold the NPC quest alert (0x8A) until interaction ([`NPC_ALERT`]).
     NPC_ALERT,
     OverlayAsset { id: 315, name: "chronicle_backlight", definition: "data/hd/overlays/common/chronicle_backlight.json" },
+    // Warlock confirmed state overlays: Hex debuffs (states 199/201/217), Bind Demon torso (states 207/215),
+    // Death Mark (state 212), and Blood Oath health link (state 210).
+    OverlayAsset { id: 299, name: "hexbanedebuff", definition: "data/hd/overlays/common/hexbanedebuff.json" },
+    OverlayAsset { id: 300, name: "hexsyphondebuff", definition: "data/hd/overlays/common/hexsyphondebuff.json" },
+    OverlayAsset { id: 305, name: "warlockdemontorso", definition: "data/hd/overlays/warlock/warlockdemontorso.json" },
+    OverlayAsset { id: 307, name: "death_mark", definition: "data/hd/overlays/warlock/death_mark.json" },
+    OverlayAsset { id: 311, name: "healthlink", definition: "data/hd/overlays/warlock/healthlink.json" },
+    OverlayAsset { id: 313, name: "hexpurgedebuff", definition: "data/hd/overlays/common/hexpurgedebuff.json" },
 ];
 
 /// Whether shrine state overlays are drawn ([`HOLDS`]; `D2R_SHRINE_STATE_OVERLAYS=0` off).
@@ -594,5 +602,29 @@ mod valkyrie_start_view_tests {
         }
         println!("VALK pushed (sample, layer, extra map depth HD, map cut px, optical cut px): {pushed:?}");
         assert!(!pushed.is_empty(), "expected an overlay 165 layer pushed behind the floor under the map view and cleared under the optical view");
+    }
+
+    #[test]
+    fn installed_warlock_state_holds_bind_original_programs() {
+        use d2r_particles::pvm::EffectProgram;
+        let files = d2r_assets::gamefiles::require();
+        let read = |rel: &str| files.read(rel).map_err(|e| e.to_string());
+        for (id, name) in [
+            (299, "hexbanedebuff"),
+            (300, "hexsyphondebuff"),
+            (305, "warlockdemontorso"),
+            (307, "death_mark"),
+            (311, "healthlink"),
+            (313, "hexpurgedebuff"),
+        ] {
+            let asset = HOLDS.iter().find(|a| a.id == id).expect("warlock hold registered");
+            assert_eq!(asset.name, name);
+            let def = crate::map_particles::cast::json_of(&read, asset.definition).unwrap();
+            let (program, offset, hard_kill) =
+                crate::map_particles::castapi::castoverlay::overlay_program(&def, asset.definition).unwrap();
+            assert!(!hard_kill, "{name}: expected soft stop on state end");
+            assert!(offset.into_iter().all(f32::is_finite), "{name}: non-finite offset");
+            EffectProgram::bind(&read(&program).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
     }
 }

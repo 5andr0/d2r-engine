@@ -83,6 +83,15 @@ pub fn confirmed_ground(state: u8, monster: &str) -> Option<OverlayAsset> {
     ground_asset().copied()
 }
 
+/// Ground overlay (`warlockdemonground`, overlay 304) for a bound enemy demon
+/// holding state 207 (`bind_demon`) during an active native Warlock session.
+pub fn confirmed_bind_ground(state: u8) -> Option<OverlayAsset> {
+    if state != 207 || !NATIVE.active() {
+        return None;
+    }
+    ground_asset().copied()
+}
+
 fn one<T>(mut values: impl Iterator<Item = T>, field: &str) -> Result<T, String> {
     let value = values.next().ok_or_else(|| format!("missing {field}"))?;
     if values.next().is_some() {
