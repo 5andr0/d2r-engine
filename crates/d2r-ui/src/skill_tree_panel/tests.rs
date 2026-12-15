@@ -281,3 +281,42 @@ fn installed_tab_labels_wrap_like_ref_25() {
         }
     }
 }
+
+#[test]
+fn installed_all_eight_classes_and_warlock_trees_match_layout() {
+    use crate::character_panel::attack::{SKILLDESC, SKILLS};
+
+    let files = d2r_assets::gamefiles::require();
+    let read = |path: &str| String::from_utf8_lossy(&files.read(path).unwrap()).into_owned();
+    let table = SkillTreeTable::parse(&read(SKILLS), &read(SKILLDESC)).unwrap();
+    let assets = Assets::load(Box::new(crate::assets::GameReader::new().unwrap())).unwrap();
+    let layout = SkillTreeLayout::load(&assets).unwrap();
+
+    assert_eq!(layout.button_files.len(), 8);
+    assert_eq!(layout.background_files.len(), 8);
+    for (class_idx, code) in ["ama", "sor", "nec", "pal", "bar", "dru", "ass", "war"].into_iter().enumerate() {
+        let mut total = 0usize;
+        for tab in 0..TABS {
+            let page = page_of_tab(tab).unwrap();
+            let count = table.page(code, page).count();
+            assert_eq!(count, 10, "{code} tab {tab} (page {page}) should have 10 skills");
+            for node in table.page(code, page) {
+                assert!(layout.node_at(node).is_some(), "{code} skill {} out of layout grid", node.skill_id);
+            }
+            let key = layout.tab_label(class_idx, tab).unwrap_or_else(|| panic!("{code} missing tab {tab} label"));
+            let label = assets.text(key);
+            assert!(!label.is_empty() && !label.starts_with('@'), "{code} tab {tab} unresolved key {key}");
+            total += count;
+        }
+        assert_eq!(total, 30, "{code} should have 30 tree skills");
+    }
+
+    // Warlock (class 7): Tab 0 = Chaos (page 3), Tab 1 = Eldritch (page 2), Tab 2 = Demon (page 1).
+    assert_eq!(layout.tab_label(7, 0).map(|k| assets.text(k)).as_deref(), Some("Chaos"));
+    assert_eq!(layout.tab_label(7, 1).map(|k| assets.text(k)).as_deref(), Some("Eldritch"));
+    assert_eq!(layout.tab_label(7, 2).map(|k| assets.text(k)).as_deref(), Some("Demon"));
+    assert!(table.page("war", 3).any(|n| n.skill_id == 395 && n.name == "Miasma Bolt"));
+    assert!(table.page("war", 3).any(|n| n.skill_id == 402 && n.name == "Abyss"));
+    assert!(table.page("war", 2).any(|n| n.skill_id == 383 && n.name == "Levitate"));
+    assert!(table.page("war", 1).any(|n| n.skill_id == 373 && n.name == "Summon Goatman"));
+}

@@ -194,8 +194,9 @@ fn thank_you(multiplayer: Option<bool>) -> Option<&'static str> {
 }
 
 /// A text slot that names a quest string (module UNRESOLVED: `qstsnull` and speech keys in text slots).
+/// Matched ASCII case-insensitively because installed tables include capitalized `Qstsyouarenot8`.
 fn is_text(k: &str) -> bool {
-    k != NULL && k.starts_with("qst")
+    k != NULL && k.len() >= 3 && k[..3].eq_ignore_ascii_case("qst")
 }
 
 fn speech_key(k: &'static str) -> Option<&'static str> {

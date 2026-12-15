@@ -211,3 +211,41 @@ fn parse_by_id_handles_id_gaps_and_descfunc29() {
     assert!(d.get(213).is_some());
     assert!(d.get(212).is_none());
 }
+
+#[test]
+fn installed_advanced_stats_cover_combat_sunder_and_pierce_rows() {
+    let files = d2r_assets::gamefiles::require();
+    let table = String::from_utf8_lossy(&files.read(ITEMSTATCOST).unwrap()).into_owned();
+    let strings = strings_en(&String::from_utf8_lossy(&files.read(ITEM_MODIFIERS).unwrap())).unwrap();
+    let d = StatDescriptions::parse_by_id(&table, &strings).unwrap();
+    for (stat, value, expected) in [
+        (36u16, 15, "Physical Damage Received Reduced by 15%"),
+        (36, -10, "Physical Damage Received Increased by 10%"),
+        (37, -45, "Magic Resist -45%"),
+        (60, 7, "7% Life stolen per hit"),
+        (62, 5, "5% Mana stolen per hit"),
+        (79, 200, "200% Extra Gold from Monsters"),
+        (80, 149, "149% Better Chance of Getting Magic Items"),
+        (93, 40, "+40% Increased Attack Speed"),
+        (96, 30, "+30% Faster Run/Walk"),
+        (99, 86, "+86% Faster Hit Recovery"),
+        (105, 105, "+105% Faster Cast Rate"),
+        (135, 25, "+25% Chance of Open Wounds"),
+        (136, 35, "+35% Chance of Crushing Blow"),
+        (141, 15, "+15% Deadly Strike"),
+        (187, 300, "Monster Cold Immunity is Sundered"),
+        (189, 300, "Monster Fire Immunity is Sundered"),
+        (190, 300, "Monster Lightning Immunity is Sundered"),
+        (191, 300, "Monster Poison Immunity is Sundered"),
+        (192, 300, "Monster Physical Immunity is Sundered"),
+        (193, 300, "Monster Magic Immunity is Sundered"),
+        (333, 15, "-15% to Enemy Fire Resistance"),
+        (334, 20, "-20% to Enemy Lightning Resistance"),
+        (335, 10, "-10% to Enemy Cold Resistance"),
+        (336, 25, "-25% to Enemy Poison Resistance"),
+        (358, 12, "-12% to Enemy Magic Resistance"),
+        (366, 10, "-10% to Enemy Physical Damage Resistance"),
+    ] {
+        assert_eq!(d.line(stat, value).as_deref(), Some(expected), "stat {stat} value {value}");
+    }
+}

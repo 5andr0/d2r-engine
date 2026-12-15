@@ -854,7 +854,7 @@ impl QuestLogPanel {
         }
         // the selection: name, then the confirmed progress page
         let selected = self.selected().filter(|q| page.buttons.iter().any(|b| b.quest == *q));
-        if let (Some(q), Some(progress)) = (selected, &view.progress)
+        if let (Some(q), Some(progress), false) = (selected, &view.progress, view.hide_description)
             && let Some(frame) = progress.tomb_symbol_frame(q.record)
             && let Some(b) = page.buttons.iter().find(|b| b.quest == q)
         {

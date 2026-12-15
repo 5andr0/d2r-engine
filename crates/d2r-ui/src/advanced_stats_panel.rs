@@ -459,6 +459,7 @@ impl AdvancedStatsPanel {
         }
         ui.push_clip(view);
         let row = layout.row;
+        let wrap_on = std::env::var("D2R_ADV_STATS_WRAP").map_or(true, |v| v.trim() != "0");
         for (i, line) in lines.iter().enumerate() {
             let y = view.y + pitch * i as f32 - off + row.y * s;
             let r = Rect::new(view.x + row.x * s, y, row.w * s, row.h * s);
@@ -471,7 +472,7 @@ impl AdvancedStatsPanel {
             }
             let tr = layout.stat_text.rect;
             let text_box = Rect::new(r.x + tr.x * s, r.y + tr.y * s, tr.w * s, tr.h * s);
-            if std::env::var("D2R_ADV_STATS_WRAP").map_or(true, |v| v.trim() != "0") {
+            if wrap_on {
                 let wrapped = crate::skill_tree_panel::game_wrap_lines(ui, line, &layout.stat_text.style, text_box.w);
                 let line_h = ui.line_h(&layout.stat_text.style);
                 let cell_h = row.h * s;

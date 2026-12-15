@@ -306,3 +306,75 @@ fn installed_quest_log_switches_act_tabs_and_hovers_quest_title() {
         "hovering Act I Quest0 icon should display localized quest title tooltip"
     );
 }
+
+#[test]
+fn installed_tal_rasha_symbol_hides_during_quest_speech_replay_and_classic_hides_act_five() {
+    use crate::draw::Tex;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let (assets, reader) = installed();
+    let classic = QuestLogLayout::load(&assets, Variant::Original).unwrap();
+    let expansion = QuestLogLayout::load(&assets, Variant::Expansion).unwrap();
+    let names = QuestNames::load(|p| reader.read(p), DEFAULT_LANGUAGE).unwrap();
+
+    // Classic edition exposes Acts I..IV only and hides the Act V tab.
+    assert_eq!(classic.tabs.count(), 4);
+    assert_eq!(classic.pages.len(), 4);
+    assert!(classic.button(21).is_none());
+    assert_eq!(expansion.tabs.count(), 5);
+    assert_eq!(expansion.pages.len(), 5);
+
+    // Selecting The Seven Tombs with the Horadric Staff placed draws the Tal Rasha symbol,
+    // and hiding the description for scrolling NPC speech replay suppresses the symbol too.
+    let mut bytes = [0u8; QUEST_RECORD_BYTES];
+    bytes[usize::from(12u8) * 2] = 1 << QuestFlag::RewardGranted as u8;
+    let player = QuestRecord::from_bytes(&bytes).unwrap();
+    let mut client = progress::QuestLogClient::default();
+    let mut status = [0u8; QUEST_STATUS_COUNT];
+    status[usize::from(progress::TOMB_RECORD)] = 1;
+    client.apply_52(&status);
+    client.apply_50(1, [0, 3, 0, 0, 0, 0]);
+    let prog = progress::QuestProgress {
+        player: &player,
+        game: None,
+        client: &client,
+        multiplayer: None,
+        stale: &[],
+    };
+    let (_, tomb_btn) = expansion.button(11).unwrap();
+    let sym_file = tomb_btn
+        .children
+        .iter()
+        .find(|c| c.name.as_deref() == Some(TAL_RASHA_SYMBOL))
+        .expect("TalRashaSymbol child")
+        .file
+        .clone();
+    let sym_sheet = assets.sheet(&sym_file).expect("TalRashaSymbol sheet");
+
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let mut panel = QuestLogPanel::default();
+    panel.set_open(true);
+    assert!(panel.select(&expansion, 11));
+
+    let count_symbol = |hide_description: bool, fonts: &mut Fonts, state: &mut UiState, panel: &mut QuestLogPanel| {
+        let input = Input::default();
+        let mut ui = Ui::new(&assets, fonts, &input, state, 1920, 1080);
+        let view = QuestLogView {
+            progress: Some(prog),
+            hide_description,
+            dialogue_available: true,
+            ..QuestLogView::default()
+        };
+        let _ = panel.draw(&mut ui, &expansion, &names, &view);
+        ui.main
+            .quads
+            .iter()
+            .filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &sym_sheet)))
+            .count()
+    };
+
+    assert_eq!(count_symbol(false, &mut fonts, &mut state, &mut panel), 1);
+    assert_eq!(count_symbol(true, &mut fonts, &mut state, &mut panel), 0);
+}

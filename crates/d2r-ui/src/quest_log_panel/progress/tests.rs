@@ -120,6 +120,9 @@ fn status_pages_use_the_table_and_speech() {
     // Siege on Harrogath with C: status 0 reads as 4
     let r = record(&[(35, C)]);
     assert_eq!(key(page(35, &inputs(&r, None, 0))), Some("qsta5q14"));
+    // Tools of the Trade (record 3) status 4 uses capitalized `Qstsyouarenot8`
+    let r = record(&[]);
+    assert_eq!(key(page(3, &inputs(&r, Some(&g), 4))), Some("Qstsyouarenot8"));
 }
 
 #[test]

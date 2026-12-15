@@ -93,12 +93,12 @@ pub fn charsheet_resist_color_on() -> bool {
 fn value_box_tooltip_target(path: &str) -> Option<(&'static str, &'static str)> {
     match path {
         "StrengthStat" => Some(("StrengthTitle/Tooltip", "@CharacterStatsTooltipStrength")),
-        "DexStat" => Some(("DexterityTitle/Tooltip", "@CharacterStatsTooltipDexterity")),
+        "DexStat" => Some(("DexTitle/Tooltip", "@CharacterStatsTooltipDexterity")),
         "VitalityStat" => Some(("VitalityTitle/Tooltip", "@CharacterStatsTooltipVitality")),
         "EnergyStat" => Some(("EnergyTitle/Tooltip", "@CharacterStatsTooltipEnergy")),
-        "ArmorClass" => Some(("DefenseTitle/Tooltip", "@CharacterStatsTooltipDefense")),
+        "ArmorClass" => Some(("ArmorClassTitle/Tooltip", "@CharacterStatsTooltipDefense")),
         "CurrentStamina" | "MaxStamina" => Some(("StaminaTitle/Tooltip", "@CharacterStatsTooltipStamina")),
-        "CurrentHP" | "MaxHP" => Some(("LifeTitle/Tooltip", "@CharacterStatsTooltipLife")),
+        "CurrentHP" | "MaxHP" => Some(("HPTitle/Tooltip", "@CharacterStatsTooltipLife")),
         "CurrentMana" | "MaxMana" => Some(("ManaTitle/Tooltip", "@CharacterStatsTooltipMana")),
         "FireText" => Some(("FireResistanceTitle/Tooltip", "@CharacterStatsTooltipFireResistance")),
         "ColdText" => Some(("ColdResistanceTitle/Tooltip", "@CharacterStatsTooltipColdResistance")),
@@ -1483,5 +1483,43 @@ mod tests {
         assert_eq!(content("ColdText", &sheet, &l, &t), Content::Text("75%".into(), None), "75% below 80% cap stays white");
         assert_eq!(content("LightningText", &sheet, &l, &t), Content::Text("80%".into(), Some(gold)), "80% at 80% cap turns gold");
         assert_eq!(content("PoisonText", &sheet, &l, &t), Content::Text("95%".into(), Some(gold)), "95% at 95% cap turns gold");
+    }
+
+    #[test]
+    fn installed_value_box_tooltip_targets_match_layout_widgets() {
+        use crate::assets::GameReader;
+
+        let reader = GameReader::new().expect("the installed game files");
+        let assets = Assets::load(Box::new(reader)).unwrap();
+        let layout = CharacterPanelLayout::load(&assets).unwrap();
+        for box_path in [
+            "StrengthStat",
+            "DexStat",
+            "VitalityStat",
+            "EnergyStat",
+            "ArmorClass",
+            "CurrentStamina",
+            "MaxStamina",
+            "CurrentHP",
+            "MaxHP",
+            "CurrentMana",
+            "MaxMana",
+            "FireText",
+            "ColdText",
+            "LightningText",
+            "PoisonText",
+            "LeftSkillStats/Damage/AttackDamageStat",
+            "LeftSkillStats/Rating/AttackRatingStat",
+            "RightSkillStats/Damage/AttackDamageStat",
+            "RightSkillStats/Rating/AttackRatingStat",
+        ] {
+            let (sibling_path, fallback_key) = value_box_tooltip_target(box_path)
+                .unwrap_or_else(|| panic!("missing tooltip mapping for {box_path}"));
+            let widget = layout
+                .widget(sibling_path)
+                .unwrap_or_else(|| panic!("value box {box_path} references missing widget {sibling_path}"));
+            assert_eq!(widget.kind, "FocusableWidget", "{sibling_path}");
+            assert_eq!(widget.str("tooltipString"), Some(fallback_key), "{sibling_path}");
+        }
     }
 }
