@@ -261,10 +261,17 @@ impl CharacterSelect {
             }
             Some(SelectEvent::Convert(i)) => {
                 let prompt = if self.tcpip.is_some() {
-                    let who = rows.get(i).map_or("this character", |r| r.name.as_str());
-                    format!(
-                        "Convert {who} from Lord of Destruction (edition 2) to Reign of the Warlock (edition 3)?\nA .edition2.bak backup will be saved first."
-                    )
+                    let row = rows.get(i);
+                    let who = row.map_or("this character", |r| r.name.as_str());
+                    if row.is_some_and(|r| !r.expansion) {
+                        format!(
+                            "Convert {who} from Classic (edition 1) to Lord of Destruction (edition 2)?\nA .edition1.bak backup will be saved first."
+                        )
+                    } else {
+                        format!(
+                            "Convert {who} from Lord of Destruction (edition 2) to Reign of the Warlock (edition 3)?\nA .edition2.bak backup will be saved first."
+                        )
+                    }
                 } else {
                     format!("{} {}", ui.assets.text("@strexpansionconvert3"), ui.assets.text("@strexpansionconvert5"))
                 };
