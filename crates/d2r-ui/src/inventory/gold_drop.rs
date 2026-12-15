@@ -233,6 +233,8 @@ pub struct GoldDropDialog {
     amount: Option<u32>,
     transfer: bool,
     replace_on_type: bool,
+    /// Player-to-player trade gold allows confirming 0 (or an empty field) to withdraw offered gold.
+    allow_zero: bool,
 }
 
 impl GoldDropDialog {
@@ -242,6 +244,7 @@ impl GoldDropDialog {
         self.amount = None;
         self.transfer = false;
         self.replace_on_type = false;
+        self.allow_zero = false;
     }
 
     /// Opens a stash transfer with the latest known amount the character can move.
@@ -251,12 +254,25 @@ impl GoldDropDialog {
         self.transfer = true;
         // An unknown initial limit is still an untouched transfer, not a user-cleared field.
         self.replace_on_type = true;
+        self.allow_zero = false;
     }
+
+    /// Opens the player trade gold offer dialog: prefills any positive current offer (replaced on
+    /// first typed digit) and permits confirming 0 or an empty field to take offered gold back.
+    pub fn open_trade(&mut self, current_offer: Option<u32>) {
+        self.open = true;
+        self.amount = current_offer.filter(|&v| v > 0);
+        self.transfer = false;
+        self.replace_on_type = self.amount.is_some();
+        self.allow_zero = true;
+    }
+
     pub fn close(&mut self) {
         self.open = false;
         self.amount = None;
         self.transfer = false;
         self.replace_on_type = false;
+        self.allow_zero = false;
     }
     pub fn is_open(&self) -> bool {
         self.open
@@ -319,9 +335,17 @@ impl GoldDropDialog {
         };
     }
 
-    /// True when OK may be pressed: a positive amount and a known, positive maximum.
+    /// True when OK may be pressed: a positive amount and a known, positive maximum
+    /// (or any known maximum including 0 when opened for player trade gold withdrawal).
     pub fn can_confirm(&self, max: Option<u32>) -> bool {
-        self.open && max.is_some_and(|n| n > 0) && self.amount.is_some_and(|n| n > 0)
+        if !self.open {
+            return false;
+        }
+        if self.allow_zero {
+            max.is_some()
+        } else {
+            max.is_some_and(|n| n > 0) && self.amount.is_some_and(|n| n > 0)
+        }
     }
 
     /// OK: closes the dialog and returns the amount; None (nothing happens) while OK is disabled.
@@ -329,7 +353,8 @@ impl GoldDropDialog {
         if !self.can_confirm(max) {
             return None;
         }
-        let amount = clamp(self.amount?, max);
+        let raw = if self.allow_zero { self.amount.unwrap_or(0) } else { self.amount? };
+        let amount = clamp(raw, max);
         self.close();
         Some(GoldDropEvent::Confirm(amount))
     }
@@ -347,10 +372,10 @@ impl GoldDropDialog {
         if !self.open {
             return None;
         }
-        // The prefill follows confirmed limits until the first edit. Never promote
-        // a queued Enter to a larger transfer than the user has seen.
-        let raised = self.replace_on_type && max > self.amount;
-        self.amount = if self.replace_on_type {
+        // The prefill follows confirmed limits until the first edit for stash transfers.
+        // Never promote a queued Enter to a larger transfer than the user has seen.
+        let raised = self.transfer && self.replace_on_type && max > self.amount;
+        self.amount = if self.transfer && self.replace_on_type {
             max
         } else {
             self.amount.map(|amount| clamp(amount, max))
@@ -393,7 +418,7 @@ impl GoldDropDialog {
         }
         let max = frame.max;
         // A release over OK can also arrive on the first frame with a higher limit.
-        let raised = self.replace_on_type && max > self.amount;
+        let raised = self.transfer && self.replace_on_type && max > self.amount;
         if let Some(event) = self.apply_key_events(max, keys) {
             return Some(event);
         }
@@ -767,5 +792,34 @@ mod tests {
         assert_eq!(dialog.apply_key_events(None, [GoldDropKey::Digit(5), GoldDropKey::Enter]), None);
         assert!(dialog.is_open(), "unknown cap must not confirm");
         assert_eq!(dialog.apply_key_events(Some(50_000), [GoldDropKey::Clear, GoldDropKey::Digit(9), GoldDropKey::Digit(9), GoldDropKey::Digit(9), GoldDropKey::Digit(9), GoldDropKey::Digit(9), GoldDropKey::Enter]), Some(GoldDropEvent::Confirm(50_000)));
+    }
+
+    #[test]
+    fn trade_gold_dialog_allows_zero_withdrawal_and_replaces_prefill() {
+        let mut dialog = GoldDropDialog::default();
+        dialog.open_trade(Some(5_000));
+        assert_eq!(dialog.amount(), Some(5_000));
+        // Clearing and pressing Enter withdraws offered gold back to 0.
+        assert_eq!(dialog.apply_key_events(Some(10_000), [GoldDropKey::Clear, GoldDropKey::Enter]), Some(GoldDropEvent::Confirm(0)));
+        assert!(!dialog.is_open());
+
+        // Typing explicit 0 confirms 0 even when carried gold is 0.
+        dialog.open_trade(None);
+        assert!(dialog.can_confirm(Some(0)));
+        assert!(!dialog.can_confirm(None), "unknown carried gold still blocks confirm");
+        assert_eq!(dialog.apply_key_events(Some(0), [GoldDropKey::Digit(0), GoldDropKey::Enter]), Some(GoldDropEvent::Confirm(0)));
+
+        // Typing digits replaces the prefilled current offer instead of appending.
+        dialog.open_trade(Some(5_000));
+        assert_eq!(
+            dialog.apply_key_events(Some(10_000), [GoldDropKey::Digit(2), GoldDropKey::Digit(5), GoldDropKey::Digit(0), GoldDropKey::Enter]),
+            Some(GoldDropEvent::Confirm(250))
+        );
+
+        // Regular drop dialog still refuses 0.
+        dialog.open();
+        assert!(!dialog.can_confirm(Some(10_000)));
+        assert_eq!(dialog.apply_key_events(Some(10_000), [GoldDropKey::Digit(0), GoldDropKey::Enter]), None);
+        assert!(dialog.is_open());
     }
 }

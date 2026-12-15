@@ -110,11 +110,29 @@ pub struct GameChat {
     stick: bool,
     input: TextInput,
     blink: f32,
+    /// Optional explicit caret position (in chars) and selection range `(start, end)` from the host.
+    caret: Option<usize>,
+    selection: Option<(usize, usize)>,
+    /// Horizontal scroll offset (pixels) to keep the caret visible inside `InputBox`.
+    input_scroll: f32,
+    last_input: String,
+    last_caret: usize,
 }
 
 impl Default for GameChat {
     fn default() -> Self {
-        Self { filter: None, channels_open: false, stick: true, input: TextInput::new(256, false), blink: 0. }
+        Self {
+            filter: None,
+            channels_open: false,
+            stick: true,
+            input: TextInput::new(256, false),
+            blink: 0.,
+            caret: None,
+            selection: None,
+            input_scroll: 0.,
+            last_input: String::new(),
+            last_caret: 0,
+        }
     }
 }
 
@@ -192,16 +210,48 @@ pub fn draw_closed(ui: &mut Ui<'_>, log: &Tree, lines: &[GameLine], channels: &[
     draw_rows(ui, rows, &st, view.x + ui.px(x), top, row_h, view);
 }
 
+/// Computes the clamped `(start, end)` visible row slice for an expanded message log scrolled up
+/// by `scroll_rows` visual rows from the newest line.
+pub fn expanded_scroll_slice(total_rows: usize, fit: usize, scroll_rows: &mut usize) -> (usize, usize) {
+    let max_scroll = total_rows.saturating_sub(fit);
+    *scroll_rows = (*scroll_rows).min(max_scroll);
+    let end = total_rows.saturating_sub(*scroll_rows);
+    let start = end.saturating_sub(fit);
+    (start, end)
+}
+
 /// Persistent Message Log (`M` toggle) drawing full history over the installed
 /// `MessageBackground` backdrop inside `GlobalChatListContainer`.
 pub fn draw_log_expanded(ui: &mut Ui<'_>, log: &Tree, lines: &[GameLine], channels: &[String]) {
+    let mut scroll = 0;
+    draw_log_expanded_scrolled(ui, log, lines, channels, &mut scroll);
+}
+
+/// Persistent Message Log (`M` toggle) with visual-row scrollback (`scroll_rows` = rows above the newest).
+/// Clamps `scroll_rows` so scrolling never hides lines when everything already fits in the viewport.
+pub fn draw_log_expanded_scrolled(
+    ui: &mut Ui<'_>,
+    log: &Tree,
+    lines: &[GameLine],
+    channels: &[String],
+    scroll_rows: &mut usize,
+) {
     let Some(list) = log.get("GlobalChatListContainer") else { return };
     let view = tree::rect(ui, list, [0., 0.]);
     let bg = log.get("MessageBackground").and_then(|n| crate::jsonc::color_of(n.fields.get("color"))).unwrap_or([0., 0., 0., 0.7]);
     ui.fill(view, bg);
-    if !lines.is_empty() {
-        draw_closed(ui, log, lines, channels);
+    if lines.is_empty() {
+        *scroll_rows = 0;
+        return;
     }
+    let (st, x, w, h) = entry(ui, log);
+    let row_h = row_height(ui, &st, h);
+    let rows: Vec<Row> = shown(lines, channels, None, st.color).iter().flat_map(|r| wrap(ui, r, &st, ui.px(w))).collect();
+    let fit = (view.h / row_h).floor().max(0.) as usize;
+    let (start, end) = expanded_scroll_slice(rows.len(), fit, scroll_rows);
+    let visible = &rows[start..end];
+    let top = view.bottom() - row_h * visible.len() as f32;
+    draw_rows(ui, visible, &st, view.x + ui.px(x), top, row_h, view);
 }
 
 /// A `RectangleWidget`'s fill and its 1-unit `borderColor` outline (measured on ref 32).
@@ -219,6 +269,20 @@ fn rectangle(ui: &mut Ui<'_>, n: &tree::Node) {
 }
 
 impl GameChat {
+    /// Sets the host's explicit caret index (in characters) and optional selection range `(start, end)`.
+    pub fn set_cursor(&mut self, caret: usize, selection: Option<(usize, usize)>) {
+        self.caret = Some(caret);
+        self.selection = selection.filter(|(a, b)| a < b);
+    }
+
+    /// Clears transient open-panel UI state (channel dropdown and horizontal input scroll) on close.
+    pub fn reset_transient(&mut self) {
+        self.channels_open = false;
+        self.input_scroll = 0.;
+        self.caret = None;
+        self.selection = None;
+    }
+
     /// The open window (refs 32, 33 and 36): `t` is `chatpanelhd.json`, `log` is `hudmessagepanelhd.json`.
     pub fn draw(&mut self, ui: &mut Ui<'_>, t: &Tree, log: &Tree, v: &GameChatView<'_>) -> Option<GameChatAction> {
         let mut out = None;
@@ -265,19 +329,48 @@ impl GameChat {
             "InputBox" => {
                 let r = tree::rect(ui, n, [0., 0.]);
                 let st = chat_style(ui, input_style(n)).align(HAlign::Left, VAlign::Center);
-                let typed = self.input.shown();
+                let typed = v.input;
+                let char_len = typed.chars().count();
+                let caret = self.caret.map_or(char_len, |c| c.min(char_len));
+                if typed != self.last_input || caret != self.last_caret {
+                    self.blink = 0.;
+                    self.last_input.clear();
+                    self.last_input.push_str(typed);
+                    self.last_caret = caret;
+                }
                 // the caret and the typed text start one space after the label (measured on refs 32 and 33)
                 let x = text_x.unwrap_or(r.x);
                 let area = Rect::new(x, r.y, (r.right() - x).max(1.), r.h);
-                let w = ui.text_width(&typed, &st);
-                // a line wider than the box shows its end, where the typing is
-                let tx = area.x + (area.w - w - ui.px(CARET_W)).min(0.);
+                let w = ui.text_width(typed, &st);
+                let caret_byte = typed.char_indices().nth(caret).map_or(typed.len(), |(b, _)| b);
+                let caret_x = ui.text_width(&typed[..caret_byte], &st);
+                let caret_w = ui.px(CARET_W).max(1.);
+                // Keep the caret inside the visible input box when editing anywhere in a long line.
+                let max_scroll = (w + caret_w - area.w).max(0.);
+                self.input_scroll = self.input_scroll.clamp(0., max_scroll);
+                if caret_x < self.input_scroll {
+                    self.input_scroll = caret_x;
+                } else if caret_x + caret_w > self.input_scroll + area.w {
+                    self.input_scroll = (caret_x + caret_w - area.w).min(max_scroll);
+                }
+                let tx = area.x - self.input_scroll;
                 ui.push_clip(Rect::new(area.x, r.y - ui.px(20.), area.w, r.h + ui.px(40.)));
+                if let Some((a, b)) = self.selection {
+                    let a = a.min(char_len);
+                    let b = b.min(char_len);
+                    if a < b {
+                        let ab = typed.char_indices().nth(a).map_or(typed.len(), |(idx, _)| idx);
+                        let bb = typed.char_indices().nth(b).map_or(typed.len(), |(idx, _)| idx);
+                        let sx0 = tx + ui.text_width(&typed[..ab], &st);
+                        let sx1 = tx + ui.text_width(&typed[..bb], &st);
+                        ui.fill(Rect::new(sx0, r.y, (sx1 - sx0).max(1.), r.h), [0.30, 0.50, 0.85, 0.45]);
+                    }
+                }
                 if !typed.is_empty() {
-                    ui.text(&typed, &st, Rect::new(tx, area.y, w + ui.px(4.), area.h));
+                    ui.text(typed, &st, Rect::new(tx, area.y, w + ui.px(4.), area.h));
                 }
                 if self.blink < 0.5 {
-                    ui.fill(Rect::new(tx + w, r.y, ui.px(CARET_W).max(1.), r.h), CARET_COLOR);
+                    ui.fill(Rect::new(tx + caret_x, r.y, caret_w, r.h), CARET_COLOR);
                 }
                 self.blink = (self.blink + ui.input.dt).rem_euclid(1.);
                 ui.pop_clip();
@@ -482,5 +575,35 @@ mod tests {
             rows
         };
         assert_eq!(filters, ["All", "1. Game", "2. Trade"]);
+    }
+
+    #[test]
+    fn expanded_scroll_slice_clamps_to_overflow_only() {
+        let mut scroll = 5;
+        assert_eq!(expanded_scroll_slice(4, 10, &mut scroll), (0, 4));
+        assert_eq!(scroll, 0, "scrolling when everything fits must clamp to 0");
+
+        let mut scroll = 99;
+        assert_eq!(expanded_scroll_slice(25, 10, &mut scroll), (0, 10));
+        assert_eq!(scroll, 15, "scrolling stops once oldest row reaches top");
+
+        let mut scroll = 3;
+        assert_eq!(expanded_scroll_slice(25, 10, &mut scroll), (12, 22));
+        assert_eq!(scroll, 3);
+    }
+
+    #[test]
+    fn game_chat_cursor_and_transient_reset() {
+        let mut chat = GameChat::default();
+        chat.channels_open = true;
+        chat.set_cursor(3, Some((1, 4)));
+        assert_eq!(chat.caret, Some(3));
+        assert_eq!(chat.selection, Some((1, 4)));
+        // Empty selection is normalized to None.
+        chat.set_cursor(2, Some((2, 2)));
+        assert_eq!(chat.selection, None);
+        chat.reset_transient();
+        assert!(!chat.channels_open);
+        assert_eq!((chat.caret, chat.selection), (None, None));
     }
 }

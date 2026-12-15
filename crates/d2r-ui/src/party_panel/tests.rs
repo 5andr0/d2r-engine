@@ -392,3 +392,92 @@ fn local_hero_entry_hides_self_buttons_and_preserves_remote_indices() {
     assert_eq!(count("PANEL\\Party\\Squelch"), 0, "local hero must not draw Squelch button");
     assert_eq!(count("PANEL\\Party\\InviteButton"), 0, "local hero must not draw Invite button");
 }
+
+#[test]
+fn hostile_level_nine_and_hostile_invite_guards() {
+    let low_remote = PartyMember { level: Some(8), hostile: Some(false), ..member("Lowbie", None) };
+    let ok_remote = PartyMember { level: Some(9), hostile: Some(false), ..member("Duelist", None) };
+    let already_hostile = PartyMember { level: Some(8), hostile: Some(true), ..member("Aggro", None) };
+    assert!(hostile_level_locked(&low_remote, Some(50)), "remote below level 9 locks hostile");
+    assert!(hostile_level_locked(&ok_remote, Some(8)), "local below level 9 locks hostile");
+    assert!(!hostile_level_locked(&ok_remote, Some(9)), "both at least level 9 unlocks hostile");
+    assert!(!hostile_level_locked(&already_hostile, Some(50)), "un-hostiling is never level-locked");
+
+    let hostile_out = PartyMember { hostile: Some(true), invite: Some(Invite::CanInvite), ..ok_remote };
+    let hostile_in = PartyMember { hostile_to_you: Some(true), invite: Some(Invite::InvitedBy), ..ok_remote };
+    assert!(invite_blocked_by_hostility(&hostile_out));
+    assert!(invite_blocked_by_hostility(&hostile_in));
+    assert!(!invite_blocked_by_hostility(&ok_remote));
+}
+
+#[test]
+fn eight_player_party_and_unpublished_toggle_clicks_are_safe() {
+    use crate::assets::GameReader;
+    use crate::draw::Tex;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let reader = GameReader::new().expect("the installed game files");
+    let assets = Assets::load(Box::new(reader)).unwrap();
+    let l = PartyLayout::load(&assets).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let mut panel = PartyPanel::default();
+    panel.set_open(true);
+
+    // 7 remote members + 1 local hero = 8 in the same party: falls back cleanly to stretched 7-slot border.
+    let mut members = Vec::new();
+    for i in 0..7 {
+        members.push(PartyMember {
+            name: "Peer",
+            class_code: Some("pal"),
+            level: Some(20 + i),
+            party: Some(1),
+            invite: Some(Invite::InParty),
+            squelch: None,
+            hostile: None,
+            ..Default::default()
+        });
+    }
+    members.push(PartyMember {
+        name: "Hero",
+        class_code: Some("sor"),
+        level: Some(30),
+        party: Some(1),
+        is_local: true,
+        ..Default::default()
+    });
+    let frame = PartyFrame { members: &members, local_party: Some(1), hardcore: Some(false), ..Default::default() };
+    let input = Input::default();
+    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+    assert_eq!(panel.draw(&mut ui, &l, &frame), None);
+    let (drawn, _, _) = ui.finish();
+    let border7 = assets.sheet("PANEL\\Party\\PartyGroupBorder_7Slots").unwrap().name.clone();
+    assert!(
+        drawn.quads.iter().any(|q| matches!(&q.tex, Tex::Sheet(t) if t.name == border7)),
+        "8-player party must draw stretched 7-slot border fallback"
+    );
+
+    // Hostile member suppresses InviteButton even if invite state is CanInvite; unpublished squelch/hostile ignores clicks.
+    let hostile_member = [
+        PartyMember {
+            name: "Foe",
+            class_code: Some("bar"),
+            level: Some(50),
+            invite: Some(Invite::CanInvite),
+            hostile: Some(true),
+            squelch: None,
+            ..Default::default()
+        },
+    ];
+    let hostile_frame = PartyFrame { members: &hostile_member, local_party: None, hardcore: Some(false), ..Default::default() };
+    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+    assert_eq!(panel.draw(&mut ui, &l, &hostile_frame), None);
+    let (drawn, _, _) = ui.finish();
+    let invite_sheet = assets.sheet("PANEL\\Party\\InviteButton").unwrap().name.clone();
+    assert_eq!(
+        drawn.quads.iter().filter(|q| matches!(&q.tex, Tex::Sheet(t) if t.name == invite_sheet)).count(),
+        0,
+        "hostile member must not draw InviteButton"
+    );
+}

@@ -457,6 +457,8 @@ pub struct PartyPanel {
     open: bool,
     /// a modal over the panel takes the input; the panel is still drawn
     blocked: bool,
+    /// whether the game password is shown unmasked when supplied
+    show_password: bool,
 }
 
 impl PartyPanel {
@@ -471,6 +473,9 @@ impl PartyPanel {
     }
     pub fn block_input(&mut self, blocked: bool) {
         self.blocked = blocked;
+    }
+    pub fn show_password(&self) -> bool {
+        self.show_password
     }
 
     /// Panel origin in output pixels: the layout anchor plus the rect offset.
@@ -491,10 +496,12 @@ impl PartyPanel {
         }
         let was = ui.blocked;
         ui.blocked |= self.blocked;
-        let event = draw_panel(ui, layout, frame);
+        let event = draw_panel(ui, layout, frame, self.show_password);
         ui.blocked = was;
-        if event == Some(PartyEvent::Close) {
-            self.open = false;
+        match event {
+            Some(PartyEvent::Close) => self.open = false,
+            Some(PartyEvent::ShowPassword) => self.show_password = !self.show_password,
+            _ => {}
         }
         event
     }
@@ -524,7 +531,7 @@ fn capital(s: &str) -> String {
     c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
 }
 
-fn draw_panel(ui: &mut Ui<'_>, layout: &PartyLayout, frame: &PartyFrame<'_>) -> Option<PartyEvent> {
+fn draw_panel(ui: &mut Ui<'_>, layout: &PartyLayout, frame: &PartyFrame<'_>, show_password: bool) -> Option<PartyEvent> {
     let o = PartyPanel::origin(ui, layout);
     let output_scale = ui.scale;
     let s = output_scale * layout.panel_scale;
@@ -535,6 +542,8 @@ fn draw_panel(ui: &mut Ui<'_>, layout: &PartyLayout, frame: &PartyFrame<'_>) -> 
     let mut event = None;
     let mut tips: Vec<(String, Rect, String, Value)> = Vec::new();
     let can_leave = frame.can_leave();
+    let has_password = frame.password.is_some_and(|p| !p.is_empty());
+    let local_level = frame.members.iter().find(|m| m.is_local).and_then(|m| m.level);
     for w in &layout.widgets {
         let r = px(w.rect, o);
         let wid = id(&["party_panel", &w.path]);
@@ -550,16 +559,24 @@ fn draw_panel(ui: &mut Ui<'_>, layout: &PartyLayout, frame: &PartyFrame<'_>) -> 
             "TextBoxWidget" => {
                 let shown = match w.path.as_str() {
                     "GameNameText" => frame.game_name.map(str::to_string),
-                    "PasswordText" => frame.password.map(str::to_string),
+                    "PasswordText" => frame.password.map(|p| if show_password { p.to_string() } else { "*".repeat(p.chars().count()) }),
                     _ => w.str("text").map(text),
                 };
                 if let (Some(t), Some(style)) = (shown, w.style) {
+                    let clip = r.w > 0. && r.h > 0. && matches!(w.path.as_str(), "GameNameText" | "PasswordText");
+                    if clip {
+                        ui.push_clip(r);
+                    }
                     crate::character_panel::draw_text(ui, &t, style, 1., None, r);
+                    if clip {
+                        ui.pop_clip();
+                    }
                 }
             }
             "ButtonWidget" => {
                 let enabled = match w.str("onClickMessage") {
                     Some(LEAVE_MESSAGE) => can_leave,
+                    Some(SHOW_PASSWORD_MESSAGE) => has_password,
                     _ => true,
                 };
                 if let Some((resp, rect)) = draw_button(ui, w, "", r, enabled, wid, Frames::default(), None) {
@@ -587,16 +604,27 @@ fn draw_panel(ui: &mut Ui<'_>, layout: &PartyLayout, frame: &PartyFrame<'_>) -> 
         for (row, &i) in order.iter().take(rows).enumerate() {
             let m = &frame.members[i];
             let at = [base.x, base.y + row as f32 * step * s];
-            if let Some(e) = draw_entry(ui, layout, list, m, i, row, at, frame, &mut tips) {
+            if let Some(e) = draw_entry(ui, layout, list, m, i, row, at, frame, local_level, &mut tips) {
                 event = Some(e);
             }
         }
         // Group borders over the tiles (the `PartyBorder` widgets come last in the file).
+        // Installed sprites exist for 1..=7 slots; an 8-member party (including the local row)
+        // stretches the 7-slot border cleanly across all 8 rows if no 8-slot sprite is installed.
         let tile = layout.template("ListBackground").map_or(LRect::default(), |t| t.rect);
         for (first, n) in party_groups(frame, &order[..rows]).into_iter().take(layout.borders.len()) {
+            let at = [base.x + tile.x * s, base.y + (first as f32 * step + tile.y) * s];
             if let Some(name) = layout.resolved_border_sheet(n) {
-                let at = [base.x + tile.x * s, base.y + (first as f32 * step + tile.y) * s];
-                ui.image(&name, 0, at, [1.; 4]);
+                if ui.sheet(&name).is_some() {
+                    ui.image(&name, 0, at, [1.; 4]);
+                } else if n > 7
+                    && let Some(fallback) = layout.resolved_border_sheet(7)
+                    && let Some(sh) = ui.sheet(&fallback)
+                {
+                    let h_units = (sh.h as f32 / 7.0) * n as f32;
+                    let dst = Rect::new(at[0], at[1], ui.px(sh.frame_w as f32), ui.px(h_units));
+                    ui.image_in(&sh, 0, dst, [1.; 4]);
+                }
             }
         }
     }
@@ -654,6 +682,20 @@ fn party_tooltip(assets: &Assets, keys: (&str, Option<&str>)) -> Option<String> 
     Some(format!("{}\n{}", first.trim(), second.trim()))
 }
 
+/// Minimum character level required on both players to declare hostility (`PARTYSCREEN_ToggleHostile`).
+pub const HOSTILE_MIN_LEVEL: u32 = 9;
+
+/// True when declaring hostility against `m` is blocked by the classic level-9 rule.
+pub fn hostile_level_locked(m: &PartyMember<'_>, local_level: Option<u32>) -> bool {
+    m.hostile == Some(false)
+        && (m.level.is_some_and(|l| l < HOSTILE_MIN_LEVEL) || local_level.is_some_and(|l| l < HOSTILE_MIN_LEVEL))
+}
+
+/// True when a member cannot receive or accept a party invitation because either side is hostile.
+pub fn invite_blocked_by_hostility(m: &PartyMember<'_>) -> bool {
+    m.hostile == Some(true) || m.hostile_to_you == Some(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_entry(
     ui: &mut Ui<'_>,
@@ -664,6 +706,7 @@ fn draw_entry(
     row: usize,
     at: [f32; 2],
     frame: &PartyFrame<'_>,
+    local_level: Option<u32>,
     tips: &mut Vec<(String, Rect, String, Value)>,
 ) -> Option<PartyEvent> {
     let s = ui.scale;
@@ -691,7 +734,15 @@ fn draw_entry(
                     }
                 }
                 let leading = jsonc::num(w.fields.get("style").and_then(|v| v.get("spacing")).and_then(|v| v.get("leading"))).unwrap_or(1.);
-                crate::character_panel::draw_text(ui, &t, style, leading, None, r(rect));
+                let box_rect = r(rect);
+                let clip = box_rect.w > 0. && box_rect.h > 0.;
+                if clip {
+                    ui.push_clip(box_rect);
+                }
+                crate::character_panel::draw_text(ui, &t, style, leading, None, box_rect);
+                if clip {
+                    ui.pop_clip();
+                }
             }
             "ToggleButtonWidget" => {
                 if m.is_local {
@@ -719,19 +770,30 @@ fn draw_entry(
                 } else {
                     Frames::default()
                 };
-                let enabled = message != LOOT_MESSAGE || (frame.hardcore == Some(true) && toggled.is_some());
+                let level_locked = message == HOSTILE_MESSAGE && hostile_level_locked(m, local_level);
+                let enabled = match message {
+                    LOOT_MESSAGE => frame.hardcore == Some(true) && toggled.is_some(),
+                    HOSTILE_MESSAGE => toggled.is_some() && !level_locked,
+                    _ => toggled.is_some(),
+                };
                 if let Some((resp, btn_rect)) = draw_button(ui, w, prefix, r(rect), enabled, wid, defaults, None) {
                     if polish_on {
-                        let tip_keys = match (message, toggled == Some(true)) {
-                            (HOSTILE_MESSAGE, false) => Some(("@strParty7", Some("@strParty8"))),
-                            (HOSTILE_MESSAGE, true) => Some(("@strParty9", Some("@strParty10"))),
-                            (LOOT_MESSAGE, false) => Some(("@strParty11", Some("@strParty12"))),
-                            (LOOT_MESSAGE, true) => Some(("@strParty13", Some("@strParty14"))),
-                            (SQUELCH_MESSAGE, false) => Some(("@strParty19", None)),
-                            (SQUELCH_MESSAGE, true) => Some(("@strParty22", None)),
-                            _ => None,
+                        let tip = if level_locked {
+                            party_tooltip(assets, ("@StrParty26", None))
+                                .or_else(|| Some("You must be at least level 9 to go hostile.".to_string()))
+                        } else {
+                            let tip_keys = match (message, toggled == Some(true)) {
+                                (HOSTILE_MESSAGE, false) => Some(("@strParty7", Some("@strParty8"))),
+                                (HOSTILE_MESSAGE, true) => Some(("@strParty9", Some("@strParty10"))),
+                                (LOOT_MESSAGE, false) => Some(("@strParty11", Some("@strParty12"))),
+                                (LOOT_MESSAGE, true) => Some(("@strParty13", Some("@strParty14"))),
+                                (SQUELCH_MESSAGE, false) => Some(("@strParty19", None)),
+                                (SQUELCH_MESSAGE, true) => Some(("@strParty22", None)),
+                                _ => None,
+                            };
+                            tip_keys.and_then(|keys| party_tooltip(assets, keys))
                         };
-                        if let Some(text) = tip_keys.and_then(|keys| party_tooltip(assets, keys)) {
+                        if let Some(text) = tip {
                             tips.push((format!("row_{row_key}_{}", w.path), btn_rect, text, w.fields.clone()));
                         }
                     }
@@ -745,7 +807,7 @@ fn draw_entry(
                 }
             }
             "ButtonWidget" if w.str("onClickMessage") == Some(INVITE_MESSAGE) => {
-                if m.is_local {
+                if m.is_local || invite_blocked_by_hostility(m) {
                     continue;
                 }
                 let (label, tip_keys) = match m.invite {
