@@ -413,20 +413,10 @@ impl Equip {
             return;
         }
         if scene.weapons.is_none() && self.loading.is_none() && self.ahead_loading.is_none() && self.items.is_none() {
-            if !crate::weaponcast::enabled() {
-                println!("world local hero equipment WITHHELD (weaponcast off)");
-                self.withheld = true;
+            self.start_loading(scene);
+            if scene.weapons.is_none() {
                 return;
             }
-            let root: PathBuf = scene.args.root.clone();
-            match crate::host_jobs::Builder::new().name("world avatar equipment (equip)".into()).spawn(move || load(&root)) {
-                Ok(j) => self.loading = Some(j),
-                Err(e) => {
-                    println!("world local hero equipment WITHHELD (thread: {e})");
-                    self.withheld = true;
-                }
-            }
-            return;
         }
         if self.ahead_loading.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
             let joined = self.ahead_loading.take().expect("checked").join();
@@ -673,6 +663,37 @@ mod dress_cache_tests {
         assert!(super::avatar_dress_cache_for(Some("1")));
         assert!(!super::avatar_dress_cache_for(Some("0")));
         assert!(!super::avatar_dress_cache_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn sorceress_two_handed_swords_resolve_right_hand_from_either_arm() {
+        let items = crate::frontend_hero::gfx::Items::from_texts(
+            "code\tequiv1\tequiv2\nweap\t\t\nswor\tweap\t\nshld\t\t\n",
+            [
+                "code\ttype\talternategfx\twclass\t2handed\t1or2handed\t2handedwclass\tcomponent\n\
+                 2hs\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 clm\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 gis\tswor\tgsd\t1hs\t1\t1\t2hs\t5\n\
+                 bsw\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 flb\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 gsd\tswor\tgsd\t1hs\t1\t1\t2hs\t5\n",
+                "code\ttype\n",
+                "code\ttype\n",
+            ],
+            "class\tbaseWClass\nSorceress\thth\n",
+            br#"[{"2hs":{"asset":"sword/two_handed_sword"}},{"clm":{"asset":"sword/claymore"}},{"gis":{"asset":"sword/giant_sword"}},{"bsw":{"asset":"sword/bastard_sword"}},{"flb":{"asset":"sword/flamberge"}},{"gsd":{"asset":"sword/great_sword"}}]"#,
+        )
+        .unwrap();
+        for code in ["2hs", "clm", "gis", "bsw", "flb", "gsd"] {
+            for loc in ["rarm", "larm"] {
+                let worn = vec![(code.to_string(), loc.to_string())];
+                assert_eq!(
+                    crate::equip::hands(&items, &worn),
+                    (Some(code.to_string()), None),
+                    "Sorceress avatar hands must resolve {code} from {loc}"
+                );
+            }
+        }
     }
 }
 

@@ -37,8 +37,8 @@ fn refine(
         let is = |kind| items.types.is(&row.type_code, kind);
         if match loc {
             "head" => is("helm") && !is("circ"),
-            "rarm" => is("weap"),
-            _ => is("weap") || is("shld"),
+            "rarm" | "larm" => is("weap") || is("shld"),
+            _ => false,
         } {
             confirmed.push(pair.clone());
         }
@@ -46,14 +46,33 @@ fn refine(
     let Ok(encoded) = items.worn_components(&confirmed) else {
         return result;
     };
+    let is_weap_at = |target_loc: &str| {
+        confirmed.iter().any(|(c, l)| {
+            l == target_loc
+                && items.row(c).is_ok_and(|r| items.types.is(&r.type_code, "weap"))
+        })
+    };
+    let dual_wield = is_weap_at("rarm") && is_weap_at("larm");
     for pair in &confirmed {
         let (code, loc) = pair;
         let Ok(row) = items.row(code) else { continue };
         let slot = match loc.as_str() {
             "head" => 0,
-            "rarm" => 5,
-            "larm" if items.types.is(&row.type_code, "shld") => 7,
-            "larm" => 6,
+            "rarm" | "larm" if items.types.is(&row.type_code, "shld") => 7,
+            "rarm" | "larm" if items.types.is(&row.type_code, "weap") => {
+                // Match `Items::worn_components`: a lone weapon in `larm` (such as a Sorceress's
+                // two-handed sword equipped in the left-arm slot) mounts in RIGHT_HAND (5), while
+                // weapons outside 1hs/1ht/ht1 with an explicit component (bows) keep their own slot.
+                let own = row
+                    .component
+                    .filter(|c| matches!(c, 5 | 6))
+                    .filter(|_| !matches!(row.wclass.as_str(), "1hs" | "1ht" | "ht1"));
+                match own {
+                    Some(c) => usize::from(c),
+                    None if loc == "larm" && dual_wield => 6,
+                    None => 5,
+                }
+            }
             _ => continue,
         };
         if encoded[slot] != gfx[slot] || items.component_index(code) != Ok(gfx[slot]) {
@@ -201,6 +220,38 @@ mod tests {
         assert_eq!(refine(&items, &blank, &[pair("two", "rarm")], &bare), bare);
         items.assets.remove("two");
         assert_eq!(refine(&items, &gfx, &[pair("two", "rarm")], &base), base);
+    }
+
+    #[test]
+    fn sorceress_two_handed_sword_refines_in_either_arm_slot() {
+        let items = Items::from_texts(
+            "code\tequiv1\tequiv2\nweap\t\t\nswor\tweap\t\n",
+            [
+                "code\ttype\talternategfx\twclass\t2handed\t1or2handed\t2handedwclass\tcomponent\n\
+                 2hs\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 clm\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 bsw\tswor\tclm\t1hs\t1\t1\t2hs\t5\n",
+                "code\ttype\n",
+                "code\ttype\n",
+            ],
+            "class\tbaseWClass\nSorceress\thth\n",
+            br#"[{"2hs":{"asset":"sword/two_handed_sword"}},{"clm":{"asset":"sword/claymore"}},{"bsw":{"asset":"sword/bastard_sword"}}]"#,
+        )
+        .unwrap();
+        for (code, loc) in [("2hs", "rarm"), ("2hs", "larm"), ("bsw", "rarm"), ("bsw", "larm")] {
+            let worn = [pair(code, loc)];
+            let gfx = items.worn_components(&worn).unwrap();
+            let base = decode_appearance(&items, "Sorceress", &gfx).unwrap();
+            assert_eq!(base.family, "2hs", "{code} in {loc} must resolve to 2hs family");
+            assert_eq!(base.held.len(), 1, "{code} in {loc} must produce one held slot");
+            assert_eq!(base.held[0].0, 5, "{code} in {loc} must mount in right-hand slot 5");
+            let refined = refine(&items, &gfx, &worn, &base);
+            assert_eq!(
+                refined.held,
+                vec![(5, items.unit_path(code).unwrap())],
+                "{code} in {loc} must refine to its own sword unit"
+            );
+        }
     }
 
     #[test]
