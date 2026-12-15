@@ -1057,7 +1057,10 @@ impl Reveal {
     fn update_screen(&mut self, map: &AutomapGrid, hd: [f32; 2]) -> bool {
         let t = [hd[0] / HD_PER_TILE, hd[1] / HD_PER_TILE];
         let Some(room) = map.room_at(t[0].floor() as i32, t[1].floor() as i32) else { return false };
+        let prev_level = self.current.map(|r| map.rooms[r as usize].level);
         self.current = Some(room);
+        let level = map.rooms[room as usize].level;
+        let level_changed = prev_level != Some(level);
         let p = Screen::client(t);
         for &n in &map.near[room as usize] {
             for c in map.rooms[n as usize].cells.clone() {
@@ -1067,11 +1070,10 @@ impl Reveal {
             }
         }
         let pi = [p[0].round() as i32, p[1].round() as i32];
-        if self.last_update.is_some_and(|a| !self.screen.moved(a, pi)) {
+        if !level_changed && self.last_update.is_some_and(|a| !self.screen.moved(a, pi)) {
             return false;
         }
         self.last_update = Some(pi);
-        let level = map.rooms[room as usize].level;
         let mut any = false;
         for &n in &map.near[room as usize] {
             if map.rooms[n as usize].level != level {

@@ -987,3 +987,32 @@ fn classic_draw_order_floors_walls_objects() {
     assert_eq!(cell([9., 2.], 1, KIND_WALL, true).pixel(), [56, 68]);
     assert_eq!(cell([3., 2.2], 1, KIND_OBJECT, false).pixel(), [7, 17]);
 }
+
+#[test]
+fn screen_reveal_updates_immediately_on_level_crossing_under_80_px() {
+    let cell = |tile: [f32; 2], cel: u16, kind: u8| Cell { tile, cands: [cel, 0, 0, 0], n: 1, kind, lower: false };
+    let cells = vec![
+        cell([7., 4.], 100, KIND_FLOOR),
+        cell([8., 4.], 200, KIND_FLOOR),
+        cell([9., 4.], 307, KIND_OBJECT),
+    ];
+    let rooms = vec![
+        Room { rect: [0, 0, 8, 8], level: 2, cells: 0..1, at_init: false, warp: 0 },
+        Room { rect: [8, 0, 8, 8], level: 3, cells: 1..3, at_init: false, warp: 0 },
+    ];
+    let map = AutomapGrid {
+        cells,
+        rooms,
+        near: vec![vec![0, 1], vec![0, 1]],
+        level_rooms: vec![(2, vec![0]), (3, vec![1])],
+        ..Default::default()
+    };
+    let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+    // Stand just west of the level border in level 2 (x = 7.9 tiles -> 79 HD).
+    assert!(r.update(&map, [79.0, 40.0]));
+    assert!(r.is_revealed(0) && !r.is_revealed(1), "only current level 2 reveals before crossing");
+    // Step 0.2 tiles (16 classic px < 80 px step) east across the seam into level 3 (x = 8.1 tiles -> 81 HD).
+    assert!(r.update(&map, [81.0, 40.0]), "crossing into level 3 reveals immediately without waiting 80 px");
+    assert!(r.is_revealed(1));
+    assert_eq!(r.cell_order().len(), 3);
+}

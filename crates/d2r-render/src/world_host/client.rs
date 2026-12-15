@@ -1803,14 +1803,15 @@ impl WorldFrameHost for WorldScene {
             // the bound presets show their server object's mode (door clips on the camp models).
             crate::object_pick::actors::door_anim::set_bound(scene.objects.as_ref().map_or(&[][..], |o| o.binding().bound.as_slice()));
             let now_s = scene.world_time.seconds;
-            // Camp object effects and models stand on their unit floor.
+            // Camp object effects and models stand on their unit floor and re-lift when late
+            // collision floors (such as the Harrogath waypoint platform) are admitted.
             if let Some(g) = scene.generated.as_mut() {
-                if let Some(l) = g.camp_fx.floor(&mut scene.p_streamer, &|x, z| src.floor.unit_height(x, z)) {
+                if let Some(l) = g.camp_fx.floor_map(&mut scene.p_streamer, &src.floor) {
                     println!("{l}");
                 }
             }
             if let Some(cm) = scene.camp_models.as_mut() {
-                if let Some(l) = cm.floor(&|x, z| src.floor.unit_height(x, z)) {
+                if let Some(l) = cm.floor_map(&src.floor) {
                     println!("{l}");
                 }
             }

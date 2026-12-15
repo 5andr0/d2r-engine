@@ -738,6 +738,29 @@ fn hd_object(def: &Value) -> HdObject {
     o
 }
 
+/// Snapshot of `unit_ray::on()` and the loaded `FloorMap` field set for re-lifting preset
+/// models and effects when late collision floors (such as the Harrogath waypoint platform) load.
+type FloorSnap = (bool, Vec<(String, std::sync::Arc<crate::map_viewer::HeightField>)>);
+
+fn floor_snap_matches(snap: &Option<FloorSnap>, floor: &crate::map_viewer::FloorMap) -> bool {
+    let hosted = crate::unit_ray::on();
+    snap.as_ref().is_some_and(|(h, fields)| {
+        *h == hosted
+            && fields.len() == floor.fields.len()
+            && fields
+                .iter()
+                .zip(&floor.fields)
+                .all(|((ka, a), (kb, b))| ka == kb && std::sync::Arc::ptr_eq(a, b))
+    })
+}
+
+fn capture_floor_snap(floor: &crate::map_viewer::FloorMap) -> FloorSnap {
+    (
+        crate::unit_ray::on(),
+        floor.fields.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+    )
+}
+
 /// Camp object effects by window (built once from the plan's preset units).
 #[derive(Default)]
 pub struct CampFx {
@@ -750,6 +773,8 @@ pub struct CampFx {
     lifted: BTreeMap<u64, [f64; 3]>,
     /// Frames since the last floor query of the placements still without a floor.
     wait: u32,
+    /// Last `FloorMap` snapshot applied by [`Self::floor_map`].
+    floor_snap: Option<FloorSnap>,
 }
 
 /// Camp object effects and models stand on the floor under their preset unit (the server object path's
@@ -898,6 +923,28 @@ impl CampFx {
     pub fn placements(&self) -> usize {
         self.objects.values().map(Vec::len).sum()
     }
+    /// Lift camp effect placements onto their unit floor, re-lifting whenever `floor` gains or
+    /// replaces collision/terrain heightfields (e.g. the Harrogath waypoint platform collision
+    /// floor admitted after the first drawn frame).
+    pub fn floor_map(
+        &mut self,
+        s: &mut crate::map_particles::ParticleStreamer,
+        floor: &crate::map_viewer::FloorMap,
+    ) -> Option<String> {
+        if !camp_floor_on() {
+            return None;
+        }
+        let fields_changed = !floor_snap_matches(&self.floor_snap, floor);
+        if !fields_changed && self.lifted.len() == self.grounds.len() {
+            return None;
+        }
+        if fields_changed {
+            self.wait = 0;
+            self.floor_snap = Some(capture_floor_snap(floor));
+        }
+        self.floor_inner(s, &|x, z| floor.unit_height(x, z), fields_changed)
+    }
+
     /// move frame HOOK ( Act IV town waypoint without flames: its fires stood at y 0, 33 units under the
     /// fortress floor): each placement whose unit floor is now loaded moves to the unit's drawn foot plus its entity
     /// offset, in the stored windows (applied later) and in the streamer (resident windows respawn once). One line
@@ -906,30 +953,45 @@ impl CampFx {
         if !camp_floor_on() || self.lifted.len() == self.grounds.len() {
             return None;
         }
+        self.floor_inner(s, ground, false)
+    }
+
+    fn floor_inner(
+        &mut self,
+        s: &mut crate::map_particles::ParticleStreamer,
+        ground: &dyn Fn(f32, f32) -> Option<f32>,
+        relift: bool,
+    ) -> Option<String> {
         self.wait = self.wait.saturating_sub(1);
         if self.wait > 0 {
             return None;
         }
         self.wait = FLOOR_RETRY;
         let mut new = Vec::new();
+        let mut moved_map = BTreeMap::new();
         for (&id, &(hd, off)) in &self.grounds {
-            if self.lifted.contains_key(&id) {
+            if !relift && self.lifted.contains_key(&id) {
                 continue;
             }
             let Some(y) = ground(hd[0], hd[1]) else { continue };
             let [fx, fy, fz] = crate::unit_ray::feet(hd, y);
-            self.lifted.insert(id, [f64::from(fx) + off[0], f64::from(fy) + off[1], f64::from(fz) + off[2]]);
+            let target = [f64::from(fx) + off[0], f64::from(fy) + off[1], f64::from(fz) + off[2]];
+            if self.lifted.get(&id).is_some_and(|prev| (0..3).all(|k| (prev[k] - target[k]).abs() <= 1e-4)) {
+                continue;
+            }
+            self.lifted.insert(id, target);
+            moved_map.insert(id, target);
             new.push(id);
         }
         if new.is_empty() {
             return None;
         }
         for o in self.objects.values_mut().flatten() {
-            if let Some(t) = self.lifted.get(&o.placement.id) {
+            if let Some(t) = moved_map.get(&o.placement.id) {
                 o.placement.world[3] = [t[0], t[1], t[2], 1.];
             }
         }
-        let windows = s.move_placements(&self.lifted);
+        let windows = s.move_placements(&moved_map);
         // The waypoint fires first ( Act II town waypoint without flames).
         let mut lifted: Vec<&ObjectEffect> = self.objects.values().flatten().filter(|o| new.contains(&o.placement.id)).collect();
         lifted.sort_by_key(|o| !o.placement.entity.contains("Waypoint"));
@@ -989,10 +1051,12 @@ pub struct CampModels {
     /// Per-entry `(ObjectModeLayers, hide_all_mesh_when_opened)` in `worlds` order.
     layer_specs: Vec<(crate::object_pick::ObjectModeLayers, bool)>,
     doors: crate::object_pick::actors::door_anim::Doors,
-    /// The plan HD point of each `worlds` entry's preset unit, whether it stands on
-    /// its floor yet, and the frames until the next floor query.
+    /// The plan HD point of each `worlds` entry's preset unit, the applied floor lift offset
+    /// (`None` until placed on a floor), applied root offset per owner, and retry counter.
     grounds: Vec<[f32; 2]>,
-    lifted: Vec<bool>,
+    lifted: Vec<Option<[f32; 3]>>,
+    owner_lifted: BTreeMap<usize, [f32; 3]>,
+    floor_snap: Option<FloorSnap>,
     wait: u32,
     /// Reusable scratch buffers for per-frame culled world staging.
     fw_scratch: Vec<(usize, [f32; 16])>,
@@ -1013,6 +1077,59 @@ pub fn staged_bounds_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_CAMP_STAGED_BOUNDS").map_or(true, |v| v.trim() != "0"))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn apply_model_floor_lift(
+    worlds: &mut [(usize, [f32; 16])],
+    base: &mut [(usize, [f32; 16])],
+    owners: &[usize],
+    object_roots: &mut BTreeMap<usize, [f32; 16]>,
+    grounds: &[[f32; 2]],
+    lifted: &mut [Option<[f32; 3]>],
+    owner_lifted: &mut BTreeMap<usize, [f32; 3]>,
+    ground: &dyn Fn(f32, f32) -> Option<f32>,
+    relift: bool,
+) -> (usize, f32) {
+    let mut moved = 0usize;
+    let mut roots = std::collections::BTreeSet::new();
+    let mut high = 0f32;
+    for j in 0..worlds.len().min(grounds.len()) {
+        if !relift && lifted[j].is_some() {
+            continue;
+        }
+        let hd = grounds[j];
+        let Some(y) = ground(hd[0], hd[1]) else { continue };
+        let f = crate::unit_ray::feet(hd, y);
+        let d = [f[0] - hd[0], f[1], f[2] - hd[1]];
+        let prev = lifted[j].unwrap_or([0.; 3]);
+        let step = [d[0] - prev[0], d[1] - prev[1], d[2] - prev[2]];
+        if lifted[j].is_some() && step.iter().all(|v| v.abs() <= 1e-4) {
+            continue;
+        }
+        for k in 0..3 {
+            worlds[j].1[12 + k] += step[k];
+            if let Some(b) = base.get_mut(j) {
+                b.1[12 + k] += step[k];
+            }
+        }
+        if let Some(&o) = owners.get(j) {
+            if roots.insert(o) {
+                let prev_owner = owner_lifted.get(&o).copied().unwrap_or([0.; 3]);
+                let owner_step = [d[0] - prev_owner[0], d[1] - prev_owner[1], d[2] - prev_owner[2]];
+                if let Some(r) = object_roots.get_mut(&o) {
+                    for k in 0..3 {
+                        r[12 + k] += owner_step[k];
+                    }
+                }
+                owner_lifted.insert(o, d);
+            }
+        }
+        lifted[j] = Some(d);
+        moved += 1;
+        high = high.max(y.abs());
+    }
+    (moved, high)
+}
+
 impl CampModels {
     /// (`models`, `worlds`, `owners`) exactly as the last stage call took them, for
     /// `object_pick::preset_bounds`. A culled stage gives its subset; otherwise the full lists.
@@ -1024,49 +1141,53 @@ impl CampModels {
         }
     }
 
+    /// Lift preset models and `object_roots` onto their unit floor, re-lifting whenever `floor`
+    /// gains or replaces collision/terrain heightfields (e.g. `physics:harrogath-waypoint` on
+    /// `waypoint01_01` after the first drawn frame) so preset-bound waypoints on elevated surfaces
+    /// stay aligned with the collision floor.
+    pub fn floor_map(&mut self, floor: &crate::map_viewer::FloorMap) -> Option<String> {
+        if !camp_floor_on() {
+            return None;
+        }
+        let fields_changed = !floor_snap_matches(&self.floor_snap, floor);
+        if !fields_changed && self.lifted.iter().all(Option::is_some) {
+            return None;
+        }
+        if fields_changed {
+            self.wait = 0;
+            self.floor_snap = Some(capture_floor_snap(floor));
+        }
+        self.floor_inner(&|x, z| floor.unit_height(x, z), fields_changed)
+    }
+
     /// Each placed
     /// part whose preset unit floor is now loaded moves by the unit's drawn foot (`unit_ray::feet`), the server
     /// object path's rule. One line when parts moved. `D2R_CAMP_FLOOR=0`: y 0 as before.
     pub fn floor(&mut self, ground: &dyn Fn(f32, f32) -> Option<f32>) -> Option<String> {
-        if !camp_floor_on() || self.lifted.iter().all(|&l| l) {
+        if !camp_floor_on() || self.lifted.iter().all(Option::is_some) {
             return None;
         }
+        self.floor_inner(ground, false)
+    }
+
+    fn floor_inner(&mut self, ground: &dyn Fn(f32, f32) -> Option<f32>, relift: bool) -> Option<String> {
         self.wait = self.wait.saturating_sub(1);
         if self.wait > 0 {
             return None;
         }
         self.wait = FLOOR_RETRY;
-        let mut moved = 0usize;
-        let mut roots = std::collections::BTreeSet::new();
-        let mut high = 0f32;
-        for j in 0..self.worlds.len().min(self.grounds.len()) {
-            if self.lifted[j] {
-                continue;
-            }
-            let hd = self.grounds[j];
-            let Some(y) = ground(hd[0], hd[1]) else { continue };
-            let f = crate::unit_ray::feet(hd, y);
-            let d = [f[0] - hd[0], f[1], f[2] - hd[1]];
-            for k in 0..3 {
-                self.worlds[j].1[12 + k] += d[k];
-                if let Some(b) = self.base.get_mut(j) {
-                    b.1[12 + k] += d[k];
-                }
-            }
-            if let Some(&o) = self.owners.get(j) {
-                if roots.insert(o) {
-                    if let Some(r) = self.object_roots.get_mut(&o) {
-                        for k in 0..3 {
-                            r[12 + k] += d[k];
-                        }
-                    }
-                }
-            }
-            self.lifted[j] = true;
-            moved += 1;
-            high = high.max(y.abs());
-        }
-        (moved > 0).then(|| format!("906 camp floor: {moved} object model parts on their unit floor ({} of {} placed, largest floor height {high:.2}; D2R_CAMP_FLOOR=0: y 0)", self.lifted.iter().filter(|&&l| l).count(), self.lifted.len()))
+        let (moved, high) = apply_model_floor_lift(
+            &mut self.worlds,
+            &mut self.base,
+            &self.owners,
+            &mut self.object_roots,
+            &self.grounds,
+            &mut self.lifted,
+            &mut self.owner_lifted,
+            ground,
+            relift,
+        );
+        (moved > 0).then(|| format!("906 camp floor: {moved} object model parts on their unit floor ({} of {} placed, largest floor height {high:.2}; D2R_CAMP_FLOOR=0: y 0)", self.lifted.iter().filter(|l| l.is_some()).count(), self.lifted.len()))
     }
     /// ring: stage the camp object instances into the models' own bank ring (one bank window per
     /// instance, 3 frames in flight, sized to the instance count), so they never fill the shared model ring
@@ -1264,7 +1385,7 @@ impl CampModels {
             let (ml, hide_open) = self.layer_specs.get(j).copied().unwrap_or((crate::object_pick::ObjectModeLayers::constant(u32::MAX), false));
             let animated = self.animated_parts.get(j).is_some_and(Option::is_some);
             if crate::object_pick::hides_all_mesh_in_mode(hide_open_on && hide_open, animated, live_mode) {
-                if ml.neutral != 0 && self.lifted.get(j) == Some(&true)
+                if ml.neutral != 0 && self.lifted.get(j).is_some_and(Option::is_some)
                     && let Some(key) = key
                     && let Some(Some((anim, model))) = self.animated_parts.get(j)
                     && let Some((_, part)) = self.base.get(j)
@@ -1729,8 +1850,8 @@ fn load_models_fast(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
         say(format!("906 object water {label} {p} at plan HD [{:.1}, {:.1}, {:.1}]", w[12], w[13], w[14]));
     }
     let grounds: Vec<[f32; 2]> = owners.iter().map(|&o| units.get(o).map_or([0.; 2], |u| [u.hd[0] as f32, u.hd[1] as f32])).collect();
-    let lifted = vec![false; grounds.len()];
-    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
+    let lifted = vec![None; grounds.len()];
+    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
 }
 
 /// HYPOTHESES (console): root = `actor_world(rotationOverride, yaw 0, [x, 0, z])` (object heading
@@ -1984,8 +2105,8 @@ pub fn load_models(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
         say(format!("906 object water {label} {p} at plan HD [{:.1}, {:.1}, {:.1}]", w[12], w[13], w[14]));
     }
     let grounds: Vec<[f32; 2]> = owners.iter().map(|&o| units.get(o).map_or([0.; 2], |u| [u.hd[0] as f32, u.hd[1] as f32])).collect();
-    let lifted = vec![false; grounds.len()];
-    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
+    let lifted = vec![None; grounds.len()];
+    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
 }
 
 #[cfg(test)]
@@ -2469,5 +2590,69 @@ mod tests {
             println!("harrogath fire {key}: records={recs} refused={refused}");
             assert!(recs > 0, "{key}: expected > 0 packed particle records");
         }
+    }
+
+    #[test]
+    fn camp_models_relift_when_late_collision_floor_arrives() {
+        use crate::map_viewer::{FloorMap, HeightField};
+        use std::sync::Arc;
+
+        let flat = |y: f32| {
+            Arc::new(
+                HeightField::from_triangles(vec![
+                    [[5700., y, 350.], [5950., y, 350.], [5700., y, 600.]],
+                    [[5950., y, 350.], [5950., y, 600.], [5700., y, 600.]],
+                ])
+                .unwrap(),
+            )
+        };
+        let mut floor = FloorMap::default();
+        floor.fields.insert("terrain:0_0".into(), flat(-0.05378989));
+
+        let mut world = [0.0f32; 16];
+        world[0] = 1.0;
+        world[5] = 1.0;
+        world[10] = 1.0;
+        world[15] = 1.0;
+        world[12] = 5826.0;
+        world[13] = 0.0;
+        world[14] = 456.0;
+
+        let mut worlds = vec![(0usize, world)];
+        let mut base = vec![(0usize, world)];
+        let owners = vec![0usize];
+        let mut roots = BTreeMap::from([(0usize, world)]);
+        let grounds = vec![[5826.0f32, 456.0]];
+        let mut lifted = vec![None];
+        let mut owner_lifted = BTreeMap::new();
+        let mut snap: Option<FloorSnap> = None;
+
+        // First lift samples the base terrain (-0.0538).
+        assert!(!floor_snap_matches(&snap, &floor));
+        snap = Some(capture_floor_snap(&floor));
+        let (moved, _) = apply_model_floor_lift(
+            &mut worlds, &mut base, &owners, &mut roots, &grounds, &mut lifted, &mut owner_lifted,
+            &|x, z| floor.unit_height(x, z), true,
+        );
+        assert_eq!(moved, 1);
+        assert!((worlds[0].1[13] - (-0.05378989)).abs() < 1e-4);
+        assert!((roots[&0][13] - (-0.05378989)).abs() < 1e-4);
+        // Unchanged floor fields match snapshot.
+        assert!(floor_snap_matches(&snap, &floor));
+
+        // Admitting the Harrogath waypoint collision floor invalidates snapshot and re-lifts
+        // the preset model and root cleanly to Y = 1.1646 without double-counting the prior lift.
+        floor.fields.insert("physics:harrogath-waypoint".into(), flat(1.1646191));
+        assert!(!floor_snap_matches(&snap, &floor));
+        snap = Some(capture_floor_snap(&floor));
+        let (moved, _) = apply_model_floor_lift(
+            &mut worlds, &mut base, &owners, &mut roots, &grounds, &mut lifted, &mut owner_lifted,
+            &|x, z| floor.unit_height(x, z), true,
+        );
+        assert_eq!(moved, 1);
+        assert!((worlds[0].1[13] - 1.1646191).abs() < 1e-4, "world y={}", worlds[0].1[13]);
+        assert!((base[0].1[13] - 1.1646191).abs() < 1e-4, "base y={}", base[0].1[13]);
+        assert!((roots[&0][13] - 1.1646191).abs() < 1e-4, "root y={}", roots[&0][13]);
+        assert!(floor_snap_matches(&snap, &floor));
     }
 }
