@@ -376,11 +376,15 @@ impl CastSkill for DoubleThrow {
                         let contact = cast::trace_dirs(grid, row, cast.origin, &[dir]).into_iter().next();
                         life_s = cast::wall_range_s(contact.as_ref(), life_s);
                     }
+                    let delay_s = cast.release.time.max(0.) + release.time - first;
                     if let Ok(mut q) = MODEL_LAUNCHES.lock() {
-                        q.push(ModelLaunch { missile: missile.clone(), origin: cast.origin, dir, speed, life_s, delay_s: cast.release.time.max(0.) + release.time - first });
+                        q.push(ModelLaunch { missile: missile.clone(), origin: cast.origin, dir, speed, life_s, delay_s });
                         launched += 1;
                     }
-                    println!("906 double throw: {} throws {code} -> {missile} (model missile) in {:.3} s, {speed:.1} world/s for {life_s:.2} s", release.bone, cast.release.time.max(0.) + release.time - first);
+                    // Model-missile hands (throwing knives, javelins) emit no CastFx unit, so queue their
+                    // missiles.txt TravelSound at the exact hand release timestamp directly.
+                    push_travel(ID, caster, missile, delay_s);
+                    println!("906 double throw: {} throws {code} -> {missile} (model missile) in {delay_s:.3} s, {speed:.1} world/s for {life_s:.2} s", release.bone);
                     continue;
                 }
                 let Some(p) = plan_of(missile) else {

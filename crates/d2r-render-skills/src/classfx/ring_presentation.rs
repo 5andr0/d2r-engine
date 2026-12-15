@@ -212,14 +212,12 @@ pub(super) fn release(identity: Identity, visual: Option<&Layer>, sound: bool,
 {
     let Identity { id, skill, missile, event } = identity;
     let life_s = range as f32 / CLASSIC_HZ;
-    if sound {
-        for _ in dirs {
-            push_life(LifeEvent {
-                skill: id, missile: missile.into(), world: anchor, life_s, after_cast_s: 0.,
-                program: visual.map(|layer| layer.plan.program.clone()).unwrap_or_default(),
-                live_end: visual.is_some(),
-            });
-        }
+    if sound && !dirs.is_empty() {
+        push_life(LifeEvent {
+            skill: id, missile: missile.into(), world: anchor, life_s, after_cast_s: 0.,
+            program: visual.map(|layer| layer.plan.program.clone()).unwrap_or_default(),
+            live_end: visual.is_some(),
+        });
     }
     let Some(Layer { plan, root, hard_kill, interpolate }) = visual else { return Vec::new() };
     let mut rays = Vec::with_capacity(dirs.len());

@@ -113,14 +113,17 @@ pub(crate) fn leap_dust_on() -> bool {
 static DUST: Mutex<Option<(super::cast::CasterPlan, f32)>> = Mutex::new(None);
 
 /// Load the Leap landing dust overlay from overlay.txt and its HD definition.
-pub(super) fn load_leap_dust(read: Read, overlays: &[Row], install: bool) -> Result<(String, f32), String> {
+pub(super) fn load_leap_dust(read: Read, overlays: &[Row], install: bool) -> Result<MissilePlan, String> {
     let layer = super::named_overlay(read, LEAP_DUST, overlays)?;
     let seconds = crate::map_particles::castapi::overlay_clock::overlay_clock(read, LEAP_DUST)?.owner_seconds();
-    let program = layer.program.clone();
+    let mut plan = crate::map_particles::castapi::diabclip::clip_plan(0x1262_c000 + LEAP, "Leap", &layer.program, seconds);
+    plan.missile = LEAP_DUST.into();
+    plan.entity = layer.definition.clone();
+    plan.offset = layer.offset;
     if install {
         *DUST.lock().map_err(|_| "leap dust lock poisoned")? = Some((layer, seconds));
     }
-    Ok((program, seconds))
+    Ok(plan)
 }
 
 /// A unit standing at its anchor.
@@ -202,6 +205,8 @@ pub(super) fn load_ring(read: Read, skill: &Row, id: u32, install: bool) -> Resu
 
 static SOURCE: Mutex<Presentation> = Mutex::new(Presentation { visual: None, vocal: false, travel_sound: false, local_markers: BTreeMap::new() });
 pub(crate) struct Released {
+    pub(crate) skill: u32,
+    pub(crate) missile: &'static str,
     pub(crate) born: u64,
     pub(crate) trace_cast: u64,
     pub(crate) units: Vec<EffectUnit>,
@@ -419,7 +424,7 @@ pub(crate) fn release_local(skill: u32, born: u64, anchor: [f32; 3], trace_cast:
         after_cast_s: 0., life_s, world: anchor, live_end: false,
     });
     let owner = LifeOwner::default();
-    if !enqueue(Released { born, trace_cast, units, local: Some(owner.clone()), cue }) {
+    if !enqueue(Released { skill, missile: missile_name, born, trace_cast, units, local: Some(owner.clone()), cue }) {
         refused("release_queue");
         return None;
     }
@@ -456,7 +461,7 @@ fn release_leap_dust(born: u64, anchor: [f32; 3], trace_cast: u64) -> Option<Loc
         motion: Arc::new(Still), running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
         label: format!("Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
     };
-    if !enqueue(Released { born, trace_cast, units: vec![unit], local: Some(release.0.clone()), cue: None }) {
+    if !enqueue(Released { skill: LEAP, missile: LEAP_DUST, born, trace_cast, units: vec![unit], local: Some(release.0.clone()), cue: None }) {
         refused("release_queue");
         return Some(release);
     }
@@ -484,17 +489,17 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             motion: Arc::new(Still), running_for_life: true, hide_at_end: layer.hard_kill_on_destroy, light: false,
             label: format!("Other Leap dust {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
         };
-        return enqueue(Released { born, trace_cast: 0, units: vec![unit], local: None, cue: None });
+        return enqueue(Released { skill: LEAP, missile: LEAP_DUST, born, trace_cast: 0, units: vec![unit], local: None, cue: None });
     }
-    let (visual, label) = if skill == WAR_CRY {
+    let (visual, missile_name, label) = if skill == WAR_CRY {
         match SOURCE.lock() {
-            Ok(source) => (source.visual.clone(), SKILL),
+            Ok(source) => (source.visual.clone(), MISSILE, SKILL),
             Err(_) => return false,
         }
     } else {
-        let Some((name, _, _)) = ring_row(skill) else { return false };
+        let Some((name, missile, _)) = ring_row(skill) else { return false };
         match RINGS.lock() {
-            Ok(rings) => (rings.get(&skill).map(|(v, _)| v.clone()), name),
+            Ok(rings) => (rings.get(&skill).map(|(v, _)| v.clone()), missile, name),
             Err(_) => return false,
         }
     };
@@ -519,7 +524,7 @@ pub fn release_other(skill: u32, born: u64, anchor: [f32; 3]) -> bool {
             label: format!("Other {label} travel {born}"), host_ints: Vec::new(), seed: None, policies: Vec::new(),
         }
     }).collect::<Vec<_>>();
-    enqueue(Released { born, trace_cast: 0, units, local: None, cue: None })
+    enqueue(Released { skill, missile: missile_name, born, trace_cast: 0, units, local: None, cue: None })
 }
 
 /// A connected release is owned by the frame that sampled the marker.
@@ -665,14 +670,12 @@ pub(super) fn release(born: u64, anchor: [f32; 3], dirs: &[[f32; 3]], range: i32
         Err(_) => return Vec::new(),
     };
     let life_s = range as f32 / CLASSIC_HZ;
-    if travel_sound {
-        for _ in dirs {
-            push_life(LifeEvent {
-                skill: WAR_CRY, missile: MISSILE.into(),
-                program: visual.as_ref().map_or_else(String::new, |visual| visual.plan.program.clone()),
-                after_cast_s: 0., life_s, world: anchor, live_end: true,
-            });
-        }
+    if travel_sound && !dirs.is_empty() {
+        push_life(LifeEvent {
+            skill: WAR_CRY, missile: MISSILE.into(),
+            program: visual.as_ref().map_or_else(String::new, |visual| visual.plan.program.clone()),
+            after_cast_s: 0., life_s, world: anchor, live_end: true,
+        });
     }
     let Some(visual) = visual else { return Vec::new() };
     let mut rays = Vec::with_capacity(dirs.len());
@@ -687,7 +690,7 @@ pub(super) fn release(born: u64, anchor: [f32; 3], dirs: &[[f32; 3]], range: i32
         });
         rays.push(ray);
     }
-    if enqueue(Released { born, trace_cast: 0, units, local: None, cue: None }) && sweep_on() {
+    if enqueue(Released { skill: WAR_CRY, missile: MISSILE, born, trace_cast: 0, units, local: None, cue: None }) && sweep_on() {
         println!("906 classes war cry presentation {}", serde_json::json!({
             "cast_tick": born, "rays": dirs.len(), "program": visual.plan.program,
             "source_root": visual.root, "first_heading": dirs.first(), "first_root": rays.first().map(|ray| ray.root),
@@ -737,6 +740,33 @@ mod tests {
         assert_eq!(release.take_travel(), None, "the landing sound plays once");
         assert!(release_leap_dust(8, [f32::NAN, 0., 0.], 0).is_none());
         assert!(landing_ring_skill(LEAP));
+    }
+
+    #[test]
+    fn load_leap_dust_builds_a_catalogue_plan_for_dust_overlay() {
+        let overlay_tsv = b"overlay\tCharacter\t*Frames\tAnimRate\ndust\tcommon\t8\t8\n".to_vec();
+        let dust_json = serde_json::to_vec(&serde_json::json!({
+            "entities": [{
+                "components": [{
+                    "type": "VfxDefinitionComponent",
+                    "filename": "data/hd/vfx/particles/overlays/common/dust/vfx_dust.particles",
+                    "hardKillOnDestroy": false
+                }]
+            }]
+        })).unwrap();
+        let read = |path: &str| -> Result<Vec<u8>, String> {
+            match path {
+                "data/global/excel/overlay.txt" => Ok(overlay_tsv.clone()),
+                "data/hd/overlays/common/dust.json" => Ok(dust_json.clone()),
+                other => Err(format!("unexpected path {other}")),
+            }
+        };
+        let overlays = tsv_rows(&overlay_tsv);
+        let plan = load_leap_dust(&read, &overlays, false).expect("leap dust plan");
+        assert_eq!(plan.skill, 0x1262_c000 + LEAP);
+        assert_eq!(plan.missile, LEAP_DUST);
+        assert_eq!(plan.program, "data/hd/vfx/particles/overlays/common/dust/vfx_dust.particles");
+        assert!((plan.range_s() - 0.64).abs() < 1e-4, "expected 8 * 16 / 8 / 25 = 0.64 s, got {}", plan.range_s());
     }
 
     #[test]
