@@ -247,61 +247,81 @@ pub fn object_timeline_layers_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("D2R_OBJECT_TIMELINE_LAYERS").map_or(true, |v| v != "0"))
 }
 
-/// The `SetSingleMeshLayerVisibility` events of one timeline that reach a part (`attachment`: the events marked
-/// `applyToAttachments`, else `applyToSelf`), sorted by time: (time, layer bit, visible).
-fn timeline_vis_events(timeline: &Value, only_t0: bool, attachment: bool) -> Vec<(f64, u32, bool)> {
-    let mut evs: Vec<(f64, u32, bool)> = Vec::new();
+/// One timeline mesh-layer visibility event (`SetSingleMeshLayerVisibility` or `SetMeshLayerVisibility`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerVisOp {
+    SetSingle(u32, bool),
+    SetMask(u32),
+}
+
+/// The `SetSingleMeshLayerVisibility` and `SetMeshLayerVisibility` events of one timeline that reach a part
+/// (`attachment`: `SetSingleMeshLayerVisibility` events marked `applyToAttachments`, else `applyToSelf` plus
+/// `SetMeshLayerVisibility` full-mask writes), sorted by time.
+fn timeline_vis_events(timeline: &Value, only_t0: bool, attachment: bool) -> Vec<(f64, LayerVisOp)> {
+    let mut evs: Vec<(f64, LayerVisOp)> = Vec::new();
     for ev in timeline.get("animationEvents").and_then(Value::as_array).into_iter().flatten() {
-        if ev.get("type").and_then(Value::as_str) != Some("SetSingleMeshLayerVisibility") {
-            continue;
-        }
+        let Some(kind) = ev.get("type").and_then(Value::as_str) else { continue };
         let ts = ev.get("eventTimestamp").and_then(Value::as_f64).unwrap_or(0.0);
         if only_t0 && ts > 1e-4 {
             continue;
         }
-        let mut layer: Option<u32> = None;
-        let mut visible: Option<bool> = None;
-        let mut apply_self = true;
-        let mut apply_attachments = false;
-        for param in ev.get("eventParams").and_then(Value::as_array).into_iter().flatten() {
-            match param.get("parameterName").and_then(Value::as_str) {
-                Some("meshRenderLayer") => {
-                    layer = param.get("value").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok());
-                }
-                Some("visible") => {
-                    visible = param.get("value").and_then(Value::as_bool);
-                }
-                Some("applyToSelf") => {
-                    if let Some(b) = param.get("value").and_then(Value::as_bool) {
-                        apply_self = b;
+        match kind {
+            "SetSingleMeshLayerVisibility" => {
+                let mut layer: Option<u32> = None;
+                let mut visible: Option<bool> = None;
+                let mut apply_self = true;
+                let mut apply_attachments = false;
+                for param in ev.get("eventParams").and_then(Value::as_array).into_iter().flatten() {
+                    match param.get("parameterName").and_then(Value::as_str) {
+                        Some("meshRenderLayer") => {
+                            layer = param.get("value").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok());
+                        }
+                        Some("visible") => {
+                            visible = param.get("value").and_then(Value::as_bool);
+                        }
+                        Some("applyToSelf") => {
+                            if let Some(b) = param.get("value").and_then(Value::as_bool) {
+                                apply_self = b;
+                            }
+                        }
+                        Some("applyToAttachments") => {
+                            if let Some(b) = param.get("value").and_then(Value::as_bool) {
+                                apply_attachments = b;
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                Some("applyToAttachments") => {
-                    if let Some(b) = param.get("value").and_then(Value::as_bool) {
-                        apply_attachments = b;
-                    }
+                let applies = if attachment { apply_attachments } else { apply_self };
+                if applies && let (Some(bit), Some(vis)) = (layer, visible) {
+                    evs.push((ts, LayerVisOp::SetSingle(bit, vis)));
                 }
-                _ => {}
             }
-        }
-        let applies = if attachment { apply_attachments } else { apply_self };
-        if applies && let (Some(bit), Some(vis)) = (layer, visible) {
-            evs.push((ts, bit, vis));
+            "SetMeshLayerVisibility" if !attachment => {
+                for param in ev.get("eventParams").and_then(Value::as_array).into_iter().flatten() {
+                    if param.get("parameterName").and_then(Value::as_str) == Some("visibleLayers")
+                        && let Some(mask) = param.get("value").and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok())
+                    {
+                        evs.push((ts, LayerVisOp::SetMask(mask)));
+                    }
+                }
+            }
+            _ => {}
         }
     }
     evs.sort_by(|a, b| a.0.total_cmp(&b.0));
     evs
 }
 
-fn apply_vis(mut mask: u32, evs: &[(f64, u32, bool)], until: f64) -> u32 {
-    for &(t, bit, vis) in evs {
+fn apply_vis(mut mask: u32, evs: &[(f64, LayerVisOp)], until: f64) -> u32 {
+    for &(t, op) in evs {
         if t > until {
             break;
         }
-        if vis {
-            mask |= bit;
-        } else {
-            mask &= !bit;
+        match op {
+            LayerVisOp::SetSingle(bit, true) => mask |= bit,
+            LayerVisOp::SetSingle(bit, false) => mask &= !bit,
+            LayerVisOp::SetMask(full) => mask = full,
         }
     }
     mask
@@ -336,8 +356,8 @@ pub fn object_timed_layers_on() -> bool {
 pub struct SpecialTimedLayers {
     /// Mask at the start of each special mode (the chain of [`part_mode_timeline_layers`]).
     pub start: [u32; 5],
-    /// The mode's events (time, layer bit, visible), sorted; empty: the mode keeps `start`.
-    pub events: [Vec<(f64, u32, bool)>; 5],
+    /// The mode's events (time, layer visibility op), sorted; empty: the mode keeps `start`.
+    pub events: [Vec<(f64, LayerVisOp)>; 5],
 }
 
 impl SpecialTimedLayers {
@@ -348,7 +368,7 @@ impl SpecialTimedLayers {
     }
     /// Whether any special mode has events after its start (a static mask would show their end at once).
     pub fn is_timed(&self) -> bool {
-        self.events.iter().any(|e| e.iter().any(|(t, _, _)| *t > 1e-4))
+        self.events.iter().any(|e| e.iter().any(|(t, _)| *t > 1e-4))
     }
 }
 
@@ -1775,5 +1795,50 @@ mod tests {
         assert_eq!(tracks.sample(1, 2.0)[0].value, 0.0);
         // Mode 2 opened has no overrides
         assert!(tracks.sample(2, 0.0).is_empty());
+    }
+
+    #[test]
+    fn set_mesh_layer_visibility_applies_in_opened_and_operating_timelines() {
+        let slime = r#"{
+            "timelines": {
+                "slime_door_1_neutral": {
+                    "animationEvents": [
+                        {"type":"SetSingleMeshLayerVisibility","eventTimestamp":0.0,"eventParams":[
+                            {"parameterName":"meshRenderLayer","value":8},
+                            {"parameterName":"visible","value":true},
+                            {"parameterName":"applyToSelf","value":true}
+                        ]},
+                        {"type":"SetSingleMeshLayerVisibility","eventTimestamp":0.0,"eventParams":[
+                            {"parameterName":"meshRenderLayer","value":16},
+                            {"parameterName":"visible","value":false},
+                            {"parameterName":"applyToSelf","value":true}
+                        ]}
+                    ]
+                },
+                "slime_door_1_operating": {
+                    "animationEvents": [
+                        {"type":"SetSingleMeshLayerVisibility","eventTimestamp":0.0,"eventParams":[
+                            {"parameterName":"meshRenderLayer","value":8},
+                            {"parameterName":"visible","value":false},
+                            {"parameterName":"applyToSelf","value":true}
+                        ]}
+                    ]
+                },
+                "slime_door_1_opened": {
+                    "animationEvents": [
+                        {"type":"SetMeshLayerVisibility","eventTimestamp":0.0,"eventParams":[
+                            {"parameterName":"visibleLayers","value":16}
+                        ]}
+                    ]
+                }
+            }
+        }"#;
+        let mut read = |_: &str| Ok(slime.as_bytes().to_vec());
+        let layers = mode_timeline_layers("data/hd/objects/doors/slime_door_1.json", None, 1, &mut read);
+        assert_eq!(layers.neutral, 1 | 8);
+        assert_eq!(layers.operating, 1);
+        assert_eq!(layers.opened, 16);
+        let attach = part_mode_timeline_layers("data/hd/objects/doors/slime_door_1.json", None, 1, true, &mut read);
+        assert_eq!(attach.opened, 1, "SetMeshLayerVisibility applies to self, not attachments");
     }
 }
