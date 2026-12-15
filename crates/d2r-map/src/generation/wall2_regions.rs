@@ -184,12 +184,13 @@ impl Wall2Regions {
 
     fn from_presets(presets: &[Preset]) -> Self {
         let mut out = Self { parent: vec![0, OUTSIDE], presets: presets.len(), ..Self::default() };
-        // Region wall flags of every placed preset tile (own and neighbour-room tiles alike).
+        // Region wall flags of every placed preset tile, including the closing east/south perimeter row/column
+        // (`0..=size`) that DS1 presets store on their outer edge (e.g. Andy3.ds1 x=22, y=31).
         let mut region_walls: std::collections::HashSet<[i64; 2]> = std::collections::HashSet::new();
         for p in presets {
             for (layer, (w, o)) in p.walls.iter().enumerate() {
-                for y in 0..p.size[1] {
-                    for x in 0..p.size[0] {
+                for y in 0..=p.size[1] {
+                    for x in 0..=p.size[0] {
                         let (raw, kind) = (p.cell(w, x, y), p.cell(o, x, y) & 0xff);
                         if region_wall(raw, kind, layer as u32) {
                             region_walls.insert([p.origin[0] + x, p.origin[1] + y]);
@@ -285,12 +286,15 @@ impl Wall2Regions {
             }
         }
         // Every room wall tile: type, flag 4, region (`DRLGLOGIC_FillTileGridFlags`).
+        // Visit the preset's outer east/south border (`x == p.size[0]`, `y == p.size[1]`) once on its terminal rooms.
         for (ri, &(pi, lo, sz)) in tile_room.iter().enumerate() {
             let p = &presets[pi];
             let room = room_of_preset_room[ri].map(|r| &out.rooms[r]);
+            let x_end = lo[0] + sz[0] + i64::from(lo[0] + sz[0] == p.size[0]);
+            let y_end = lo[1] + sz[1] + i64::from(lo[1] + sz[1] == p.size[1]);
             for (w, o) in &p.walls {
-                for y in lo[1]..lo[1] + sz[1] {
-                    for x in lo[0]..lo[0] + sz[0] {
+                for y in lo[1]..y_end {
+                    for x in lo[0]..x_end {
                         let (raw, kind) = (p.cell(w, x, y), p.cell(o, x, y) & 0xff);
                         if !wall_present(raw, kind) {
                             continue;
@@ -302,10 +306,16 @@ impl Wall2Regions {
                             Some((v, rect[0], rect[1]))
                         });
                         let list = out.tiles.entry(at).or_default();
-                        list.push(WallTile { kind: kind as u8, occluder });
+                        let tile = WallTile { kind: kind as u8, occluder };
+                        if !list.contains(&tile) {
+                            list.push(tile);
+                        }
                         // A type-3 wall also makes its type-4 partner tile (classic `ProcessTile`).
                         if kind == 3 {
-                            list.push(WallTile { kind: 4, occluder });
+                            let partner = WallTile { kind: 4, occluder };
+                            if !list.contains(&partner) {
+                                list.push(partner);
+                            }
                         }
                     }
                 }
@@ -370,11 +380,16 @@ impl Wall2Regions {
         (x_wall && at[0] - 12 < player[0] && player[0] < at[0]) || (y_wall && at[1] - 12 < player[1] && player[1] < at[1])
     }
 
+    /// Whether `at` lies inside the 20x20 Wall2 occlusion window around `player` (`player - 10 ..= player + 9`).
+    pub fn in_window(at: [i64; 2], player: [i64; 2]) -> bool {
+        let (dx, dy) = (at[0] - (player[0] - 10), at[1] - (player[1] - 10));
+        (0..20).contains(&dx) && (0..20).contains(&dy)
+    }
+
     /// The retail 20x20 window cells around `player` (origin `player - 10`): `Some(true)` when a wall tile there
     /// occludes, `Some(false)` when wall tiles are there but none occludes, `None` without wall tiles or outside.
     pub fn cell(&self, at: [i64; 2], player: [i64; 2], region: u32) -> Option<bool> {
-        let (dx, dy) = (at[0] - (player[0] - 10), at[1] - (player[1] - 10));
-        if !(0..20).contains(&dx) || !(0..20).contains(&dy) {
+        if !Self::in_window(at, player) {
             return None;
         }
         let list = self.tiles.get(&at)?;
@@ -590,5 +605,45 @@ mod tests {
         assert!(r.cell([4, 6], [15, 16], 99).is_none(), "x = player - 11 is outside the window");
         assert!(r.cell([4, 6], [-5, 6], 99).is_some(), "x = player + 9 is inside the window");
         assert!(r.cell([4, 6], [-6, 6], 99).is_none(), "x = player + 10 is outside the window");
+    }
+
+    #[test]
+    fn preset_perimeter_walls_separate_entry_stairs_from_adjacent_chamber() {
+        // Multi-room preset matching Andy3.ds1 geometry: outer walls on the terminal east (x=14) and south (y=9)
+        // edges, north wall on y=2 with up-stairs (kind 11) in the entry hall (x=8..14), and a dividing wall
+        // on x=8 (with doorway kind 8) separating the middle chamber (x=2..8) from the entry hall (x=8..14).
+        let mut walls = vec![(2, 2, 3), (8, 2, 3), (14, 2, 5), (2, 9, 6), (8, 9, 6), (14, 9, 7)];
+        for x in 3..8 {
+            walls.push((x, 2, 2));
+            walls.push((x, 9, 2));
+        }
+        for x in 9..14 {
+            walls.push((x, 2, if x == 11 || x == 12 { 11 } else { 2 }));
+            walls.push((x, 9, 2));
+        }
+        for y in 3..9 {
+            walls.push((2, y, 1));
+            walls.push((8, y, if y == 5 || y == 6 { 8 } else { 1 }));
+            walls.push((14, y, 1));
+        }
+        let mut p = preset([14, 9], [0, 0], true, &walls);
+        p.single_room = false; // Cut into 8x8 rooms along x=8, just like Andy3.ds1.
+        let r = Wall2Regions::from_presets(&[p]);
+
+        let entry = [11, 5];
+        let chamber = [5, 5];
+        let (re, rc) = (r.player_region(entry), r.player_region(chamber));
+        assert_ne!(re, rc, "entry hall and adjacent chamber must have distinct regions");
+
+        // Standing in front of the entry stairs: stairs and dividing wall stay opaque; outer south/east walls fade.
+        assert_eq!(r.cell([11, 2], entry, re), Some(false), "entry stairs stay opaque from inside the entry hall");
+        assert_eq!(r.cell([8, 5], entry, re), Some(false), "dividing wall stays opaque from the entry hall");
+        assert_eq!(r.cell([11, 9], entry, re), Some(true), "outer south perimeter wall fades from inside the entry hall");
+        assert_eq!(r.cell([14, 5], entry, re), Some(true), "outer east perimeter wall fades from inside the entry hall");
+
+        // Stepping into the adjacent chamber: the dividing wall fades as a whole wall while the stairs stay opaque.
+        assert_eq!(r.cell([8, 5], chamber, rc), Some(true), "dividing doorway wall fades from inside the chamber");
+        assert_eq!(r.cell([8, 3], chamber, rc), Some(true), "dividing solid wall fades together with the doorway");
+        assert_eq!(r.cell([11, 2], chamber, rc), Some(false), "entry stairs stay opaque from the chamber");
     }
 }
