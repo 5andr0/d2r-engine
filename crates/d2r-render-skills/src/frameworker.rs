@@ -39,12 +39,26 @@ fn pool() -> Option<&'static Pool> {
         for i in 0..WORKERS {
             let rx = rx.clone();
             let spawned = std::thread::Builder::new().name(format!("906 frame worker {i}")).spawn(move || {
+                let mut ran_since_collect = false;
                 loop {
-                    // The lock is held while waiting: the other idle worker waits for the lock instead.
-                    let job = rx.lock().unwrap_or_else(|p| p.into_inner()).recv();
+                    let job = {
+                        let guard = rx.lock().unwrap_or_else(|p| p.into_inner());
+                        if ran_since_collect {
+                            guard.recv_timeout(std::time::Duration::from_millis(300))
+                        } else {
+                            guard.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                        }
+                    };
                     match job {
-                        Ok(job) => job(),
-                        Err(_) => break,
+                        Ok(job) => {
+                            job();
+                            ran_since_collect = true;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            ran_since_collect = false;
+                            d2r_assets::mem_hooks::collect_current_thread();
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
             });

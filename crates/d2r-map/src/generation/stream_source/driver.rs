@@ -171,7 +171,7 @@ struct State {
 }
 struct Shared {
     state: Mutex<State>,
-    wake: Condvar,
+    wake: Arc<Condvar>,
 }
 impl Shared {
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>> {
@@ -206,12 +206,14 @@ impl GeneratedDriver {
         let authority = world.authority();
         let validator = world.validator();
         authority.source().check()?;
+        let wake = Arc::new(Condvar::new());
+        d2r_assets::mem_hooks::register_idle_condvar(&wake);
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 stopping: false, workers_online: 0, fatal: None, desired: BTreeMap::new(),
                 pending: BTreeMap::new(), active: Vec::new(), delivered: BTreeMap::new(), completed: VecDeque::new(),
             }),
-            wake: Condvar::new(),
+            wake,
         });
         let mut driver = Self { authority, validator, limits, sequence: 0, shared, workers: Vec::new(), retired: false, row_memo: BTreeMap::new(), desired_cache: Vec::new(), last_timing: None };
         for index in 0..workers {
@@ -502,20 +504,32 @@ fn worker(index: usize, s: Arc<Shared>, a: Arc<Authority>, v: GeneratedValidator
             st.workers_online += 1;
             s.wake.notify_all();
         }
+        let mut my_epoch = d2r_assets::mem_hooks::collect_epoch();
         loop {
             let job = {
                 let mut st = s.lock()?;
-                while !st.stopping && (st.pending.is_empty() || st.completed.len() >= limits.completed) {
+                loop {
+                    if st.stopping {
+                        break None;
+                    }
+                    if !st.pending.is_empty() && st.completed.len() < limits.completed {
+                        let key = st.pending.values().min_by_key(|j| (j.priority, j.rank, j.key.as_str())).unwrap().key.clone();
+                        let job = st.pending.remove(&key).unwrap();
+                        st.active.push(job.clone());
+                        break Some(job);
+                    }
+                    let cur = d2r_assets::mem_hooks::collect_epoch();
+                    if cur != my_epoch {
+                        my_epoch = cur;
+                        drop(st);
+                        d2r_assets::mem_hooks::collect_current_thread();
+                        st = s.lock()?;
+                        continue;
+                    }
                     st = s.wake.wait(st).map_err(|_| Error::Poisoned)?;
                 }
-                if st.stopping {
-                    break;
-                }
-                let key = st.pending.values().min_by_key(|j| (j.priority, j.rank, j.key.as_str())).unwrap().key.clone();
-                let job = st.pending.remove(&key).unwrap();
-                st.active.push(job.clone());
-                job
             };
+            let Some(job) = job else { break };
             let started = Instant::now();
             let result = prepare(&a, &v, &mut resolver, &job);
             let mut st = s.lock()?;

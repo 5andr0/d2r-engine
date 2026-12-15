@@ -92,43 +92,37 @@ fn make_pool(n: usize, name: &str) -> Pool {
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 static STAGE_POOL: OnceLock<Pool> = OnceLock::new();
-static THREAD_COLLECT: OnceLock<fn()> = OnceLock::new();
-static FULL_TRIM: OnceLock<fn()> = OnceLock::new();
 
 /// Register allocator hooks from the host binary (`collect_current_thread` for per-thread
 /// heap collection, `full_trim` for adopting abandoned segments and purging empty arena chunks).
 pub fn register_allocator_hooks(thread_collect: fn(), full_trim: fn()) {
-    let _ = THREAD_COLLECT.set(thread_collect);
-    let _ = FULL_TRIM.set(full_trim);
+    d2r_assets::mem_hooks::register_allocator_hooks(thread_collect, full_trim);
 }
 
 /// Reclaim retired pages and cross-thread frees on the calling thread's allocator heap.
 pub fn collect_current_thread() {
-    if let Some(&f) = THREAD_COLLECT.get() {
-        f();
-    }
+    d2r_assets::mem_hooks::collect_current_thread();
 }
 
 /// Adopt abandoned segments and purge empty arena chunks via the host's trim hook.
 pub fn trim_abandoned_and_purge() {
-    if let Some(&trim) = FULL_TRIM.get() {
-        trim();
-    }
+    d2r_assets::mem_hooks::trim_abandoned_and_purge();
 }
 
-/// Collect thread-local allocator heaps on the calling thread and every initialized worker pool,
+/// Collect thread-local allocator heaps on the calling thread, every initialized worker pool,
+/// and all registered persistent worker pools (`warm pool`, `d2r-map-generated`, `viewer-producer`),
 /// then adopt abandoned segments and purge empty arena chunks.
 pub fn collect_all_and_trim() {
-    if let Some(&f) = THREAD_COLLECT.get() {
-        f();
-        if let Some(p) = POOL.get() {
-            let _ = broadcast_in(p, p.threads.len() + 1, &|_| f());
-        }
-        if let Some(p) = STAGE_POOL.get() {
-            let _ = broadcast_in(p, p.threads.len() + 1, &|_| f());
-        }
+    d2r_assets::mem_hooks::collect_current_thread();
+    if let Some(p) = POOL.get() {
+        let _ = broadcast_in(p, p.threads.len() + 1, &|_| d2r_assets::mem_hooks::collect_current_thread());
     }
-    trim_abandoned_and_purge();
+    if let Some(p) = STAGE_POOL.get() {
+        let _ = broadcast_in(p, p.threads.len() + 1, &|_| d2r_assets::mem_hooks::collect_current_thread());
+    }
+    d2r_assets::mem_hooks::request_worker_collect();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    d2r_assets::mem_hooks::trim_abandoned_and_purge();
 }
 
 fn pool() -> &'static Pool {

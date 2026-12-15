@@ -376,6 +376,8 @@ impl Source {
                     drop(c);
                     drop_rx.try_iter().for_each(drop);
                     crate::workers::collect_current_thread();
+                    d2r_assets::mem_hooks::request_worker_collect();
+                    std::thread::sleep(Duration::from_millis(40));
                     crate::workers::trim_abandoned_and_purge();
                 }
                 return;

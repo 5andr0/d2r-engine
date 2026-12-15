@@ -808,7 +808,7 @@ pub fn bind_gate_cap(binds: u64, floor: usize) -> usize {
 }
 struct Shared {
     queue: Mutex<Queue>,
-    wake: Condvar,
+    wake: Arc<Condvar>,
 }
 pub struct Produced {
     pub key: WindowKey,
@@ -875,7 +875,9 @@ impl Generated {
             return Err("--generated-producers must be 1..=16".into());
         }
         let world = GeneratedWorld::with_pin_budget(descriptor, pin_budget)?;
-        let shared = Arc::new(Shared { queue: Mutex::new(Queue { pending: VecDeque::new(), inflight: BTreeSet::new(), stopping: false, held: 0, catalogued: hybrid_runtime().map(|_| BTreeSet::new()), cap: catalogue_cap.max(1), unbound: 0, bind_cap: usize::MAX, ramp_cap: usize::MAX, start: BTreeSet::new() }), wake: Condvar::new() });
+        let wake = Arc::new(Condvar::new());
+        d2r_assets::mem_hooks::register_idle_condvar(&wake);
+        let shared = Arc::new(Shared { queue: Mutex::new(Queue { pending: VecDeque::new(), inflight: BTreeSet::new(), stopping: false, held: 0, catalogued: hybrid_runtime().map(|_| BTreeSet::new()), cap: catalogue_cap.max(1), unbound: 0, bind_cap: usize::MAX, ramp_cap: usize::MAX, start: BTreeSet::new() }), wake });
         let (tx, rx) = mpsc::channel();
         let mut handles = vec![];
         for i in 0..threads {
@@ -1426,6 +1428,7 @@ fn producer_thread(s: Arc<Shared>, world: GeneratedWorld, producer: Producer, tx
     // Background production below the frame thread (pacing); scheduling only.
     // SAFETY: documented Win32 calls on the current thread's pseudo handle.
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
+    let mut my_epoch = d2r_assets::mem_hooks::collect_epoch();
     loop {
         let key = {
             let Ok(mut q) = s.queue.lock() else { return };
@@ -1438,6 +1441,17 @@ fn producer_thread(s: Arc<Shared>, world: GeneratedWorld, producer: Producer, tx
                         q.inflight.insert(k);
                         break k;
                     }
+                }
+                let cur = d2r_assets::mem_hooks::collect_epoch();
+                if cur != my_epoch {
+                    my_epoch = cur;
+                    drop(q);
+                    d2r_assets::mem_hooks::collect_current_thread();
+                    q = match s.queue.lock() {
+                        Ok(q) => q,
+                        Err(_) => return,
+                    };
+                    continue;
                 }
                 q = match s.wake.wait(q) {
                     Ok(q) => q,

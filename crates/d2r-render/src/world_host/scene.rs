@@ -3606,6 +3606,10 @@ impl Scene {
             self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
             let _ = std::thread::Builder::new().name("srccache-trim".into()).spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(200));
+                let _ = d2r_map::generation::window_packets::grass::release_idle_caches();
+                let _ = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
+                d2r_assets::mem_hooks::request_worker_collect();
+                std::thread::sleep(std::time::Duration::from_millis(60));
                 crate::workers::trim_abandoned_and_purge();
             });
         }

@@ -1271,7 +1271,7 @@ pub(in crate::generation) fn warm_skip_cached_on() -> bool {
 
 struct WarmPool {
     workers: usize,
-    queue: Arc<(std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>, std::sync::Condvar)>,
+    queue: Arc<(std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>, Arc<std::sync::Condvar>)>,
 }
 
 impl WarmPool {
@@ -1284,21 +1284,51 @@ impl WarmPool {
                 .and_then(|v| v.trim().parse::<usize>().ok())
                 .unwrap_or_else(|| std::thread::available_parallelism().map_or(6, |n| n.get()).clamp(4, default_max))
                 .clamp(2, 12);
-            let queue: Arc<(std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>, std::sync::Condvar)> =
-                Arc::new((std::sync::Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
+            let cv = Arc::new(std::sync::Condvar::new());
+            d2r_assets::mem_hooks::register_idle_condvar(&cv);
+            let queue: Arc<(std::sync::Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>, Arc<std::sync::Condvar>)> =
+                Arc::new((std::sync::Mutex::new(std::collections::VecDeque::new()), cv));
             for i in 0..workers {
                 let q = Arc::clone(&queue);
-                let _ = std::thread::Builder::new().name(format!("warm pool-{i}")).spawn(move || loop {
-                    let task = {
-                        let (m, cv) = &*q;
-                        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
-                        while g.is_empty() {
-                            g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                let _ = std::thread::Builder::new().name(format!("warm pool-{i}")).spawn(move || {
+                    let mut my_epoch = d2r_assets::mem_hooks::collect_epoch();
+                    let mut ran_since_collect = false;
+                    loop {
+                        let task = {
+                            let (m, cv) = &*q;
+                            let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
+                            loop {
+                                if let Some(f) = g.pop_front() {
+                                    break Some(f);
+                                }
+                                let cur = d2r_assets::mem_hooks::collect_epoch();
+                                if cur != my_epoch {
+                                    my_epoch = cur;
+                                    ran_since_collect = false;
+                                    break None;
+                                }
+                                if ran_since_collect {
+                                    let (next_g, timeout) = cv
+                                        .wait_timeout(g, std::time::Duration::from_millis(300))
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    g = next_g;
+                                    if timeout.timed_out() && g.is_empty() {
+                                        my_epoch = d2r_assets::mem_hooks::collect_epoch();
+                                        ran_since_collect = false;
+                                        break None;
+                                    }
+                                } else {
+                                    g = cv.wait(g).unwrap_or_else(|p| p.into_inner());
+                                }
+                            }
+                        };
+                        match task {
+                            Some(f) => {
+                                f();
+                                ran_since_collect = true;
+                            }
+                            None => d2r_assets::mem_hooks::collect_current_thread(),
                         }
-                        g.pop_front()
-                    };
-                    if let Some(f) = task {
-                        f();
                     }
                 });
             }

@@ -395,32 +395,7 @@ fn ray_floor_grid_matches_brute_force() {
     // Add a vertical wall triangle (must be excluded by both paths).
     tris.push([[20.0, 0.0, 20.0], [20.0, 10.0, 20.0], [24.0, 0.0, 20.0]]);
 
-    let mut b = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
-    let mut yr = [f32::INFINITY, f32::NEG_INFINITY];
-    for t in &tris {
-        for p in t {
-            b = [b[0].min(p[0]), b[1].min(p[2]), b[2].max(p[0]), b[3].max(p[2])];
-            yr = [yr[0].min(p[1]), yr[1].max(p[1])];
-        }
-    }
-    let cell = 4.0f32;
-    let nx = (((b[2] - b[0]) / cell).ceil() as usize).max(1);
-    let nz = (((b[3] - b[1]) / cell).ceil() as usize).max(1);
-    let mut buckets = vec![Vec::new(); nx * nz];
-    for (i, t) in tris.iter().enumerate() {
-        let x0 = t.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
-        let x1 = t.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
-        let z0 = t.iter().map(|p| p[2]).fold(f32::INFINITY, f32::min);
-        let z1 = t.iter().map(|p| p[2]).fold(f32::NEG_INFINITY, f32::max);
-        let cx = |x: f32| (((x - b[0]) / cell).floor().max(0.) as usize).min(nx - 1);
-        let cz = |z: f32| (((z - b[1]) / cell).floor().max(0.) as usize).min(nz - 1);
-        for zz in cz(z0)..=cz(z1) {
-            for xx in cx(x0)..=cx(x1) {
-                buckets[zz * nx + xx].push(i as u32);
-            }
-        }
-    }
-    let hf = HeightField { bounds: b, y_range: yr, tris, cell, nx, nz, buckets };
+    let hf = HeightField::from_triangles(tris).unwrap();
 
     let mut hits = 0usize;
     let mut misses = 0usize;
