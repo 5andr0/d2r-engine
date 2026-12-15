@@ -60,6 +60,7 @@ use std::time::Instant;
 pub(crate) const FIRE_TRAUMA: u32 = 251;
 pub(crate) const PSYCHIC_HAMMER: u32 = 253;
 pub(crate) const TIGER_STRIKE: u32 = 254;
+pub(crate) const DRAGON_TALON: u32 = 255;
 pub(crate) const SHOCK_FIELD: u32 = 256;
 pub(crate) const BLADE_SENTINEL: u32 = 257;
 pub(crate) const FISTS_OF_FIRE: u32 = 259;
@@ -86,6 +87,7 @@ pub(super) static FIRE_TRAUMA_SKILL: Lobbed = Lobbed(FIRE_TRAUMA);
 pub(super) static SHOCK_FIELD_SKILL: Lobbed = Lobbed(SHOCK_FIELD);
 pub(super) static BLADE_FURY_SKILL: BladeFury = BladeFury;
 static PSYCHIC_HAMMER_SKILL: PsychicHammer = PsychicHammer;
+static DRAGON_TALON_SKILL: DragonTalon = DragonTalon;
 static DRAGON_TAIL_SKILL: TargetBurst = TargetBurst {
     id: DRAGON_TAIL,
     name: "Dragon Tail",
@@ -332,6 +334,7 @@ pub(super) fn skill(skill: u32) -> Option<&'static dyn CastSkill> {
     match skill {
         FIRE_TRAUMA => Some(&FIRE_TRAUMA_SKILL),
         PSYCHIC_HAMMER => Some(&PSYCHIC_HAMMER_SKILL),
+        DRAGON_TALON => Some(&DRAGON_TALON_SKILL),
         SHOCK_FIELD => Some(&SHOCK_FIELD_SKILL),
         BLADE_FURY => Some(&BLADE_FURY_SKILL),
         DRAGON_TAIL => Some(&DRAGON_TAIL_SKILL),
@@ -732,7 +735,7 @@ impl CastSkill for BladeFury {
 
 const PSYCHIC_HAMMER_HIT_PROGRAM: &str = "data/hd/vfx/particles/overlays/common/psychic_hammer_hit/vfx_psychic_hammer_hit.particles";
 const DRAGON_FLIGHT_PROGRAM: &str = "data/hd/vfx/particles/overlays/assassin/dragonflight/vfx_assassin_dragonflight.particles";
-const FIRE_HIT_PROGRAM: &str = "data/hd/vfx/particles/overlays/common/fire_hit/vfx_fire_hit.particles";
+const FIRE_HIT_PROGRAM: &str = "data/hd/vfx/particles/overlays/common/fire_hit/fire_hit.particles";
 const FIST_IMPACT_PROGRAM: &str = "data/hd/vfx/particles/overlays/common/assassinfistimpact/vfx_assassin_fist_impact.particles";
 const EXP_ARROW_EXPLODE_PROGRAM: &str = "data/hd/vfx/particles/missiles/exp_arrow_explode/vfx_exp_arrow_explode.particles";
 const GROUND_FIRE_SMALL_PROGRAM: &str = "data/hd/vfx/particles/missiles/ground_fire_small/vfx_ground_fire_small.particles";
@@ -818,6 +821,30 @@ impl CastSkill for TargetBurst {
     }
 }
 
+struct DragonTalon;
+
+impl CastSkill for DragonTalon {
+    fn id(&self) -> u32 { DRAGON_TALON }
+    fn sources(&self) -> &'static [&'static str] {
+        &["installed Dragon Talon 255 (KK kick sequence + assassinfootimpact impact overlay)"]
+    }
+    fn plan(&self, read: Read) -> Result<MissilePlan, String> {
+        let overlays = tsv_rows(&read(crate::map_particles::castapi::castoverlay::OVERLAY_TXT)?);
+        let program = super::named_overlay(read, "assassinfootimpact", &overlays)
+            .map(|c| c.program)
+            .unwrap_or_else(|_| FIST_IMPACT_PROGRAM.to_owned());
+        let mut plan = super::clip_plan(DRAGON_TALON, "Dragon Talon", &program, 0.56);
+        plan.missile = "assassinfootimpact".into();
+        Ok(plan)
+    }
+    fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        let mut u = EffectUnit::ground(plan, cast, cast.target, 0.0, plan.range_s());
+        u.label = "Dragon Talon kick impact".into();
+        u.light = false;
+        Some(Ok(vec![u]))
+    }
+}
+
 struct DragonFlight;
 
 impl CastSkill for DragonFlight {
@@ -849,45 +876,175 @@ impl CastSkill for DragonFlight {
     }
 }
 
-/// Packs `royalstrikechainlightning` (`Lightning_BR.particles`) so `0xA3` Phoenix Strike charge 2 & Claws of Thunder
-/// releases can spawn it without extra pack-time wiring.
+/// Installed Martial Arts release metadata cached by [`RoyalStrike::plan`] so `0xA3` releases use the
+/// exact installed entity offsets, meteor indicator root rotation, and meteor fall payload.
+#[derive(Clone, Debug)]
+struct MaReleaseMeta {
+    exp_arrow_offset: [f32; 3],
+    ice_explode_offset: [f32; 3],
+    charged_bolt_offset: [f32; 3],
+    meteor_center_s: f32,
+    meteor_indicator_rot: Option<[f32; 4]>,
+    meteor_fall_payload: ([i64; 3], [i64; 3], u32),
+}
+
+impl Default for MaReleaseMeta {
+    fn default() -> Self {
+        // Installed defaults (missiles.txt royalstrikemeteorcenter CltParam1=59, CltParam2=25, CltParam3=15, Range=60;
+        // exp_arrow_explode y=4.0; ice_arrow_explode (0, 5.0, 1.5); charged_bolt y=-0.25).
+        Self {
+            exp_arrow_offset: [0.0, 4.0, 0.0],
+            ice_explode_offset: [0.0, 5.0, 1.5],
+            charged_bolt_offset: [0.0, -0.25, 0.0],
+            meteor_center_s: 60.0 / HZ,
+            meteor_indicator_rot: Some([0.0, std::f32::consts::FRAC_1_SQRT_2 * 0.541_196_1, 0.0, 0.923_879_5]),
+            meteor_fall_payload: ([-15 * 59 * 2048, 0, 25 * 59 * 2048], [15 * 2048, 0, -25 * 2048], 59),
+        }
+    }
+}
+
+static MA_META: Mutex<Option<MaReleaseMeta>> = Mutex::new(None);
+
+fn ma_meta() -> MaReleaseMeta {
+    MA_META.lock().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+/// Packs all Martial Arts `0xA3` release missiles and overlays under Phoenix Strike (280) so Assassin worlds
+/// prebind every release program eagerly at load time (zero first-kick lazy-bind hitches and zero missing-catalogue
+/// errors across Tiger Strike, Cobra Strike, Fists of Fire, Claws of Thunder, Blades of Ice, and Phoenix Strike).
 struct RoyalStrike;
 
 impl CastSkill for RoyalStrike {
     fn id(&self) -> u32 { ROYAL_STRIKE }
     fn sources(&self) -> &'static [&'static str] {
-        &["installed Royal Strike / Phoenix Strike 280 (0xA3 charge 1 meteor, 2 chain lightning, 3 chaos ice)"]
+        &["installed Royal Strike / Phoenix Strike 280 and Martial Arts 0xA3 charge-up release missiles & overlays"]
     }
     fn units_later(&self) -> bool {
         true
     }
     fn plan(&self, read: Read) -> Result<MissilePlan, String> {
+        use crate::map_particles::castapi::{firewall::source_program, meteor, meteor_indicator};
         let map = json_of(read, MISSILES_JSON)?;
         let rows = tsv_rows(&read(MISSILES_TXT)?);
-        let row = rows
-            .iter()
-            .find(|r| text(r, "Missile") == "royalstrikechainlightning")
-            .ok_or("missing royalstrikechainlightning row")?;
-        cast::missile_unit_plan(read, &map, row, ROYAL_STRIKE, "Phoenix Strike", Creation::Single, 0)
+        let row_of = |name: &str| {
+            rows.iter()
+                .find(|r| text(r, "Missile") == name)
+                .ok_or_else(|| format!("missing {name} row"))
+        };
+        let cl_row = row_of("royalstrikechainlightning")?;
+        let mut plan = cast::missile_unit_plan(read, &map, cl_row, ROYAL_STRIKE, "Phoenix Strike", Creation::Single, 0)?;
+
+        let mut meta = MaReleaseMeta::default();
+        let mut add_sub = |sub: MissilePlan| {
+            if !plan.subs.iter().any(|existing| existing.plan.program.eq_ignore_ascii_case(&sub.program)) {
+                plan.subs.push(unit_sub(sub));
+            }
+        };
+
+        // Velocity missiles (moving bolts / novas).
+        for (missile, label) in [
+            ("clawsofthundernova", "Claws of Thunder"),
+            ("clawsofthunderbolt", "Claws of Thunder"),
+            ("royalstrikechaosice", "Phoenix Strike"),
+        ] {
+            if let Ok(r) = row_of(missile)
+                && let Ok(sub) = cast::missile_unit_plan(read, &map, r, ROYAL_STRIKE, label, Creation::Single, 0)
+            {
+                if missile == "clawsofthunderbolt" {
+                    meta.charged_bolt_offset = sub.offset;
+                }
+                add_sub(sub);
+            }
+        }
+
+        // Stationary explosion / ground-effect missiles.
+        for (missile, label) in [
+            ("fistsoffireexplode", "Fists of Fire"),
+            ("fistsoffirefirewall", "Fists of Fire"),
+            ("bladesoficeexplode", "Blades of Ice"),
+            ("bladesoficecubes", "Blades of Ice"),
+            ("royalstrikemeteor", "Phoenix Strike"),
+        ] {
+            if let Ok(sub) = cast::explosion_plan(read, &map, &rows, missile, ROYAL_STRIKE, label) {
+                match missile {
+                    "fistsoffireexplode" => meta.exp_arrow_offset = sub.offset,
+                    "bladesoficeexplode" => meta.ice_explode_offset = sub.offset,
+                    _ => {}
+                }
+                add_sub(sub);
+            }
+        }
+
+        // Phoenix Strike meteor target indicator (`royalstrikemeteorcenter`) + fall payload + Meteor ground flames.
+        if let Ok(center_row) = row_of("royalstrikemeteorcenter") {
+            let range = int(center_row, "Range").unwrap_or(60).max(1) as f32;
+            meta.meteor_center_s = range / HZ;
+            if let Ok(payload) = meteor::fall_payload(center_row) {
+                meta.meteor_fall_payload = payload;
+            }
+            if let Ok((entity, program, offset)) = source_program(read, &map, "royalstrikemeteorcenter", "Phoenix Strike") {
+                if let Ok(def) = json_of(read, &format!("data/hd/missiles/{entity}.json")) {
+                    meta.meteor_indicator_rot = meteor_indicator::root_rotation(&def);
+                }
+                let mut ind = super::clip_plan(ROYAL_STRIKE, "Phoenix Strike", &program, range / HZ);
+                ind.missile = "royalstrikemeteorcenter".into();
+                ind.entity = entity;
+                ind.offset = offset;
+                add_sub(ind);
+            }
+        }
+        if let Ok((entity, program, offset)) = source_program(read, &map, "royalstrikemeteorfire", "Meteor") {
+            let mut mfire = super::clip_plan(ROYAL_STRIKE, "Phoenix Strike", &program, 37.0 / HZ);
+            mfire.missile = "royalstrikemeteorfire".into();
+            mfire.entity = entity;
+            mfire.offset = offset;
+            add_sub(mfire);
+        }
+
+        // Martial Arts impact & release overlays (Tiger Strike 1-3, Cobra Strike 1-3, Fists of Fire hit, impact).
+        if let Ok(ov_bytes) = read(crate::map_particles::castapi::castoverlay::OVERLAY_TXT) {
+            let overlays = tsv_rows(&ov_bytes);
+            for name in [
+                "fire_hit",
+                "assassinfistimpact",
+                "tigerstrike1",
+                "tigerstrike2",
+                "tigerstrike3",
+                "cobrastrike1",
+                "cobrastrike2",
+                "cobrastrike3",
+            ] {
+                if let Ok(c) = super::named_overlay(read, name, &overlays) {
+                    let mut ov_plan = super::clip_plan(ROYAL_STRIKE, "Martial Arts", &c.program, 0.72);
+                    ov_plan.missile = name.into();
+                    add_sub(ov_plan);
+                }
+            }
+        }
+
+        if let Ok(mut g) = MA_META.lock() {
+            *g = Some(meta);
+        }
+        Ok(plan)
     }
     fn spawn(&self, _plan: &MissilePlan, _cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
         Some(Ok(Vec::new()))
     }
 }
 
-fn static_unit(program: &str, at: [f32; 3], delay_s: f32, life_s: f32, label: &str) -> EffectUnit {
+fn static_unit_opts(program: &str, at: [f32; 3], offset: [f32; 3], delay_s: f32, life_s: f32, light: bool, label: &str) -> EffectUnit {
     EffectUnit {
         program: program.into(),
         anchor: at,
         delay_s,
         life_s,
-        offset: [0.0; 3],
+        offset,
         track: None,
         missile_frames: Some((life_s * HZ, HZ)),
         motion: Arc::new(crate::map_particles::castapi::Fixed { dir: [0.0, 0.0, 1.0] }),
         running_for_life: true,
         hide_at_end: false,
-        light: true,
+        light,
         label: label.into(),
         host_ints: Vec::new(),
         seed: None,
@@ -895,7 +1052,81 @@ fn static_unit(program: &str, at: [f32; 3], delay_s: f32, life_s: f32, label: &s
     }
 }
 
-fn bolt_unit(program: &str, at: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, label: &str) -> EffectUnit {
+fn bolt_unit_opts(
+    program: &str,
+    at: [f32; 3],
+    offset: [f32; 3],
+    dir: [f32; 3],
+    speed: f32,
+    life_s: f32,
+    light: bool,
+    label: &str,
+) -> EffectUnit {
+    EffectUnit {
+        program: program.into(),
+        anchor: at,
+        delay_s: 0.0,
+        life_s,
+        offset,
+        track: None,
+        missile_frames: Some((life_s * HZ, HZ)),
+        motion: Arc::new(crate::map_particles::castapi::Straight { dir, speed, range_s: life_s }),
+        running_for_life: false,
+        hide_at_end: false,
+        light,
+        label: label.into(),
+        host_ints: Vec::new(),
+        seed: None,
+        policies: Vec::new(),
+    }
+}
+
+/// Outward curving/spiraling track for Phoenix Strike Charge 2 (`royalstrikechainlightning`, classic `pCltDoFunc 8`)
+/// and Charge 3 (`royalstrikechaosice`, classic `pCltDoFunc 58`), with smooth tangent heading so missile ribbons
+/// and bolts align cleanly along their travel curve.
+struct SpiralBoltMotion {
+    base_angle: f32,
+    angular_vel: f32,
+    speed: f32,
+    range_s: f32,
+}
+
+impl SpiralBoltMotion {
+    fn sample(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+        let tc = t.clamp(0.0, self.range_s);
+        let r = self.speed * tc;
+        let theta = self.base_angle + self.angular_vel * tc;
+        let (st, ct) = theta.sin_cos();
+        let pos = [r * ct, 0.0, r * st];
+        // Derivative of (r*cos(theta), r*sin(theta)) = (v*cos - r*w*sin, v*sin + r*w*cos).
+        let vx = self.speed * ct - r * self.angular_vel * st;
+        let vz = self.speed * st + r * self.angular_vel * ct;
+        let mag = vx.hypot(vz).max(1e-5);
+        (pos, [vx / mag, 0.0, vz / mag])
+    }
+}
+
+impl EffectMotion for SpiralBoltMotion {
+    fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+        self.sample(t)
+    }
+    fn speed_at(&self, t: f32) -> f32 {
+        let tc = t.clamp(0.0, self.range_s);
+        let r = self.speed * tc;
+        self.speed.hypot(r * self.angular_vel)
+    }
+}
+
+fn spiral_bolt_unit(
+    program: &str,
+    at: [f32; 3],
+    base_angle: f32,
+    angular_vel: f32,
+    speed: f32,
+    life_s: f32,
+    light: bool,
+    label: &str,
+) -> EffectUnit {
     EffectUnit {
         program: program.into(),
         anchor: at,
@@ -904,10 +1135,10 @@ fn bolt_unit(program: &str, at: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32
         offset: [0.0; 3],
         track: None,
         missile_frames: Some((life_s * HZ, HZ)),
-        motion: Arc::new(crate::map_particles::castapi::Straight { dir, speed, range_s: life_s }),
+        motion: Arc::new(SpiralBoltMotion { base_angle, angular_vel, speed, range_s: life_s }),
         running_for_life: false,
         hide_at_end: false,
-        light: true,
+        light,
         label: label.into(),
         host_ints: Vec::new(),
         seed: None,
@@ -919,8 +1150,9 @@ fn bolt_unit(program: &str, at: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32
 /// Tiger Strike (254), Fists of Fire (259), Cobra Strike (265), Claws of Thunder (269),
 /// Blades of Ice (274), and Phoenix Strike (280) at server-confirmed hit target `at` (plan HD) for charge `param` (1..=3).
 pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<EffectUnit>> {
-    use crate::map_particles::castapi::{push_hit, push_life, HitEvent, LifeEvent};
+    use crate::map_particles::castapi::{meteor::MeteorFall, meteor_indicator::Root, push_hit, push_life, HitEvent, LifeEvent};
     let tier = param.clamp(1, 3) as usize;
+    let meta = ma_meta();
     let queue_sound = |missile: &str, after_cast_s: f32, life_s: f32| {
         push_life(LifeEvent {
             skill,
@@ -946,24 +1178,41 @@ pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<Effec
         TIGER_STRIKE => {
             queue_hit("Tiger Strike", "tigerstrike", "assassin_chargeup_tiger_1", 0.0);
             vec![
-                static_unit(TIGER_RELEASE_PROGRAMS[tier - 1], at, 0.0, 0.72, "Tiger Strike release"),
-                static_unit(FIST_IMPACT_PROGRAM, at, 0.0, 0.56, "Tiger Strike impact"),
+                static_unit_opts(TIGER_RELEASE_PROGRAMS[tier - 1], at, [0.0; 3], 0.0, 0.72, true, "Tiger Strike release"),
+                static_unit_opts(FIST_IMPACT_PROGRAM, at, [0.0; 3], 0.0, 0.56, false, "Tiger Strike impact"),
             ]
         }
         COBRA_STRIKE => {
             queue_hit("Cobra Strike", "cobrastrike", "assassin_chargeup_cobra_1", 0.0);
-            vec![static_unit(COBRA_RELEASE_PROGRAMS[tier - 1], at, 0.0, 0.72, "Cobra Strike release")]
+            vec![static_unit_opts(COBRA_RELEASE_PROGRAMS[tier - 1], at, [0.0; 3], 0.0, 0.72, true, "Cobra Strike release")]
         }
         FISTS_OF_FIRE => {
             queue_hit("Fists of Fire", "fistsoffire", "explosion_medium_1", 0.0);
-            let mut u = vec![static_unit(
-                if tier == 1 { FIRE_HIT_PROGRAM } else { EXP_ARROW_EXPLODE_PROGRAM },
-                at, 0.0, 0.64, "Fists of Fire explode",
-            )];
+            let mut u = if tier == 1 {
+                vec![static_unit_opts(FIRE_HIT_PROGRAM, at, [0.0; 3], 0.0, 0.64, true, "Fists of Fire hit")]
+            } else {
+                vec![static_unit_opts(
+                    EXP_ARROW_EXPLODE_PROGRAM,
+                    at,
+                    meta.exp_arrow_offset,
+                    0.0,
+                    0.64,
+                    true,
+                    "Fists of Fire explode",
+                )]
+            };
             if tier >= 3 {
                 queue_sound("firesmall", 0.08, 2.56);
-                for [dx, dz] in [[0.0, 0.0], [2.5, 0.0], [-2.5, 0.0], [0.0, 2.5], [0.0, -2.5]] {
-                    u.push(static_unit(GROUND_FIRE_SMALL_PROGRAM, [at[0] + dx, at[1], at[2] + dz], 0.08, 2.56, "Fists of Fire burn"));
+                for (i, [dx, dz]) in [[0.0, 0.0], [2.5, 0.0], [-2.5, 0.0], [0.0, 2.5], [0.0, -2.5]].into_iter().enumerate() {
+                    u.push(static_unit_opts(
+                        GROUND_FIRE_SMALL_PROGRAM,
+                        [at[0] + dx, at[1], at[2] + dz],
+                        [0.0; 3],
+                        0.08,
+                        2.56,
+                        i == 0,
+                        "Fists of Fire burn",
+                    ));
                 }
             }
             u
@@ -971,18 +1220,36 @@ pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<Effec
         CLAWS_OF_THUNDER => {
             let mut u = Vec::new();
             if tier == 1 {
-                u.push(static_unit(ROYAL_LIGHTNING_PROGRAM, at, 0.0, 0.48, "Claws of Thunder strike"));
+                u.push(static_unit_opts(ROYAL_LIGHTNING_PROGRAM, at, [0.0; 3], 0.0, 0.48, true, "Claws of Thunder strike"));
                 queue_sound("royalstrikechainlightning", 0.0, 0.48);
             } else {
                 for i in 0..16 {
                     let a = (i as f32) * std::f32::consts::TAU / 16.0;
-                    u.push(bolt_unit(ELECTRIC_NOVA_PROGRAM, at, [a.cos(), 0.0, a.sin()], 56.25, 0.52, "Claws of Thunder nova"));
+                    u.push(bolt_unit_opts(
+                        ELECTRIC_NOVA_PROGRAM,
+                        at,
+                        [0.0; 3],
+                        [a.cos(), 0.0, a.sin()],
+                        56.25,
+                        0.52,
+                        i % 4 == 0,
+                        "Claws of Thunder nova",
+                    ));
                 }
                 queue_sound("royalstrikechainlightning", 0.0, 0.52);
                 if tier >= 3 {
                     for i in 0..8 {
                         let a = (i as f32) * std::f32::consts::TAU / 8.0 + 0.2;
-                        u.push(bolt_unit(CHARGED_BOLT_PROGRAM, at, [a.cos(), 0.0, a.sin()], 28.125, 1.6, "Claws of Thunder bolt"));
+                        u.push(bolt_unit_opts(
+                            CHARGED_BOLT_PROGRAM,
+                            at,
+                            meta.charged_bolt_offset,
+                            [a.cos(), 0.0, a.sin()],
+                            28.125,
+                            1.6,
+                            i % 4 == 0,
+                            "Claws of Thunder bolt",
+                        ));
                     }
                 }
             }
@@ -990,11 +1257,27 @@ pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<Effec
         }
         BLADES_OF_ICE => {
             queue_sound("bladesoficeexplode", 0.0, 0.64);
-            let mut u = vec![static_unit(ICE_EXPLODE_PROGRAM, at, 0.0, 0.64, "Blades of Ice explode")];
+            let mut u = vec![static_unit_opts(
+                ICE_EXPLODE_PROGRAM,
+                at,
+                meta.ice_explode_offset,
+                0.0,
+                0.64,
+                true,
+                "Blades of Ice explode",
+            )];
             if tier >= 2 {
                 queue_sound("bladesoficecubes", 0.05, 1.2);
-                for [dx, dz] in [[0.0, 0.0], [2.2, 0.0], [-2.2, 0.0], [0.0, 2.2], [0.0, -2.2]] {
-                    u.push(static_unit(ICE_BREAK_PROGRAM, [at[0] + dx, at[1], at[2] + dz], 0.05, 1.2, "Blades of Ice shards"));
+                for (i, [dx, dz]) in [[0.0, 0.0], [2.2, 0.0], [-2.2, 0.0], [0.0, 2.2], [0.0, -2.2]].into_iter().enumerate() {
+                    u.push(static_unit_opts(
+                        ICE_BREAK_PROGRAM,
+                        [at[0] + dx, at[1], at[2] + dz],
+                        [0.0; 3],
+                        0.05,
+                        1.2,
+                        i == 0,
+                        "Blades of Ice shards",
+                    ));
                 }
             }
             u
@@ -1002,31 +1285,98 @@ pub fn ma_release_units(skill: u32, param: u8, at: [f32; 3]) -> Option<Vec<Effec
         ROYAL_STRIKE => {
             match tier {
                 1 => {
-                    queue_sound("royalstrikemeteorcenter", 0.0, 2.4);
-                    queue_hit("Phoenix Strike", "royalstrikemeteorcenter", "sorceress_meteor_impact", 1.0);
-                    queue_sound("meteorfire", 1.05, 1.48);
+                    let impact_s = meta.meteor_center_s;
+                    let (pos, vel, frames) = meta.meteor_fall_payload;
+                    let fall = MeteorFall::from_payload(pos, vel, frames);
+                    let fall_anchor = [at[0] + fall.start[0], at[1] + fall.start[1], at[2] + fall.start[2]];
+                    queue_sound("royalstrikemeteorcenter", 0.0, impact_s);
+                    queue_hit("Phoenix Strike", "royalstrikemeteorcenter", "sorceress_meteor_impact", impact_s);
+                    queue_sound("meteorfire", impact_s + 0.04, 1.48);
+                    let mut indicator = static_unit_opts(
+                        METEOR_INDICATOR_PROGRAM,
+                        at,
+                        [0.0; 3],
+                        0.0,
+                        impact_s,
+                        true,
+                        "Phoenix Strike meteor ring",
+                    );
+                    indicator.motion = Arc::new(Root { dir: [0.0, 0.0, 1.0], q: meta.meteor_indicator_rot });
+                    let meteor_fall = EffectUnit {
+                        program: METEOR_PROGRAM.into(),
+                        anchor: fall_anchor,
+                        delay_s: 0.0,
+                        life_s: impact_s,
+                        offset: [0.0; 3],
+                        track: None,
+                        missile_frames: Some((impact_s * HZ, HZ)),
+                        motion: Arc::new(fall),
+                        running_for_life: false,
+                        hide_at_end: false,
+                        light: true,
+                        label: "Phoenix Strike meteor".into(),
+                        host_ints: Vec::new(),
+                        seed: None,
+                        policies: Vec::new(),
+                    };
                     let mut u = vec![
-                        static_unit(METEOR_INDICATOR_PROGRAM, at, 0.0, 1.0, "Phoenix Strike meteor ring"),
-                        static_unit(METEOR_PROGRAM, at, 0.1, 1.0, "Phoenix Strike meteor"),
-                        static_unit(EXP_ARROW_EXPLODE_PROGRAM, at, 1.0, 0.64, "Phoenix Strike meteor explode"),
+                        indicator,
+                        meteor_fall,
+                        static_unit_opts(
+                            EXP_ARROW_EXPLODE_PROGRAM,
+                            at,
+                            meta.exp_arrow_offset,
+                            impact_s,
+                            0.64,
+                            true,
+                            "Phoenix Strike meteor explode",
+                        ),
                     ];
-                    for [dx, dz] in [[0.0, 0.0], [2.5, 0.0], [-2.5, 0.0], [0.0, 2.5], [0.0, -2.5]] {
-                        u.push(static_unit(METEOR_FIRE_PROGRAM, [at[0] + dx, at[1], at[2] + dz], 1.05, 1.48, "Phoenix Strike meteor fire"));
+                    for (i, [dx, dz]) in [[0.0, 0.0], [2.5, 0.0], [-2.5, 0.0], [0.0, 2.5], [0.0, -2.5]].into_iter().enumerate() {
+                        u.push(static_unit_opts(
+                            METEOR_FIRE_PROGRAM,
+                            [at[0] + dx, at[1], at[2] + dz],
+                            [0.0; 3],
+                            impact_s + 0.04,
+                            1.48,
+                            i == 0,
+                            "Phoenix Strike meteor fire",
+                        ));
                     }
                     u
                 }
                 2 => {
-                    queue_sound("royalstrikechainlightning", 0.0, 1.2);
-                    (0..6).map(|i| {
-                        let a = (i as f32) * std::f32::consts::TAU / 6.0;
-                        bolt_unit(ROYAL_LIGHTNING_PROGRAM, at, [a.cos(), 0.0, a.sin()], 70.3, 0.8, "Phoenix Strike chain lightning")
+                    queue_sound("royalstrikechainlightning", 0.0, 1.6);
+                    (0..8).map(|i| {
+                        let a = (i as f32) * std::f32::consts::TAU / 8.0;
+                        let spin = if i % 2 == 0 { 1.35 } else { -1.35 };
+                        spiral_bolt_unit(
+                            ROYAL_LIGHTNING_PROGRAM,
+                            at,
+                            a,
+                            spin,
+                            46.0,
+                            1.4,
+                            i % 2 == 0,
+                            "Phoenix Strike chain lightning",
+                        )
                     }).collect()
                 }
                 _ => {
                     queue_sound("royalstrikechaosice", 0.0, 1.6);
                     (0..16).map(|i| {
                         let a = (i as f32) * std::f32::consts::TAU / 16.0;
-                        bolt_unit(ICE_BOLT_PROGRAM, at, [a.cos(), 0.0, a.sin()], 37.5, 1.6, "Phoenix Strike chaos ice")
+                        let spin = if i % 2 == 0 { 0.55 } else { -0.55 };
+                        spiral_bolt_unit(
+                            ICE_BOLT_PROGRAM,
+                            at,
+                            a,
+                            spin,
+                            37.5,
+                            1.6,
+                            i % 4 == 0,
+                            "Phoenix Strike chaos ice",
+                        )
                     }).collect()
                 }
             }
@@ -1282,6 +1632,83 @@ mod tests {
                     println!("MIS {ent:<28} -> {vfxs:?}");
                 }
                 Err(e) => println!("MIS {ent:<28} -> ERR {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn assassin_kicks_and_ma_releases_stay_within_light_budget_and_fall_cleanly() {
+        // All three Assassin kick finishers plus Phoenix Strike are registered in the cast registry.
+        for id in [DRAGON_TALON, DRAGON_TAIL, DRAGON_FLIGHT, ROYAL_STRIKE] {
+            assert!(skill(id).is_some(), "expected Assassin skill {id} in registry");
+        }
+        let target = [100.0, 2.0, 200.0];
+        let mut all_six_tier3_lights = 0usize;
+        for s in [TIGER_STRIKE, COBRA_STRIKE, FISTS_OF_FIRE, CLAWS_OF_THUNDER, BLADES_OF_ICE, ROYAL_STRIKE] {
+            for tier in 1u8..=3 {
+                let units = ma_release_units(s, tier, target).expect("MA release units");
+                assert!(!units.is_empty(), "skill {s} tier {tier} produced no units");
+                for u in &units {
+                    assert!(u.program.ends_with(".particles"), "bad program {}", u.program);
+                    assert!(u.life_s > 0.0, "non-positive life on {}", u.label);
+                }
+                if tier == 3 {
+                    all_six_tier3_lights += units.iter().filter(|u| u.light).count();
+                }
+            }
+        }
+        // All 6 stacks firing simultaneously on one kick must stay well below the 64-light grid cap.
+        assert!(
+            all_six_tier3_lights <= 18,
+            "all 6 tier-3 releases requested {all_six_tier3_lights} lights on a single kick"
+        );
+        // Fists of Fire tier 1 uses the verified installed fire_hit.particles path.
+        let fof1 = ma_release_units(FISTS_OF_FIRE, 1, target).unwrap();
+        assert_eq!(fof1[0].program, "data/hd/vfx/particles/overlays/common/fire_hit/fire_hit.particles");
+        // Phoenix Strike tier 1 meteor starts high above target and falls onto target at impact.
+        let ps1 = ma_release_units(ROYAL_STRIKE, 1, target).unwrap();
+        let meteor = ps1.iter().find(|u| u.program == METEOR_PROGRAM).expect("falling meteor");
+        assert!(meteor.anchor[1] > target[1] + 50.0, "meteor must start in the sky: {:?}", meteor.anchor);
+        let (end_off, _) = meteor.motion.path(meteor.life_s);
+        let landed = [meteor.anchor[0] + end_off[0], meteor.anchor[1] + end_off[1], meteor.anchor[2] + end_off[2]];
+        assert!((landed[0] - target[0]).abs() < 1e-2 && (landed[1] - target[1]).abs() < 1e-2 && (landed[2] - target[2]).abs() < 1e-2, "landed={landed:?} target={target:?}");
+        // Phoenix Strike tier 2 chain lightning spirals outward with unit tangent heading.
+        let ps2 = ma_release_units(ROYAL_STRIKE, 2, target).unwrap();
+        assert_eq!(ps2.len(), 8);
+        let (p0, d0) = ps2[0].motion.path(0.0);
+        let (p1, d1) = ps2[0].motion.path(0.5);
+        assert_eq!(p0, [0.0, 0.0, 0.0]);
+        assert!(p1[0].hypot(p1[2]) > 10.0, "chain lightning moved: {p1:?}");
+        assert!((d0[0].hypot(d0[2]) - 1.0).abs() < 1e-4 && (d1[0].hypot(d1[2]) - 1.0).abs() < 1e-4);
+        assert!((d0[0] * d1[0] + d0[2] * d1[2]) < 0.99, "spiral heading must curve: {d0:?} -> {d1:?}");
+    }
+
+    #[test]
+    #[ignore = "reads installed D2R assets (D2R_GAME_FILES)"]
+    fn installed_assassin_kicks_and_all_ma_release_programs_plan_cleanly() {
+        let files = d2r_assets::gamefiles::require();
+        let read = |p: &str| files.read(p).map_err(|e| e.to_string());
+        for id in [DRAGON_TALON, DRAGON_TAIL, DRAGON_FLIGHT, ROYAL_STRIKE] {
+            let plan = skill(id).unwrap().plan(&read).unwrap_or_else(|e| panic!("skill {id} plan failed: {e}"));
+            assert!(!plan.program.is_empty(), "skill {id} empty program");
+            assert!(read(&plan.program).is_ok(), "skill {id} missing program {}", plan.program);
+        }
+        let royal = skill(ROYAL_STRIKE).unwrap().plan(&read).expect("RoyalStrike plan");
+        let packed: std::collections::BTreeSet<String> = royal
+            .all()
+            .into_iter()
+            .map(|p| p.program.to_ascii_lowercase())
+            .collect();
+        for s in [TIGER_STRIKE, COBRA_STRIKE, FISTS_OF_FIRE, CLAWS_OF_THUNDER, BLADES_OF_ICE, ROYAL_STRIKE] {
+            for tier in 1u8..=3 {
+                for u in ma_release_units(s, tier, [0.0; 3]).unwrap() {
+                    assert!(read(&u.program).is_ok(), "skill {s} tier {tier} missing installed {}", u.program);
+                    assert!(
+                        packed.contains(&u.program.to_ascii_lowercase()),
+                        "skill {s} tier {tier} program {} not pre-packed in RoyalStrike::plan",
+                        u.program
+                    );
+                }
             }
         }
     }

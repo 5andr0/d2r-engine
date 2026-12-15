@@ -36,6 +36,9 @@ impl super::Others {
             let lift = arc.map_or(String::new(), |a| format!(", lift arc {:.2} frames peak {:.1} HD", a.frames(), (0..60).map(|k| a.height_hd(k as f32 / 50.)).fold(0., f32::max)));
             return Ok(format!("{line}{lift}"));
         }
+        if let Some(line) = dragon_flight_sequence(look.actions_now(), actor, skill, &look.family)? {
+            return Ok(line);
+        }
         let d = actor.play_action_as(&clip, Some(&state)).map_err(|e| format!("skill {skill} clip {clip}: {e}"))?;
         let fcr_note = apply_timing(actor, skill, &clip, d, timing);
         Ok(format!("skill {skill}: {state} {clip} ({} family, {d:.3} s{fcr_note})", look.family))
@@ -260,6 +263,37 @@ fn leap_sequence(actions: &crate::equip::Actions, actor: &mut crate::map_actor::
         None => actor.set().duration(&steps[0].1).map_err(|e| format!("skill {skill} leap windup: {e}"))?,
     };
     Ok(Some((format!("skill {skill}: leap {} (take-off {windup:.3} s) -> {} ({flight:.3} s air over {distance:.1} HD) -> {} ({family} family, {total:.3} s)", steps[0].1, steps[1].1, steps[2].1), windup + flight, windup, distance)))
+}
+
+/// Dragon Flight (275) plays its two installed steps as one continuous sequence: the vanish hop
+/// (`*_dragonflight_start`) followed by the arrival flying kick (`*_dragonflight_kick`).
+/// `D2R_DRAGON_FLIGHT_SEQ=0` plays only the start clip.
+fn dragon_flight_sequence(
+    actions: &crate::equip::Actions,
+    actor: &mut crate::map_actor::PlayerActor,
+    skill: u32,
+    family: &str,
+) -> Result<Option<String>, String> {
+    use crate::map_actor::{ActionStep, StepLength};
+    if skill != crate::classfx::assassin::DRAGON_FLIGHT
+        || std::env::var("D2R_DRAGON_FLIGHT_SEQ").is_ok_and(|v| v.trim() == "0")
+    {
+        return Ok(None);
+    }
+    let Some(steps) = actions.steps.get(&skill).filter(|s| s.len() >= 2) else {
+        return Ok(None);
+    };
+    let seq = [
+        ActionStep { clip: steps[0].1.clone(), length: StepLength::Plays(1), state: Some(steps[0].0.clone()) },
+        ActionStep { clip: steps[1].1.clone(), length: StepLength::Plays(1), state: Some(steps[1].0.clone()) },
+    ];
+    let name = format!("dragonflight:{skill}:{family}");
+    let total = actor.define_sequence(&name, &seq).map_err(|e| format!("skill {skill} flight steps: {e}"))?;
+    actor.play_action_as(&name, None).map_err(|e| format!("skill {skill} flight: {e}"))?;
+    Ok(Some(format!(
+        "skill {skill}: dragon flight {} -> {} ({family} family, {total:.3} s)",
+        steps[0].1, steps[1].1
+    )))
 }
 
 /// Applies a classic `timing` to the clip `clip` (duration `d` s) that `actor` just started for `skill`: the
