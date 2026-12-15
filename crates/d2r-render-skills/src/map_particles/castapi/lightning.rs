@@ -39,7 +39,7 @@ pub static LIGHTNING: TableSkill = TableSkill { id: SKILL_LIGHTNING, sources: LI
 /// The chain of skill 49 from the installed tables (the cast single-missile chain).
 pub fn lightning_plan(read: Read) -> Result<MissilePlan, String> {
     let p = plan(read, SKILL_LIGHTNING)?;
-    if !p.subs.is_empty() {
+    if p.subs.iter().any(|sp| sp.role != crate::map_particles::cast::SubRole::WallHit) {
         return Err(format!("missile {} has sub-missiles, outside the Lightning port", p.missile));
     }
     Ok(p)

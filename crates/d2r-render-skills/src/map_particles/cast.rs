@@ -527,6 +527,13 @@ pub fn plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> 
                 plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
             }
         }
+        if matches!(skill, 44 | 48 | 49) {
+            if let Some(hp) = sorceress_hit_overlay_plan(read, &missiles, m, skill, &name) {
+                if !plan.subs.iter().any(|sp| sp.plan.missile == hp.missile) {
+                    plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
+                }
+            }
+        }
         if skill == 27 && !plan.subs.iter().any(|sp| sp.plan.missile == "immolationfire") {
             if let Ok((entity, program, offset)) = super::castapi::firewall::source_program(read, &map, "immolationfire", &name) {
                 let range_frames = missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some("immolationfire"))
@@ -563,6 +570,122 @@ pub fn plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> 
         Err(e) => plan.caster_withheld = Some(e),
     }
     Ok(plan)
+}
+
+/// Target `ProgOverlay` sub-plan for Sorceress client hit function 10 skills whose missile row
+/// (Frost Nova `frostnova` -> `ice_explode`, Nova `nova` -> `lightning`) or hit sub-missile
+/// (Lightning `lightningbolt` -> `CltSubMissile1 = lightninghit` -> `lightning`) starts a unit
+/// overlay on contact.
+fn sorceress_hit_overlay_plan(
+    read: Read,
+    missiles: &[BTreeMap<String, String>],
+    m: &BTreeMap<String, String>,
+    skill: u32,
+    name: &str,
+) -> Option<MissilePlan> {
+    let hit_row = match skill {
+        44 | 48 => m,
+        49 => {
+            let sub = m.get("CltSubMissile1").map(String::as_str).unwrap_or("").trim();
+            if sub.is_empty() {
+                return None;
+            }
+            missiles.iter().find(|r| r.get("Missile").map(String::as_str) == Some(sub))?
+        }
+        _ => return None,
+    };
+    if int(hit_row, "pCltHitFunc") != Some(10) {
+        return None;
+    }
+    let overlay = hit_row.get("ProgOverlay").map(String::as_str).unwrap_or("").trim();
+    if overlay.is_empty() {
+        return None;
+    }
+    if overlay.eq_ignore_ascii_case(super::castapi::units::TARGET_OVERLAY) {
+        let program = super::castapi::units::overlay_program(read, overlay).ok()?;
+        let mut hp = super::castapi::units::impact_plan(skill, name, &program);
+        hp.missile = overlay.to_ascii_lowercase();
+        return Some(hp);
+    }
+    let overlays = tsv_rows(&read(super::castapi::castoverlay::OVERLAY_TXT).ok()?);
+    let orow = overlays.iter().find(|r| r.get("overlay").is_some_and(|v| v.eq_ignore_ascii_case(overlay)))?;
+    let folder = orow.get("Character").map(String::as_str).unwrap_or("").trim().to_ascii_lowercase();
+    if folder.is_empty() {
+        return None;
+    }
+    let path = format!("data/hd/overlays/{folder}/{}.json", overlay.to_ascii_lowercase());
+    let def = json_of(read, &path).ok()?;
+    let (program, offset, hard_kill) = super::castapi::castoverlay::overlay_program(&def, &path).ok()?;
+    if hard_kill || !offset.into_iter().all(f32::is_finite) {
+        return None;
+    }
+    let life_s = super::castapi::overlay_clock::overlay_clock(read, overlay).ok()?.owner_seconds();
+    Some(MissilePlan {
+        skill,
+        skill_name: name.to_string(),
+        creation: Creation::Single,
+        missile: overlay.to_ascii_lowercase(),
+        vel: 0,
+        subtiles_per_frame: 0.0,
+        speed_world_per_s: 0.0,
+        range_frames: (life_s * CLASSIC_HZ).max(1.0),
+        accel: 0,
+        light: None,
+        explosion: None,
+        always_explode: false,
+        entity: path,
+        program,
+        offset,
+        track_transition: None,
+        subs: Vec::new(),
+        caster: None,
+        caster_withheld: None,
+    })
+}
+
+/// Target `ProgOverlay` unit spawned on monster contact for Frost Nova (44), Nova (48), and Lightning (49).
+fn sorceress_unit_hit_overlay(
+    e: &super::hitend::UnitHitEvent,
+    plan: &MissilePlan,
+) -> Option<super::castapi::EffectUnit> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static HIT_OVERLAY_SEED: AtomicUsize = AtomicUsize::new(0);
+    let (overlay, is_lightning) = match e.skill_id {
+        44 if e.strike.hit.client_hit_func == Some(10) => ("ice_explode", false),
+        48 if e.strike.hit.client_hit_func == Some(10) => ("lightning", true),
+        49 if e.strike.hit.client_dispatch => ("lightning", true),
+        _ => return None,
+    };
+    let xp = plan
+        .subs
+        .iter()
+        .find(|sp| sp.role == SubRole::WallHit && sp.plan.missile.eq_ignore_ascii_case(overlay))
+        .map(|sp| &sp.plan)?;
+    let at = crate::map_units::unit(e.strike.unit as u64)
+        .map(|u| u.pos)
+        .unwrap_or(e.strike.world);
+    let seed = is_lightning.then(|| {
+        let index = HIT_OVERLAY_SEED.fetch_add(1, Ordering::Relaxed);
+        super::castapi::units::impact_seed(index)
+    });
+    let dir = if is_lightning { [0.0, 0.0, 1.0] } else { e.dir };
+    Some(super::castapi::EffectUnit {
+        program: xp.program.clone(),
+        anchor: [at[0], e.strike.world[1], at[2]],
+        delay_s: 0.0,
+        life_s: if is_lightning { super::castapi::units::IMPACT_LIFE_S } else { xp.range_s() },
+        offset: xp.offset,
+        track: None,
+        missile_frames: None,
+        motion: Arc::new(super::castapi::Fixed { dir }) as Arc<dyn super::castapi::EffectMotion>,
+        running_for_life: !is_lightning,
+        hide_at_end: false,
+        light: true,
+        label: format!("{} ProgOverlay {}", e.skill, overlay),
+        host_ints: Vec::new(),
+        seed,
+        policies: Vec::new(),
+    })
 }
 
 /// The HD entity program of a missiles.txt missile: (entity, program, entity offset, TrackReleasePoint transition).
@@ -1054,6 +1177,10 @@ fn pack_host(p: &MissilePlan, flight: crate::prepared::packaging::EffectFlight) 
     let host = host.or_else(|| crate::map_cows::companions::golem_aura_pack_host(p));
     #[cfg(feature = "map-viewer")]
     let host = host.or_else(|| overlay_effects::pack_host(p, &flight.sim));
+    let host = host.or_else(|| {
+        (p.speed_world_per_s == 0.0 && super::castapi::units::is_hit_program(&p.program))
+            .then(super::castapi::units::impact_pack_host)
+    });
     host.unwrap_or_else(|| crate::prepared::packaging::SimulationHost(Arc::new(flight)))
 }
 
@@ -3455,6 +3582,9 @@ impl CastFx {
             }
         }
         if let Some(u) = crate::classfx::charged_bolt_hit::target_overlay(e) { effects.push(Self::fx_of_unit(state, u, &release, None, 0, 1)?); } // ProgOverlay on the struck unit (D2R_CHARGED_BOLT_HIT38=0 off)
+        if let Some(u) = sorceress_unit_hit_overlay(e, &plan) {
+            effects.push(Self::fx_of_unit(state, u, &release, None, 0, 1)?);
+        }
         track_class_fx(&mut effects, e.skill_id);
         Ok(effects)
     }
