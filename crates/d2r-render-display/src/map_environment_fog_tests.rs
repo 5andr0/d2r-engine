@@ -82,7 +82,9 @@ fn fog_box_test_uses_the_environment_box_height() {
 fn atmosphere_environment_smoothly_crossfades_fog_across_biome_transition() {
     let mut index = piece(0, 0).area.clone();
     index.level_biome = "data/hd/env/biome/act5_icecave.json".into();
+    index.preset_biome.insert("p_cave".into(), "data/hd/env/biome/act5_icecave.json".into());
     index.preset_biome.insert("p_summit".into(), "data/hd/env/biome/expansion_mountaintop.json".into());
+    index.cells.insert((0, 0), "p_cave".into());
     index.cells.insert((1, 0), "p_summit".into());
     let cave_vis = "data/hd/env/vis/act5_icecave_day.json";
     let summit_vis = "data/hd/env/vis/expansion_mountaintop_day.json";

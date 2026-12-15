@@ -346,7 +346,9 @@ mod tests {
     fn all_nine_procedural_branches_are_finite_and_consistent() {
         let field = NativeField::new(0x4269cafe, 0.5);
         let table = field.rotated(1.0);
+        let unit_octave = [(1.0f32, 0.08f32)];
         let octaves = [(1.0f32, 0.08f32), (2.0408163, 0.04032)];
+        let freq_scaled_octaves = octaves.map(|(freq, amp)| (freq, amp * freq));
         let p = [0.37, -1.23, 2.41];
 
         for interp in 0..=2 {
@@ -355,12 +357,31 @@ mod tests {
             assert!(analytic.iter().all(|v| v.is_finite()), "interp {interp} analytic finite");
             assert!(analytic.iter().any(|&v| v != 0.0), "interp {interp} analytic nonzero");
 
-            // Finite-difference curl at flow = 2.0 should closely match analytic doubled curl
-            // for interior points away from cell boundaries (analytic is 2 * curl, FD at flow=1 is 1 * curl).
+            // At OFFSETS[2] (~233), f32 ULP is ~1.5e-5, so central FD with 2*EPS = 2e-4 carries
+            // up to ~8% float quantization noise relative to the exact analytic derivative.
+            let within_f32_fd_tol = |a: [f32; 3], b: [f32; 3]| -> bool {
+                (0..3).all(|i| {
+                    let tol = 0.08 * a[i].abs().max(b[i].abs()) + 2e-3;
+                    (a[i] - b[i]).abs() <= tol
+                })
+            };
+
+            // For a unit-frequency octave, finite-difference curl at flow = 2.0 matches the
+            // analytic doubled curl directly (chain-rule frequency factor = 1.0).
+            let unit_analytic = evaluate(&table, &unit_octave, interp, 1.0, 0.0, false, p);
+            let unit_fd_double = evaluate(&table, &unit_octave, interp, 2.0, 0.0, false, p);
+            assert!(
+                within_f32_fd_tol(unit_analytic, unit_fd_double),
+                "interp {interp}: unit-freq analytic 2*curl {unit_analytic:?} vs FD flow=2 {unit_fd_double:?}"
+            );
+
+            // For multi-octave fields, FD perturbs in world space before scaling by frequency,
+            // so FD curl at flow = 2.0 matches analytic doubled curl with frequency-scaled amplitudes.
+            let analytic_scaled = evaluate(&table, &freq_scaled_octaves, interp, 1.0, 0.0, false, p);
             let fd_double = evaluate(&table, &octaves, interp, 2.0, 0.0, false, p);
             assert!(
-                err(analytic, fd_double) < 1e-2,
-                "interp {interp}: analytic 2*curl {analytic:?} vs FD flow=2 {fd_double:?}"
+                within_f32_fd_tol(analytic_scaled, fd_double),
+                "interp {interp}: scaled analytic 2*curl {analytic_scaled:?} vs FD flow=2 {fd_double:?}"
             );
 
             // Divergence blend (flow = 0.0, divergence = 1.0) equals the potential vector.

@@ -172,12 +172,14 @@ pub fn detect_graphics_preset(s: &Store) -> &'static str {
 }
 
 /// Applies a named Graphics Quality preset (`low` / `medium` / `high` / `very-high`) to all individual quality
-/// settings, or selects `"custom"` without altering individual settings.
+/// settings, or selects `"custom"` without altering individual settings. Returns `true` for any valid preset
+/// (including idempotent re-application of the currently active preset) and `false` for unknown names.
 pub fn apply_graphics_preset(s: &mut Store, preset: &str) -> bool {
-    if !GRAPHICS_PRESET.contains(&preset) {
+    if !GRAPHICS_PRESET.contains(&preset) || s.def(ids::GRAPHICS_PRESET).is_none() {
         return false;
     }
-    s.set(ids::GRAPHICS_PRESET, Value::from(preset))
+    let _ = s.set(ids::GRAPHICS_PRESET, Value::from(preset));
+    true
 }
 
 pub const DLSS_SR: &[&str] = &["off", "quality", "balanced", "performance", "ultra-performance"];

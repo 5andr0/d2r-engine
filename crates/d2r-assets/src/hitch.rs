@@ -142,7 +142,7 @@ pub fn summary(recs: &[Rec], n: usize) -> String {
     o.sort_by(|a, b| b.ms.total_cmp(&a.ms));
     let cpm = f64::from_bits(CYCLES_PER_MS.load(Ordering::Relaxed));
     let cpu = |r: &Rec| if cpm > 0.0 && r.cycles > 0 { format!(" (cpu {:.1})", r.cycles as f64 / cpm) } else { String::new() };
-    // Many spans (a mass spawn): totals per kind of call, the tokens ending in a digit (lane tags, monster kinds
+    // Many spans (a mass spawn): totals per kind of call, tokens ending in a digit (monster kinds
     // such as fallen2) left out, so `monster fallen2 unit bind` and `monster brute1 unit bind` add up.
     let groups = |v: &[&Rec]| -> String {
         let mut g: Vec<(String, usize, f64, u64)> = Vec::new();
@@ -215,12 +215,12 @@ mod tests {
         assert_eq!(s, "frame thread: orbs spawn 28.6 ms (cpu 1.0)");
     }
 
-    /// Past the listed spans, the line adds them up per kind of call (monster kinds and lane tags left out).
+    /// Past the listed spans, the line adds them up per kind of call (numbered monster kinds left out).
     #[test]
     fn many_spans_add_up_by_kind_of_call() {
         let r = |w: &str, ms: f64| Rec { what: w.to_owned().into(), ms, frame_thread: true, thread: "main".into(), cycles: 0 };
         let recs = vec![r("monster stage", 270.0), r("monster fallen2 unit bind", 9.0), r("monster brute1 unit bind", 5.0), r("monster fallen1 first pose", 1.5), r("monster zombie1 first pose", 1.7)];
         let s = summary(&recs, 2);
-        assert_eq!(s, "frame thread: monster stage 270.0 ms, monster fallen2 unit bind 9.0 ms, +3 more (all spans over 1 ms by kind of call: unit bind 2x 14.0 ms, first pose 2x 3.2 ms)");
+        assert_eq!(s, "frame thread: monster stage 270.0 ms, monster fallen2 unit bind 9.0 ms, +3 more (all spans over 1 ms by kind of call: monster unit bind 2x 14.0 ms, monster first pose 2x 3.2 ms)");
     }
 }

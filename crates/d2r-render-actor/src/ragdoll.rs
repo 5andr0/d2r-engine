@@ -1134,18 +1134,25 @@ impl SkeletonRagdoll {
             for _ in 0..substeps {
                 self.step_rigid_substep(sub_dt, terrain, vortices, hero_push, config);
             }
-            self.update_landing_and_airborne(dt, terrain, vortices);
+            self.update_landing_and_airborne(dt, sub_dt, terrain, vortices);
             return;
         }
 
         let damp = config.air_damping.powf(sub_dt * 60.0);
         let gravity = Vec3::new(0.0, config.gravity, 0.0);
+        let bone_count = self.bones.len();
+        let mut pre_vel = vec![Vec3::ZERO; bone_count];
+        let mut floor_hit = vec![false; bone_count];
+        let mut wall_hit: Vec<Option<Vec3>> = vec![None; bone_count];
 
         for _ in 0..substeps {
             let com = self.center_of_mass();
             // 1. Velocity Verlet integration with gravity, vortices, and hero footstep push.
-            for bone in &mut self.bones {
+            for (idx, bone) in self.bones.iter_mut().enumerate() {
+                floor_hit[idx] = false;
+                wall_hit[idx] = None;
                 if !bone.simulated {
+                    pre_vel[idx] = Vec3::ZERO;
                     continue;
                 }
                 let mut vel = (bone.pos - bone.prev) * damp;
@@ -1176,11 +1183,13 @@ impl SkeletonRagdoll {
                 if !vel.is_finite() {
                     bone.pos = com;
                     bone.prev = com;
+                    vel = Vec3::ZERO;
                 }
+                pre_vel[idx] = vel;
             }
 
-            // 2. Iterative bone-length distance constraints + ground/wall collision projection.
-            for iter in 0..config.constraint_iterations.max(1) {
+            // 2. Iterative bone-length distance constraints + positional ground/wall projection.
+            for _iter in 0..config.constraint_iterations.max(1) {
                 for c in &self.constraints {
                     let pa = self.bones[c.a].pos;
                     let pb = self.bones[c.b].pos;
@@ -1200,15 +1209,27 @@ impl SkeletonRagdoll {
                     self.bones[c.b].pos -= corr * wb;
                 }
 
-                // Apply floor & wall collision on the final constraint pass (with bounce + friction)
-                // and floor projection on intermediate passes so constraints stay above ground.
-                let final_pass = iter + 1 == config.constraint_iterations.max(1);
-                for bone in &mut self.bones {
+                for (idx, bone) in self.bones.iter_mut().enumerate() {
                     if !bone.simulated {
                         continue;
                     }
-                    resolve_bone_terrain_and_walls(bone, terrain, config, final_pass);
+                    project_bone_terrain_and_walls(bone, terrain, &mut floor_hit[idx], &mut wall_hit[idx]);
                 }
+            }
+
+            // 2b. Apply floor friction/bounce and wall ricochet once per substep using pre-projection velocity.
+            for (idx, bone) in self.bones.iter_mut().enumerate() {
+                if !bone.simulated {
+                    continue;
+                }
+                apply_bone_contact_response(
+                    bone,
+                    pre_vel[idx],
+                    floor_hit[idx],
+                    wall_hit[idx],
+                    terrain,
+                    config,
+                );
             }
 
             // 3. Clamp maximum horizontal drift from the server-authoritative corpse tile
@@ -1220,7 +1241,7 @@ impl SkeletonRagdoll {
         self.sync_rigid_detail_positions();
 
         // 4b. Apply smooth authoritative landing convergence (when present) and update airborne flag.
-        self.update_landing_and_airborne(dt, terrain, vortices);
+        self.update_landing_and_airborne(dt, sub_dt, terrain, vortices);
 
         // 5. Evaluate kinetic energy for sleep settling.
         let mut ke = 0.0f32;
@@ -1251,6 +1272,7 @@ impl SkeletonRagdoll {
     fn update_landing_and_airborne(
         &mut self,
         dt: f32,
+        sub_dt: f32,
         terrain: &dyn TerrainQuery,
         vortices: &[VortexField],
     ) {
@@ -1258,12 +1280,14 @@ impl SkeletonRagdoll {
         if let Some([tx, tz]) = self.landing_target {
             let com = self.center_of_mass();
             let alpha = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
+            let h_damp = (1.0 - 8.0 * dt).clamp(0.0, 1.0);
             let dx = tx - com.x;
             let dz = tz - com.z;
             let dist_xz = dx.hypot(dz);
             let step_x = dx * alpha;
             let step_z = dz * alpha;
             let target_floor = terrain.ground_y(tx, tz);
+            let mut settled_h = true;
 
             if let Some(rigid) = &mut self.rigid_fallback {
                 rigid.com.x += step_x;
@@ -1275,29 +1299,45 @@ impl SkeletonRagdoll {
                 rigid.vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
             } else {
                 let shift = Vec3::new(step_x, 0.0, step_z);
+                let inv_sub_dt = 1.0 / sub_dt.max(1e-4);
+                let mut max_h_speed = 0.0f32;
                 for bone in &mut self.bones {
+                    let vx = (bone.pos.x - bone.prev.x) * h_damp;
+                    let vz = (bone.pos.z - bone.prev.z) * h_damp;
+                    let vy = bone.pos.y - bone.prev.y;
                     bone.pos += shift;
-                    bone.prev += shift * 0.85;
+                    bone.prev.x = bone.pos.x - vx;
+                    bone.prev.z = bone.pos.z - vz;
+                    if vy > 0.0 {
+                        bone.prev.y = bone.pos.y - vy * h_damp;
+                    }
+                    if bone.simulated {
+                        max_h_speed = max_h_speed.max(vx.hypot(vz) * inv_sub_dt);
+                    }
                     let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
                     if bone.pos.y < floor_y {
                         bone.pos.y = floor_y;
                         bone.prev.y = floor_y;
                     }
                 }
+                settled_h = max_h_speed < 0.8;
             }
             self.airborne = false;
-            if dist_xz < 0.06 {
-                // Final snap of tiny sub-millimeter residual once smoothly converged.
+            if dist_xz < 0.06 && settled_h {
+                // Final snap of tiny sub-millimeter residual once smoothly converged and damped.
                 let final_dx = tx - self.center_of_mass().x;
                 let final_dz = tz - self.center_of_mass().z;
                 if let Some(rigid) = &mut self.rigid_fallback {
                     rigid.com.x += final_dx;
                     rigid.com.z += final_dz;
+                    rigid.vel.x = 0.0;
+                    rigid.vel.z = 0.0;
                 } else {
                     let shift = Vec3::new(final_dx, 0.0, final_dz);
                     for bone in &mut self.bones {
                         bone.pos += shift;
-                        bone.prev += shift;
+                        bone.prev.x = bone.pos.x;
+                        bone.prev.z = bone.pos.z;
                     }
                 }
                 self.landing_target = None;
@@ -1572,46 +1612,78 @@ impl SkeletonRagdoll {
     }
 }
 
-fn resolve_bone_terrain_and_walls(
+fn project_bone_terrain_and_walls(
     bone: &mut VerletBone,
     terrain: &dyn TerrainQuery,
-    config: &PhysicsConfig,
-    apply_bounce_and_friction: bool,
+    floor_hit: &mut bool,
+    wall_hit: &mut Option<Vec3>,
 ) {
     let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
     if bone.pos.y < floor_y {
-        let n = terrain.ground_normal(bone.pos.x, bone.pos.z);
-        let vel = bone.pos - bone.prev;
+        // Positional depenetration shifts `prev.y` by the same lift so resting bones
+        // below radius height never receive an artificial upward launch impulse.
+        let dy = floor_y - bone.pos.y;
         bone.pos.y = floor_y;
-        if apply_bounce_and_friction {
-            let vn = vel.dot(n);
-            if vn < 0.0 {
-                let vt = vel - n * vn;
-                let bounce = if -vn > 0.025 {
-                    -vn * config.ground_restitution
-                } else {
-                    0.0
-                };
-                let new_vel = vt * (1.0 - config.ground_friction).clamp(0.0, 1.0) + n * bounce;
-                bone.prev = bone.pos - new_vel;
-            }
-        }
+        bone.prev.y += dy;
+        *floor_hit = true;
     }
 
     if !terrain.is_walkable(bone.pos.x, bone.pos.z) && terrain.is_walkable(bone.prev.x, bone.prev.z) {
-        let wall_n = estimate_wall_normal(bone.prev, bone.pos, terrain);
-        let vel = bone.pos - bone.prev;
-        bone.pos.x = bone.prev.x;
-        bone.pos.z = bone.prev.z;
-        if apply_bounce_and_friction {
-            let vn = vel.x * wall_n.x + vel.z * wall_n.z;
-            if vn < 0.0 {
-                let reflect = (1.0 + config.wall_restitution) * vn;
-                let new_vx = vel.x - reflect * wall_n.x;
-                let new_vz = vel.z - reflect * wall_n.z;
-                bone.prev.x = bone.pos.x - new_vx;
-                bone.prev.z = bone.pos.z - new_vz;
+        if wall_hit.is_none() {
+            *wall_hit = Some(estimate_wall_normal(bone.prev, bone.pos, terrain));
+        }
+        // Place the bone on the walkable side of the wall boundary without losing the step.
+        let px = bone.prev.x;
+        let pz = bone.prev.z;
+        let cx = bone.pos.x;
+        let cz = bone.pos.z;
+        let mut lo = 0.0f32;
+        let mut hi = 1.0f32;
+        for _ in 0..6 {
+            let mid = 0.5 * (lo + hi);
+            if terrain.is_walkable(px + (cx - px) * mid, pz + (cz - pz) * mid) {
+                lo = mid;
+            } else {
+                hi = mid;
             }
+        }
+        bone.pos.x = px + (cx - px) * lo;
+        bone.pos.z = pz + (cz - pz) * lo;
+    }
+}
+
+fn apply_bone_contact_response(
+    bone: &mut VerletBone,
+    pre_vel: Vec3,
+    floor_hit: bool,
+    wall_hit: Option<Vec3>,
+    terrain: &dyn TerrainQuery,
+    config: &PhysicsConfig,
+) {
+    if floor_hit {
+        let n = terrain.ground_normal(bone.pos.x, bone.pos.z);
+        let vel = bone.pos - bone.prev;
+        let vn = vel.dot(n).min(pre_vel.dot(n));
+        if vn < 0.0 {
+            let vt = vel - n * vel.dot(n);
+            let bounce = if -vn > 0.025 {
+                -vn * config.ground_restitution
+            } else {
+                0.0
+            };
+            let new_vel = vt * (1.0 - config.ground_friction).clamp(0.0, 1.0) + n * bounce;
+            bone.prev = bone.pos - new_vel;
+        }
+    }
+
+    if let Some(wall_n) = wall_hit {
+        let vn = pre_vel.x * wall_n.x + pre_vel.z * wall_n.z;
+        if vn < 0.0 {
+            let reflect = (1.0 + config.wall_restitution) * vn;
+            let new_vx = pre_vel.x - reflect * wall_n.x;
+            let new_vz = pre_vel.z - reflect * wall_n.z;
+            bone.prev.x = bone.pos.x - new_vx;
+            bone.prev.z = bone.pos.z - new_vz;
         }
     }
 }
@@ -1651,7 +1723,15 @@ fn eval_vortex_accel(pos: Vec3, v: &VortexField) -> Vec3 {
     // Avoid collapsing everything into a singular point at the exact center.
     let pull_factor = if dist > 0.6 { falloff } else { -falloff * 0.25 };
     let pull = -radial * (v.inward_pull * pull_factor);
-    let lift = Vec3::Y * (v.upward_lift * falloff);
+    // Updraft overcomes gravity inside the vortex core and tapers off with height
+    // so corpses swirl smoothly inside the funnel instead of staying pinned to the floor.
+    let height_above = (pos.y - origin.y).max(0.0);
+    let height_taper = (1.0 - height_above / 5.5).clamp(0.0, 1.0);
+    let lift = if v.upward_lift > 0.0 {
+        Vec3::Y * ((34.0 + v.upward_lift) * falloff * height_taper)
+    } else {
+        Vec3::ZERO
+    };
     swirl + pull + lift
 }
 
@@ -2456,9 +2536,13 @@ impl PhysicsWorld {
         if !event.is_valid() {
             return;
         }
+        let frame = self.frame_index;
         let scale = self.config.impulse_scale;
         for ragdoll in self.ragdolls.values_mut() {
             ragdoll.apply_impulse(&event, scale, 1.0 / 60.0);
+            if !ragdoll.is_sleeping() {
+                ragdoll.last_seen_frame = frame;
+            }
         }
         let prop_scale = self.config.prop_reaction_scale;
         for prop in self.props.values_mut() {
@@ -2736,10 +2820,10 @@ impl PhysicsWorld {
             prop.step(dt, self.time_s, &self.vortices, hero_push, &self.config);
         }
 
-        // Periodically prune unseen ragdolls/props so despawned units never leak memory.
+        // Periodically prune long-unseen ragdolls/props so despawned units never leak memory.
         if self.frame_index % 120 == 0 {
-            let cutoff = self.frame_index.saturating_sub(240);
-            self.ragdolls.retain(|_, r| r.last_seen_frame >= cutoff || r.age_s < 4.0);
+            let cutoff = self.frame_index.saturating_sub(1800);
+            self.ragdolls.retain(|_, r| r.last_seen_frame >= cutoff || r.age_s < 30.0);
             self.props.retain(|_, p| p.last_seen_frame >= cutoff);
         }
     }
@@ -2828,8 +2912,10 @@ impl PhysicsWorld {
     /// Marks `unit_id` airborne from an authoritative server transport notice
     /// (`impulse_kind`: `1 = Whirlwind`, `2 = Tornado`, `3 = Blast`; `flight_ticks` in 25 Hz ticks).
     pub fn mark_corpse_airborne(&mut self, unit_id: u64, impulse_kind: u8, flight_ticks: u16) -> bool {
+        let frame = self.frame_index;
         if let Some(r) = self.ragdolls.get_mut(&unit_id) {
             r.mark_airborne(impulse_kind, flight_ticks);
+            r.last_seen_frame = frame;
             return true;
         }
         if unit_id <= u32::MAX as u64 {
@@ -2837,6 +2923,7 @@ impl PhysicsWorld {
             for (&k, r) in self.ragdolls.iter_mut() {
                 if (k & 0xFFFF_FFFF) == unit_id {
                     r.mark_airborne(impulse_kind, flight_ticks);
+                    r.last_seen_frame = frame;
                     matched = true;
                 }
             }
@@ -2849,8 +2936,10 @@ impl PhysicsWorld {
     /// landing ground coordinates `(world_x, world_y)` (mapped to the world XZ ground plane)
     /// and marks it grounded and targetable.
     pub fn apply_server_corpse_landing(&mut self, unit_id: u64, world_x: f32, world_y: f32) -> bool {
+        let frame = self.frame_index;
         if let Some(r) = self.ragdolls.get_mut(&unit_id) {
             r.apply_server_landing(world_x, world_y);
+            r.last_seen_frame = frame;
             return true;
         }
         if unit_id <= u32::MAX as u64 {
@@ -2858,6 +2947,7 @@ impl PhysicsWorld {
             for (&k, r) in self.ragdolls.iter_mut() {
                 if (k & 0xFFFF_FFFF) == unit_id {
                     r.apply_server_landing(world_x, world_y);
+                    r.last_seen_frame = frame;
                     matched = true;
                 }
             }

@@ -148,7 +148,19 @@ pub fn apply_overrides(
 
 const CB4_RING_FRAMES: u32 = 3;
 const CB4_SLOTS_PER_FRAME: u32 = 128;
-const CB4_SLOT_STRIDE: u32 = 256;
+/// Translated `ps_models_p` constant buffers declare 96 vec4 registers (1536 bytes, already 256-byte aligned).
+const CB4_MIN_BINDING_BYTES: u32 = 1536;
+const CB4_SLOT_STRIDE: u32 = cb4_slot_stride(CB4_MIN_BINDING_BYTES as u64, 256);
+
+const fn cb4_slot_stride(min_binding_size: u64, min_align: u32) -> u32 {
+    let align = if min_align > 256 { min_align } else { 256 } as u64;
+    let min_bytes = if min_binding_size > CB4_MIN_BINDING_BYTES as u64 {
+        min_binding_size
+    } else {
+        CB4_MIN_BINDING_BYTES as u64
+    };
+    (min_bytes.div_ceil(align) * align) as u32
+}
 
 #[cfg(feature = "iridia-adapter")]
 struct ThresholdDrawGpu {
@@ -167,6 +179,8 @@ struct ThresholdDrawGpu {
 pub(super) struct ThresholdGpu {
     #[cfg(feature = "iridia-adapter")]
     cb4_ring: wgpu::Buffer,
+    #[cfg(feature = "iridia-adapter")]
+    slot_stride: u32,
     #[cfg(feature = "iridia-adapter")]
     frame_idx: u32,
     #[cfg(feature = "iridia-adapter")]
@@ -214,7 +228,11 @@ impl ThresholdGpu {
         if !has_threshold {
             return None;
         }
-        let total_bytes = u64::from(CB4_RING_FRAMES) * u64::from(CB4_SLOTS_PER_FRAME) * u64::from(CB4_SLOT_STRIDE);
+        let slot_stride = cb4_slot_stride(
+            u64::from(CB4_MIN_BINDING_BYTES),
+            device.limits().min_uniform_buffer_offset_alignment,
+        );
+        let total_bytes = u64::from(CB4_RING_FRAMES) * u64::from(CB4_SLOTS_PER_FRAME) * u64::from(slot_stride);
         let cb4_ring = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Standard threshold dynamic CB4 ring"),
             size: total_bytes,
@@ -273,11 +291,18 @@ impl ThresholdGpu {
                         let resource = match (r.binding, &r.kind) {
                             (0 | 1 | 3 | 10, BindingKind::Uniform { .. }) => ring_root(14 + r.binding as u64),
                             (2, BindingKind::Uniform { .. }) => root16.as_entire_binding(),
-                            (4, BindingKind::Uniform { .. }) => wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer: &cb4_ring,
-                                offset: 0,
-                                size: wgpu::BufferSize::new(u64::from(CB4_SLOT_STRIDE)),
-                            }),
+                            (4, BindingKind::Uniform { size }) => {
+                                if u64::from(slot_stride) < *size {
+                                    return Err(bad(format!(
+                                        "threshold CB4 slot stride {slot_stride} < shader minimum {size}"
+                                    )));
+                                }
+                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer: &cb4_ring,
+                                    offset: 0,
+                                    size: wgpu::BufferSize::new(u64::from(slot_stride)),
+                                })
+                            }
                             (6, BindingKind::Uniform { .. }) if shadows.is_some() => shadows.unwrap().spot_matrices.as_entire_binding(),
                             (6, BindingKind::Uniform { .. }) => bank_root(20),
                             (71 | 72, BindingKind::DepthArray) => {
@@ -345,6 +370,7 @@ impl ThresholdGpu {
         }
         any_bound.then_some(Self {
             cb4_ring,
+            slot_stride,
             frame_idx: 0,
             next_slot: 0,
             draws,
@@ -369,7 +395,7 @@ impl ThresholdGpu {
         }
         #[cfg(feature = "iridia-adapter")]
         {
-            let frame_base = self.frame_idx * CB4_SLOTS_PER_FRAME * CB4_SLOT_STRIDE;
+            let frame_base = self.frame_idx * CB4_SLOTS_PER_FRAME * self.slot_stride;
             let mut offsets = Vec::with_capacity(self.draws.len());
             for draw in &self.draws {
                 let Some(td) = draw else {
@@ -385,7 +411,7 @@ impl ThresholdGpu {
                 for (i, w) in block.iter().enumerate() {
                     bytes[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
                 }
-                let off = frame_base + self.next_slot * CB4_SLOT_STRIDE;
+                let off = frame_base + self.next_slot * self.slot_stride;
                 self.next_slot += 1;
                 queue.write_buffer(&self.cb4_ring, u64::from(off), &bytes);
                 offsets.push(off);
@@ -463,5 +489,24 @@ mod tests {
 
         let unrelated = apply_overrides(stone_base, "Korlic_fleshShape", 0, &ovs);
         assert_eq!(unrelated, stone_base, "non-matching subMeshName untouched");
+    }
+
+    #[test]
+    fn cb4_ring_slot_stride_covers_shader_uniform_block_and_alignment() {
+        assert!(CB4_SLOT_STRIDE >= 1536, "CB4 binding size must satisfy 1536-byte uniform layout");
+        assert_eq!(CB4_SLOT_STRIDE % 256, 0, "CB4 slot stride must align to 256-byte dynamic offset alignment");
+        assert_eq!(cb4_slot_stride(256, 256), 1536);
+        assert_eq!(cb4_slot_stride(1536, 256), 1536);
+        assert_eq!(cb4_slot_stride(1536, 512), 1536);
+        assert_eq!(cb4_slot_stride(1600, 256), 1792);
+
+        let total_bytes =
+            u64::from(CB4_RING_FRAMES) * u64::from(CB4_SLOTS_PER_FRAME) * u64::from(CB4_SLOT_STRIDE);
+        let last_offset = u64::from(CB4_RING_FRAMES - 1)
+            * u64::from(CB4_SLOTS_PER_FRAME)
+            * u64::from(CB4_SLOT_STRIDE)
+            + u64::from(CB4_SLOTS_PER_FRAME - 1) * u64::from(CB4_SLOT_STRIDE);
+        assert_eq!(last_offset % 256, 0);
+        assert_eq!(last_offset + u64::from(CB4_SLOT_STRIDE), total_bytes);
     }
 }

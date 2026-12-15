@@ -1012,7 +1012,9 @@ mod generated_tests {
     fn biome_switch_with_shared_vis_profiles_rebuilds_sh_rows() {
         let mut index = piece(0, 0).area.clone();
         index.level_biome = "data/hd/env/biome/act3_jungle.json".into();
+        index.preset_biome.insert("p_jungle".into(), "data/hd/env/biome/act3_jungle.json".into());
         index.preset_biome.insert("p_kurast".into(), "data/hd/env/biome/act3_kurast.json".into());
+        index.cells.insert((0, 0), "p_jungle".into());
         index.cells.insert((1, 0), "p_kurast".into());
         let shared = "data/hd/env/vis/act3_docktown_day.json";
         let jungle = Biome {
@@ -1053,7 +1055,11 @@ mod generated_tests {
     fn grading_lut_bloom_and_wind_follow_active_biome_and_boxes() {
         let mut index = piece(0, 2).area.clone();
         index.level_biome = "data/hd/env/biome/act2_town.json".into();
+        index.preset_biome.insert("p_town".into(), "data/hd/env/biome/act2_town.json".into());
         index.preset_biome.insert("p_summit".into(), "data/hd/env/biome/expansion_mountaintop.json".into());
+        index.cells.insert((0, 0), "p_town".into());
+        index.cells.insert((1, 0), "p_town".into());
+        index.cells.insert((2, 0), "p_town".into());
         index.cells.insert((3, 0), "p_summit".into());
         // Box 0: interior with enableGradingLutFile = true and calm wind.
         index.visual_boxes[0].min = [0.0, -10.0, 0.0];
