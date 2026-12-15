@@ -947,13 +947,22 @@ impl CastSkill for RoyalStrike {
             ("clawsofthunderbolt", "Claws of Thunder"),
             ("royalstrikechaosice", "Phoenix Strike"),
         ] {
-            if let Ok(r) = row_of(missile)
-                && let Ok(sub) = cast::missile_unit_plan(read, &map, r, ROYAL_STRIKE, label, Creation::Single, 0)
-            {
-                if missile == "clawsofthunderbolt" {
-                    meta.charged_bolt_offset = sub.offset;
+            if let Ok(r) = row_of(missile) {
+                let sub = cast::missile_unit_plan(read, &map, r, ROYAL_STRIKE, label, Creation::Single, 0).or_else(|_| {
+                    let (entity, program, offset) = source_program(read, &map, missile, label)?;
+                    let range = int(r, "Range").unwrap_or(16).max(1) as f32;
+                    let mut p = super::clip_plan(ROYAL_STRIKE, label, &program, range / HZ);
+                    p.missile = missile.into();
+                    p.entity = entity;
+                    p.offset = offset;
+                    Ok::<MissilePlan, String>(p)
+                });
+                if let Ok(sub) = sub {
+                    if missile == "clawsofthunderbolt" {
+                        meta.charged_bolt_offset = sub.offset;
+                    }
+                    add_sub(sub);
                 }
-                add_sub(sub);
             }
         }
 
@@ -1001,10 +1010,11 @@ impl CastSkill for RoyalStrike {
             add_sub(mfire);
         }
 
-        // Martial Arts impact & release overlays (Tiger Strike 1-3, Cobra Strike 1-3, Fists of Fire hit, impact).
+        // Martial Arts impact, release, and orbiting charge-up overlays (handles both `name.json` and `stem_N.json`
+        // so Tiger Strike 1-3, Cobra Strike 1-3, and all 18 progressive charge orbs prebind eagerly with zero hitches).
         if let Ok(ov_bytes) = read(crate::map_particles::castapi::castoverlay::OVERLAY_TXT) {
             let overlays = tsv_rows(&ov_bytes);
-            for name in [
+            let ma_overlays = [
                 "fire_hit",
                 "assassinfistimpact",
                 "tigerstrike1",
@@ -1013,11 +1023,50 @@ impl CastSkill for RoyalStrike {
                 "cobrastrike1",
                 "cobrastrike2",
                 "cobrastrike3",
-            ] {
-                if let Ok(c) = super::named_overlay(read, name, &overlays) {
-                    let mut ov_plan = super::clip_plan(ROYAL_STRIKE, "Martial Arts", &c.program, 0.72);
-                    ov_plan.missile = name.into();
-                    add_sub(ov_plan);
+                "progressive_damage_1",
+                "progressive_damage_2",
+                "progressive_damage_3",
+                "progressive_steal_1",
+                "progressive_steal_2",
+                "progressive_steal_3",
+                "progressive_other_1",
+                "progressive_other_2",
+                "progressive_other_3",
+                "progressive_fire_1",
+                "progressive_fire_2",
+                "progressive_fire_3",
+                "progressive_cold_1",
+                "progressive_cold_2",
+                "progressive_cold_3",
+                "progressive_lightning_1",
+                "progressive_lightning_2",
+                "progressive_lightning_3",
+            ];
+            for name in ma_overlays {
+                let Some(row) = overlays.iter().find(|r| text(r, "overlay").eq_ignore_ascii_case(name)) else {
+                    continue;
+                };
+                let ch = text(row, "Character").to_ascii_lowercase();
+                if ch.is_empty() {
+                    continue;
+                }
+                let mut candidates = vec![format!("data/hd/overlays/{ch}/{}.json", name.to_ascii_lowercase())];
+                if let Some(last) = name.chars().last().filter(|c| c.is_ascii_digit()) {
+                    let stem = &name[..name.len() - 1];
+                    if !stem.ends_with('_') {
+                        candidates.push(format!("data/hd/overlays/{ch}/{}_{last}.json", stem.to_ascii_lowercase()));
+                    }
+                }
+                for path in candidates {
+                    if let Ok(def) = json_of(read, &path)
+                        && let Ok((program, offset, _)) = crate::map_particles::castapi::castoverlay::overlay_program(&def, &path)
+                    {
+                        let mut ov_plan = super::clip_plan(ROYAL_STRIKE, "Martial Arts", &program, 0.72);
+                        ov_plan.missile = name.into();
+                        ov_plan.offset = offset;
+                        add_sub(ov_plan);
+                        break;
+                    }
                 }
             }
         }
