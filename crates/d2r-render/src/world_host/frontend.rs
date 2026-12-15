@@ -1152,6 +1152,22 @@ impl FrontendHeroes {
                     }
                 }
                 let mut clip_ms = 0.;
+                if slot.selected.is_none() {
+                    if let Some(def) = actor.set().warlock_effects.clone() {
+                        let has_weapon = slot.items.iter().any(|item| {
+                            matches!(item.slot, 5 | 6)
+                                && (items.contains_key(&item.unit)
+                                    || items.contains_key(&fe_skin_key(&item.unit, slot.class_id, &slot.family, item.slot)))
+                        });
+                        if let Some(state) = actor.warlock_state_mut() {
+                            *state = if has_weapon {
+                                d2r_assets::warlock_effects::RuntimeState::from_definition(&def)
+                            } else {
+                                d2r_assets::warlock_effects::RuntimeState::disabled()
+                            };
+                        }
+                    }
+                }
                 let made = (|| -> Result<(), String> {
                     let (sin, cos) = slot.yaw_degrees.to_radians().sin_cos();
                     let yaw = facing_yaw(actor.set().root_rotation, MODEL_FORWARD, [sin, 0., cos]).map_err(|e| e.to_string())?;
@@ -1183,6 +1199,24 @@ impl FrontendHeroes {
                 Some(a) => a,
                 None => &mut looks[slot.look].1,
             };
+            // On Character Select and Lobby, Warlock arm Fresnel and weapon outline apply only
+            // when a weapon is equipped in hand slot 5 or 6; unarmed hands stay unlit by Fresnel.
+            if slot.selected.is_none() {
+                if let Some(def) = actor.set().warlock_effects.clone() {
+                    let has_weapon = slot.items.iter().any(|item| {
+                        matches!(item.slot, 5 | 6)
+                            && (items.contains_key(&item.unit)
+                                || items.contains_key(&fe_skin_key(&item.unit, slot.class_id, &slot.family, item.slot)))
+                    });
+                    if let Some(state) = actor.warlock_state_mut() {
+                        *state = if has_weapon {
+                            d2r_assets::warlock_effects::RuntimeState::from_definition(&def)
+                        } else {
+                            d2r_assets::warlock_effects::RuntimeState::disabled()
+                        };
+                    }
+                }
+            }
             // Capture actors own their skin bindings and only draw on the Lobby stage.
             if own.is_none() && !actor.set().skin.is_empty() && act1_skin != act1_skin_looks.contains(&slot.look) {
                 if act1_skin {

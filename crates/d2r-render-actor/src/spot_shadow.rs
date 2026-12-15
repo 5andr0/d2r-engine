@@ -204,61 +204,69 @@ pub fn bind_skin_with_warlock(
     warlock: Option<(&d2r_assets::warlock_effects::ModelEffects, u32, &crate::warlock_gpu::WarlockEffectTextures, &d2r_shader_iridia::PreparedGraphics)>,
 ) -> crate::Result<crate::map_skin::SkinGpu> {
     use crate::map_skin::{SkinGpu, SurfacePass, skin_lut};
-    if let Some((def, mask_channel, textures, warlock_program)) = warlock {
-        let lut = if crate::caster_shared::lut_shared() {
-            crate::map_skin::shared_lookup(owner, &programs.lut)?
-        } else {
-            skin_lut(owner.device(), owner.queue(), programs)?
-        };
-        let shadows = receiver_for(pipeline).map(|r| r);
-        let mut gpu = SkinGpu::bind_surface_with_warlock(
-            owner,
-            root,
-            warlock_program,
-            Some(lut),
-            SurfacePass::PlayerSkin,
-            meshes,
-            views,
-            &pipeline.lights,
-            first_bank,
-            donor_images,
-            shadows.as_ref().map(|r| r.shadows()),
-            None,
-            Some((def, mask_channel, textures)),
-        )?;
-        gpu.receipt["programs"] = programs.receipt.clone();
-        gpu.receipt["warlock_fresnel_skin"] = serde_json::json!(true);
-        return Ok(gpu);
-    }
-    let Some(r) = receiver_for(pipeline) else {
-        return SkinGpu::bind(owner, root, programs, meshes, views, &pipeline.lights, first_bank, donor_images);
-    };
-    // The lookup has no inputs; one image per device (`shared_lookup`, as the Ghostly and Zombie
-    // surfaces take it) instead of a compute module, pipeline, image and dispatch per actor.
-    // `D2R_SKIN_LUT_SHARED=0`: rendered by every bind, as before.
-    let lut = if crate::caster_shared::lut_shared() { crate::map_skin::shared_lookup(owner, &programs.lut)? } else { skin_lut(owner.device(), owner.queue(), programs)? };
-    let act1 = r.act1_skin.as_ref().filter(|_| r.act1_skin_active.load(Ordering::Relaxed));
-    let bind = |program| SkinGpu::bind_surface(
-        owner, root, program, Some(lut.clone()), SurfacePass::PlayerSkin, meshes,
-        views, &pipeline.lights, first_bank, donor_images, Some(r.shadows()),
-    );
-    let (mut gpu, act1) = if let Some(program) = act1 {
-        match bind(program) {
-            Ok(gpu) => (gpu, Some(program)),
-            Err(error) => {
-                eprintln!("realm Act I Character Select skin spot bind WITHHELD ({error})");
-                (bind(&programs.skin)?, None)
+    let receiver = receiver_for(pipeline);
+    let mut gpu = if let Some(r) = receiver.as_ref() {
+        // The lookup has no inputs; one image per device (`shared_lookup`, as the Ghostly and Zombie
+        // surfaces take it) instead of a compute module, pipeline, image and dispatch per actor.
+        // `D2R_SKIN_LUT_SHARED=0`: rendered by every bind, as before.
+        let lut = if crate::caster_shared::lut_shared() { crate::map_skin::shared_lookup(owner, &programs.lut)? } else { skin_lut(owner.device(), owner.queue(), programs)? };
+        let act1 = r.act1_skin.as_ref().filter(|_| r.act1_skin_active.load(Ordering::Relaxed));
+        let bind = |program| SkinGpu::bind_surface(
+            owner, root, program, Some(lut.clone()), SurfacePass::PlayerSkin, meshes,
+            views, &pipeline.lights, first_bank, donor_images, Some(r.shadows()),
+        );
+        let (mut gpu, act1) = if let Some(program) = act1 {
+            match bind(program) {
+                Ok(gpu) => (gpu, Some(program)),
+                Err(error) => {
+                    eprintln!("realm Act I Character Select skin spot bind WITHHELD ({error})");
+                    (bind(&programs.skin)?, None)
+                }
             }
+        } else {
+            (bind(&programs.skin)?, None)
+        };
+        gpu.receipt["programs"] = programs.receipt.clone();
+        if let Some(program) = act1 {
+            gpu.receipt["programs"]["skin"]["ps"] = serde_json::json!(program.fragment.identity().payload_sha256);
+            gpu.receipt["spot_shadow"] = serde_json::json!("front-end stage skin spots: original Skin152 t40 / s6 comparisons, CB6 and private spot grid");
+        } else {
+            gpu.receipt["spot_shadow"] = serde_json::json!("front-end spot grid and CB6; legacy Skin152 t40 comparison results projected to zero");
         }
+        gpu
     } else {
-        (bind(&programs.skin)?, None)
+        SkinGpu::bind(owner, root, programs, meshes, views, &pipeline.lights, first_bank, donor_images)?
     };
-    gpu.receipt["programs"] = programs.receipt.clone();
-    if let Some(program) = act1 {
-        gpu.receipt["programs"]["skin"]["ps"] = serde_json::json!(program.fragment.identity().payload_sha256);
-        gpu.receipt["spot_shadow"] = serde_json::json!("front-end stage skin spots: original Skin152 t40 / s6 comparisons, CB6 and private spot grid");
-    } else {
-        gpu.receipt["spot_shadow"] = serde_json::json!("front-end spot grid and CB6; legacy Skin152 t40 comparison results projected to zero");
+    if let Some((def, mask_channel, textures, warlock_program)) = warlock {
+        // Keep face, head, eyes, teeth, and left hand on the base skin pipeline (receiving live
+        // `t40` spot shadows on Act I Select and Character Create) and isolate the Fresnel
+        // `ps_models_p#152` shader to Warlock `rarm` skin groups when arm Fresnel is active.
+        let rarm_meshes: Vec<_> = meshes.iter().filter(|m| m.is_rarm).cloned().collect();
+        if !rarm_meshes.is_empty() {
+            let lut = if crate::caster_shared::lut_shared() {
+                crate::map_skin::shared_lookup(owner, &programs.lut)?
+            } else {
+                skin_lut(owner.device(), owner.queue(), programs)?
+            };
+            let rarm_gpu = SkinGpu::bind_surface_with_warlock(
+                owner,
+                root,
+                warlock_program,
+                Some(lut),
+                SurfacePass::PlayerSkin,
+                &rarm_meshes,
+                views,
+                &pipeline.lights,
+                first_bank,
+                donor_images,
+                receiver.as_ref().map(|r| r.shadows()),
+                None,
+                Some((def, mask_channel, textures)),
+            )?;
+            gpu.warlock_rarm = Some(Box::new(rarm_gpu));
+            gpu.warlock_rarm_active = true;
+            gpu.receipt["warlock_fresnel_skin"] = serde_json::json!(true);
+        }
     }
     Ok(gpu)
 }

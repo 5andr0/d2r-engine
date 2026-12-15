@@ -561,6 +561,10 @@ pub struct SkinGpu {
     ps2: wgpu::Buffer,
     ps2_rarm: Option<wgpu::Buffer>,
     warlock_effects: Option<(d2r_assets::warlock_effects::ModelEffects, u32)>,
+    /// Optional Fresnel skin sub-pass covering only Warlock `rarm` skin groups so face/head/larm
+    /// keep live `t40` spot-shadow reception on the base skin pipeline.
+    pub(crate) warlock_rarm: Option<Box<SkinGpu>>,
+    pub(crate) warlock_rarm_active: bool,
     ps4: wgpu::Buffer,
     donor_ps6: Option<wgpu::Buffer>,
     _static: Vec<wgpu::Buffer>,
@@ -848,6 +852,8 @@ impl SkinGpu {
             ps2,
             ps2_rarm,
             warlock_effects: warlock.map(|(def, ch, _)| (def.clone(), ch)),
+            warlock_rarm: None,
+            warlock_rarm_active: false,
             ps4,
             donor_ps6,
             _static: vec![draw_word],
@@ -872,6 +878,9 @@ impl SkinGpu {
                 }
                 d.ps = self.ps_layout.as_ref().map(|layout| crate::map_hair::res_group(device, layout, &d.entries, None, "1138 skin PS")).transpose()?;
             }
+        }
+        if let Some(rarm) = self.warlock_rarm.as_deref_mut() {
+            rarm.set_donor(device, queue, first_bank, donor_images)?;
         }
         Ok(())
     }
@@ -942,6 +951,14 @@ impl SkinGpu {
             _ => queue.write(&self.ps4, 0, &source_bank[18 * 1536..19 * 1536]),
         }
         if let Some(cb) = &self.donor_ps6 { queue.write(cb, 0, &source_bank[20 * 1536..21 * 1536]); }
+        self.warlock_rarm_active = self.warlock_rarm.is_some()
+            && crate::warlock_gpu::fresnel_enabled()
+            && warlock_state.is_none_or(|s| s.arm_fresnel_enabled && s.hand_fresnel_alpha > 0.0);
+        if self.warlock_rarm_active {
+            if let Some(rarm) = self.warlock_rarm.as_deref_mut() {
+                rarm.stage_surface_via_warlock(queue, bank, source_bank, skin, authored_palette, warlock_state)?;
+            }
+        }
         let mut previous = self.previous.take().unwrap_or_else(|| skin.to_vec());
         if crate::map_actor::palette_rows() {
             // The used entries of both poses only; the rest of each 24 KB palette
@@ -983,6 +1000,9 @@ impl SkinGpu {
     pub(crate) fn stage_linear_depth(&self, queue: &wgpu::Queue, target: &crate::map_assao::LinearDepthTarget<'_>) {
         queue.write_buffer(&self.roots[4], 37 * 16, target.camera_row);
         queue.write_buffer(&self.roots[5], 53 * 16, bytemuck::bytes_of(&target.range_row));
+        if let Some(rarm) = self.warlock_rarm.as_deref() {
+            rarm.stage_linear_depth(queue, target);
+        }
     }
 
     /// Draw in the Standard props pass after the body (which skips [`Self::covers`]).
@@ -1012,17 +1032,25 @@ impl SkinGpu {
     }
 
     pub(crate) fn record_skin(&self, pass: &mut wgpu::RenderPass<'_>, excluded: &[(usize, u32)], trace: &mut impl crate::map_actor::bench_draw::Draws) {
+        let active_rarm = self.warlock_rarm.as_deref().filter(|_| self.warlock_rarm_active);
         pass.set_pipeline(&self.pipeline);
         for m in &self.meshes {
             pass.set_vertex_buffer(0, m.vb.slice(..));
             pass.set_index_buffer(m.ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.set_bind_group(0, &m.vs, &[]);
             for d in &m.draws {
-                if excluded.contains(&(m.body_mesh, d.first)) { continue; }
+                if excluded.contains(&(m.body_mesh, d.first))
+                    || active_rarm.is_some_and(|r| r.covers.contains(&(m.body_mesh, d.first)))
+                {
+                    continue;
+                }
                 if let Some(ps) = &d.ps { pass.set_bind_group(1, ps, &[]); }
                 pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
                 trace.indexed("skin", m.body_mesh, d.first, d.count);
             }
+        }
+        if let Some(rarm) = active_rarm {
+            rarm.record_skin(pass, excluded, trace);
         }
     }
 }

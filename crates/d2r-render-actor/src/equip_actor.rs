@@ -458,7 +458,11 @@ impl PlayerActor {
                 skip.extend(&t.tinted);
             }
             #[cfg(feature = "map-shadow")]
-            if let Some(rarm) = self.warlock_rarm.as_ref().filter(|r| !r.rarm_draws.is_empty()) {
+            if let Some(rarm) = self
+                .warlock_rarm
+                .as_ref()
+                .filter(|r| !r.rarm_draws.is_empty() && self.warlock_arm_fresnel_active())
+            {
                 skip.extend(&rarm.rarm_draws);
             }
             g.record_body(pass, off, off, &skip, "body", trace);
@@ -476,7 +480,11 @@ impl PlayerActor {
                 t.gpu.record_body(pass, off, off, &other, "tint", trace);
             }
             #[cfg(feature = "map-shadow")]
-            if let Some(rarm) = self.warlock_rarm.as_ref().filter(|r| !r.rarm_draws.is_empty()) {
+            if let Some(rarm) = self
+                .warlock_rarm
+                .as_ref()
+                .filter(|r| !r.rarm_draws.is_empty() && self.warlock_arm_fresnel_active())
+            {
                 let mut rarm_skip = self.skin_skip.clone();
                 rarm_skip.extend(&rarm.other_draws);
                 for t in tints {
