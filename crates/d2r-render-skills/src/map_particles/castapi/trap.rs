@@ -60,6 +60,18 @@ pub const NECROMAGE_MISSILE: u32 = 338;
 pub const PACK_KEY_BASE: u32 = 0x1204_7000;
 /// Key base for Acts II-IV connected monster missile programs packed in `pack_plans`.
 pub const MONSTER_PACK_KEY_BASE: u32 = 0x1204_8000;
+/// Key base for skill-filtered connected monster/boss missile variants packed in `pack_plans`.
+pub const MONSTER_FILTERED_PACK_KEY_BASE: u32 = 0x1204_8800;
+/// Skill-filtered missile rows whose HD entity uses `UnitSourceSkillFilterComponent` with a skill name
+/// distinct from the missile row name (e.g. Baal Blood Mana `curseeffectred`/`cursecast`, Baal Taunt
+/// `baal taunt lightning trail`, Nihlathak Corpse Explosion `explodingarrowexp`, PrimeFirewall `vampirefirewall`).
+pub const MONSTER_FILTERED_PACK_MISSILES: &[(&str, &str)] = &[
+    ("curseeffectred", "Blood Mana"),
+    ("cursecast", "Blood Mana"),
+    ("baal taunt lightning trail", "Baal Taunt"),
+    ("explodingarrowexp", "Corpse Explosion"),
+    ("vampirefirewall", "VampireFirewall"),
+];
 /// Acts II-V & Act Boss monster missile rows whose HD `.particles` programs are packed for connected monster
 /// casts & ranged attacks (Act I rows `spike1`, `shafire1`, `cr_arrow1`, `skbowarrow1`, `bighead1`, `raven1..2`,
 /// `andypoisonbolt`, `andarielspray`, `skmage1..4` are already packed by `map_monster_missile::MISSILES`).
@@ -77,6 +89,7 @@ pub const MONSTER_PACK_MISSILES: &[&str] = &[
     "fingermagespider",
     "monbonespirit",
     "mephisto",
+    "mephistoexplosion",
     "mephfrostnova",
     "chargedstrikebolt",
     "diablight",
@@ -115,6 +128,7 @@ pub const MONSTER_PACK_MISSILES: &[&str] = &[
     "blizzard1",
     "blizzardexplode1",
     "curseeffectred",
+    "cursecast",
     "cursedecrepify",
     "curseweaken",
     "corpseexplosion",
@@ -153,6 +167,9 @@ pub const MONSTER_PACK_MISSILES: &[&str] = &[
     "suicidecorpseexplode",
     "suicideiceexplode",
     "vine beast attack",
+    "diablogeddonrock",
+    "diablogeddonexplosion",
+    "diablogeddonfire",
 ];
 pub const TRAP_POLICY: &str = "move trap missiles: server trap monster 0x4C / 0x4D -> skills.txt missile from the trap's external unit (BoltSentry 306 = Charged Bolt 38 paths x calc1; sentry lightning 313 / death sentry ltng 324 = straight sentrylightningbolt(2); Wake Of Destruction Sentry 281 = straight maker + perpendicular submissiles on cell crossings; mon inferno sentry 311 = flamethrower stream every calc3 ticks for calc2 ticks with Range calc1; mon death sentry 312 = corpseexplosion at target corpse); HOST POLICY origin = trap external unit, synergy blvl = local player's hard rank; new work, approval none; D2R_TRAP_MISSILES=0 off";
 
@@ -263,6 +280,7 @@ pub fn reset() {
     QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     MONSTER_MODEL_LAUNCHES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    super::boss_deaths::reset();
 }
 
 #[derive(Clone, Debug)]
@@ -391,7 +409,18 @@ pub fn pack_plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
                 out.push((key, Ok(plan)));
             }
         }
+        for (i, &(mname, sname)) in MONSTER_FILTERED_PACK_MISSILES.iter().enumerate() {
+            let Some(m) = missiles.iter().find(|r| r.get("Missile").is_some_and(|v| v.eq_ignore_ascii_case(mname))) else {
+                continue;
+            };
+            let frames = int(m, "Range").filter(|r| *r > 0).unwrap_or(40) as f32;
+            let key = MONSTER_FILTERED_PACK_KEY_BASE + i as u32;
+            if let Ok(plan) = monster_plan_row(read, &map, m, key, sname, frames) {
+                out.push((key, Ok(plan)));
+            }
+        }
     }
+    out.extend(super::boss_deaths::pack_plans(read));
     out
 }
 
@@ -407,10 +436,12 @@ fn monster_source_program(read: Read, map: &Value, missile: &str, skill_name: &s
     for e in def["entities"].as_array().into_iter().flatten() {
         let comps: Vec<&Value> = e["components"].as_array().into_iter().flatten().collect();
         let of = |t: &str| comps.iter().find(|c| c["type"] == t).copied();
-        let Some(file) = of("VfxDefinitionComponent").and_then(|c| c["filename"].as_str()).filter(|f| !f.is_empty()) else { continue };
+        let Some(vfx) = of("VfxDefinitionComponent") else { continue };
+        let Some(file) = vfx["filename"].as_str().filter(|f| !f.is_empty()) else { continue };
+        let hard_kill = vfx["hardKillOnDestroy"].as_bool().unwrap_or(false);
         let t = of("TransformDefinitionComponent");
         let v3 = |k: &str, d: [f32; 3]| t.map_or(d, |t| ["x", "y", "z"].map(|c| t[k][c].as_f64().unwrap_or(0.) as f32));
-        let pick = (file.to_string(), v3("position", [0.; 3]));
+        let pick = (file.to_string(), v3("position", [0.; 3]), hard_kill);
         match of("UnitSourceSkillFilterComponent").map(|c| c["sourceSkill"].as_str().unwrap_or("")) {
             None => unfiltered.push(pick),
             Some("") => defaults.push(pick),
@@ -419,9 +450,10 @@ fn monster_source_program(read: Read, map: &Value, missile: &str, skill_name: &s
         }
     }
     let chosen = matching.into_iter().next().or_else(|| defaults.into_iter().next()).or_else(|| unfiltered.into_iter().next());
-    let Some((program, offset)) = chosen else {
+    let Some((program, offset, hard_kill)) = chosen else {
         return Err(format!("{path}: no particle program for {missile}"));
     };
+    crate::map_particles::cast::note_missile_hard_kill(&program, hard_kill);
     Ok((entity, program, offset))
 }
 
@@ -474,9 +506,12 @@ struct MonSkillRow {
     srvmissilea: Option<String>,
     cltmissile: Option<String>,
     cltmissilea: Option<String>,
+    cltmissileb: Option<String>,
+    cltmissilec: Option<String>,
     param1: i32,
     param2: i32,
     calc2: Option<i32>,
+    calc3: Option<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -536,9 +571,12 @@ impl MonsterTables {
                     srvmissilea: opt("srvmissilea"),
                     cltmissile: opt("cltmissile"),
                     cltmissilea: opt("cltmissilea"),
+                    cltmissileb: opt("cltmissileb"),
+                    cltmissilec: opt("cltmissilec"),
                     param1: int(r, "Param1").unwrap_or(0),
                     param2: int(r, "Param2").unwrap_or(0),
                     calc2: int(r, "calc2"),
+                    calc3: int(r, "calc3"),
                 },
             );
         }
@@ -578,6 +616,10 @@ impl MonsterTables {
             }
         }
         None
+    }
+
+    fn missile_param2(&self, missile_name: &str) -> Option<i32> {
+        self.missiles.get(&missile_name.to_ascii_lowercase()).and_then(|r| int(r, "Param2"))
     }
 
     fn chained_missile(&self, base_missile: &str, offset: i32) -> String {
@@ -661,7 +703,7 @@ fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], de
         missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
         motion: Arc::new(Straight { dir, speed: plan.speed_world_per_s, range_s }),
         running_for_life: false,
-        hide_at_end: false,
+        hide_at_end: crate::map_particles::cast::missile_hard_kill_end(&plan.program),
         light: plan.light.is_some(),
         label,
         host_ints: Vec::new(),
@@ -788,6 +830,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     if skill == 285 {
                         return Some("baalcorpseexplodeexpl".to_string());
                     }
+                    // Diablogeddon (349, Diablo Clone / Uber Diablo): `diablogeddoncontrol` is null; use `diablogeddonrock`.
+                    if skill == 349 {
+                        return Some("diablogeddonrock".to_string());
+                    }
                     // Fire Wall skills (`VampireFirewall` 170, `PrimeFirewall` 188, `CountessFirewall` 321,
                     // `Fire Wall` 51, CASC srvdofunc 24): resolve visible `vampirefirewall` flame pillars.
                     if sk.srvdofunc == 24 {
@@ -805,7 +851,8 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         .or_else(|| sk.cltmissilea.clone())
                 };
                 let Some(mname) = pick_missile() else { continue };
-                let spec = resolve_monster_missile(read, &tables, &mname, &sk.name, 1.0).or_else(|| {
+                let filter_name = if skill == 188 { "VampireFirewall" } else { sk.name.as_str() };
+                let spec = resolve_monster_missile(read, &tables, &mname, filter_name, 1.0).or_else(|| {
                     // When the server missile is a logic-only invisible carrier (e.g. Druid Vine skills 294/307/325:
                     // `plague vines` / `recycler delay` / `vine recycler delay` -> null), fall back to `cltmissile`/`cltmissilea`
                     // (e.g. `vine beast attack` -> `expansion_pod_attack_1` -> `vfx_vine_beast_attack1.particles`).
@@ -813,18 +860,30 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                     if clt.eq_ignore_ascii_case(&mname) {
                         return None;
                     }
-                    resolve_monster_missile(read, &tables, clt, &sk.name, 1.0)
+                    resolve_monster_missile(read, &tables, clt, filter_name, 1.0)
                 });
                 let Some(spec) = spec else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s: 0.0 });
+                        let delay_s = if mon_lower == "bloodraven" && skill == 168 {
+                            6.0 / CLASSIC_HZ
+                        } else {
+                            0.0
+                        };
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
                     }
                     MonsterMissileSpec::Particle(plan) => match sk.srvdofunc {
                         // Nova rings (PrimeIceNova 190, MephFrostNova 346, DiabFire 195, Baal Nova 316, Frost Nova 44, Nova 48, Poison Nova 92)
                         // and PrimePoisonNova (192, srvdofunc 99: `primepoisoncloud` has Vel=0 in CASC, so expand stationary
                         // clouds into 2 concentric rings around Mephisto instead of stacking 32 clouds at `[0,0]`).
                         22 | 99 => {
+                            let release_s = match skill {
+                                195 => tables.action_ticks(&mon_lower, "S1").unwrap_or(8) as f32 / CLASSIC_HZ,
+                                192 | 346 => tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ,
+                                44 if mon_lower.contains("izual") => tables.action_ticks(&mon_lower, "SC").unwrap_or(0) as f32 / CLASSIC_HZ,
+                                316 => tables.action_ticks(&mon_lower, "S3").unwrap_or(0) as f32 / CLASSIC_HZ,
+                                _ => 0.0,
+                            };
                             if sk.srvdofunc == 99 && plan.speed_world_per_s <= 0.0 {
                                 let life_s = (plan.range_frames / CLASSIC_HZ).max(1.2);
                                 for (ring_idx, (radius, count, delay_s)) in [(6.0f32, 6usize, 0.0f32), (12.0f32, 10usize, 0.12f32)].into_iter().enumerate() {
@@ -835,7 +894,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                         units.push(EffectUnit {
                                             program: plan.program.clone(),
                                             anchor,
-                                            delay_s,
+                                            delay_s: release_s + delay_s,
                                             life_s,
                                             offset: plan.offset,
                                             track: None,
@@ -856,13 +915,18 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 for i in 0..RING {
                                     let a = (i as f32) * std::f32::consts::TAU / (RING as f32);
                                     let d = [a.cos(), 0.0, a.sin()];
-                                    units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} {} {i}", c.monster, sk.name)));
+                                    units.push(monster_straight_unit(&plan, origin, d, release_s, format!("mon {} {} {i}", c.monster, sk.name)));
                                 }
                             }
                         }
                         // Fire Wall line (`VampireFirewall` 170, `PrimeFirewall` 188, `CountessFirewall` 321,
                         // `Fire Wall` 51, srvdofunc 24): 9 burning pillars perpendicular to caster->aim.
                         24 => {
+                            let release_s = if skill == 188 {
+                                tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ
+                            } else {
+                                0.0
+                            };
                             let perp = [-dir[2], 0.0, dir[0]];
                             let life_s = (plan.range_frames / CLASSIC_HZ).max(2.0);
                             for idx in -4..=4i32 {
@@ -871,7 +935,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 units.push(EffectUnit {
                                     program: plan.program.clone(),
                                     anchor,
-                                    delay_s: (idx.abs() as f32) * 0.04,
+                                    delay_s: release_s + (idx.abs() as f32) * 0.04,
                                     life_s,
                                     offset: plan.offset,
                                     track: None,
@@ -887,7 +951,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 });
                             }
                         }
-                        // AndrialSpray (164): 9-frame sweeping poison cone.
+                        // AndrialSpray (164): 9-frame sweeping poison cone at monseq frames 4..=12 (`ANSCHTH`).
                         88 => {
                             let csub = [(origin[0] / 2.0).round() as i64, (origin[2] / 2.0).round() as i64];
                             let tsub = [(aim[0] / 2.0).round() as i64, (aim[2] / 2.0).round() as i64];
@@ -896,53 +960,99 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 let (ox, oz) = (off[0] as f32, off[1] as f32);
                                 let n = ox.hypot(oz);
                                 let d = if n > 1e-4 { [ox / n, 0.0, oz / n] } else { dir };
-                                units.push(monster_straight_unit(&plan, origin, d, (frame - 4) as f32 / CLASSIC_HZ, format!("mon {} spray f{frame}", c.monster)));
+                                units.push(monster_straight_unit(&plan, origin, d, frame as f32 / CLASSIC_HZ, format!("mon {} spray f{frame}", c.monster)));
                             }
                         }
-                        // Charged Bolt fan (PrimeBolt 186, ImpBolt 322, Charged Bolt 38).
+                        // Charged Bolt fan (PrimeBolt 186 `calc1 = lvl+2`, ImpBolt 322, Charged Bolt 38).
                         17 => {
-                            let count = (sk.param1 + (i32::from(level.max(1)) - 1) * sk.param2).clamp(3, 16) as usize;
+                            let count = if skill == 186 {
+                                (i32::from(level.max(1)) + 2).clamp(3, 16) as usize
+                            } else {
+                                (sk.param1 + (i32::from(level.max(1)) - 1) * sk.param2).clamp(3, 16) as usize
+                            };
+                            let release_s = if skill == 186 {
+                                tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ
+                            } else {
+                                0.0
+                            };
                             let spread_total = 0.65f32;
                             for i in 0..count {
                                 let frac = if count <= 1 { 0.0 } else { (i as f32) / ((count - 1) as f32) - 0.5 };
                                 let a = frac * spread_total;
                                 let (sa, ca) = a.sin_cos();
                                 let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
-                                units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} {} {i}", c.monster, sk.name)));
+                                units.push(monster_straight_unit(&plan, origin, d, release_s, format!("mon {} {} {i}", c.monster, sk.name)));
                             }
                         }
-                        // Baal Cold Missiles (318, srvdofunc 139): wide Hoarfrost ice wedge.
+                        // Baal Cold Missiles / Hoarfrost (318, srvdofunc 139): `SKILLS_SrvDo139_BaalColdMissiles` +
+                        // `MISSMODE_SrvDo31_WakeOfDestructionMaker_BaalColdMaker` — straight `baal cold maker`
+                        // spawning perpendicular `baal cold trail` waves along `+perp` and `-perp` on each subtile crossing.
                         139 => {
-                            const WEDGE: usize = 9;
-                            let spread_total = 1.12f32;
-                            for i in 0..WEDGE {
-                                let frac = (i as f32) / ((WEDGE - 1) as f32) - 0.5;
-                                let a = frac * spread_total;
-                                let (sa, ca) = a.sin_cos();
-                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
-                                units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} {} {i}", c.monster, sk.name)));
+                            let release_s = tables.action_ticks(&mon_lower, "A1").unwrap_or(0) as f32 / CLASSIC_HZ;
+                            units.push(monster_straight_unit(&plan, origin, dir, release_s, format!("mon {} hoarfrost maker", c.monster)));
+                            let trail_plan = match resolve_monster_missile(read, &tables, "baal cold trail", &sk.name, 1.0) {
+                                Some(MonsterMissileSpec::Particle(tp)) => tp,
+                                _ => plan.clone(),
+                            };
+                            let perp = [-dir[2], 0.0, dir[0]];
+                            let total_frames = (plan.range_frames.round() as u32).clamp(1, 50);
+                            let mut prev_cell = ((origin[0] / 2.0).floor() as i32, (origin[2] / 2.0).floor() as i32);
+                            for tick in 1..=total_frames {
+                                let t_s = tick as f32 / CLASSIC_HZ;
+                                let dist = plan.speed_world_per_s * t_s;
+                                let px = origin[0] + dir[0] * dist;
+                                let pz = origin[2] + dir[2] * dist;
+                                let cell = ((px / 2.0).floor() as i32, (pz / 2.0).floor() as i32);
+                                if cell == prev_cell {
+                                    continue;
+                                }
+                                prev_cell = cell;
+                                let pos = [px, origin[1], pz];
+                                for (sign, tag) in [(1.0f32, "L"), (-1.0f32, "R")] {
+                                    let wdir = [perp[0] * sign, 0.0, perp[2] * sign];
+                                    units.push(monster_straight_unit(
+                                        &trail_plan,
+                                        pos,
+                                        wdir,
+                                        release_s + t_s,
+                                        format!("mon {} hoarfrost {tag}{tick}", c.monster),
+                                    ));
+                                }
                             }
                         }
                         // Inferno / Mana Rift / Arctic Blast streams (Inferno 41, FetishInferno 178, Imp Inferno 282, Baal Inferno 317, MegademonInferno 319, Horror Arctic Blast 323).
-                        // Shared Inferno (skill 41) uses the same calc1 = ln12/2 range formula and 2-tick repeat cadence as
-                        // Sorceress Inferno, bounded by skills.txt calc2 (monster channel duration) and delayed to the
-                        // caster's animdata.d2 cast action frame (IWSC1HS = 7 ticks for Iron Wolf hireling Mode1 = 7 SC).
+                        // Shared Inferno (skill 41) uses calc1 = ln12/2; monster SrvDo095 skills use `SKILLS_UpdateInfernoAnimationParameters`
+                        // (`missiles.txt Param2 + level - 1`, clamped 1..=255 — fixing `baal inferno` whose raw Range is 2048).
                         19 | 95 | 126 => {
                             let mut flame_plan = plan;
+                            let cadence_ticks = sk.calc3.filter(|&c| c > 0).map_or(super::inferno::REPEAT_FRAMES, |c| c as u32);
                             let (count, base_delay_s) = if skill == super::inferno::INFERNO {
                                 flame_plan.range_frames = super::inferno::inferno_range(i32::from(level.max(1)), sk.param1, sk.param2) as f32;
                                 let dur_ticks = sk.calc2.filter(|&d| d > 0).map_or(16u32, |d| d as u32);
-                                let flames = (dur_ticks / super::inferno::REPEAT_FRAMES).clamp(1, 16);
+                                let flames = (dur_ticks / cadence_ticks).clamp(1, 16);
                                 let release = if mon_lower == "act3hire" {
                                     tables.action_ticks(&mon_lower, "SC").map_or(0.0, |t| t as f32 / CLASSIC_HZ)
                                 } else {
                                     0.0
                                 };
                                 (flames, release)
+                            } else if sk.srvdofunc == 95 {
+                                if let Some(p2) = tables.missile_param2(&mname) {
+                                    let frames = (p2 + i32::from(level.max(1)) - 1).clamp(1, 255);
+                                    flame_plan.range_frames = frames as f32;
+                                }
+                                let dur_ticks = sk.param1.max(1) as u32;
+                                let flames = dur_ticks.div_ceil(cadence_ticks).clamp(1, 16);
+                                let release = match skill {
+                                    317 => 11.0 / CLASSIC_HZ, // seq_baalinferno event frame 11
+                                    323 => 7.0 / CLASSIC_HZ,  // seq_nihlathakarctic event frame 7
+                                    _ => 0.0,
+                                };
+                                (flames, release)
                             } else {
                                 (8u32, 0.0)
                             };
-                            let cadence_s = super::inferno::REPEAT_FRAMES as f32 / CLASSIC_HZ;
+                            let cadence_s = cadence_ticks as f32 / CLASSIC_HZ;
                             for i in 0..count {
                                 units.push(monster_straight_unit(
                                     &flame_plan,
@@ -953,18 +1063,175 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 ));
                             }
                         }
-                        // DiabLight (193): lightning hose stream.
+                        // DiabLight (193): Red Lightning Hose (`SKILLS_SrvSt53_MonInferno` + `SKILLS_SrvDo152_DiabLight`).
+                        // Fires from DISCHTH event frame 9 every `calc3` (2) ticks while `< calc2` (`Param1` = 40):
+                        // frames 9, 11, ..., 41 = 17 missiles with cltdofunc 56 velocity jitter and `hardKillOnDestroy`.
                         152 => {
-                            for i in 0..12 {
-                                units.push(monster_straight_unit(&plan, origin, dir, (i as f32) * (2.0 / CLASSIC_HZ), format!("mon {} diablight {i}", c.monster)));
+                            let first = tables.action_ticks(&mon_lower, "SC").unwrap_or(9);
+                            let duration = sk.param1.max(1) as u32;
+                            let every = sk.calc3.filter(|&v| v > 0).map_or(2u32, |v| v as u32);
+                            let mut hose_plan = plan;
+                            if let Some(p2) = tables.missile_param2(&mname) {
+                                hose_plan.range_frames = (p2 + i32::from(level.max(1)) - 1).clamp(1, 255) as f32;
+                            }
+                            let mut seed = super::diablight::Seed { low: c.monster.wrapping_mul(0x9e37_79b9) ^ (origin[0].to_bits()), high: 666 };
+                            let mut f = first;
+                            let mut idx = 0u32;
+                            loop {
+                                let mut mp = hose_plan.clone();
+                                if super::diablight::jitter_on() {
+                                    let v = super::diablight::client_vel(&mut seed, mp.vel).max(1);
+                                    mp.speed_world_per_s = classic_subtiles_per_frame(v) * 2.0 * CLASSIC_HZ;
+                                }
+                                let mut u = monster_straight_unit(&mp, origin, dir, f as f32 / CLASSIC_HZ, format!("mon {} diablight {idx}", c.monster));
+                                u.hide_at_end = true;
+                                units.push(u);
+                                if f >= duration || idx >= 20 {
+                                    break;
+                                }
+                                f += every;
+                                idx += 1;
                             }
                         }
-                        // DiabWall (197, CASC srvdofunc 102): 3-branch Firestorm trails fanning toward target.
+                        // DiabWall (197, Firestorm, CASC srvdofunc 102): `SKILLS_SrvDo102_DiabWall` spawns `lvl`
+                        // snaking `diabwallmaker` trails (Vel 20, Range capped to 77) dropping stationary `diabwall`
+                        // flames (Range 36) along every cell crossing (`MISSMODE_SrvDo12_DiabWallMaker`).
                         102 | 153 => {
-                            for (idx, a) in [-0.35f32, 0.0, 0.35].into_iter().enumerate() {
-                                let (sa, ca) = a.sin_cos();
-                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
-                                units.push(monster_straight_unit(&plan, origin, d, 0.0, format!("mon {} diabwall {idx}", c.monster)));
+                            let release_s = tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ;
+                            let maker_plan = match resolve_monster_missile(read, &tables, "diabwallmaker", &sk.name, 1.0) {
+                                Some(MonsterMissileSpec::Particle(mp)) => Some(mp),
+                                _ => None,
+                            };
+                            let count = usize::from(level.max(1)).clamp(1, 5);
+                            let caster_cell = world_cell(origin);
+                            let target_cell = world_cell(aim);
+                            let maker_vel = maker_plan.as_ref().map_or(20, |mp| mp.vel.max(1));
+                            let maker_range = maker_plan.as_ref().map_or(80, |mp| mp.range_frames.round() as i32);
+                            let lifetime = (maker_range.max(1) as u32).min(LIFETIME_CAP);
+                            let maker_life_s = lifetime as f32 / CLASSIC_HZ;
+                            let flame_life_s = (plan.range_frames / CLASSIC_HZ).max(0.5);
+                            for idx in 0..count {
+                                let m = super::diabwall::maker(idx, caster_cell, target_cell, lifetime, maker_vel);
+                                if let Some(mp) = &maker_plan {
+                                    let anchor = cell_centre_world(caster_cell, origin[1]);
+                                    units.push(EffectUnit {
+                                        program: mp.program.clone(),
+                                        anchor,
+                                        delay_s: release_s,
+                                        life_s: maker_life_s,
+                                        offset: mp.offset,
+                                        track: None,
+                                        missile_frames: Some((lifetime as f32, CLASSIC_HZ)),
+                                        motion: Arc::new(super::diabwall::MakerMotion { maker: m.clone(), aim: dir }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: mp.light.is_some(),
+                                        label: format!("mon {} diabwallmaker {idx}", c.monster),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
+                                for (k, pos_q16) in super::diabwall::children(&m) {
+                                    let anchor = [
+                                        (pos_q16[0] as f64 / 65536.0 * 2.0) as f32,
+                                        origin[1],
+                                        (pos_q16[1] as f64 / 65536.0 * 2.0) as f32,
+                                    ];
+                                    units.push(EffectUnit {
+                                        program: plan.program.clone(),
+                                        anchor,
+                                        delay_s: release_s + (k + 1) as f32 / CLASSIC_HZ,
+                                        life_s: flame_life_s,
+                                        offset: plan.offset,
+                                        track: None,
+                                        missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: plan.light.is_some(),
+                                        label: format!("mon {} diabwall {idx}_{k}", c.monster),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
+                            }
+                        }
+                        // Diablogeddon (349, srvdofunc 124): Diablo Clone / Uber Diablo Armageddon rocks around caster.
+                        124 if skill == 349 => {
+                            let release_s = tables.action_ticks(&mon_lower, "S3").unwrap_or(12) as f32 / CLASSIC_HZ;
+                            let exp_plan = match resolve_monster_missile(read, &tables, "diablogeddonexplosion", &sk.name, 1.0) {
+                                Some(MonsterMissileSpec::Particle(ep)) => Some(ep),
+                                _ => None,
+                            };
+                            let fire_plan = match resolve_monster_missile(read, &tables, "diablogeddonfire", &sk.name, 1.0) {
+                                Some(MonsterMissileSpec::Particle(fp)) => Some(fp),
+                                _ => None,
+                            };
+                            let offsets: [[f32; 2]; 8] = [
+                                [6.0, 2.0], [-5.0, 5.0], [3.0, -7.0], [-7.0, -3.0],
+                                [9.0, -4.0], [-3.0, 9.0], [4.0, 7.0], [-8.0, 4.0],
+                            ];
+                            let rock_s = (plan.range_frames / CLASSIC_HZ).max(0.5);
+                            for (idx, [ox, oz]) in offsets.into_iter().enumerate() {
+                                let anchor = [origin[0] + ox, origin[1], origin[2] + oz];
+                                let drop_s = release_s + (idx as f32) * 0.45;
+                                units.push(EffectUnit {
+                                    program: plan.program.clone(),
+                                    anchor,
+                                    delay_s: drop_s,
+                                    life_s: rock_s,
+                                    offset: plan.offset,
+                                    track: None,
+                                    missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+                                    motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                    running_for_life: false,
+                                    hide_at_end: false,
+                                    light: plan.light.is_some(),
+                                    label: format!("mon {} diablogeddon rock {idx}", c.monster),
+                                    host_ints: Vec::new(),
+                                    seed: None,
+                                    policies: Vec::new(),
+                                });
+                                if let Some(ep) = &exp_plan {
+                                    units.push(EffectUnit {
+                                        program: ep.program.clone(),
+                                        anchor,
+                                        delay_s: drop_s + rock_s,
+                                        life_s: (ep.range_frames / CLASSIC_HZ).max(0.45),
+                                        offset: ep.offset,
+                                        track: None,
+                                        missile_frames: Some((ep.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: ep.light.is_some(),
+                                        label: format!("mon {} diablogeddon exp {idx}", c.monster),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
+                                if let Some(fp) = &fire_plan {
+                                    units.push(EffectUnit {
+                                        program: fp.program.clone(),
+                                        anchor,
+                                        delay_s: drop_s + rock_s,
+                                        life_s: (fp.range_frames / CLASSIC_HZ).max(1.2),
+                                        offset: fp.offset,
+                                        track: None,
+                                        missile_frames: Some((fp.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: fp.light.is_some(),
+                                        label: format!("mon {} diablogeddon fire {idx}", c.monster),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
                             }
                         }
                         // Stationary ground bursts at target (Curse AoE 30/112, Nihlathak Corpse Explosion 55, Baal Taunt 284, Baal CE/Spawn 140/141/143)
@@ -988,8 +1255,57 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 seed: None,
                                 policies: Vec::new(),
                             });
+                            // Nihlathak Corpse Explosion (351, srvdofunc 55): also emit `cltmissileb` (`explodingarrowexp`
+                            // with `"Corpse Explosion"` skill filter) alongside `corpseexplosion` guts.
+                            if skill == 351 {
+                                if let Some(b_name) = sk.cltmissileb.as_deref()
+                                    && let Some(MonsterMissileSpec::Particle(bp)) = resolve_monster_missile(read, &tables, b_name, "Corpse Explosion", 1.0)
+                                {
+                                    units.push(EffectUnit {
+                                        program: bp.program.clone(),
+                                        anchor: aim,
+                                        delay_s: 0.0,
+                                        life_s: (bp.range_frames / CLASSIC_HZ).max(0.45),
+                                        offset: bp.offset,
+                                        track: None,
+                                        missile_frames: Some((bp.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: bp.light.is_some(),
+                                        label: format!("mon {} {} blast", c.monster, sk.name),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
+                            }
+                            // Baal Defense Curse (309) & Blood Mana (310): also emit `cltmissilec` (`cursecast`) on caster.
+                            if matches!(skill, 309 | 310) {
+                                if let Some(c_name) = sk.cltmissilec.as_deref()
+                                    && let Some(MonsterMissileSpec::Particle(cp)) = resolve_monster_missile(read, &tables, c_name, &sk.name, 1.0)
+                                {
+                                    units.push(EffectUnit {
+                                        program: cp.program.clone(),
+                                        anchor: origin,
+                                        delay_s: 0.0,
+                                        life_s: (cp.range_frames / CLASSIC_HZ).max(0.45),
+                                        offset: cp.offset,
+                                        track: None,
+                                        missile_frames: Some((cp.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: cp.light.is_some(),
+                                        label: format!("mon {} {} cast", c.monster, sk.name),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
+                            }
                         }
-                        // Baal Taunt (284, srvdofunc 28): stationary poison/lightning taunt burst at aim.
+                        // Baal Taunt (284, srvdofunc 28): poison + lightning taunt burst at aim.
                         28 if skill == 284 => {
                             units.push(EffectUnit {
                                 program: plan.program.clone(),
@@ -1008,16 +1324,45 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 seed: None,
                                 policies: Vec::new(),
                             });
+                            if let Some(MonsterMissileSpec::Particle(lp)) = resolve_monster_missile(read, &tables, "baal taunt lightning trail", "Baal Taunt", 1.0) {
+                                units.push(EffectUnit {
+                                    program: lp.program.clone(),
+                                    anchor: aim,
+                                    delay_s: 0.16,
+                                    life_s: (lp.range_frames / CLASSIC_HZ).max(0.5),
+                                    offset: lp.offset,
+                                    track: None,
+                                    missile_frames: Some((lp.range_frames, CLASSIC_HZ)),
+                                    motion: Arc::new(Fixed { dir }),
+                                    running_for_life: false,
+                                    hide_at_end: false,
+                                    light: lp.light.is_some(),
+                                    label: format!("mon {} {} lightning", c.monster, sk.name),
+                                    host_ints: Vec::new(),
+                                    seed: None,
+                                    policies: Vec::new(),
+                                });
+                            }
                         }
-                        // Mephisto Blizzard (59) & Hierophant MonBlizzard (205, srvdofunc 28): falling `blizzard1` shards around target aim.
+                        // Mephisto Blizzard (59) & Hierophant MonBlizzard (205, srvdofunc 28): falling `blizzard1` shards
+                        // + `blizzardexplode1` impact bursts around target aim.
                         28 if matches!(skill, 59 | 205) => {
+                            let release_s = if mon_lower.contains("mephisto") {
+                                tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ
+                            } else {
+                                0.0
+                            };
+                            let exp_plan = match resolve_monster_missile(read, &tables, "blizzardexplode1", &sk.name, 1.0) {
+                                Some(MonsterMissileSpec::Particle(ep)) => Some(ep),
+                                _ => None,
+                            };
                             let offsets = [
                                 [0.0f32, 0.0], [-4.5, -2.5], [4.5, -2.0], [-3.0, 4.0],
                                 [3.5, 3.5], [-6.0, 1.0], [5.5, -4.0], [0.5, -5.5],
                             ];
                             let shard_s = (plan.range_frames / CLASSIC_HZ).max(0.36);
                             for (idx, [ox, oz]) in offsets.into_iter().enumerate() {
-                                let delay_s = (idx as f32) * 0.16;
+                                let delay_s = release_s + (idx as f32) * 0.16;
                                 let anchor = [aim[0] + ox, aim[1], aim[2] + oz];
                                 units.push(EffectUnit {
                                     program: plan.program.clone(),
@@ -1036,6 +1381,25 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                     seed: None,
                                     policies: Vec::new(),
                                 });
+                                if let Some(ep) = &exp_plan {
+                                    units.push(EffectUnit {
+                                        program: ep.program.clone(),
+                                        anchor,
+                                        delay_s: delay_s + shard_s * 0.7,
+                                        life_s: (ep.range_frames / CLASSIC_HZ).max(0.35),
+                                        offset: ep.offset,
+                                        track: None,
+                                        missile_frames: Some((ep.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir: [0.0, 0.0, 1.0] }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: ep.light.is_some(),
+                                        label: format!("mon {} blizzard exp {idx}", c.monster),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
                             }
                         }
                         // VampireMeteor (171): ground indicator at target + falling meteor impact.
@@ -1078,7 +1442,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 });
                             }
                         }
-                        // ord32 / ord33: Imp Teleport (330, Nihlathak), Ancient Barbarian Shout (138), and
+                        // Imp Teleport (330, Nihlathak), Ancient Barbarian Shout (138), and
                         // Act V Barbarian Hireling Battle Cry (146) stationary bursts at origin.
                         _ if matches!(skill, 138 | 146 | 330) => {
                             units.push(EffectUnit {
@@ -1103,15 +1467,45 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // AndyPoisonBolt 201, VampireFireball 169, VampireMissile 333, PrimeLightning 185, ZakarumLightning 332,
                         // PrimeSpike 189, PrimePoisonball 191, FingerMageSpider 196, MonBoneSpirit 211, MephistoMissile 334,
                         // DoomKnightMissile 335, MonFire/Cold/Exploding/FreezingArrow 340..343, SuccubusBolt 345, ShamanIce 348, etc.).
-                        // Fallen Shaman sequence casts (seq_shamanresurrect -> mode A2, FSA2HTH event 2 at frame 12) delay
-                        // launch to the sequence action frame so both ordinary and revived Shamans align visually and audibly.
                         _ => {
                             let delay_s = if mon_lower.starts_with("fallenshaman") && matches!(skill, 160 | 348 | 355) {
                                 tables.action_ticks(&mon_lower, "A2").map_or(0.0, |t| t as f32 / CLASSIC_HZ)
+                            } else if skill == 201 {
+                                tables.action_ticks(&mon_lower, "A1").unwrap_or(9) as f32 / CLASSIC_HZ
+                            } else if matches!(skill, 185 | 334) {
+                                tables.action_ticks(&mon_lower, "A2").unwrap_or(0) as f32 / CLASSIC_HZ
                             } else {
                                 0.0
                             };
                             units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
+                            // Mephisto Skull Missile (334): emit its `ExplosionMissile` (`mephistoexplosion`) at impact.
+                            if skill == 334 && plan.speed_world_per_s > 0.0 {
+                                if let Some(exp_name) = plan.explosion.as_deref()
+                                    && let Some(MonsterMissileSpec::Particle(ep)) = resolve_monster_missile(read, &tables, exp_name, &sk.name, 1.0)
+                                {
+                                    let max_dist = plan.speed_world_per_s * (plan.range_frames / CLASSIC_HZ);
+                                    let travel_dist = len.clamp(2.0, max_dist);
+                                    let travel_s = travel_dist / plan.speed_world_per_s;
+                                    let hit_pos = [origin[0] + dir[0] * travel_dist, origin[1], origin[2] + dir[2] * travel_dist];
+                                    units.push(EffectUnit {
+                                        program: ep.program.clone(),
+                                        anchor: hit_pos,
+                                        delay_s: delay_s + travel_s,
+                                        life_s: (ep.range_frames / CLASSIC_HZ).max(0.4),
+                                        offset: ep.offset,
+                                        track: None,
+                                        missile_frames: Some((ep.range_frames, CLASSIC_HZ)),
+                                        motion: Arc::new(Fixed { dir }),
+                                        running_for_life: false,
+                                        hide_at_end: false,
+                                        light: ep.light.is_some(),
+                                        label: format!("mon {} {} impact", c.monster, sk.name),
+                                        host_ints: Vec::new(),
+                                        seed: None,
+                                        policies: Vec::new(),
+                                    });
+                                }
+                            }
                         }
                     },
                 }
@@ -1515,6 +1909,7 @@ pub fn trap_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path:
     let read = |rel: &str| d2r_assets::gamefiles::read_under(&legacy, rel).map_err(|e| format!("{rel}: {e}"));
     monster_projectiles_frame(s, root_path, &read);
     super::andariel::frame(s, root_path, &read); // Andariel death control units
+    super::boss_deaths::frame(s, root_path, &read); // Boss death control units
     super::suicide::frame(s, root_path, &read); // Suicide minion explosion units
     let casts: Vec<TrapCast> = std::mem::take(&mut *QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
     if casts.is_empty() || !on() {
