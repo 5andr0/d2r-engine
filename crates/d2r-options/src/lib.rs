@@ -343,6 +343,12 @@ impl Store {
 
     /// Effective value: env override, else the held value, else the built-in default.
     pub fn get(&self, id: &str) -> Value {
+        if id == video::ids::GRAPHICS_PRESET && self.def(id).is_some() {
+            if self.values.get(id).and_then(Value::as_str) == Some("custom") {
+                return Value::from("custom");
+            }
+            return Value::from(video::detect_graphics_preset(self));
+        }
         let Some(d) = self.def(id) else { return self.unknown.get(id).cloned().unwrap_or(Value::Null) };
         self.env.get(id).or_else(|| self.values.get(id)).cloned().unwrap_or_else(|| d.default.clone())
     }
@@ -376,10 +382,36 @@ impl Store {
     pub fn set(&mut self, id: &str, v: Value) -> bool {
         let Some(d) = self.def(id).cloned() else { return false };
         let Some(v) = check(d.kind, &v) else { return false };
+        if id == video::ids::GRAPHICS_PRESET {
+            let old_preset = self.get(id);
+            let mut changed = false;
+            if let Some(entries) = v.as_str().and_then(video::graphics_preset_values) {
+                for (row_id, row_val) in entries {
+                    let row_old = self.get(row_id);
+                    self.env.remove(row_id);
+                    self.values.insert(row_id.to_string(), Value::from(row_val));
+                    if self.note_if_changed(row_id, &row_old) {
+                        changed = true;
+                    }
+                }
+                self.env.remove(id);
+                self.values.remove(id);
+            } else {
+                self.env.remove(id);
+                self.values.insert(id.to_string(), v);
+            }
+            return self.note_if_changed(id, &old_preset) || changed;
+        }
+        let old_preset = video::GRAPHICS_PRESET_ROWS.contains(&id).then(|| self.get(video::ids::GRAPHICS_PRESET));
         let old = self.get(id);
         self.env.remove(id);
         self.values.insert(id.to_string(), v);
-        self.note_if_changed(id, &old)
+        let changed = self.note_if_changed(id, &old);
+        if let Some(old_preset) = old_preset {
+            self.values.remove(video::ids::GRAPHICS_PRESET);
+            self.note_if_changed(video::ids::GRAPHICS_PRESET, &old_preset);
+        }
+        changed
     }
 
     /// Back to the built-in default (in RAM).

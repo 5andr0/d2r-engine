@@ -464,6 +464,7 @@ impl Options {
                     if s.source(store::gameplay::ids::OFFLINE_DIFFICULTY_SCALING) != store::Source::Env {
                         s.set_default(store::gameplay::ids::OFFLINE_DIFFICULTY_SCALING);
                     }
+                    s.set_default(store::gameplay::ids::DIFFICULTY_SCALING_AUTO);
                 }
             }
             Page::Video | Page::Gameplay | Page::Viewer => {
@@ -941,7 +942,8 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
             // The Color Blind Strength row (no game row of that name) follows the game's
             // Color Blind row, as the two controls sit together on the game's calibration panel
             let (strength, other): (Rows, Rows) = table_rows(ui, GAMEPLAY).into_iter().partition(|(name, _)| name == "Row ColorBlindStrength");
-            let (item_level, mut other): (Rows, Rows) = other.into_iter().partition(|(name, _)| name == "Row ShowItemLevel");
+            let (item_level, other): (Rows, Rows) = other.into_iter().partition(|(name, _)| name == "Row ShowItemLevel");
+            let (scaling_auto, mut other): (Rows, Rows) = other.into_iter().partition(|(name, _)| name == "Row DifficultyScalingAuto");
             // Only the client has a separate unfiltered reveal action.
             if !o.client_hosted() {
                 other.retain(|(name, _)| name != "Row UnfilteredItemNameDisplayMode");
@@ -950,6 +952,10 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
             if o.client_hosted() {
                 let after = rows.iter().position(|(name, _)| name == "Row ItemNameDisplayMode").map_or(rows.len(), |i| i + 1);
                 rows.splice(after..after, item_level);
+                if store::gameplay::read_by_owner(store::gameplay::ids::OFFLINE_DIFFICULTY_SCALING) {
+                    let before_scaling = rows.iter().position(|(name, _)| name == "Row OfflineDifficultyScaling").unwrap_or(rows.len());
+                    rows.splice(before_scaling..before_scaling, scaling_auto);
+                }
             }
             let after = rows.iter().position(|(name, _)| name == "Row ColorBlindCalibration").map_or(rows.len(), |i| i + 1);
             rows.splice(after..after, strength);
@@ -1036,6 +1042,15 @@ fn all_rows(ui: &Ui, o: &Options, file: &str) -> Rows {
                     }
                 }
             }
+            if o.client_hosted() {
+                if let Some(auto_row) = difficulty_scaling_auto_row(&rows) {
+                    let before_scaling = rows
+                        .iter()
+                        .position(|(name, _)| name == "Row OfflineDifficultyScaling")
+                        .unwrap_or(rows.len());
+                    rows.splice(before_scaling..before_scaling, [auto_row]);
+                }
+            }
             let tcpip = tcpip_rows(&rows);
             rows.extend(tcpip);
             rows
@@ -1080,6 +1095,30 @@ fn tcpip_rows(rows: &Rows) -> Rows {
     .into_iter()
     .flatten()
     .collect()
+}
+
+/// Authored Automatic Difficulty Scaling toggle row for Online Game Settings, cloned from an installed toggle row.
+fn difficulty_scaling_auto_row(rows: &Rows) -> Option<(String, Vec<(String, String, Value)>)> {
+    let (_, mut ws) = rows
+        .iter()
+        .find(|(n, _)| n == "Row AllowBnetFriendsJoin" || n == "Row OfflineDesecratedZonesEnabled")
+        .cloned()?;
+    for (ty, wname, f) in ws.iter_mut() {
+        let Value::Object(m) = f else { continue };
+        if ty == "TextBoxWidget" {
+            m.insert("text".into(), Value::from("Automatic Difficulty Scaling"));
+            *wname = "DifficultyScalingAutoText".to_string();
+        } else if ty == "ToggleButtonWidget" {
+            *wname = "DifficultyScalingAuto".to_string();
+            m.remove("applies");
+            m.insert("optionId".into(), Value::from(store::gameplay::ids::DIFFICULTY_SCALING_AUTO));
+            m.insert(
+                "tooltipString".into(),
+                Value::from("Automatically match actual player count. Uncheck or adjust the Difficulty Scaling slider below to set a custom /players 1-8 value."),
+            );
+        }
+    }
+    Some(("Row DifficultyScalingAuto".to_string(), ws))
 }
 
 fn table_rows(ui: &Ui, file: &str) -> Rows {
@@ -1403,6 +1442,11 @@ fn row_note(o: &Options, f: &Value, st: &store::record::Status) -> Option<String
         if let Some(n) = store::video::note(&s, id) {
             return Some(n);
         }
+        if o.client_hosted() {
+            if let Some(n) = store::gameplay::note(&s, id) {
+                return Some(n);
+            }
+        }
         if let Some(n) = f.get("note").and_then(Value::as_str) {
             // viewer extension (AUTHORED): e.g. a stored value whose owner does not read it yet
             return Some(n.to_string());
@@ -1587,7 +1631,14 @@ fn recording_page(ui: &mut Ui, o: &mut Options, file: &str) {
                         if ui.slider(&wid, &p, r, &mut v, range, inc, !locked) {
                             changed = true;
                             if let Ok(mut s) = o.store.write() {
-                                s.set(id, Value::from(v));
+                                if id == store::gameplay::ids::OFFLINE_DIFFICULTY_SCALING && o.client_hosted() {
+                                    store::gameplay::set_difficulty_scaling(
+                                        &mut s,
+                                        store::gameplay::DifficultyScaling::Custom(v as u8),
+                                    );
+                                } else {
+                                    s.set(id, Value::from(v));
+                                }
                             }
                         }
                     }
@@ -2697,6 +2748,71 @@ mod tests {
         for w in ["Background", "Anchor", "Title", "CloseButton", "SettingsBackground", "ActionButtonsTable", "AcceptButton", "DefaultButton", "CancelButton", "ReloadButton"] {
             assert!(jsonc::find(&v, w).is_some(), "{w}");
         }
+    }
+
+    #[test]
+    fn graphics_preset_row_has_five_retail_states_and_transitions_with_options_lifecycle() {
+        let (_, text) = crate::assets::OWN_LAYOUTS.iter().find(|(n, _)| *n == VIDEO).expect("video layout");
+        let layout = jsonc::parse(text).expect("parses");
+        let row = jsonc::find(&layout, "Row GraphicPresets").expect("Row GraphicPresets");
+        let carousel = jsonc::find(row, "GraphicPresets").expect("GraphicPresets carousel");
+        assert_eq!(
+            carousel["fields"]["states"],
+            serde_json::json!(["@Low", "@Medium", "@High", "@VeryHigh", "@Custom"])
+        );
+        assert_eq!(
+            carousel["fields"]["values"],
+            serde_json::json!(["low", "medium", "high", "very-high", "custom"])
+        );
+        assert_eq!(carousel["fields"]["wrapAround"], serde_json::json!(false));
+
+        let (mut options, shared) = mem_options();
+        options.begin_edit();
+        {
+            let mut s = shared.write().unwrap();
+            assert!(store::video::apply_graphics_preset(&mut s, "high"));
+        }
+        assert!(options.dirty());
+        assert_eq!(shared.read().unwrap().get(store::video::ids::GRAPHICS_PRESET), Value::from("high"));
+        options.apply();
+        assert!(!options.dirty());
+
+        // Editing one individual graphics setting transitions preset to Custom; Discard returns to High.
+        shared.write().unwrap().set(store::video::ids::SHADOW_QUALITY, Value::from("low"));
+        assert_eq!(shared.read().unwrap().get(store::video::ids::GRAPHICS_PRESET), Value::from("custom"));
+        options.discard();
+        assert_eq!(shared.read().unwrap().get(store::video::ids::GRAPHICS_PRESET), Value::from("high"));
+        assert_eq!(shared.read().unwrap().get(store::video::ids::SHADOW_QUALITY), Value::from("high"));
+    }
+
+    #[test]
+    fn difficulty_scaling_auto_and_slider_options_lifecycle() {
+        use store::gameplay::{self, DifficultyScaling, ids};
+
+        let (_, text) = crate::assets::OWN_LAYOUTS.iter().find(|(n, _)| *n == GAMEPLAY).expect("gameplay layout");
+        let layout = jsonc::parse(text).expect("parses");
+        let auto_row = jsonc::find(&layout, "Row DifficultyScalingAuto").expect("Row DifficultyScalingAuto");
+        let toggle = jsonc::find(auto_row, "DifficultyScalingAuto").expect("DifficultyScalingAuto toggle");
+        assert_eq!(toggle["fields"]["optionId"], ids::DIFFICULTY_SCALING_AUTO);
+
+        let (mut options, shared) = mem_options();
+        options.begin_edit();
+        assert_eq!(gameplay::difficulty_scaling(&shared.read().unwrap()), DifficultyScaling::Auto);
+
+        {
+            let mut s = shared.write().unwrap();
+            gameplay::set_difficulty_scaling(&mut s, DifficultyScaling::Custom(6));
+        }
+        assert!(options.dirty());
+        assert_eq!(gameplay::difficulty_scaling(&shared.read().unwrap()), DifficultyScaling::Custom(6));
+        options.apply();
+        assert!(!options.dirty());
+
+        // Reset Gameplay defaults returns to Auto + slider 1; Discard returns to applied Custom(6).
+        options.defaults(Page::Gameplay);
+        assert_eq!(gameplay::difficulty_scaling(&shared.read().unwrap()), DifficultyScaling::Auto);
+        options.discard();
+        assert_eq!(gameplay::difficulty_scaling(&shared.read().unwrap()), DifficultyScaling::Custom(6));
     }
 }
 

@@ -36,6 +36,8 @@ pub mod ids {
     /// Window mode (viewer `--window`: windowed / fullscreen = borderless at the monitor size). No env: the
     /// viewer applies a stored value at start when the command line gives no `--window` ([`stored_window_mode`]).
     pub const WINDOW_MODE: &str = "video.window_mode";
+    /// Graphics Quality preset selector (`Low` / `Medium` / `High` / `Very High` / `Custom`).
+    pub const GRAPHICS_PRESET: &str = "video.graphics_preset";
     /// Original texture detail tier, applied during resource loading at startup.
     pub const CHARACTER_DETAIL: &str = "video.character_detail";
     pub const ENVIRONMENT_DETAIL: &str = "video.environment_detail";
@@ -81,6 +83,101 @@ pub fn stored_window_mode(s: &Store) -> Option<&'static str> {
     }
     let v = s.get(ids::WINDOW_MODE);
     WINDOW_MODE.iter().copied().find(|w| v.as_str() == Some(*w))
+}
+
+/// Graphics Quality presets in exact retail order (`Custom` rightmost).
+pub const GRAPHICS_PRESET: &[&str] = &["low", "medium", "high", "very-high", "custom"];
+
+/// Individual graphics quality option ids controlled by the Graphics Quality preset table.
+pub const GRAPHICS_PRESET_ROWS: &[&str] = &[
+    ids::TEXTURE_QUALITY,
+    ids::TEXTURE_ANISOTROPY,
+    ids::AMBIENT_OCCLUSION,
+    ids::CHARACTER_DETAIL,
+    ids::ENVIRONMENT_DETAIL,
+    ids::TRANSPARENCY_QUALITY,
+    ids::SHADOW_QUALITY,
+    ids::ANTI_ALIASING,
+    ids::VFX_QUALITY,
+    ids::VFX_LIGHTING_QUALITY,
+];
+
+/// Preset values for each named Graphics Quality tier (`low`, `medium`, `high`, `very-high`).
+/// Returns `None` for `"custom"` or unknown names.
+pub fn graphics_preset_values(preset: &str) -> Option<[(&'static str, &'static str); 10]> {
+    match preset {
+        "low" => Some([
+            (ids::TEXTURE_QUALITY, "low"),
+            (ids::TEXTURE_ANISOTROPY, "1x"),
+            (ids::AMBIENT_OCCLUSION, "off"),
+            (ids::CHARACTER_DETAIL, "low"),
+            (ids::ENVIRONMENT_DETAIL, "low"),
+            (ids::TRANSPARENCY_QUALITY, "high"),
+            (ids::SHADOW_QUALITY, "low"),
+            (ids::ANTI_ALIASING, "off"),
+            (ids::VFX_QUALITY, "low"),
+            (ids::VFX_LIGHTING_QUALITY, "low"),
+        ]),
+        "medium" => Some([
+            (ids::TEXTURE_QUALITY, "medium"),
+            (ids::TEXTURE_ANISOTROPY, "1x"),
+            (ids::AMBIENT_OCCLUSION, "off"),
+            (ids::CHARACTER_DETAIL, "medium"),
+            (ids::ENVIRONMENT_DETAIL, "medium"),
+            (ids::TRANSPARENCY_QUALITY, "high"),
+            (ids::SHADOW_QUALITY, "medium"),
+            (ids::ANTI_ALIASING, "smaa-1x"),
+            (ids::VFX_QUALITY, "medium"),
+            (ids::VFX_LIGHTING_QUALITY, "medium"),
+        ]),
+        "high" => Some([
+            (ids::TEXTURE_QUALITY, "high"),
+            (ids::TEXTURE_ANISOTROPY, "2x"),
+            (ids::AMBIENT_OCCLUSION, "high"),
+            (ids::CHARACTER_DETAIL, "high"),
+            (ids::ENVIRONMENT_DETAIL, "high"),
+            (ids::TRANSPARENCY_QUALITY, "high"),
+            (ids::SHADOW_QUALITY, "high"),
+            (ids::ANTI_ALIASING, "smaa-t2x"),
+            (ids::VFX_QUALITY, "high"),
+            (ids::VFX_LIGHTING_QUALITY, "high"),
+        ]),
+        "very-high" => Some([
+            (ids::TEXTURE_QUALITY, "veryhigh"),
+            (ids::TEXTURE_ANISOTROPY, "16x"),
+            (ids::AMBIENT_OCCLUSION, "very-high"),
+            (ids::CHARACTER_DETAIL, "veryhigh"),
+            (ids::ENVIRONMENT_DETAIL, "veryhigh"),
+            (ids::TRANSPARENCY_QUALITY, "very-high"),
+            (ids::SHADOW_QUALITY, "very-high"),
+            (ids::ANTI_ALIASING, "smaa-t2x"),
+            (ids::VFX_QUALITY, "very-high"),
+            (ids::VFX_LIGHTING_QUALITY, "high"),
+        ]),
+        _ => None,
+    }
+}
+
+/// Returns the named Graphics Quality preset whose table matches every individual graphics setting in `s`,
+/// or `"custom"` when no named preset matches.
+pub fn detect_graphics_preset(s: &Store) -> &'static str {
+    for preset in ["low", "medium", "high", "very-high"] {
+        if let Some(entries) = graphics_preset_values(preset) {
+            if entries.iter().all(|(id, expected)| s.get(id).as_str() == Some(*expected)) {
+                return preset;
+            }
+        }
+    }
+    "custom"
+}
+
+/// Applies a named Graphics Quality preset (`low` / `medium` / `high` / `very-high`) to all individual quality
+/// settings, or selects `"custom"` without altering individual settings.
+pub fn apply_graphics_preset(s: &mut Store, preset: &str) -> bool {
+    if !GRAPHICS_PRESET.contains(&preset) {
+        return false;
+    }
+    s.set(ids::GRAPHICS_PRESET, Value::from(preset))
 }
 
 pub const DLSS_SR: &[&str] = &["off", "quality", "balanced", "performance", "ultra-performance"];
@@ -134,6 +231,7 @@ pub fn defs() -> Vec<Def> {
         Def { id: ids::AMBIENT_OCCLUSION, kind: Kind::Word(AMBIENT_OCCLUSION), default: json!("very-high"), env: Some("D2R_AMBIENT_OCCLUSION") },
         Def { id: ids::PERSPECTIVE, kind: Kind::Bool, default: json!(false), env: Some("D2R_PERSPECTIVE") },
         Def { id: ids::WINDOW_MODE, kind: Kind::Word(WINDOW_MODE), default: json!("windowed"), env: None },
+        Def { id: ids::GRAPHICS_PRESET, kind: Kind::Word(GRAPHICS_PRESET), default: json!("custom"), env: None },
         Def { id: ids::TEXTURE_QUALITY, kind: Kind::Word(TEXTURE_QUALITY), default: json!("veryhigh"), env: Some("D2R_TEXTURE_QUALITY") },
         Def { id: ids::TEXTURE_ANISOTROPY, kind: Kind::Word(TEXTURE_ANISOTROPY), default: json!("16x"), env: Some("D2R_TEXTURE_ANISOTROPY") },
         Def { id: ids::CHARACTER_DETAIL, kind: Kind::Word(TEXTURE_QUALITY), default: json!("veryhigh"), env: Some("D2R_CHARACTER_DETAIL") },
@@ -719,5 +817,62 @@ mod tests {
             }
         }
         assert_eq!(vfx_lighting_word(4), None);
+    }
+
+    #[test]
+    fn graphics_presets_apply_and_transition_to_custom_on_any_individual_edit() {
+        assert_eq!(GRAPHICS_PRESET, &["low", "medium", "high", "very-high", "custom"]);
+
+        // Fresh default store doesn't match any single named preset -> Custom.
+        let mut s = store(None, &[]);
+        assert_eq!(s.get(ids::GRAPHICS_PRESET), json!("custom"));
+        assert_eq!(detect_graphics_preset(&s), "custom");
+
+        // Apply each named preset and verify every controlled quality setting matches its table.
+        for preset in ["low", "medium", "high", "very-high"] {
+            assert!(apply_graphics_preset(&mut s, preset), "apply {preset}");
+            assert_eq!(s.get(ids::GRAPHICS_PRESET), json!(preset), "selected {preset}");
+            assert_eq!(detect_graphics_preset(&s), preset);
+            let entries = graphics_preset_values(preset).unwrap();
+            for (row_id, expected) in entries {
+                assert_eq!(s.get(row_id), json!(expected), "{preset} -> {row_id}");
+            }
+
+            // Editing ANY individual graphics quality setting must auto-transition preset to Custom.
+            for (row_id, expected) in entries {
+                assert!(apply_graphics_preset(&mut s, preset));
+                let def = defs().into_iter().find(|d| d.id == row_id).unwrap();
+                let crate::Kind::Word(words) = def.kind else { panic!("{row_id} not a Word option") };
+                let alt = words.iter().copied().find(|w| *w != expected).unwrap();
+                assert!(s.set(row_id, json!(alt)), "edit {row_id} from {expected} to {alt}");
+                assert_eq!(
+                    s.get(ids::GRAPHICS_PRESET),
+                    json!("custom"),
+                    "editing {row_id} from {preset} must switch preset to custom"
+                );
+            }
+        }
+
+        // Selecting Custom explicitly keeps individual settings untouched.
+        assert!(apply_graphics_preset(&mut s, "high"));
+        assert!(apply_graphics_preset(&mut s, "custom"));
+        assert_eq!(s.get(ids::GRAPHICS_PRESET), json!("custom"));
+        assert_eq!(s.get(ids::SHADOW_QUALITY), json!("high"));
+        assert_eq!(s.get(ids::TEXTURE_ANISOTROPY), json!("2x"));
+
+        // Save/reload preserves named presets automatically from individual settings.
+        assert!(apply_graphics_preset(&mut s, "medium"));
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert_eq!(s.get(ids::GRAPHICS_PRESET), json!("medium"));
+        assert_eq!(s.get(ids::SHADOW_QUALITY), json!("medium"));
+
+        // Loading mismatched settings shows Custom even if the file stored a stale named preset.
+        let mismatched = r#"{"format":"d2rvs-options","version":2,"options":{"video.graphics_preset":"high","video.shadow_quality":"low","video.character_detail":"veryhigh"}}"#;
+        let loaded = store(Some(mismatched), &[]);
+        assert_eq!(loaded.get(ids::GRAPHICS_PRESET), json!("custom"));
+
+        // Invalid preset name is refused.
+        assert!(!apply_graphics_preset(&mut s, "ultra"));
     }
 }

@@ -87,6 +87,8 @@ pub mod ids {
     pub const SKILL_BINDINGS: &str = "gameplay.skill_bindings";
     /// "Offline Difficulty Scaling" = the offline player count 1..8 ([`super::players`] for monster).
     pub const OFFLINE_DIFFICULTY_SCALING: &str = "gameplay.offline_difficulty_scaling";
+    /// Automatic difficulty scaling (match actual player count instead of a custom `/players 1..8` value).
+    pub const DIFFICULTY_SCALING_AUTO: &str = "gameplay.difficulty_scaling_auto";
     /// The original "Color Blind Mode" (SOURCE `colorblindcalibrationpanelhd.json` carousel
     /// `ColorBlindMode`, states ColorBlindNormal / Protan / Deutran / Tritan, `SetColorBlindMode`; the game opens that
     /// panel from `Row ColorBlindCalibration` in its Accessibility section). Words = the client's values 0..3
@@ -121,6 +123,73 @@ pub mod ids {
 /// Offline Difficulty Scaling range (STATIC validator + OFFICIAL patch 2.3) and default (STATIC registration getter).
 pub const PLAYERS_MIN: i64 = 1;
 pub const PLAYERS_MAX: i64 = 8;
+
+/// Effective monster difficulty scaling mode: automatic (match actual player count) or custom (`1..=8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DifficultyScaling {
+    /// Match actual player count in the game (`/players auto`, `/players 0`, `/players reset`).
+    Auto,
+    /// Scale monster difficulty to a custom player count (`1..=8`).
+    Custom(u8),
+}
+
+/// Reads the current monster difficulty scaling mode from `s`.
+pub fn difficulty_scaling(s: &Store) -> DifficultyScaling {
+    if s.get_bool(ids::DIFFICULTY_SCALING_AUTO) {
+        DifficultyScaling::Auto
+    } else {
+        DifficultyScaling::Custom(
+            s.get_i64(ids::OFFLINE_DIFFICULTY_SCALING)
+                .clamp(PLAYERS_MIN, PLAYERS_MAX) as u8,
+        )
+    }
+}
+
+/// Applies `scaling` to `s`: `Auto` enables automatic scaling while preserving the last custom slider value;
+/// `Custom(n)` disables automatic scaling and sets the slider value to `n.clamp(1, 8)`.
+pub fn set_difficulty_scaling(s: &mut Store, scaling: DifficultyScaling) -> bool {
+    match scaling {
+        DifficultyScaling::Auto => s.set(ids::DIFFICULTY_SCALING_AUTO, json!(true)),
+        DifficultyScaling::Custom(n) => {
+            let clamped = i64::from(n).clamp(PLAYERS_MIN, PLAYERS_MAX);
+            let a = s.set(ids::DIFFICULTY_SCALING_AUTO, json!(false));
+            let b = s.set(ids::OFFLINE_DIFFICULTY_SCALING, json!(clamped));
+            a || b
+        }
+    }
+}
+
+/// Server-reported active effective player count (`1..=8`), or `0` when unknown/not in a game.
+static EFFECTIVE_PLAYERS: AtomicU8 = AtomicU8::new(0);
+
+/// Publishes the server-reported active effective player count (`1..=8`), or `0` to clear.
+pub fn set_effective_players(count: u8) {
+    let clamped = if (1..=8).contains(&count) { count } else { 0 };
+    EFFECTIVE_PLAYERS.store(clamped, Ordering::Relaxed);
+}
+
+/// Returns the server-reported active effective player count (`1..=8`), if known.
+pub fn effective_players() -> Option<u8> {
+    let n = EFFECTIVE_PLAYERS.load(Ordering::Relaxed);
+    (1..=8).contains(&n).then_some(n)
+}
+
+/// Explanatory row note for Gameplay difficulty scaling controls when hosted by a connected client.
+pub fn note(s: &Store, id: &str) -> Option<String> {
+    match id {
+        ids::OFFLINE_DIFFICULTY_SCALING if s.get_bool(ids::DIFFICULTY_SCALING_AUTO) => {
+            if let Some(n) = effective_players() {
+                let unit = if n == 1 { "player" } else { "players" };
+                Some(format!(
+                    "Automatic scaling active (currently {n} {unit}); move slider to set custom /players 1-8"
+                ))
+            } else {
+                Some("Automatic scaling active (matches actual player count); move slider to set custom /players 1-8".into())
+            }
+        }
+        _ => None,
+    }
+}
 /// 0 until the first [`publish`].
 static PLAYERS: AtomicU8 = AtomicU8::new(0);
 static PLAYERS_READ: AtomicBool = AtomicBool::new(false);
@@ -284,6 +353,7 @@ pub fn defs() -> Vec<Def> {
         Def { id: ids::QUICK_CAST, kind: Kind::Bool, default: json!(false), env: None },
         Def { id: ids::SKILL_BINDINGS, kind: Kind::Bool, default: json!(true), env: None },
         Def { id: ids::OFFLINE_DIFFICULTY_SCALING, kind: Kind::Int { min: PLAYERS_MIN, max: PLAYERS_MAX }, default: json!(1), env: Some("D2R_PLAYERS") },
+        Def { id: ids::DIFFICULTY_SCALING_AUTO, kind: Kind::Bool, default: json!(true), env: None },
         // STATIC descriptors (mode 0..3 default 0, strength 0..100 default 100; host Settings.json 0 / 100)
         Def { id: ids::COLOR_BLIND_MODE, kind: Kind::Word(COLOR_BLIND_MODE), default: json!("normal"), env: Some("D2R_COLOR_BLIND_MODE") },
         Def { id: ids::COLOR_BLIND_STRENGTH, kind: Kind::Int { min: 0, max: 100 }, default: json!(100), env: Some("D2R_COLOR_BLIND_STRENGTH") },
@@ -565,5 +635,52 @@ mod tests {
         s.set_default(LIFE);
         s.set_default(MANA);
         assert!(!s.get_bool(LIFE) && !s.get_bool(MANA));
+    }
+
+    #[test]
+    fn difficulty_scaling_toggles_between_auto_and_custom_and_persists() {
+        use ids::{DIFFICULTY_SCALING_AUTO as AUTO, OFFLINE_DIFFICULTY_SCALING as PLAYERS};
+
+        let mut s = store(None, &[]);
+        let _process_wide = process_wide();
+        set_effective_players(0);
+        assert!(s.get_bool(AUTO), "automatic scaling defaults ON");
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Auto);
+        assert_eq!(effective_players(), None);
+        assert!(note(&s, PLAYERS).is_some_and(|n| n.contains("matches actual player count")));
+
+        set_effective_players(3);
+        assert_eq!(effective_players(), Some(3));
+        assert!(note(&s, PLAYERS).is_some_and(|n| n.contains("currently 3 players")));
+        set_effective_players(0);
+
+        // Switch to custom /players 5 -> auto turns off, slider = 5.
+        assert!(set_difficulty_scaling(&mut s, DifficultyScaling::Custom(5)));
+        assert!(!s.get_bool(AUTO));
+        assert_eq!(s.get_i64(PLAYERS), 5);
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(5));
+        assert_eq!(note(&s, PLAYERS), None);
+
+        // Re-enable automatic scaling -> auto turns on while preserving last custom slider value (5).
+        assert!(set_difficulty_scaling(&mut s, DifficultyScaling::Auto));
+        assert!(s.get_bool(AUTO));
+        assert_eq!(s.get_i64(PLAYERS), 5);
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Auto);
+
+        // Unchecking automatic scaling restores Custom(5).
+        assert!(s.set(AUTO, json!(false)));
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(5));
+
+        // Out-of-range custom values clamp to 1..=8.
+        set_difficulty_scaling(&mut s, DifficultyScaling::Custom(0));
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(1));
+        set_difficulty_scaling(&mut s, DifficultyScaling::Custom(99));
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(8));
+
+        // Save and reload preserves custom scaling.
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert_eq!(difficulty_scaling(&s), DifficultyScaling::Custom(8));
+        assert!(!s.get_bool(AUTO));
     }
 }

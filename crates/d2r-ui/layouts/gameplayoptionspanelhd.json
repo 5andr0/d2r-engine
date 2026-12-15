@@ -101,6 +101,24 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row DifficultyScalingAuto", "sourceName": "Row AutoGold",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "DifficultyScalingAutoText", "sourceName": "AutoGoldText",
+                                    "importFields": ["style"],
+                                    "fields": {"text": "Automatic Difficulty Scaling"}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "DifficultyScalingAuto", "sourceName": "AutoGold",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipStyle"],
+                                    "fields": {
+                                        "optionId": "gameplay.difficulty_scaling_auto",
+                                        "tooltipString": "Automatically match actual player count. Uncheck or adjust the Difficulty Scaling slider below to set a custom /players 1-8 value."
+                                    }
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row OfflineDifficultyScaling",
                             "children": [
                                 {

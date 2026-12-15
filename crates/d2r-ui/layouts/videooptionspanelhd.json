@@ -237,6 +237,26 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row GraphicPresets",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "GraphicPresetsText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "GraphicPresets",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@VeryHigh", "@Custom"],
+                                        "values": ["low", "medium", "high", "very-high", "custom"],
+                                        "optionId": "video.graphics_preset",
+                                        "wrapAround": false
+                                    }
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row AntiAliasing",
                             "children": [
                                 {
