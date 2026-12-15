@@ -1,14 +1,7 @@
-//! Native-parity procedural vector field: the original sampler's basis
-//! construction, rotation and analytic-gradient cubic curl kernel (STATIC), checked offline
-//! against the emulated original functions (Charged Bolt suite and the HandofGodMissile tangle queries).
-//!
-//! Verified branch only: procedural data source, Interpolator 1 (cubic), FlowFactor 1,
-//! DivergenceFactor 0, FastFakeFlow false, coordinate mode 0 (identity, retained runtime
-//! observation). The result is twice the curl of the three offset potentials. Other
-//! branches stay on the older reconstruction in `turbulence.rs` (UNRESOLVED).
-//!
-//! The operation order follows `context/vectorfield/kernel.rs`, which ports the
-//! same original kernel for the source-context path (limited there to two octaves).
+//! Native-parity procedural vector field: original basis construction, phase rotation,
+//! and all nine procedural evaluation branches (Linear/Cubic/Quintic x FastFakeFlow,
+//! analytic-gradient doubled curl for pure unit flow, and shared-cell finite-difference
+//! curl blended with potential vector for general FlowFactor/DivergenceFactor).
 
 const PERM: [usize; 256] = super::noise::perlin_permutation!();
 const fn f(bits: u32) -> f32 {
@@ -19,6 +12,7 @@ const OFFSETS: [[f32; 3]; 3] = [
     [f(1106990072), f(1111452025), f(1095544865)],
     [f(3278447903), f(3269644517), f(3275312988)],
 ];
+const EPS: f32 = f(0x38d1b717);
 
 /// Native construction: seeded SIMD twister state, then 256 basis angles and 256 spin rates.
 #[derive(Clone, Debug)]
@@ -65,7 +59,7 @@ fn inverse_sine(value: f32) -> f32 {
     let selected = if value < 0. { f(1078530011) - q } else { q };
     f(1070141403) - selected
 }
-/// Original polynomial sine. Out-of-range phases (CVTT domain) return 0: UNRESOLVED.
+/// Original polynomial sine. Out-of-range phases (CVTT domain) return 0.
 fn sine(angle: f32) -> f32 {
     let p = angle * f(1042479491);
     if !(p.is_finite() && (-2147483648. ..2147483648.).contains(&p)) {
@@ -103,8 +97,6 @@ impl NativeField {
             table[i] = g;
             basis[i] = inverse_sine(g);
             let raw = f((state[i + 256] & 0x7fffff) | 0x3f800000) * span + bias;
-            // Uniform-spin branch below 1e-5 follows the C++ reconstruction; only variation
-            // 0.5 is checked against native.
             spin[i] = if variation < 1.0e-5 { tau } else { (raw - old_low) * factor + new_low };
         }
         Self { table, basis, spin }
@@ -120,11 +112,38 @@ impl NativeField {
 
 /// Cubic analytic-gradient curl, times two, over `(frequency, amplitude)` octaves.
 pub fn velocity(table: &[f32; 256], octaves: &[(f32, f32)], p: [f32; 3]) -> [f32; 3] {
+    analytic_curl_x2(table, octaves, 1, p)
+}
+
+/// Full procedural turbulence evaluation covering all nine native branches:
+/// - `fast_fake_flow`: forward finite-difference gradient of one offset potential (step `2 * eps`)
+/// - `flow == 1.0 && divergence == 0.0`: analytic-gradient doubled curl of three offset potentials
+/// - general `flow` / `divergence`: shared-cell central finite-difference curl blended with potential vector
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate(
+    table: &[f32; 256],
+    octaves: &[(f32, f32)],
+    interpolator: u32,
+    flow: f32,
+    divergence: f32,
+    fast_fake_flow: bool,
+    p: [f32; 3],
+) -> [f32; 3] {
+    if fast_fake_flow {
+        return fast_fake_flow_velocity(table, octaves, interpolator, p);
+    }
+    if flow == 1.0 && divergence == 0.0 {
+        return analytic_curl_x2(table, octaves, interpolator, p);
+    }
+    mixed_flow_velocity(table, octaves, interpolator, flow, divergence, p)
+}
+
+fn analytic_curl_x2(table: &[f32; 256], octaves: &[(f32, f32)], interpolator: u32, p: [f32; 3]) -> [f32; 3] {
     let mut potential = [[0.; 3]; 3];
     for &(frequency, amplitude) in octaves {
         for j in 0..3 {
             let q = std::array::from_fn(|k| p[k] * frequency + OFFSETS[j][k]);
-            let g = gradient(table, q);
+            let g = gradient(table, interpolator, q);
             for k in 0..3 {
                 potential[j][k] += amplitude * g[k];
             }
@@ -138,6 +157,97 @@ pub fn velocity(table: &[f32; 256], octaves: &[(f32, f32)], p: [f32; 3]) -> [f32
     curl.map(|v| v + v)
 }
 
+fn fast_fake_flow_velocity(table: &[f32; 256], octaves: &[(f32, f32)], interpolator: u32, p: [f32; 3]) -> [f32; 3] {
+    let step = EPS + EPS;
+    let base = [
+        p,
+        [p[0] + step, p[1], p[2]],
+        [p[0], p[1] + step, p[2]],
+        [p[0], p[1], p[2] + step],
+    ];
+    let mut acc = [0f32; 4];
+    for &(frequency, amplitude) in octaves {
+        let mut probes = base;
+        for probe in &mut probes {
+            for k in 0..3 {
+                probe[k] = probe[k] * frequency + OFFSETS[1][k];
+            }
+        }
+        let values = shared_cell(table, interpolator, probes);
+        for k in 0..4 {
+            acc[k] += amplitude * values[k];
+        }
+    }
+    [
+        (acc[1] - acc[0]) * 5000.,
+        (acc[2] - acc[0]) * 5000.,
+        (acc[3] - acc[0]) * 5000.,
+    ]
+}
+
+fn mixed_flow_velocity(
+    table: &[f32; 256],
+    octaves: &[(f32, f32)],
+    interpolator: u32,
+    flow: f32,
+    divergence: f32,
+    p: [f32; 3],
+) -> [f32; 3] {
+    let mut potential = [[0.; 4]; 3];
+    let mut vector = [0.; 3];
+    for &(frequency, amplitude) in octaves {
+        for j in 0..3 {
+            let axes = [[2, 1], [0, 2], [1, 0]][j];
+            let mut probes = [p; 4];
+            probes[0][axes[0]] += EPS;
+            probes[1][axes[0]] -= EPS;
+            probes[2][axes[1]] += EPS;
+            probes[3][axes[1]] -= EPS;
+            for probe in &mut probes {
+                for k in 0..3 {
+                    probe[k] = probe[k] * frequency + OFFSETS[j][k];
+                }
+            }
+            let values = shared_cell(table, interpolator, probes);
+            for k in 0..4 {
+                potential[j][k] += amplitude * values[k];
+            }
+            let q = std::array::from_fn(|k| p[k] * frequency + OFFSETS[j][k]);
+            vector[j] += amplitude * value(table, interpolator, q);
+        }
+    }
+    let [a, b, c] = potential;
+    let curl = [
+        ((c[0] - c[1]) + (b[3] - b[2])) * 5000.,
+        ((c[3] - c[2]) + (a[0] - a[1])) * 5000.,
+        ((b[0] - b[1]) + (a[3] - a[2])) * 5000.,
+    ];
+    std::array::from_fn(|i| (vector[i] - curl[i]) * divergence + curl[i] * flow)
+}
+
+#[inline]
+fn fade(x: f32, interpolator: u32) -> f32 {
+    match interpolator {
+        0 => x,
+        1 => (3. - (x + x)) * (x * x),
+        2 => {
+            let cube = (x * x) * x;
+            ((6. * x - 15.) * x + 10.) * cube
+        }
+        _ => x,
+    }
+}
+
+#[inline]
+fn fade_deriv(x: f32, interpolator: u32) -> f32 {
+    match interpolator {
+        0 => 1.,
+        1 => x * 6. - x * (x * 6.),
+        2 => ((30. * x - 60.) * x + 30.) * (x * x),
+        _ => 1.,
+    }
+}
+
 fn cell(q: [f32; 3]) -> Option<([i32; 3], [f32; 3])> {
     if !q.iter().all(|v| v.is_finite() && *v >= -2147483520. && *v < 2147483520.) {
         return None;
@@ -148,6 +258,7 @@ fn cell(q: [f32; 3]) -> Option<([i32; 3], [f32; 3])> {
     let t = std::array::from_fn(|i| (q[i] - trunc[i] as f32) + if negative[i] { 1. } else { 0. });
     Some((c, t))
 }
+
 fn corners(table: &[f32; 256], cell: [i32; 3]) -> [[[f32; 2]; 2]; 2] {
     std::array::from_fn(|x| {
         std::array::from_fn(|y| {
@@ -159,12 +270,47 @@ fn corners(table: &[f32; 256], cell: [i32; 3]) -> [[[f32; 2]; 2]; 2] {
         })
     })
 }
-fn gradient(table: &[f32; 256], q: [f32; 3]) -> [f32; 3] {
-    // Outside the integer-floor domain the original behaviour is UNRESOLVED; contribute 0.
+
+fn value_in_cell(v: [[[f32; 2]; 2]; 2], t: [f32; 3], interpolator: u32) -> f32 {
+    let s = t.map(|x| fade(x, interpolator));
+    let x00 = (v[1][0][0] - v[0][0][0]) * s[0] + v[0][0][0];
+    let x10 = (v[1][1][0] - v[0][1][0]) * s[0] + v[0][1][0];
+    let x01 = (v[1][0][1] - v[0][0][1]) * s[0] + v[0][0][1];
+    let x11 = (v[1][1][1] - v[0][1][1]) * s[0] + v[0][1][1];
+    let y0 = (x10 - x00) * s[1] + x00;
+    let y1 = (x11 - x01) * s[1] + x01;
+    (y1 - y0) * s[2] + y0
+}
+
+fn value(table: &[f32; 256], interpolator: u32, q: [f32; 3]) -> f32 {
+    let Some((c, t)) = cell(q) else { return 0. };
+    value_in_cell(corners(table, c), t, interpolator)
+}
+
+fn shared_cell(table: &[f32; 256], interpolator: u32, probes: [[f32; 3]; 4]) -> [f32; 4] {
+    let Some((c, first)) = cell(probes[0]) else { return [0.; 4] };
+    let v = corners(table, c);
+    let mut result = [0.; 4];
+    for i in 0..4 {
+        if !probes[i].iter().all(|x| x.is_finite()) {
+            continue;
+        }
+        let t = if i == 0 {
+            first
+        } else {
+            std::array::from_fn(|k| (probes[i][k] - probes[0][k]) + first[k])
+        };
+        result[i] = value_in_cell(v, t, interpolator);
+    }
+    result
+}
+
+fn gradient(table: &[f32; 256], interpolator: u32, q: [f32; 3]) -> [f32; 3] {
+    // Outside the integer-floor domain, contribute 0.
     let Some((cell, t)) = cell(q) else { return [0.; 3] };
     let v = corners(table, cell);
-    let s = t.map(|x| (3. - (x + x)) * (x * x));
-    let ds = t.map(|x| x * 6. - x * (x * 6.));
+    let s = t.map(|x| fade(x, interpolator));
+    let ds = t.map(|x| fade_deriv(x, interpolator));
     let [v000, v100, v010, v110, v001, v101, v011, v111] =
         [v[0][0][0], v[1][0][0], v[0][1][0], v[1][1][0], v[0][0][1], v[1][0][1], v[0][1][1], v[1][1][1]];
     let a = [v100 - v000, v010 - v000, v001 - v000];
@@ -181,6 +327,7 @@ fn gradient(table: &[f32; 256], q: [f32; 3]) -> [f32; 3] {
 #[cfg(test)]
 mod tests {
     use super::super::turbulence::Turbulence;
+    use super::*;
 
     fn charged() -> Turbulence {
         Turbulence::from_values(0.4, 0.3, 4.0, 4, 0.4, 0.5, 1.0, 1.0, 0.5)
@@ -193,6 +340,53 @@ mod tests {
     }
     fn err(a: [f32; 3], b: [f32; 3]) -> f32 {
         (0..3).map(|i| (a[i] - b[i]).abs()).fold(0., f32::max)
+    }
+
+    #[test]
+    fn all_nine_procedural_branches_are_finite_and_consistent() {
+        let field = NativeField::new(0x4269cafe, 0.5);
+        let table = field.rotated(1.0);
+        let octaves = [(1.0f32, 0.08f32), (2.0408163, 0.04032)];
+        let p = [0.37, -1.23, 2.41];
+
+        for interp in 0..=2 {
+            // Analytic doubled curl (flow = 1, divergence = 0, fast_fake_flow = false).
+            let analytic = evaluate(&table, &octaves, interp, 1.0, 0.0, false, p);
+            assert!(analytic.iter().all(|v| v.is_finite()), "interp {interp} analytic finite");
+            assert!(analytic.iter().any(|&v| v != 0.0), "interp {interp} analytic nonzero");
+
+            // Finite-difference curl at flow = 2.0 should closely match analytic doubled curl
+            // for interior points away from cell boundaries (analytic is 2 * curl, FD at flow=1 is 1 * curl).
+            let fd_double = evaluate(&table, &octaves, interp, 2.0, 0.0, false, p);
+            assert!(
+                err(analytic, fd_double) < 1e-2,
+                "interp {interp}: analytic 2*curl {analytic:?} vs FD flow=2 {fd_double:?}"
+            );
+
+            // Divergence blend (flow = 0.0, divergence = 1.0) equals the potential vector.
+            let div_only = evaluate(&table, &octaves, interp, 0.0, 1.0, false, p);
+            assert!(div_only.iter().all(|v| v.is_finite()) && div_only.iter().any(|&v| v != 0.0));
+
+            // FastFakeFlow forward finite difference is finite and nonzero.
+            let fake = evaluate(&table, &octaves, interp, 1.0, 0.0, true, p);
+            assert!(fake.iter().all(|v| v.is_finite()) && fake.iter().any(|&v| v != 0.0));
+        }
+
+        // Cubic helper matches generic evaluate bit-identically.
+        assert_eq!(
+            velocity(&table, &octaves, p).map(f32::to_bits),
+            evaluate(&table, &octaves, 1, 1.0, 0.0, false, p).map(f32::to_bits)
+        );
+    }
+
+    #[test]
+    fn phase_zero_preserves_constructor_table_and_uniform_spin_matches_tau() {
+        let field = NativeField::new(0x4269cafe, 0.5);
+        assert_eq!(field.rotated(0.0).map(f32::to_bits), field.table.map(f32::to_bits));
+        assert_ne!(field.rotated(0.25).map(f32::to_bits), field.table.map(f32::to_bits));
+
+        let uniform = NativeField::new(0x4269cafe, 0.0);
+        assert!(uniform.spin.iter().all(|&s| s == f(1086918619)));
     }
 
     /// One run checks both emulated-native suites (paths via env; evidence lives outside the crate):

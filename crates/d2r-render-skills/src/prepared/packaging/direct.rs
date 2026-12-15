@@ -1189,10 +1189,12 @@ pub fn bind_direct_effect_in(
                     shaders = sel;
                 }
             }
+            let mut ribbon_soft_put = false;
+            let soft_ribbon_requested = spec.soft_ps && soft_ribbon_on() && r.props.num("SoftParticles") != 0;
             if r.ribbon.is_some() {
                 let uber = s.uber()?;
                 let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
-                let soft_ribbon = soft_ribbon_on() && r.props.num("SoftParticles") != 0;
+                let soft_ribbon = soft_ribbon_requested;
                 let mut soft_put = false;
                 let select_variant = |f: &BTreeMap<String, String>, soft: bool| {
                     if soft {
@@ -1234,17 +1236,33 @@ pub fn bind_direct_effect_in(
                     let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
                     files.insert("source-soft11.d12".into(), Arc::from([&b"D2SOFT11"[..], &d.to_le_bytes()].concat()));
                 }
+                ribbon_soft_put = soft_put;
             }
             let mut ps_blob = shaders[1].0.clone();
             let additive = r.additive || r.default_pair;
-            if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && r.ribbon.is_none() && !r.default_pair {
-                let uber = s.uber()?;
-                let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
-                f.insert("SOFT_PARTICLES".into(), "1".into());
-                let sel = uber.select(&f, r.atlas.is_some())?;
-                need(sel[0].1.sha256 == shaders[0].1.sha256, "soft PS: VS must stay the packaged original VS")?;
-                ps_blob = sel[1].0.clone();
-                shaders[1].1 = sel[1].1.clone();
+            if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && !r.default_pair {
+                if r.ribbon.is_none() {
+                    let uber = s.uber()?;
+                    let mut f = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
+                    f.insert("SOFT_PARTICLES".into(), "1".into());
+                    let sel = uber.select(&f, r.atlas.is_some())?;
+                    need(sel[0].1.sha256 == shaders[0].1.sha256, "soft PS: VS must stay the packaged original VS")?;
+                    ps_blob = sel[1].0.clone();
+                    shaders[1].1 = sel[1].1.clone();
+                } else if soft_ribbon_requested && !ribbon_soft_put {
+                    let uber = s.uber()?;
+                    if let Ok(mut f) = uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>()) {
+                        f.insert("SOFT_PARTICLES".into(), "1".into());
+                        if let Ok(sel) = uber.select(&f, r.atlas.is_some()) {
+                            if sel[0].1.sha256 == shaders[0].1.sha256 {
+                                ps_blob = sel[1].0.clone();
+                                shaders[1].1 = sel[1].1.clone();
+                                let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
+                                files.insert("source-soft11.d12".into(), Arc::from([&b"D2SOFT11"[..], &d.to_le_bytes()].concat()));
+                            }
+                        }
+                    }
+                }
             }
             if capsule && lit {
             } else if lit {

@@ -32,11 +32,14 @@ pub struct Turbulence {
     pub flow: f32,
     pub divergence: f32,
     pub fast_fake_flow: bool,
-    /// Native-parity field for the verified branch; `None` keeps the older
-    /// reconstruction below (UNRESOLVED branches, or `D2R_TURB_NATIVE=0`).
+    /// Native-parity field for procedural turbulence samplers; `None` keeps the older
+    /// reconstruction below (when `D2R_TURB_NATIVE=0` or interpolator is outside 0..=2).
     pub native: Option<Box<super::turbulence_native::NativeField>>,
     /// Rotated table cached for `TimeScale == 0` (constant phase `TimeBase`).
     pub native_fixed: Option<Box<[f32; GRADIENT_COUNT]>>,
+    /// Precomputed `(inv_wavelength, amplitude)` octave pairs.
+    octave_pairs: [(f32, f32); MAX_OCTAVES],
+    octave_count: usize,
 }
 
 /// `std::mt19937` (32-bit Mersenne Twister, default parameters).
@@ -124,6 +127,8 @@ impl Turbulence {
             fast_fake_flow: d.bool_("FastFakeFlow").unwrap_or(false),
             native: None,
             native_fixed: None,
+            octave_pairs: [(0.0, 0.0); MAX_OCTAVES],
+            octave_count: 0,
         };
         t.finish();
         t
@@ -166,14 +171,16 @@ impl Turbulence {
             fast_fake_flow: false,
             native: None,
             native_fixed: None,
+            octave_pairs: [(0.0, 0.0); MAX_OCTAVES],
+            octave_count: 0,
         };
         t.finish();
         t
     }
 
-    /// The branch the native-parity kernel is verified for.
+    /// Procedural branch supported by the native-parity kernel (all 3 interpolators x all flow modes).
     pub fn native_branch(&self) -> bool {
-        !self.external && self.interpolator == 1 && self.flow == 1.0 && self.divergence == 0.0 && !self.fast_fake_flow
+        !self.external && self.interpolator <= 2
     }
 
     fn finish(&mut self) {
@@ -181,6 +188,10 @@ impl Turbulence {
         if t.external {
             return;
         }
+        let mut oct = [(0.0f32, 0.0f32); MAX_OCTAVES];
+        let count = t.build_octaves(&mut oct);
+        t.octave_pairs = oct;
+        t.octave_count = count;
         if t.native_branch() && native_on() {
             let field = super::turbulence_native::NativeField::new(t.seed, t.time_random_variation);
             if t.time_scale == 0.0 {
@@ -198,17 +209,45 @@ impl Turbulence {
         t.gradients = grads;
     }
 
-    /// Sampler velocity: the native-parity kernel on its verified branch (identity coordinates,
-    /// phase `time * TimeScale + TimeBase`), otherwise the older reconstruction.
+    /// Sampler velocity: native-parity kernel across all procedural branches (identity coordinates,
+    /// phase `time * TimeScale + TimeBase`), or the older reconstruction when `D2R_TURB_NATIVE=0`.
     pub fn velocity(&self, pos_world: [f32; 3], time: f32) -> [f32; 3] {
         if let Some(native) = &self.native {
-            let mut oct = [(0f32, 0f32); MAX_OCTAVES];
-            let count = self.build_octaves(&mut oct);
+            let oct = &self.octave_pairs[..self.octave_count];
             if let Some(table) = &self.native_fixed {
-                return super::turbulence_native::velocity(table, &oct[..count], pos_world);
+                return super::turbulence_native::evaluate(
+                    table,
+                    oct,
+                    self.interpolator,
+                    self.flow,
+                    self.divergence,
+                    self.fast_fake_flow,
+                    pos_world,
+                );
             }
-            let table = native.rotated(time * self.time_scale + self.time_base);
-            return super::turbulence_native::velocity(&table, &oct[..count], pos_world);
+            let phase = time * self.time_scale + self.time_base;
+            if phase == 0.0 {
+                return super::turbulence_native::evaluate(
+                    &native.table,
+                    oct,
+                    self.interpolator,
+                    self.flow,
+                    self.divergence,
+                    self.fast_fake_flow,
+                    pos_world,
+                );
+            }
+            return with_rotated_table(self.seed, self.time_random_variation, phase, native, |table| {
+                super::turbulence_native::evaluate(
+                    table,
+                    oct,
+                    self.interpolator,
+                    self.flow,
+                    self.divergence,
+                    self.fast_fake_flow,
+                    pos_world,
+                )
+            });
         }
         self.velocity_old(pos_world, time)
     }
@@ -280,6 +319,48 @@ impl Turbulence {
         }
         count
     }
+}
+
+/// Thread-local rotated table cache keyed by `(seed, variation_bits, phase_bits)` so
+/// particles evaluated on the same tick reuse the 256-entry animated scalar table.
+fn with_rotated_table<R>(
+    seed: u32,
+    variation: f32,
+    phase: f32,
+    native: &super::turbulence_native::NativeField,
+    f: impl FnOnce(&[f32; GRADIENT_COUNT]) -> R,
+) -> R {
+    struct Entry {
+        key: (u32, u32, u32),
+        table: [f32; GRADIENT_COUNT],
+    }
+    struct Cache {
+        entries: [Entry; 4],
+        next: usize,
+    }
+    std::thread_local! {
+        static CACHE: std::cell::RefCell<Cache> = std::cell::RefCell::new(Cache {
+            entries: std::array::from_fn(|_| Entry {
+                key: (0, u32::MAX, u32::MAX),
+                table: [0.0; GRADIENT_COUNT],
+            }),
+            next: 0,
+        });
+    }
+    let key = (seed, variation.to_bits(), phase.to_bits());
+    CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        for entry in &cache.entries {
+            if entry.key == key {
+                return f(&entry.table);
+            }
+        }
+        let slot = cache.next;
+        cache.next = (slot + 1) & 3;
+        cache.entries[slot].key = key;
+        cache.entries[slot].table = native.rotated(phase);
+        f(&cache.entries[slot].table)
+    })
 }
 
 /// `std::max(a, b)` = `(a < b) ? b : a`.

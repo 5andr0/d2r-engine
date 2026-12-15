@@ -1977,13 +1977,14 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 // A pair that cannot be selected is a pack note and the record keeps the former quads (prep review).
                 // A `default_pair` ribbon gets billboard-source.d12 too: the loader takes the ribbon sidecar last, so
                 // the ribbon pair wins. Ribbons that get the lit pair below keep the former quads (no node normals).
+                let mut ribbon_soft_put = false;
+                let soft_ribbon_requested = spec.soft_ps && soft_ribbon_on() && r.props.num("SoftParticles") != 0;
                 if r.ribbon.is_some() {
                     let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
-                    // The original binder reads SoftnessDistance for
-                    // every SoftParticles renderer, ribbons included (Fist of the Heavens round 3).
+                    // The original binder reads SoftnessDistance for every SoftParticles renderer, ribbons included.
                     // A SoftParticles ribbon selects its ribbon pair with SOFT_PARTICLES=1 and carries source-soft11.d12;
                     // a soft pair the uber set cannot select keeps the hard pair (pack note). D2R_SOFT_RIBBON=0: former hard pair.
-                    let soft_ribbon = soft_ribbon_on() && r.props.num("SoftParticles") != 0;
+                    let soft_ribbon = soft_ribbon_requested;
                     let mut soft_put = false;
                     let select_variant = |f: &BTreeMap<String, String>, soft: bool| {
                         if soft {
@@ -2039,18 +2040,34 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                         let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
                         out.put(&format!("{folder}/source-soft11.d12"), [&b"D2SOFT11"[..], &d.to_le_bytes()].concat())?;
                     }
+                    ribbon_soft_put = soft_put;
                 }
                 // soft/soft: original SOFT_PARTICLES=1 PS in mesh-preview.d12.
                 let mut ps_blob = shaders[1].0.clone();
                 let additive = r.additive || r.default_pair;
-                // ancients-bloom 1212: a default-pair record already holds its soft Default PS (no Uber reselection).
-                if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && r.ribbon.is_none() && !r.default_pair {
-                    let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
-                    f.insert("SOFT_PARTICLES".into(), "1".into());
-                    let sel = s.uber.select(&f, r.atlas.is_some())?;
-                    need(sel[0].1.sha256 == shaders[0].1.sha256, "soft PS: VS must stay the packaged original VS")?;
-                    ps_blob = sel[1].0.clone();
-                    shaders[1].1 = sel[1].1.clone();
+                // A default-pair record already holds its soft Default PS (no Uber reselection).
+                if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && !r.default_pair {
+                    if r.ribbon.is_none() {
+                        let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
+                        f.insert("SOFT_PARTICLES".into(), "1".into());
+                        let sel = s.uber.select(&f, r.atlas.is_some())?;
+                        need(sel[0].1.sha256 == shaders[0].1.sha256, "soft PS: VS must stay the packaged original VS")?;
+                        ps_blob = sel[1].0.clone();
+                        shaders[1].1 = sel[1].1.clone();
+                    } else if soft_ribbon_requested && !ribbon_soft_put {
+                        // Fallback quad ribbon (e.g. lit ribbon or unsupported ribbon sidecar): select SOFT_PARTICLES=1 on mesh-preview.d12.
+                        if let Ok(mut f) = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>()) {
+                            f.insert("SOFT_PARTICLES".into(), "1".into());
+                            if let Ok(sel) = s.uber.select(&f, r.atlas.is_some()) {
+                                if sel[0].1.sha256 == shaders[0].1.sha256 {
+                                    ps_blob = sel[1].0.clone();
+                                    shaders[1].1 = sel[1].1.clone();
+                                    let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
+                                    out.put(&format!("{folder}/source-soft11.d12"), [&b"D2SOFT11"[..], &d.to_le_bytes()].concat())?;
+                                }
+                            }
+                        }
+                    }
                 }
                 if capsule && lit {
                     notes.push(format!("Lit BillboardingMode 4 capsule {}/{} packed unlit (capsule: no capsule normals)", r.layer, r.renderer));

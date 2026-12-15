@@ -501,6 +501,20 @@ fn export_camera(rec: &ParticleRecord, fr: &ParticleFrame, camera: &mut ExportCa
     Ok((cb, stream))
 }
 
+/// Writes soft-particle depth-fade constants from `source-soft11.d12`:
+/// PS CB4[5].y (`1 / SoftnessDistance`), PS CB3[0].zw (viewport reciprocals) and PS CB10[53].
+fn write_soft_depth(f: &BTreeMap<String, Arc<[u8]>>, extent: [u32; 2], cb: &mut [u8]) -> Result<()> {
+    if let Some(s) = f.get("source-soft11.d12") {
+        let soft = floats::<1>(s, 8)?[0];
+        put(cb, 1280 + 84, &[(1.0f64 / soft as f64) as f32]);
+        if soft != 0. {
+            put(cb, 2560, &[0., 0., (1.0f64 / extent[0] as f64) as f32, (1.0f64 / extent[1] as f64) as f32]);
+            set_absolute_soft_depth(&mut cb[1536..]);
+        }
+    }
+    Ok(())
+}
+
 /// Write the exact `export_camera` bytes into caller-owned slab buffers (zero heap allocation).
 fn export_camera_into(rec: &ParticleRecord, fr: &ParticleFrame, camera: &mut ExportCamera, extent: [u32; 2], cb: &mut [u8; BANK], stream: &mut [u8; STREAM]) -> Result<()> {
     need(extent[0] != 0 && extent[1] != 0, "particle target extent")?;
@@ -523,6 +537,7 @@ fn export_camera_into(rec: &ParticleRecord, fr: &ParticleFrame, camera: &mut Exp
     if let Some(nodes) = fr.side.get(enchant::NODES).filter(|_| enchant::node_record(rec)) {
         enchant::export_nodes(nodes, &mut cb[..], &mut stream[..])?;
         atlasribbon::export(rec, fr, &mut cb[..], &mut stream[..]); // Atlas words 16..19 / 65 and the TextureIDs (SoA place 164 x 2)
+        write_soft_depth(f, extent, &mut cb[..])?;
         put(&mut cb[..], 1024, &[1.]);
         let flip = scale([1., 1., -1.]);
         put(&mut cb[..], 80, &mat(&mv, &flip));
@@ -540,11 +555,7 @@ fn export_camera_into(rec: &ParticleRecord, fr: &ParticleFrame, camera: &mut Exp
             word(&mut cb[..], index, v);
         }
     }
-    let mut soft = 0f32;
-    if let Some(s) = f.get("source-soft11.d12") {
-        soft = floats::<1>(s, 8)?[0];
-        put(&mut cb[..], 1280 + 84, &[(1.0f64 / soft as f64) as f32]);
-    }
+    write_soft_depth(f, extent, &mut cb[..])?;
     if let Some(a) = f.get("atlas.d12") {
         let ap: [u32; 5] = std::array::from_fn(|i| u32::from_le_bytes(a[12 + i * 4..16 + i * 4].try_into().unwrap()));
         for (index, v) in [(16, ap[2]), (17, ap[3]), (18, ap[0]), (19, ap[1]), (29, ap[4]), (31, 1), (32, 1), (65, 256)] {
@@ -639,10 +650,6 @@ fn export_camera_into(rec: &ParticleRecord, fr: &ParticleFrame, camera: &mut Exp
     let flip = scale([1., 1., -1.]);
     put(&mut cb[..], 80, &mat(&current, &flip));
     put(&mut cb[..], 208, &camera.flipped_projection);
-    if soft != 0. {
-        put(&mut cb[..], 2560, &[0., 0., (1.0f64 / extent[0] as f64) as f32, (1.0f64 / extent[1] as f64) as f32]);
-        set_absolute_soft_depth(&mut cb[1536..]);
-    }
     Ok(())
 }
 
@@ -2152,5 +2159,50 @@ mod normal_bend_tests {
         assert!(piece_obj_direct_for(Some("1")));
         assert!(!piece_obj_direct_for(Some("0")));
         assert!(!piece_obj_direct_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn live_ribbon_node_export_writes_soft_depth_constants() {
+        let mut files = BTreeMap::new();
+        files.insert("source-soft11.d12".to_owned(), Arc::from([&b"D2SOFT11"[..], &3.0f32.to_le_bytes()].concat()));
+        let rec = ParticleRecord {
+            part: 0,
+            additive: true,
+            folder: PathBuf::from("test-ribbon"),
+            frames: 1,
+            container: PathBuf::from("test-ribbon").join(enchant::RIBBON_SOURCE),
+            vs: (0, 0, String::new()),
+            ps: (0, 0, String::new()),
+            material: [0u8; 112],
+            physical: 0,
+            store: Arc::new(ParticleFrameStore { frames: 1, samples: None, sidecars: BTreeMap::new(), lazy: None, first_enabled: Some(0) }),
+            files,
+            container_bytes: None,
+        };
+        let mut sample = [0u8; SAMPLE];
+        sample[304..308].copy_from_slice(&1u32.to_le_bytes());
+        let mut side = BTreeMap::new();
+        side.insert(enchant::NODES.to_owned(), vec![0u8; 512 + 4 * 20 + 16]);
+        let fr = ParticleFrame { sample: Arc::from(sample.as_slice()), side };
+        let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let (cb, _) = export_frame_at(&rec, &fr, &id, &id, &id, [1920, 1080]).unwrap();
+        let inv_soft = floats::<1>(&cb[..], 1280 + 84).unwrap()[0];
+        assert_eq!(inv_soft, (1.0f64 / 3.0f64) as f32, "live ribbon must write PS CB4[5].y = 1/SoftnessDistance");
+        let vp = floats::<4>(&cb[..], 2560).unwrap();
+        assert_eq!(vp, [0., 0., (1.0f64 / 1920.0) as f32, (1.0f64 / 1080.0) as f32], "live ribbon must write PS CB3[0].zw viewport reciprocals");
+        let depth_row = floats::<3>(&cb[..], 1536 + 53 * 16).unwrap();
+        assert_eq!(depth_row, [1., 1., 0.], "live ribbon must set PS CB10[53] absolute soft depth decode");
+
+        // Reduced-resolution transparent pass updates viewport reciprocals.
+        let (cb_half, _) = export_frame_at(&rec, &fr, &id, &id, &id, [960, 540]).unwrap();
+        assert_eq!(floats::<4>(&cb_half[..], 2560).unwrap(), [0., 0., (1.0f64 / 960.0) as f32, (1.0f64 / 540.0) as f32]);
+
+        // Without source-soft11.d12, soft depth constants remain zeroed.
+        let mut hard_rec = rec;
+        hard_rec.files.remove("source-soft11.d12");
+        let (cb_hard, _) = export_frame_at(&hard_rec, &fr, &id, &id, &id, [1920, 1080]).unwrap();
+        assert_eq!(floats::<1>(&cb_hard[..], 1280 + 84).unwrap()[0], 0.);
+        assert_eq!(floats::<4>(&cb_hard[..], 2560).unwrap(), [0.; 4]);
+        assert_eq!(floats::<3>(&cb_hard[..], 1536 + 53 * 16).unwrap(), [0.; 3]);
     }
 }
