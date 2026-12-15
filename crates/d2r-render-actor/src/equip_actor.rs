@@ -233,8 +233,10 @@ pub struct BodyTint {
     full_body: bool,
     /// Reused CPU skin output for the cold draw over a GPU-skinned actor.
     cold_raw20: Vec<Vec<u8>>,
-    /// loadperf Report 83: last written 1,536-byte tinted root16 slice (skip identical GPU writes).
+    /// Last written 1,536-byte tinted root16 slice (skip identical GPU writes).
     last_r16: Option<[u8; 1536]>,
+    /// Whether this tinted draw bound the shared Warlock Fresnel textures on `t20..t24`.
+    warlock_bound: bool,
     pub receipt: Value,
 }
 
@@ -310,11 +312,6 @@ impl PlayerActor {
     ) -> Result<bool> {
         let (Some(g), Some(_)) = (&self.gpu, self.staged) else { return Ok(false) };
         let set = std::sync::Arc::as_ptr(&self.set) as usize;
-        let fresh = slot.as_ref().is_some_and(|t| t.rebinds == self.rebinds && t.set == set && t.selector == selector && t.parts == parts && t.full_body == full_body);
-        let cold_pose = cold_needs_raw20(g.is_skin4(), full_body, selector);
-        if fresh && cold_pose {
-            self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound body tint"))?, queue)?;
-        }
         let warlock_rarm = !full_body
             && parts.contains(&"rarm")
             && self.set.warlock_effects.is_some()
@@ -324,6 +321,19 @@ impl PlayerActor {
         } else {
             None
         };
+        let warlock_bound = warlock_tex.is_some();
+        let fresh = slot.as_ref().is_some_and(|t| {
+            t.rebinds == self.rebinds
+                && t.set == set
+                && t.selector == selector
+                && t.parts == parts
+                && t.full_body == full_body
+                && t.warlock_bound == warlock_bound
+        });
+        let cold_pose = cold_needs_raw20(g.is_skin4(), full_body, selector);
+        if fresh && cold_pose {
+            self.update_cold_pose(slot.as_mut().ok_or_else(|| bad("bound body tint"))?, queue)?;
+        }
         let apply_warlock = |r16: &mut [u8]| -> Result<()> {
             if warlock_rarm {
                 if let Some(def) = self.set.warlock_effects.as_ref() {
@@ -376,7 +386,7 @@ impl PlayerActor {
             };
             let receipt = json!({"selector": selector, "parts": parts, "fullBody": full_body, "tintedDraws": tinted.len(), "otherDraws": untinted.len(),
                 "meshes": tinted.iter().map(|(m, f)| format!("{} {} @{f}", names[*m], self.set.meshes[*m].name)).collect::<Vec<_>>()});
-            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: parts.to_vec(), tinted, untinted, full_body, cold_raw20: Vec::new(), last_r16: None, receipt });
+            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: parts.to_vec(), tinted, untinted, full_body, cold_raw20: Vec::new(), last_r16: None, warlock_bound, receipt });
         }
         let t = slot.as_mut().ok_or_else(|| bad("bound body tint"))?;
         t.gpu.write_root16(queue, &b)?;
@@ -420,7 +430,7 @@ impl PlayerActor {
             let gpu = self.bind_tint_geometry(g, device, pipeline, ring, &pose, &b, views, cold_pose, None)?;
             let tinted: Vec<(usize, u32)> = gpu.draws.iter().map(|d| (d.mesh, d.first)).collect();
             let receipt = json!({"stateShift": selector.1, "tintedDraws": tinted.len()});
-            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, cold_raw20: Vec::new(), last_r16: None, receipt });
+            *slot = Some(BodyTint { gpu, rebinds: self.rebinds, set, selector, parts: Vec::new(), tinted, untinted: Vec::new(), full_body: true, cold_raw20: Vec::new(), last_r16: None, warlock_bound: false, receipt });
         }
         let t = slot.as_ref().ok_or_else(|| bad("bound state tint"))?;
         t.gpu.write_root16(queue, &b)?;
@@ -553,5 +563,80 @@ mod cold_tint_tests {
         assert!(!cold_mesh_matches(84, 8, &mesh));
         mesh.raw20.push(0);
         assert!(!cold_mesh_matches(84, 12, &mesh));
+    }
+
+    #[test]
+    fn warlock_tinted_rarm_cb2_preserves_item_colour_rows_and_gates_unarmed_fresnel() {
+        use d2r_assets::warlock_effects::{self, ModelEffects, ModelRole, RuntimeState, cb2};
+        let def = ModelEffects {
+            fresnel_effect_settings: warlock_effects::Fresnel {
+                hand_fresnel_gradient_cursor: 0.35,
+                hand_fresnel_u_scroll_step: -0.7,
+                hand_fresnel_v_scroll_step: 0.5,
+                hand_fresnel_power: 1.0,
+                hand_fresnel_alpha: 1.0,
+                hand_noise_base_contribution: 1.0,
+                hand_noise_blend_contribution: 1.0,
+                hand_uv_scale_x: 5.0,
+                hand_uv_scale_y: 10.0,
+                weapon_fresnel_gradient_cursor: 0.3,
+                weapon_fresnel_u_scroll_step: 0.5,
+                weapon_fresnel_v_scroll_step: 1.25,
+                weapon_fresnel_power: 1.0,
+                weapon_fresnel_alpha: 1.0,
+                weapon_noise_base_contribution: 1.0,
+                weapon_noise_blend_contribution: 1.0,
+                weapon_uv_scale_x: 1.0,
+                weapon_uv_scale_y: 1.0,
+                vertical_cursor_step: 0.325,
+                mirrored_weapon_starting_strength: 0.8,
+                is_on_arm: true,
+                is_on_weapon: false,
+                is_on_mirrored_weapon: true,
+            },
+            outline_effect_settings: warlock_effects::Outline {
+                hand_outline_gradient_cursor: 1.0,
+                hand_outline_u_scroll_step: 0.5,
+                hand_outline_v_scroll_step: 1.25,
+                hand_outline_intensity: 2.3,
+                hand_noise_base_contribution: 1.0,
+                hand_noise_blend_contribution: 1.0,
+                weapon_outline_gradient_cursor: 0.3,
+                weapon_outline_u_scroll_step: 0.5,
+                weapon_outline_v_scroll_step: 1.25,
+                weapon_outline_intensity: 1.5,
+                weapon_noise_base_contribution: 1.0,
+                weapon_noise_blend_contribution: 1.2,
+                vertical_cursor_step: 0.325,
+                horizontal_cursor_offset: 0.4,
+                mirrored_weapon_starting_strength: 0.8,
+                is_on_arm: false,
+                is_on_weapon: true,
+                is_on_mirrored_weapon: true,
+            },
+            gradient_remap: "data/hd/vfx/textures/fresnel/a.texture".into(),
+            noise_base: "data/hd/vfx/textures/fresnel/b.texture".into(),
+            noise_blend: "data/hd/vfx/textures/fresnel/c.texture".into(),
+            warlock_effect_gradient: "data/hd/vfx/textures/fresnel/d.texture".into(),
+            warlock_effect_mask_hand: "data/hd/vfx/textures/fresnel/e.texture".into(),
+            warlock_effect_mask_glove: "data/hd/vfx/textures/fresnel/f.texture".into(),
+        };
+        let mut r16 = [0u8; 1536];
+        // Simulate item colour transform written to CB2[0..17] (0x000..0x120) before Warlock rarm packing.
+        for (i, b) in r16[..0x120].iter_mut().enumerate() {
+            *b = ((i * 17 + 3) & 0xFF) as u8;
+        }
+        let saved_tint = r16[..0x120].to_vec();
+        let armed = RuntimeState::from_definition(&def);
+        warlock_effects::write_cb2_slice(&mut r16, Some(&def), ModelRole::Arm { mask_channel: 2 }, Some(&armed)).unwrap();
+        assert_eq!(&r16[..0x120], saved_tint.as_slice(), "Warlock CB2 rows must not overwrite item colour transform");
+        assert_eq!(u32::from_le_bytes(r16[cb2::MASK_CHANNEL..cb2::MASK_CHANNEL + 4].try_into().unwrap()), 2);
+        assert_eq!(u32::from_le_bytes(r16[cb2::FRESNEL_ENABLE..cb2::FRESNEL_ENABLE + 4].try_into().unwrap()), 1);
+
+        let unarmed = RuntimeState::disabled();
+        warlock_effects::write_cb2_slice(&mut r16, Some(&def), ModelRole::Arm { mask_channel: 2 }, Some(&unarmed)).unwrap();
+        assert_eq!(&r16[..0x120], saved_tint.as_slice());
+        assert_eq!(u32::from_le_bytes(r16[cb2::FRESNEL_ENABLE..cb2::FRESNEL_ENABLE + 4].try_into().unwrap()), 0);
+        assert_eq!(f32::from_le_bytes(r16[cb2::FRESNEL_ALPHA..cb2::FRESNEL_ALPHA + 4].try_into().unwrap()), 0.0);
     }
 }

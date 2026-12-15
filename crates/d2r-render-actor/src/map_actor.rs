@@ -4118,10 +4118,13 @@ impl PlayerActor {
         // Diagnostic only: zero when the skeleton has no foot child bones (not an error).
         let forward_check = model_forward(&set, run).unwrap_or([0.; 3]);
         let yaw = facing_yaw(set.root_rotation, forward, heading_direction(0.))?;
-        let warlock_state = set
-            .warlock_effects
-            .as_ref()
-            .map(d2r_assets::warlock_effects::RuntimeState::from_definition);
+        let warlock_state = set.warlock_effects.as_ref().map(|def| {
+            if warlock_clip_is_unarmed(idle) {
+                d2r_assets::warlock_effects::RuntimeState::disabled()
+            } else {
+                d2r_assets::warlock_effects::RuntimeState::from_definition(def)
+            }
+        });
         Ok(Self {
             set,
             hair_off: false,
@@ -4261,9 +4264,15 @@ impl PlayerActor {
             self.warlock_rarm = None;
             self.warlock_rarm_withheld = false;
         }
-        if self.set.warlock_effects.is_some() && self.warlock_state.is_none() {
-            self.warlock_state = self.set.warlock_effects.as_ref().map(d2r_assets::warlock_effects::RuntimeState::from_definition);
-        } else if self.set.warlock_effects.is_none() {
+        if let Some(def) = self.set.warlock_effects.as_ref() {
+            if self.warlock_state.is_none() {
+                self.warlock_state = Some(if warlock_clip_is_unarmed(&self.idle) {
+                    d2r_assets::warlock_effects::RuntimeState::disabled()
+                } else {
+                    d2r_assets::warlock_effects::RuntimeState::from_definition(def)
+                });
+            }
+        } else {
             self.warlock_state = None;
         }
     }
@@ -4541,7 +4550,29 @@ impl PlayerActor {
                 self.clear_ground_loop();
             }
         }
+        self.sync_warlock_armed_from_loco();
         notes
+    }
+    /// Keeps Warlock arm Fresnel disabled when all adopted locomotion clips are unarmed (`hth`)
+    /// and restores the authored defaults when armed locomotion clips are adopted.
+    fn sync_warlock_armed_from_loco(&mut self) {
+        let Some(def) = self.set.warlock_effects.as_ref() else {
+            return;
+        };
+        if self.loco.rows.is_empty() {
+            return;
+        }
+        let unarmed = self.loco.rows.iter().all(|(_, clip, _)| warlock_clip_is_unarmed(clip));
+        let next = if unarmed {
+            d2r_assets::warlock_effects::RuntimeState::disabled()
+        } else {
+            let mut st = d2r_assets::warlock_effects::RuntimeState::from_definition(def);
+            if let Some(prev) = self.warlock_state.as_ref().filter(|s| s.weapon_state != 0) {
+                st.weapon_state = prev.weapon_state;
+            }
+            st
+        };
+        self.warlock_state = Some(next);
     }
     /// The locomotion mode and the loop clock rate. The mode's
     /// clip takes the moving slot (`run`) or the standing slot (`idle`); a changed clip of the drawn loop restarts
@@ -7290,4 +7321,38 @@ mod tests {
         assert_eq!(PLAYER_GPUSKIN_ENV, "D2R_PLAYER_GPUSKIN");
         assert!(player_gpuskin_on());
     }
+
+    #[test]
+    fn warlock_unarmed_clip_detection_separates_hth_from_weapon_families() {
+        for unarmed in [
+            "hth",
+            "hth_neutral",
+            "hth_townneutral",
+            "hth_walk",
+            "hth_run",
+            "hth_fe_neutral_unselected",
+            "HTH_TownWalk",
+        ] {
+            assert!(warlock_clip_is_unarmed(unarmed), "{unarmed} must be detected as unarmed");
+        }
+        for armed in [
+            "1hs_neutral",
+            "1ht_townneutral",
+            "2hs_neutral",
+            "2ht_walk",
+            "stf_run",
+            "bow_neutral",
+            "xbw_townneutral",
+            "1ss_run",
+            "ht2_neutral",
+        ] {
+            assert!(!warlock_clip_is_unarmed(armed), "{armed} must be detected as armed");
+        }
+    }
+}
+
+/// Returns true when a player animation clip belongs to the unarmed (`hth`) weapon family.
+pub(crate) fn warlock_clip_is_unarmed(clip: &str) -> bool {
+    let lower = clip.trim().to_ascii_lowercase();
+    lower == "hth" || lower.starts_with("hth_")
 }

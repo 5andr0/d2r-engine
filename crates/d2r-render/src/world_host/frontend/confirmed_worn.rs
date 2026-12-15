@@ -164,8 +164,11 @@ pub(super) fn resolve(
         Err(e) => return Err(e),
     };
     hero.colors = *colors;
-    if !worn.is_empty() && shot.starts_with("select-") {
-        super::necromancer_trophy::select_trophy(source, items, gfx, worn, &mut hero);
+    if !shot.starts_with("create-") {
+        if !worn.is_empty() {
+            super::necromancer_trophy::select_trophy(source, items, gfx, worn, &mut hero);
+        }
+        super::necromancer_trophy::select_grimoire(source, items, gfx, worn, &mut hero);
     }
     println!(
         "FRONTEND {shot} ({class}): components {gfx:02x?} colors {colors:02x?} -> parts {:?} family {} held {:?} head {:?}",
@@ -252,6 +255,179 @@ mod tests {
                 "{code} in {loc} must refine to its own sword unit"
             );
         }
+    }
+
+    #[test]
+    fn all_eight_classes_equipment_handedness_armor_tiers_and_colors() {
+        use crate::frontend_hero::gfx::{decode_statstring_color, decode_statstring_colors};
+
+        let items = Items::from_texts(
+            "code\tequiv1\tequiv2\n\
+             weap\t\t\n\
+             mele\tweap\t\n\
+             miss\tweap\t\n\
+             swor\tmele\t\n\
+             knif\tmele\t\n\
+             jave\tweap\t\n\
+             h2h\tmele\t\n\
+             staf\tmele\t\n\
+             spea\tmele\t\n\
+             bow\tmiss\t\n\
+             xbow\tmiss\t\n\
+             wand\tmele\t\n\
+             orb\tweap\t\n\
+             armo\t\t\n\
+             tors\tarmo\t\n\
+             helm\tarmo\t\n\
+             circ\thelm\t\n\
+             shld\tarmo\t\n\
+             shie\tshld\t\n\
+             ashd\tshld\t\n\
+             head\tshld\t\n\
+             grim\tshld\t\n",
+            [
+                "code\ttype\talternategfx\twclass\t2handed\t1or2handed\t2handedwclass\tcomponent\n\
+                 ssd\tswor\tssd\t1hs\t\t\t1hs\t5\n\
+                 dgr\tknif\tdgr\t1ht\t\t\t1ht\t5\n\
+                 jav\tjave\tjav\t1ht\t\t\t1ht\t5\n\
+                 2hs\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 clm\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
+                 spr\tspea\tspr\t2ht\t1\t\t2ht\t5\n\
+                 sst\tstaf\tbst\tstf\t1\t\t\tstf\t5\n\
+                 bst\tstaf\tbst\tstf\t1\t\t\tstf\t5\n\
+                 sbw\tbow\tsbw\tbow\t1\t\tbow\t6\n\
+                 lxb\txbow\tlxb\txbw\t1\t\txbw\t5\n\
+                 ktr\th2h\tktr\tht1\t\t\tht1\t5\n\
+                 wnd\twand\twnd\t1hs\t\t\t1hs\t5\n\
+                 ob1\torb\tob1\t1hs\t\t\t1hs\t5\n",
+                "code\ttype\talternategfx\tcomponent\trArm\tlArm\tTorso\tLegs\trSPad\tlSPad\n\
+                 qui\ttors\tqui\t1\t0\t0\t0\t0\t0\t0\n\
+                 brs\ttors\tbrs\t1\t1\t1\t2\t1\t2\t2\n\
+                 ful\ttors\tful\t1\t2\t2\t2\t2\t2\t2\n\
+                 cap\thelm\tcap\t0\t\t\t\t\t\t\n\
+                 ci3\tcirc\tlit\t0\t\t\t\t\t\t\n\
+                 buc\tshie\tbuc\t7\t\t\t\t\t\t\n\
+                 pa1\tashd\tpa1\t7\t\t\t\t\t\t\n\
+                 ne1\thead\tne1\t10\t\t\t\t\t\t\n\
+                 wa1\tgrim\twa1\t10\t\t\t\t\t\t\n\
+                 wa5\tgrim\twa2\t10\t\t\t\t\t\t\n\
+                 wa2\tgrim\twa2\t10\t\t\t\t\t\t\n",
+                "code\ttype\n",
+            ],
+            "class\tbaseWClass\n\
+             Amazon\thth\n\
+             Sorceress\thth\n\
+             Necromancer\thth\n\
+             Paladin\thth\n\
+             Barbarian\thth\n\
+             Druid\thth\n\
+             Assassin\thth\n\
+             Warlock\thth\n",
+            br#"[
+                {"ssd":{"asset":"sword/short_sword"}},
+                {"dgr":{"asset":"knife/dagger"}},
+                {"jav":{"asset":"javelin/javelin"}},
+                {"2hs":{"asset":"sword/two_handed_sword"}},
+                {"clm":{"asset":"sword/claymore"}},
+                {"spr":{"asset":"spear/spear"}},
+                {"sst":{"asset":"staff/short_staff"}},
+                {"bst":{"asset":"staff/battle_staff"}},
+                {"sbw":{"asset":"bow/short_bow"}},
+                {"lxb":{"asset":"bow/light_crossbow"}},
+                {"ktr":{"asset":"katar/katar"}},
+                {"wnd":{"asset":"wand/wand"}},
+                {"ob1":{"asset":"orb/eagle_orb"}},
+                {"cap":{"asset":"helmet/cap_hat"}},
+                {"buc":{"asset":"shield/buckler"}},
+                {"pa1":{"asset":"shield/targe"}},
+                {"ne1":{"asset":"voodoo_head/preserved_head"}},
+                {"wa1":{"asset":"grimoires/oldbook"}},
+                {"wa2":{"asset":"grimoires/tome_book"}},
+                {"wa5":{"asset":"grimoires/grimoire"}}
+            ]"#,
+        )
+        .unwrap();
+
+        // 1. Amazon: bow mounts in left hand (slot 6), circlet leaves head slot 0 empty.
+        let ama_gfx = items.worn_components(&[pair("sbw", "rarm"), pair("ci3", "head"), pair("qui", "tors")]).unwrap();
+        let ama = decode_appearance(&items, "Amazon", &ama_gfx).unwrap();
+        assert_eq!(ama.family, "bow");
+        assert_eq!(ama.head, None);
+        assert_eq!(ama.held, vec![(6, "data/hd/items/weapon/bow/short_bow.json".into())]);
+        assert_eq!(ama.variants, ["lit", "lit", "lit", "lit", "lit", "lit"]);
+
+        // 2. Sorceress: orb + buckler + mixed-tier Breast Plate (`brs`: torso/spads hvy, limbs med).
+        let sor_gfx = items.worn_components(&[pair("ob1", "rarm"), pair("buc", "larm"), pair("brs", "tors")]).unwrap();
+        let sor = decode_appearance(&items, "Sorceress", &sor_gfx).unwrap();
+        assert_eq!(sor.family, "1hs");
+        assert_eq!(sor.variants, ["hvy", "med", "med", "med", "hvy", "hvy"]);
+        assert_eq!(sor.held.len(), 2);
+
+        // 3. Necromancer: wand + voodoo head + cap.
+        let nec_gfx = items.worn_components(&[pair("wnd", "rarm"), pair("ne1", "larm"), pair("cap", "head")]).unwrap();
+        let nec = decode_appearance(&items, "Necromancer", &nec_gfx).unwrap();
+        assert_eq!(nec.family, "1hs");
+        assert_eq!(nec.head, Some("data/hd/items/armor/helmet/cap_hat.json".into()));
+        assert_eq!(nec.held.len(), 2);
+
+        // 4. Paladin: 1H sword + auric shield + Full Plate Mail (`hvy` all parts).
+        let pal_gfx = items.worn_components(&[pair("ssd", "rarm"), pair("pa1", "larm"), pair("ful", "tors")]).unwrap();
+        let pal = decode_appearance(&items, "Paladin", &pal_gfx).unwrap();
+        assert_eq!(pal.family, "1hs");
+        assert_eq!(pal.variants, ["hvy", "hvy", "hvy", "hvy", "hvy", "hvy"]);
+        assert_eq!(pal.held.len(), 2);
+
+        // 5. Barbarian: all 4 dual-wield combinations (`1ss`, `1js`, `1jt`, `1st`) + 1or2handed 2H sword + shield -> `1hs`.
+        for (r, l, expected_family) in [
+            ("ssd", "ssd", "1ss"),
+            ("ssd", "dgr", "1js"),
+            ("dgr", "dgr", "1jt"),
+            ("dgr", "ssd", "1st"),
+            ("2hs", "buc", "1hs"),
+        ] {
+            let gfx = items.worn_components(&[pair(r, "rarm"), pair(l, "larm")]).unwrap();
+            let app = decode_appearance(&items, "Barbarian", &gfx).unwrap();
+            assert_eq!(app.family, expected_family, "Barbarian {r} + {l}");
+        }
+
+        // 6. Druid: 2H spear (`2ht`) and crossbow (`xbw` mirrors into LH in statstring, decoded as single RH).
+        let dru_spear = decode_appearance(&items, "Druid", &items.worn_components(&[pair("spr", "rarm")]).unwrap()).unwrap();
+        assert_eq!(dru_spear.family, "2ht");
+        let dru_xbow = decode_appearance(&items, "Druid", &items.worn_components(&[pair("lxb", "rarm")]).unwrap()).unwrap();
+        assert_eq!(dru_xbow.family, "xbw");
+        assert_eq!(dru_xbow.held, vec![(5, "data/hd/items/weapon/bow/light_crossbow.json".into())]);
+
+        // 7. Assassin: dual claws -> `ht2`, single claw -> `ht1`.
+        let asn_one = decode_appearance(&items, "Assassin", &items.worn_components(&[pair("ktr", "rarm")]).unwrap()).unwrap();
+        assert_eq!(asn_one.family, "ht1");
+        let asn_two = decode_appearance(&items, "Assassin", &items.worn_components(&[pair("ktr", "rarm"), pair("ktr", "larm")]).unwrap()).unwrap();
+        assert_eq!(asn_two.family, "ht2");
+        assert_eq!(asn_two.held.len(), 2);
+
+        // 8. Warlock: 1H dagger + grimoire -> `1ht`, 2H sword + grimoire (Levitation Mastery) -> `2hs`,
+        //    2H staff + grimoire -> `stf`, unarmed + grimoire -> `hth`.
+        for (main, expected_family) in [(Some("dgr"), "1ht"), (Some("2hs"), "2hs"), (Some("sst"), "stf"), (None, "hth")] {
+            let mut worn = vec![pair("wa5", "larm")];
+            if let Some(m) = main {
+                worn.push(pair(m, "rarm"));
+            }
+            let gfx = items.worn_components(&worn).unwrap();
+            let app = decode_appearance(&items, "Warlock", &gfx).unwrap();
+            assert_eq!(app.family, expected_family, "Warlock {main:?} + grimoire");
+            assert!(app.held.iter().any(|(slot, _)| *slot == 7), "Warlock grimoire mounts in shield slot 7");
+        }
+
+        // Statstring color decoding: class 8 wraps `(8 << 5)` -> 0, so `0x13` = `(8, 18)` (Tal Rasha purple).
+        assert_eq!(decode_statstring_color(0x00), None);
+        assert_eq!(decode_statstring_color(0xFF), None);
+        assert_eq!(decode_statstring_color(0x13), Some((8, 18)));
+        assert_eq!(decode_statstring_color(0x2A), Some((1, 9))); // class 1, color 9 (cred)
+        let mut colors = [0xFF; 11];
+        colors[1] = 0x13;
+        colors[5] = 0x2A;
+        let decoded = decode_statstring_colors(&colors);
+        assert_eq!(decoded.get(&1).map(|s| (s.0, s.1)), Some((8, 18)));
+        assert_eq!(decoded.get(&5).map(|s| (s.0, s.1)), Some((1, 9)));
     }
 
     #[test]

@@ -187,6 +187,7 @@ fn visible_weapon<'a>(heroes: &FrontendHeroes, slot: &'a Slot) -> Option<&'a Hel
     }
     slot.items.iter().find(|item| {
         matches!(item.slot, 5 | 6)
+            && super::super::is_warlock_weapon_unit(&item.unit)
             && (heroes.items.contains_key(&item.unit)
                 || heroes.items.contains_key(&fe_skin_key(
                     &item.unit,

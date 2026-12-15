@@ -721,6 +721,51 @@ pub(super) fn fe_skin_key(unit: &str, class_id: u32, family: &str, slot: u32) ->
     crate::equip::skin_key(unit, &format!("fe-{class_id}-{family}-{slot}"))
 }
 
+/// Returns true when an attached item unit is a weapon (never a grimoire, shield, or helm)
+/// eligible for Warlock floating-weapon arm Fresnel and weapon outline effects.
+pub(super) fn is_warlock_weapon_unit(unit: &str) -> bool {
+    unit.starts_with("data/hd/items/weapon/")
+}
+
+/// Extracts authored `(lod0_model_path, visible_layers)` pairs from an item unit JSON so
+/// multi-layer items (such as grimoires `visibleLayers: 8` vs `fe_grimoire` `16`, or helms
+/// `cap_hat` `129`) draw only their authored render layers.
+fn item_unit_layers(unit_bytes: &[u8]) -> Vec<(String, u32)> {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(unit_bytes) else {
+        return Vec::new();
+    };
+    root["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten())
+        .filter(|c| c["type"] == "ModelDefinitionComponent")
+        .filter_map(|c| {
+            let filename = c["filename"].as_str().filter(|s| !s.is_empty())?;
+            let mask = c["visibleLayers"].as_f64()?;
+            if !(0.0..=u32::MAX as f64).contains(&mask) || mask != mask.floor() {
+                return None;
+            }
+            let lod0 = d2r_assets::actor::diagnostic_lod_path(filename, 0).ok()?;
+            Some((lod0, mask as u32))
+        })
+        .collect()
+}
+
+/// Returns true when an item unit JSON declares a `PlayerAttachedItemAnimationComponent`
+/// (animated bows, crossbows, flails, voodoo heads) rather than a static or ground-drop rig.
+fn has_player_item_animation(unit_bytes: &[u8]) -> bool {
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(unit_bytes) else {
+        return false;
+    };
+    root["entities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|e| e["components"].as_array().into_iter().flatten())
+        .any(|c| c["type"] == "PlayerAttachedItemAnimationComponent")
+}
+
 /// One held item unit's key, models, model count, and optional CPU rigs (for articulated/skinned held items); None
 /// when WITHHELD.
 #[allow(clippy::type_complexity)]
@@ -729,7 +774,9 @@ fn load_item(
     hero: &FrontendHero,
     item: &HeldItem,
 ) -> Result<Option<(String, ModelInstances, usize, Option<Vec<crate::weaponcast::ItemRig>>)>, String> {
-    if item.slot != 0 && fe_skinned_items_on() {
+    let unit_bytes = source.read(&item.unit).ok().map(|b| b.bytes().to_vec());
+    let has_item_anim = unit_bytes.as_deref().is_none_or(has_player_item_animation);
+    if item.slot != 0 && has_item_anim && fe_skinned_items_on() {
         match crate::equip::skinned_item(source, &item.unit, &item.models, &hero.family, item.slot, hero.class_id) {
             Ok(Some((models, rigs))) => {
                 let skin = fe_skin_key(&item.unit, hero.class_id, &hero.family, item.slot);
@@ -743,10 +790,13 @@ fn load_item(
         }
     }
     let paths: Vec<&str> = item.models.iter().map(String::as_str).collect();
-    // The helm (slot 0) is skinned to its drop rig and drawn at its bind pose (equip, others). Load worn
-    // mask textures (`worn_masks = fe_item_tint_on()`) so statstring color transforms (key 112) can bind t13.
-    let bind: &[&str] = if item.slot == 0 { &paths } else { &[] };
-    match ModelInstances::load_layers_with_worn_masks(source, &paths, bind, &crate::map_actor::Posed::new(), &[], fe_item_tint_on()) {
+    let layer_owned: Vec<(String, u32)> = unit_bytes.as_deref().map(item_unit_layers).unwrap_or_default();
+    let layers: Vec<(&str, u32)> = layer_owned.iter().map(|(p, m)| (p.as_str(), *m)).collect();
+    // Helms (slot 0) and items without a player-attached animation component (such as grimoires
+    // bound to a ground-drop skeleton) draw at their bind pose. Load worn mask textures
+    // (`worn_masks = fe_item_tint_on()`) so statstring color transforms (key 112) can bind t13.
+    let bind: &[&str] = if item.slot == 0 || !has_item_anim { &paths } else { &[] };
+    match ModelInstances::load_layers_with_worn_masks(source, &paths, bind, &crate::map_actor::Posed::new(), &layers, fe_item_tint_on()) {
         Ok(models) => Ok(Some((item.unit.clone(), models, paths.len(), None))),
         Err(e) if e.to_string().contains("static mesh") => {
             println!("realm held item {} WITHHELD (articulated: {e})", item.unit);
@@ -1156,6 +1206,7 @@ impl FrontendHeroes {
                     if let Some(def) = actor.set().warlock_effects.clone() {
                         let has_weapon = slot.items.iter().any(|item| {
                             matches!(item.slot, 5 | 6)
+                                && is_warlock_weapon_unit(&item.unit)
                                 && (items.contains_key(&item.unit)
                                     || items.contains_key(&fe_skin_key(&item.unit, slot.class_id, &slot.family, item.slot)))
                         });
@@ -1200,11 +1251,12 @@ impl FrontendHeroes {
                 None => &mut looks[slot.look].1,
             };
             // On Character Select and Lobby, Warlock arm Fresnel and weapon outline apply only
-            // when a weapon is equipped in hand slot 5 or 6; unarmed hands stay unlit by Fresnel.
+            // when a weapon is equipped in hand slot 5 or 6; unarmed hands and off-hand grimoires stay unlit.
             if slot.selected.is_none() {
                 if let Some(def) = actor.set().warlock_effects.clone() {
                     let has_weapon = slot.items.iter().any(|item| {
                         matches!(item.slot, 5 | 6)
+                            && is_warlock_weapon_unit(&item.unit)
                             && (items.contains_key(&item.unit)
                                 || items.contains_key(&fe_skin_key(&item.unit, slot.class_id, &slot.family, item.slot)))
                     });
@@ -1289,7 +1341,7 @@ impl FrontendHeroes {
                     let bone = actor.set().bone_index(item.socket).ok_or_else(|| format!("no socket {}", item.socket))?;
                     let socket = pose.world.get(bone).ok_or("socket bone outside the pose")?;
                     let w = d2r_animation::multiply(&d2r_animation::multiply(&item.local, socket), &world);
-                    if matches!(item.slot, 5 | 6) {
+                    if matches!(item.slot, 5 | 6) && is_warlock_weapon_unit(&item.unit) {
                         if let Some(def) = actor.set().warlock_effects.as_ref() {
                             let state = actor
                                 .warlock_state()
@@ -2632,5 +2684,45 @@ mod stage_policy_installed {
         for act in 2..=5 {
             assert!(!stage_uses_skin_spots(Some(act), false), "Act {act} select unchanged");
         }
+    }
+
+    #[test]
+    fn warlock_weapon_unit_filter_and_item_unit_layers_preserve_grimoire_boundaries() {
+        assert!(is_warlock_weapon_unit("data/hd/items/weapon/sword/falchion.json"));
+        assert!(is_warlock_weapon_unit("data/hd/items/weapon/staff/short_staff.json"));
+        assert!(!is_warlock_weapon_unit("data/hd/items/armor/grimoires/grimoire.json"));
+        assert!(!is_warlock_weapon_unit("data/hd/items/armor/grimoires/fe_grimoire.json"));
+        assert!(!is_warlock_weapon_unit("data/hd/items/armor/shield/buckler.json"));
+        assert!(!is_warlock_weapon_unit("data/hd/items/armor/helmet/cap_hat.json"));
+
+        let grimoire_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "SkeletonDefinitionComponent", "filename": "data/hd/items/dropped_items/skeleton/dropped_items_grimoire.skeleton"}]},
+                {"components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/items/armor/grimoires/grimoire/grimoire.model", "visibleLayers": 8}]}
+            ]
+        });
+        let grimoire_bytes = serde_json::to_vec(&grimoire_json).unwrap();
+        assert!(!has_player_item_animation(&grimoire_bytes));
+        assert_eq!(
+            item_unit_layers(&grimoire_bytes),
+            vec![("data/hd/items/armor/grimoires/grimoire/grimoire_lod0.model".into(), 8)]
+        );
+
+        let fe_grimoire_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "ModelDefinitionComponent", "filename": "data/hd/items/armor/grimoires/grimoire/grimoire.model", "visibleLayers": 16}]}
+            ]
+        });
+        assert_eq!(
+            item_unit_layers(&serde_json::to_vec(&fe_grimoire_json).unwrap()),
+            vec![("data/hd/items/armor/grimoires/grimoire/grimoire_lod0.model".into(), 16)]
+        );
+
+        let bow_json = serde_json::json!({
+            "entities": [
+                {"components": [{"type": "PlayerAttachedItemAnimationComponent", "stateMachineTable": []}]}
+            ]
+        });
+        assert!(has_player_item_animation(&serde_json::to_vec(&bow_json).unwrap()));
     }
 }
