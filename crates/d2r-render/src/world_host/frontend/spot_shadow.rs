@@ -94,7 +94,7 @@ pub struct SpotShadows {
 
 impl SpotShadows {
     /// The pass resources and the installed receiver (None with the gate off). Call before the scene's first frame.
-    pub fn open(scene: &Scene, root: &Path, has_act1_select: bool) -> Result<Option<Self>, String> {
+    pub fn open(scene: &Scene, root: &Path, enable_skin_spots: bool) -> Result<Option<Self>, String> {
         if std::env::var("D2R_SPOT_SHADOW").is_ok_and(|v| v == "0") {
             println!("realm spot shadow pass OFF (D2R_SPOT_SHADOW=0): the shadowCaster spots stay WITHHELD");
             return Ok(None);
@@ -160,11 +160,13 @@ impl SpotShadows {
             drop(depth_pass(&mut encoder, layer, depth.clear));
         }
         queue.submit([encoder.finish()]);
-        let act1_skin = if has_act1_select && std::env::var("D2R_ACT1_SELECT_SKIN_SPOTS").as_deref() != Ok("0") {
+        let skin_spots_enabled = std::env::var("D2R_ACT1_SELECT_SKIN_SPOTS").as_deref() != Ok("0")
+            && std::env::var("D2R_FE_SKIN_SPOTS").as_deref() != Ok("0");
+        let act1_skin = if enable_skin_spots && skin_spots_enabled {
             match crate::spot_shadow::prepare_act1_skin(root, &device.limits()) {
                 Ok(program) => Some(program),
                 Err(error) => {
-                    eprintln!("realm Act I Character Select skin spot receiver WITHHELD ({error})");
+                    eprintln!("realm front-end skin spot receiver WITHHELD ({error})");
                     None
                 }
             }

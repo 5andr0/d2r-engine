@@ -467,6 +467,23 @@ impl MapEnvironment {
         }
         Ok(dominant)
     }
+    /// The dominant time-of-day visual profile's `gradingLutFile` path (or `default.dds` when unset).
+    pub fn grading_lut(&self) -> Result<String> {
+        let biome = self.data.biomes.get(&self.index.level_biome).ok_or_else(|| bad("level biome not loaded"))?;
+        let (cycle, frac) = self.clock.cycle();
+        let ctx = env::time_of_day_contexts(biome, &env::time_of_day_weights(cycle, frac)).map_err(envr)?;
+        let mut luts = Vec::new();
+        for c in &ctx {
+            let p = self.data.profiles.get(&c.profile).ok_or_else(|| bad(format!("profile {} not loaded", c.profile)))?;
+            luts.push((c.w_b, p.grading_lut.as_str()));
+        }
+        let dominant = luts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1).ok_or_else(|| bad("no time-of-day profile"))?;
+        if dominant.trim().is_empty() {
+            Ok("data/hd/env/lut/default.dds".into())
+        } else {
+            Ok(dominant.to_owned())
+        }
+    }
     pub fn blended(&self) -> Option<&Blended> {
         self.blended.as_ref()
     }
@@ -806,5 +823,59 @@ mod generated_tests {
         assert_eq!((re[2].weight, re[2].inside), (w, true), "fade follows its key");
         assert!(re[..2].iter().all(|f| f.weight == 0. && !f.inside), "new boxes start faded out");
         assert_eq!(set2.area_index().visual_boxes[2].entity, "p1b0");
+    }
+
+    #[test]
+    fn grading_lut_and_bloom_follow_active_profile() {
+        let index = piece(0, 0).area.clone();
+        let make_profile = |path: &str, lut: &str, bloom: [f32; 4]| env::VisualProfile {
+            path: path.into(),
+            sha256: String::new(),
+            exposure_value: 4.0,
+            ibl_intensity: 0.33,
+            key_light_shadow_pitch_deg: 45.0,
+            character_shadow_darkness: 0.5,
+            character_brightness_factor: 0.0,
+            character_contrast_points: [0.25, 0.25, 0.75, 0.99],
+            character_shadow_orientation: None,
+            grading_lut: lut.into(),
+            bloom,
+            fog: serde_json::Value::Null,
+            lights: vec![],
+        };
+        let act1 = "data/hd/env/vis/ui_frontend_act1_vignette.json";
+        let create = "data/hd/env/vis/ui_frontend_charactercreate.json";
+        let empty_lut = "data/hd/env/vis/empty_lut.json";
+        let biome = Biome {
+            path: index.level_biome.clone(),
+            sha256: String::new(),
+            name: "frontend".into(),
+            visual_profiles: vec![act1.to_owned(); 6],
+            cubemap: String::new(),
+            sh3: String::new(),
+            sh3_sha256: String::new(),
+            sh: [[0.; 3]; 9],
+        };
+        let data = EnvironmentData {
+            biomes: [(biome.path.clone(), biome)].into(),
+            profiles: [
+                (act1.to_owned(), make_profile(act1, "data/hd/env/lut/default.dds", [0.8, 2.0, 1.0, 1.0])),
+                (create.to_owned(), make_profile(create, "data/hd/env/lut/characterCreate_1.characterCreate.dds", [1.0, 1.0, 0.0, 1.0])),
+                (empty_lut.to_owned(), make_profile(empty_lut, "", [1.0, 1.0, 0.0, 1.0])),
+            ]
+            .into(),
+        };
+        let mut environment = MapEnvironment::from_parts(data, index, ClockStart::Allocated);
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/default.dds");
+        assert_eq!(environment.bloom_fields().unwrap(), [0.8, 2.0, 1.0, 1.0]);
+        for b in environment.data.biomes.values_mut() {
+            b.visual_profiles = vec![create.to_owned(); 6];
+        }
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/characterCreate_1.characterCreate.dds");
+        assert_eq!(environment.bloom_fields().unwrap(), [1.0, 1.0, 0.0, 1.0]);
+        for b in environment.data.biomes.values_mut() {
+            b.visual_profiles = vec![empty_lut.to_owned(); 6];
+        }
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/default.dds");
     }
 }

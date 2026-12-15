@@ -456,7 +456,12 @@ impl DisplayInputs {
         Self::load_with_base_and_grading(repo, extent, base, "data/hd/env/lut/default.dds")
     }
     fn load_with_base_and_grading(repo: &Path, extent: (u32, u32), base: &[u8], grading_lut: &str) -> Result<Self> {
-        let grading = display::grading_image(&d2r_assets::gamefiles::read_under(&repo.join("artifacts/synchronous-chain/display03/source"), grading_lut)?)?;
+        let bytes = d2r_assets::gamefiles::read_under(&repo.join("artifacts/synchronous-chain/display03/source"), grading_lut)?;
+        let grading = if norm_lut_path(grading_lut) == DEFAULT_GRADING_LUT {
+            display::grading_image(&bytes)?
+        } else {
+            display::grading_volume_image(&bytes)?
+        };
         need(grading.len() == display::LUT_BYTES, "original 65-cube grading payload size")?;
         let plan = display::SourceDisplayPlan::original_at(base, extent)?;
         let vignette = d2r_assets::texture::read_texture(&d2r_assets::gamefiles::read_under(&repo.join(FINAL_SOURCE), VIGNETTE_TEXTURE)?)?;
@@ -559,6 +564,12 @@ pub struct MapDisplay {
     quad: wgpu::Buffer,
     _constants: Vec<wgpu::Buffer>,
     _grading: wgpu::Texture,
+    /// Normalized path of the 65^3 grading volume currently uploaded to `_grading`.
+    grading_path: String,
+    /// Cached validated 65^3 RGBA16F grading volume payloads by normalized path.
+    grading_cache: std::collections::HashMap<String, Vec<u8>>,
+    /// Visual-profile bloom fields currently written to the 13 bloom constant buffers.
+    bloom_fields: [f32; 4],
     plan: display::SourceDisplayPlan,
     input: wgpu::Texture,
     pub lut: wgpu::Texture,
@@ -614,6 +625,59 @@ impl MapDisplay {
                 None
             }
         }
+    }
+    /// Uploads the active visual profile's 65^3 grading LUT into `_grading` when `path` changes.
+    /// `LUT_COMBINE1` dispatches every frame, so the combined display LUT updates on the same frame.
+    /// Returns `Ok(true)` when a new volume was uploaded.
+    pub fn sync_grading_lut(&mut self, queue: &wgpu::Queue, root: &Path, path: &str) -> Result<bool> {
+        let norm = norm_lut_path(path);
+        if self.grading_path == norm {
+            return Ok(false);
+        }
+        let payload = if let Some(cached) = self.grading_cache.get(&norm) {
+            cached
+        } else {
+            let requested = if path.trim().is_empty() { DEFAULT_GRADING_LUT } else { path };
+            let bytes = d2r_assets::gamefiles::read_under(&root.join(".local/extracted"), requested)
+                .or_else(|_| d2r_assets::gamefiles::read_under(&root.join("artifacts/synchronous-chain/display03/source"), requested))?;
+            let parsed = display::grading_volume_image(&bytes)?;
+            self.grading_cache.entry(norm.clone()).or_insert(parsed)
+        };
+        queue.write_texture(
+            self._grading.as_image_copy(),
+            payload,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(65 * 8), rows_per_image: Some(65) },
+            self._grading.size(),
+        );
+        self.grading_path = norm;
+        Ok(true)
+    }
+    /// Updates the 13 bloom constant buffers when the active visual profile's bloom fields
+    /// (`bloomCutoff`, `bloomIntensity`, `bloomSoftness`, `bloomSoftnessMultiplier`) change.
+    /// Returns `Ok(true)` when the buffers were rewritten.
+    pub fn sync_bloom(&mut self, queue: &wgpu::Queue, bloom: [f32; 4]) -> Result<bool> {
+        if self.bloom_fields == bloom || !bloom.iter().all(|v| v.is_finite()) {
+            return Ok(false);
+        }
+        let base = d2r_map::captured_inputs::bloom_base(bloom, (WIDTH, HEIGHT)).map_err(|e| bad(e.to_string()))?;
+        let plan = display::SourceDisplayPlan::original_at(&base, self.plan.extent)?;
+        for (index, draw) in plan.bloom.iter().enumerate() {
+            queue.write_buffer(&self._constants[index + 2], 0, &draw.source_cb32);
+        }
+        self.bloom_fields = bloom;
+        self.plan = plan;
+        Ok(true)
+    }
+}
+
+const DEFAULT_GRADING_LUT: &str = "data/hd/env/lut/default.dds";
+
+fn norm_lut_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        DEFAULT_GRADING_LUT.to_owned()
+    } else {
+        trimmed.replace('\\', "/").to_ascii_lowercase()
     }
 }
 /// Size-dependent preview targets and bindings for the gameplay bloom pipelines.
@@ -1019,6 +1083,11 @@ impl MapDisplay {
             "host_differences": ["standalone Iridia build identity", "D3D12 instance/compiler options belong to the calling host device"],
             "presentation_op4": format!("{frame_presentation:?} ({output_format:?})"),
         });
+        let bloom_fields: [f32; 4] = std::array::from_fn(|i| {
+            f32::from_le_bytes(inputs.plan.bloom[0].source_cb32[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        let mut grading_cache = std::collections::HashMap::new();
+        grading_cache.insert(DEFAULT_GRADING_LUT.to_owned(), inputs.grading.clone());
         Ok(Self {
             compute,
             compute_groups,
@@ -1044,6 +1113,9 @@ impl MapDisplay {
             calibration_sync,
             frame_presentation,
             _grading: grading,
+            grading_path: DEFAULT_GRADING_LUT.to_owned(),
+            grading_cache,
+            bloom_fields,
             plan: inputs.plan.clone(),
             input: input.clone(),
             lut,

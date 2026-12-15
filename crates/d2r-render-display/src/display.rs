@@ -48,6 +48,24 @@ pub fn bloom_sizes(extent: (u32, u32)) -> [(u32, u32); 8] {
 fn bad(s: impl Into<String>) -> crate::Error {
     crate::Error::Invalid(s.into())
 }
+/// Validates any installed original 65x65x65 single-level RGBA16F (D3DFMT 113) legacy-header DDS
+/// grading volume (such as `default.dds`, `characterCreate_1.characterCreate.dds`, or
+/// `ui_lobby.dds`) and returns its `LUT_BYTES` texel payload starting at byte 128.
+pub fn grading_volume_image(bytes: &[u8]) -> Result<Vec<u8>> {
+    const DDSD_DEPTH: u32 = 0x80_0000;
+    const DDPF_FOURCC: u32 = 0x4;
+    const DDSCAPS2_VOLUME: u32 = 0x20_0000;
+    need(bytes.len() == 128 + LUT_BYTES && &bytes[..4] == b"DDS ", "Original grading DDS legacy header")?;
+    let u = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    need(u(4) == 124 && u(76) == 32, "Original grading DDS legacy header")?;
+    need(
+        u(8) & DDSD_DEPTH != 0 && u(12) == 65 && u(16) == 65 && u(24) == 65 && u(28) <= 1 && u(112) & DDSCAPS2_VOLUME != 0,
+        "Original grading DDS 65x65x65 single-level volume",
+    )?;
+    need(u(80) & DDPF_FOURCC != 0 && u(84) == 113, "Original grading DDS RGBA16F (D3DFMT 113)")?;
+    Ok(bytes[128..].to_vec())
+}
+
 /// The hash-bound original grading volume: `default.dds`, a legacy-header DDS (no DX10 block) of a
 /// 65x65x65 volume with one level in D3DFMT 113 (A16B16G16R16F, the wgpu `Rgba16Float` layout).
 /// Returns the texel payload (bytes 128.., `LUT_BYTES` long). Both the file and the payload SHA-256
@@ -57,22 +75,12 @@ pub fn grading_image(bytes: &[u8]) -> Result<Vec<u8>> {
         sha(bytes) == GRADING_SHA,
         "Original grading DDS identity differs",
     )?;
-    let u = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
-    const DDSD_DEPTH: u32 = 0x80_0000;
-    const DDPF_FOURCC: u32 = 0x4;
-    const DDSCAPS2_VOLUME: u32 = 0x20_0000;
-    need(bytes.len() == 128 + LUT_BYTES && &bytes[..4] == b"DDS " && u(4) == 124 && u(76) == 32, "Original grading DDS legacy header")?;
+    let data = grading_volume_image(bytes)?;
     need(
-        u(8) & DDSD_DEPTH != 0 && u(12) == 65 && u(16) == 65 && u(24) == 65 && u(28) <= 1 && u(112) & DDSCAPS2_VOLUME != 0,
-        "Original grading DDS 65x65x65 single-level volume",
-    )?;
-    need(u(80) & DDPF_FOURCC != 0 && u(84) == 113, "Original grading DDS RGBA16F (D3DFMT 113)")?;
-    let data = &bytes[128..];
-    need(
-        data.len() == LUT_BYTES && sha(data) == GRADING_PAYLOAD_SHA,
+        data.len() == LUT_BYTES && sha(&data) == GRADING_PAYLOAD_SHA,
         "Original grading 65-cube payload bytes differ",
     )?;
-    Ok(data.to_vec())
+    Ok(data)
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -519,6 +527,36 @@ mod tests {
         assert_eq!(raw, saved);
         assert_eq!(rgb.len(), WIDTH as usize * HEIGHT as usize * 3);
         assert!(presentation_rgb(&raw[..raw.len() - 1]).is_err());
+    }
+    #[test]
+    fn grading_volume_image_validates_structure_for_non_default_luts() {
+        let mut dds = vec![0u8; 128 + LUT_BYTES];
+        dds[..4].copy_from_slice(b"DDS ");
+        let put = |buf: &mut [u8], off: usize, v: u32| buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut dds, 4, 124);
+        put(&mut dds, 8, 0x80_0000);
+        put(&mut dds, 12, 65);
+        put(&mut dds, 16, 65);
+        put(&mut dds, 24, 65);
+        put(&mut dds, 28, 1);
+        put(&mut dds, 76, 32);
+        put(&mut dds, 80, 0x4);
+        put(&mut dds, 84, 113);
+        put(&mut dds, 112, 0x20_0000);
+        dds[128] = 0x5a;
+        let payload = grading_volume_image(&dds).expect("valid 65^3 RGBA16F volume");
+        assert_eq!(payload.len(), LUT_BYTES);
+        assert_eq!(payload[0], 0x5a);
+        // Hash-pinned default.dds loader still rejects non-default volumes.
+        assert!(grading_image(&dds).is_err());
+        // Mutated header fields fail closed.
+        let mut wrong_dim = dds.clone();
+        put(&mut wrong_dim, 12, 33);
+        assert!(grading_volume_image(&wrong_dim).is_err());
+        let mut wrong_fmt = dds.clone();
+        put(&mut wrong_fmt, 84, 116);
+        assert!(grading_volume_image(&wrong_fmt).is_err());
+        assert!(grading_volume_image(&dds[..dds.len() - 8]).is_err());
     }
     #[test]
     #[ignore = "Requires the retained original grading DDS (D2R_RENDER_WORKSPACE); CPU only"]

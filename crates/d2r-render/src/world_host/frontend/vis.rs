@@ -14,9 +14,11 @@
 //!
 //! UNRESOLVED:
 //! - the widget's `iblDataPath` against the biome cubemap: the stage keeps the biome's cubemap and SH and prints
-//!   whether they match (the cinematic checks the same equality);
-//! - the display bloom constants are set once at the scene open (from the first stage's profile); a later stage
-//!   with other bloom fields keeps the first one's.
+//!   whether they match (the cinematic checks the same equality).
+//!
+//! The display grading LUT (`gradingLutFile`) and bloom constants (`bloomCutoff`, `bloomIntensity`, `bloomSoftness`,
+//! `bloomSoftnessMultiplier`) are synced per active stage in `FrontendScene::frame_depth` (`D2R_FE_DISPLAY_PROFILE=0`
+//! disables the display profile sync).
 //!
 //! Off: `D2R_FE_VIS=0` (the piece biome's profiles, as before).
 use crate::map_environment::{EXTRACTED_DATA, MapEnvironment};

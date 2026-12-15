@@ -256,7 +256,7 @@ pub fn bind_skin_with_warlock(
     gpu.receipt["programs"] = programs.receipt.clone();
     if let Some(program) = act1 {
         gpu.receipt["programs"]["skin"]["ps"] = serde_json::json!(program.fragment.identity().payload_sha256);
-        gpu.receipt["spot_shadow"] = serde_json::json!("Act I Character Select: original Skin152 t40 / s6 comparisons, CB6 and private spot grid");
+        gpu.receipt["spot_shadow"] = serde_json::json!("front-end stage skin spots: original Skin152 t40 / s6 comparisons, CB6 and private spot grid");
     } else {
         gpu.receipt["spot_shadow"] = serde_json::json!("front-end spot grid and CB6; legacy Skin152 t40 comparison results projected to zero");
     }

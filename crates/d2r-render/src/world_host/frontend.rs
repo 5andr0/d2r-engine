@@ -331,6 +331,20 @@ fn fe_share_inputs_on() -> bool {
     fe_switch_on(std::env::var("D2R_FE_SHARE_INPUTS").ok().as_deref())
 }
 
+/// Whether a front-end stage uses the Skin152 spot-shadow receiver (`t40`/`s6` depth comparisons
+/// for shadow-casting stage spotlights). Character Create (`charactercreate.json`: three
+/// `shadowCaster` cool-blue fill/rim spots hitting the standing heroes) and Act I Character Select
+/// (`frontendact2.json` Act I) both render into `t40` via `SpotShadows`.
+pub(super) fn stage_uses_skin_spots(act: Option<u8>, empty: bool) -> bool {
+    act == Some(1) || (act.is_none() && !empty)
+}
+
+/// `D2R_FE_DISPLAY_PROFILE=0`: skip syncing the display grading LUT and bloom constants when
+/// switching front-end stages (diagnostic toggle, default on).
+fn fe_display_profile_on() -> bool {
+    fe_switch_on(std::env::var("D2R_FE_DISPLAY_PROFILE").ok().as_deref())
+}
+
 fn fe_switch_on(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
@@ -1801,8 +1815,8 @@ impl FrontendScene {
             }
         }
         // The spot shadow pass, before the scene's first frame (its frames sync the stage pieces' spots).
-        let has_act1_select = stages.iter().any(|stage| stage.act == Some(1));
-        let spot_shadow = match spot_shadow::SpotShadows::open(&scene, &root, has_act1_select) {
+        let has_skin_spots = stages.iter().any(|stage| stage_uses_skin_spots(stage.act, stage.empty));
+        let spot_shadow = match spot_shadow::SpotShadows::open(&scene, &root, has_skin_spots) {
             Ok(s) => {
                 if s.is_some() {
                     crate::spot_lights::enable_shadows();
@@ -1846,11 +1860,11 @@ impl FrontendScene {
         };
         let warm_prestage = !std::env::var("D2R_FE_PRESTAGE_WARM").is_ok_and(|v| v.trim() == "0");
         let device = self.scene.dev.device.clone();
-        let act1_stages: Vec<bool> = self.stages.iter().map(|s| s.act == Some(1) && self.spot_shadow.is_some()).collect();
+        let skin_spot_stages: Vec<bool> = self.stages.iter().map(|s| stage_uses_skin_spots(s.act, s.empty) && self.spot_shadow.is_some()).collect();
         if let (Some(first), Some(h)) = (first, self.scene.frontend.as_mut()) {
             // last in, first out: the stages in order, each stage's heroes in order
             h.prestage = (0..h.stages.len()).rev().filter(|&s| s != first).flat_map(|s| (0..h.stages[s].len()).rev().map(move |i| (s, i))).collect();
-            h.stage_act1 = act1_stages;
+            h.stage_act1 = skin_spot_stages;
             h.ahead(&device, first);
             self.open_warm = warm_prestage;
         }
@@ -2267,6 +2281,22 @@ impl FrontendScene {
         self.scene.step_world_time(f64::from(dt));
         let stage = &self.stages[self.active];
         vis::select_variant(&mut self.scene.env, &stage.camera.vis);
+        if fe_display_profile_on() {
+            if let Ok(lut) = self.scene.env.grading_lut() {
+                match self.scene.display.sync_grading_lut(&self.scene.dev.queue, &self.scene.args.root, &lut) {
+                    Ok(true) => println!("realm display grading LUT -> {lut}"),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("realm display grading LUT {lut} WITHHELD ({e})"),
+                }
+            }
+            if let Ok(bloom) = self.scene.env.bloom_fields() {
+                match self.scene.display.sync_bloom(&self.scene.dev.queue, bloom) {
+                    Ok(true) => println!("realm display bloom -> {bloom:?}"),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("realm display bloom {bloom:?} WITHHELD ({e})"),
+                }
+            }
+        }
         self.scene.light_sources.active_spot_piece = Some(stage.piece);
         let key = stage.key.to_string();
         let bounds = src.tiles.iter().find(|t| t.key == key).map(|t| t.bounds).ok_or_else(|| format!("realm: window {key} left the source"))?;
@@ -2306,7 +2336,7 @@ impl FrontendScene {
             println!("realm spot shadow pass STOPPED ({e}): the receivers keep their last maps");
             self.spot_shadow = None;
         }
-        crate::spot_shadow::select_act1_skin(stage.act == Some(1) && self.spot_shadow.is_some());
+        crate::spot_shadow::select_act1_skin(stage_uses_skin_spots(stage.act, stage.empty) && self.spot_shadow.is_some());
         // HOST POLICY: the required unit light record stands far below the stage, so only the stage's own lights
         // light it (the cinematic has no unit light).
         self.scene.set_player([stage.focus[0], stage.focus[1] - UNIT_LIGHT_DEPTH, stage.focus[2]], false, dt);
@@ -2557,5 +2587,15 @@ mod stage_policy_installed {
         assert!(fe_switch_on(Some("1")));
         assert!(!fe_switch_on(Some("0")));
         assert!(!fe_switch_on(Some(" 0 ")));
+    }
+
+    #[test]
+    fn skin_spots_enable_on_create_and_act1_select_only() {
+        assert!(stage_uses_skin_spots(None, false), "Character Create has three shadowCaster spotlights");
+        assert!(stage_uses_skin_spots(Some(1), false), "Act I Character Select has shadowCaster spotlights");
+        assert!(!stage_uses_skin_spots(None, true), "Lobby biome-only stage has no preset spotlights");
+        for act in 2..=5 {
+            assert!(!stage_uses_skin_spots(Some(act), false), "Act {act} select unchanged");
+        }
     }
 }
