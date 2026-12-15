@@ -74,6 +74,29 @@ pub enum Rank {
     Minion,
 }
 
+/// Elemental status tint of the monster health bar fill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HealthTint {
+    #[default]
+    Normal,
+    Poisoned,
+    Chilled,
+}
+
+/// Default Desecrated / Terrorized purple from `_profilehd.json` `FontColorDesecrated` (154, 72, 252).
+pub const DESECRATED_PURPLE: [f32; 4] = [154. / 255., 72. / 255., 252. / 255., 1.0];
+
+/// Convert wire `Life128` (`0..=128`) into a `0..=1` bar fill fraction.
+/// A living monster whose wire byte truncated to `0` (such as 1 HP on a high-health boss)
+/// keeps a minimal non-zero fraction (`1 / 128`) so its bar never renders completely empty.
+pub fn wire_life_fraction(life128: u8, alive: bool) -> f32 {
+    if !alive {
+        0.0
+    } else {
+        f32::from(life128.clamp(1, 128)) / 128.0
+    }
+}
+
 /// One hovered monster, as the caller resolved it from installed data.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonsterTarget<'a> {
@@ -88,13 +111,26 @@ pub struct MonsterTarget<'a> {
     pub unique_line: Option<&'a str>,
     /// Text of the `Additional` line, when the caller has it.
     pub additional: Option<&'a str>,
+    /// Elemental status tint of the health bar fill (normal red, poisoned green, chilled/frozen blue).
+    pub bar_tint: HealthTint,
+    /// Monster is in an active Terror Zone (draws Terrorized emblem and purple framing accent).
+    pub terrorized: bool,
 }
 
 impl<'a> MonsterTarget<'a> {
     /// A target only when the name was resolved; `None` keeps the scene free of labels.
     pub fn resolved(name: Option<&'a str>, life: f32, corpse: bool) -> Option<Self> {
         let name = name.filter(|n| !n.trim().is_empty())?;
-        Some(Self { name, life, rank: Rank::Normal, corpse, unique_line: None, additional: None })
+        Some(Self {
+            name,
+            life,
+            rank: Rank::Normal,
+            corpse,
+            unique_line: None,
+            additional: None,
+            bar_tint: HealthTint::Normal,
+            terrorized: false,
+        })
     }
 }
 
@@ -147,6 +183,10 @@ pub struct TargetLayout {
     pub padding: f32,
     pub bar_height: f32,
     pub fill: [f32; 4],
+    /// Health bar fill tint when the monster is poisoned (dark green, same alpha as `fill`).
+    pub poison_fill: [f32; 4],
+    /// Health bar fill tint when the monster is chilled or frozen (dark blue, same alpha as `fill`).
+    pub cold_fill: [f32; 4],
     pub background: [f32; 4],
     pub draw_when_empty: bool,
     pub name: Style,
@@ -157,6 +197,8 @@ pub struct TargetLayout {
     pub additional: Style,
     pub champion_color: [f32; 4],
     pub unique_color: [f32; 4],
+    /// Terrorized / Desecrated accent color (`FontColorDesecrated`).
+    pub desecrated_color: [f32; 4],
     /// Name colour of a corpse title; `None` keeps the rank colour.
     pub corpse_color: Option<[f32; 4]>,
 }
@@ -201,16 +243,77 @@ pub fn format_immunities_line(mask: u8, lookup: &dyn Fn(&str) -> Option<String>)
     (!parts.is_empty()).then(|| parts.join("  "))
 }
 
-fn immunity_code_color(code: char, fallback: [f32; 4]) -> [f32; 4] {
+/// Immunities present on a monster's base difficulty/modifier table that are absent
+/// from the live observer status (broken by a Sunder Charm, Conviction, or Lower Resist).
+pub fn sundered_immunities_mask(base_hud_mask: u8, live_hud_mask: u8) -> u8 {
+    (base_hud_mask & 0x3f) & !(live_hud_mask & 0x3f)
+}
+
+/// Element pip color for a D2R immunity color code (`1` Fire, `2` Poison, `3` Cold, `4` Physical,
+/// `8` Magic, `9` Lightning); `None` for non-immunity color codes.
+pub fn immunity_pip_color(code: char) -> Option<[f32; 4]> {
     match code {
-        '1' => [0.99, 0.27, 0.27, 1.0], // Fire red
-        '2' => [0.0, 0.99, 0.0, 1.0],   // Poison green
-        '3' => [0.43, 0.63, 1.0, 1.0],  // Cold blue
-        '4' => [0.78, 0.70, 0.47, 1.0], // Physical tan/gold
-        '8' => [1.0, 0.66, 0.0, 1.0],   // Magic orange
-        '9' => [1.0, 1.0, 0.39, 1.0],   // Lightning yellow
+        '1' => Some([0.99, 0.27, 0.27, 1.0]), // Fire red
+        '2' => Some([0.0, 0.99, 0.0, 1.0]),   // Poison green
+        '3' => Some([0.43, 0.63, 1.0, 1.0]),  // Cold blue
+        '4' => Some([0.78, 0.70, 0.47, 1.0]), // Physical tan/gold
+        '8' => Some([1.0, 0.66, 0.0, 1.0]),   // Magic orange
+        '9' => Some([1.0, 1.0, 0.39, 1.0]),   // Lightning yellow
+        _ => None,
+    }
+}
+
+fn immunity_code_color(code: char, fallback: [f32; 4]) -> [f32; 4] {
+    if let Some(c) = immunity_pip_color(code) {
+        return c;
+    }
+    match code {
+        '0' => [240. / 255., 240. / 255., 240. / 255., 1.0], // White reset
+        '5' => [148. / 255., 148. / 255., 148. / 255., 1.0], // Gray
+        'M' => DESECRATED_PURPLE,                            // Desecrated / Terrorized purple
         _ => fallback,
     }
+}
+
+/// Split a long centered subtitle/affix line into word-wrapped lines that stay within `max_width`.
+pub fn wrap_centered_lines(text: &str, max_width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if max_width <= 0.0 || measure(trimmed) <= max_width {
+        return vec![trimmed.to_owned()];
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() <= 1 {
+        return vec![trimmed.to_owned()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for word in words {
+        if cur.is_empty() {
+            cur.push_str(word);
+        } else {
+            let candidate = format!("{cur} {word}");
+            if measure(&candidate) <= max_width {
+                cur = candidate;
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                cur.push_str(word);
+            }
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn draw_pip(list: &mut DrawList, cx: f32, cy: f32, size: f32, fill: [f32; 4]) {
+    let border = [0.05, 0.05, 0.06, 0.92];
+    let outer = size + 2.0;
+    list.rect(Rect::new(cx - outer * 0.5, cy - outer * 0.5, outer, outer), border);
+    list.rect(Rect::new(cx - size * 0.5, cy - size * 0.5, size, size), fill);
 }
 
 fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str, style: &Style, y: f32, w: f32, scale: f32) {
@@ -218,8 +321,9 @@ fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str
         fonts.draw(list, text, style, Rect::new(0., y, w, 0.), scale);
         return;
     }
-    let mut runs: Vec<(String, [f32; 4])> = Vec::new();
+    let mut runs: Vec<(String, [f32; 4], Option<[f32; 4]>)> = Vec::new();
     let mut color = style.color;
+    let mut pip: Option<[f32; 4]> = None;
     let mut cur = String::new();
     let mut it = text.chars().peekable();
     while let Some(c) = it.next() {
@@ -227,23 +331,50 @@ fn draw_colored_centered_line(list: &mut DrawList, fonts: &mut Fonts, text: &str
             it.next();
             let Some(code) = it.next() else { break };
             if !cur.is_empty() {
-                runs.push((std::mem::take(&mut cur), color));
+                runs.push((std::mem::take(&mut cur), color, pip));
             }
             color = immunity_code_color(code, style.color);
+            pip = immunity_pip_color(code);
         } else {
             cur.push(c);
         }
     }
     if !cur.is_empty() {
-        runs.push((cur, color));
+        runs.push((cur, color, pip));
     }
     let em = em_px(style.size, scale);
-    let widths: Vec<f32> = runs.iter().map(|(s, _)| fonts.measure(style.face, em, style.kerning, s)).collect();
+    let pip_size = (em * 0.44).round().max(5.0);
+    let pip_gap = (em * 0.25).round().max(3.0);
+    let mut widths: Vec<f32> = Vec::with_capacity(runs.len());
+    for (s, _, p) in &runs {
+        let mut rw = fonts.measure(style.face, em, style.kerning, s);
+        if p.is_some() && !s.trim().is_empty() {
+            rw += pip_size + pip_gap;
+        }
+        widths.push(rw);
+    }
     let total: f32 = widths.iter().sum();
     let mut x = ((w - total) * 0.5).max(4.0);
     let left_style = style.align(crate::text::HAlign::Left, style.v);
-    for ((s, col), rw) in runs.iter().zip(widths) {
-        fonts.draw(list, s, &left_style.color(*col), Rect::new(x, y, rw + 2.0, 0.), scale);
+    for ((s, col, p), rw) in runs.iter().zip(widths) {
+        let mut draw_x = x;
+        if let Some(pip_col) = *p && !s.trim().is_empty() {
+            let leading = s.len() - s.trim_start().len();
+            let lead_w = if leading > 0 {
+                fonts.measure(style.face, em, style.kerning, &s[..leading])
+            } else {
+                0.0
+            };
+            let pip_cx = draw_x + lead_w + pip_size * 0.5;
+            let pip_cy = y + em * 0.52;
+            draw_pip(list, pip_cx, pip_cy, pip_size, pip_col);
+            draw_x += lead_w + pip_size + pip_gap;
+            let trimmed = s.trim_start();
+            let tw = fonts.measure(style.face, em, style.kerning, trimmed);
+            fonts.draw(list, trimmed, &left_style.color(*col), Rect::new(draw_x, y, tw + 2.0, 0.), scale);
+        } else {
+            fonts.draw(list, s, &left_style.color(*col), Rect::new(draw_x, y, rw + 2.0, 0.), scale);
+        }
         x += rw;
     }
 }
@@ -256,6 +387,10 @@ impl TargetLayout {
         let (unique, additional) = (fields("Unique"), fields("Additional"));
         let mut layout = Self::from_fields(&panel, &health, &name, &unique, &additional, color(assets, "FontColorBlue"), color(assets, "FontColorGold"));
         layout.corpse_color = Some(color(assets, "FontColorRed"));
+        let desecrated = color(assets, "FontColorDesecrated");
+        if desecrated[3] > 0.0 {
+            layout.desecrated_color = desecrated;
+        }
         layout
     }
 
@@ -266,6 +401,7 @@ impl TargetLayout {
         let tint = &health["normalColor"];
         // HealthBarWidget colours are written 0..1 (`"r": 0.31`), not 0..255.
         let channel = |k: &str| num(tint.get(k)).unwrap_or(0.);
+        let alpha = num(health.get("transparency")).unwrap_or(1.);
         let top = |v: &Value| {
             let mut s = style_of(v.get("style").unwrap_or(&Value::Null));
             s.v = VAlign::Top;
@@ -276,7 +412,9 @@ impl TargetLayout {
             bar_y: panel_y + bar.y,
             padding: bar.w,
             bar_height: bar.h,
-            fill: [channel("r"), channel("g"), channel("b"), num(health.get("transparency")).unwrap_or(1.)],
+            fill: [channel("r"), channel("g"), channel("b"), alpha],
+            poison_fill: [0.06, 0.34, 0.08, alpha],
+            cold_fill: [0.08, 0.22, 0.42, alpha],
             background: [0., 0., 0., num(health.get("backgroundTransparency")).unwrap_or(1.)],
             draw_when_empty: health.get("drawWhenEmpty").and_then(Value::as_bool).unwrap_or(true),
             name: style_of(name.get("style").unwrap_or(&Value::Null)),
@@ -286,7 +424,20 @@ impl TargetLayout {
             additional: top(additional),
             champion_color,
             unique_color,
+            desecrated_color: DESECRATED_PURPLE,
             corpse_color: None,
+        }
+    }
+
+    /// Health bar fill colour for `target`, tinted green when poisoned and blue when chilled/frozen.
+    pub fn fill_color(&self, target: &MonsterTarget) -> [f32; 4] {
+        if target.corpse {
+            return self.fill;
+        }
+        match target.bar_tint {
+            HealthTint::Normal => self.fill,
+            HealthTint::Poisoned => self.poison_fill,
+            HealthTint::Chilled => self.cold_fill,
         }
     }
 
@@ -308,12 +459,20 @@ impl TargetLayout {
     }
 
     /// Box and fill for a name `text_width` pixels wide in a `w` x `h` output.
+    /// Any living target with positive `life` keeps a minimal visible sliver (`>= 1 px`) so 1 HP
+    /// never appears 0% empty; corpses and zero/non-finite life produce an empty fill.
     pub fn geometry(&self, text_width: f32, life: f32, corpse: bool, w: u32, h: u32) -> TargetGeometry {
         let scale = h as f32 / LAYOUT_HEIGHT;
         let width = (text_width + 2. * self.padding * scale).min(w as f32);
         let bar = Rect::new(w as f32 * self.anchor_x - width * 0.5, self.bar_y * scale, width, self.bar_height * scale);
-        let life = if corpse { 0. } else { life.clamp(0., 1.) };
-        TargetGeometry { bar, fill: Rect { w: bar.w * life, ..bar }, scale }
+        let fill_w = if corpse || !life.is_finite() || life <= 0. {
+            0.
+        } else {
+            let raw = bar.w * life.clamp(0., 1.);
+            let min_visible = (2. * scale).max(1.).min(bar.w);
+            raw.max(min_visible)
+        };
+        TargetGeometry { bar, fill: Rect { w: fill_w, ..bar }, scale }
     }
 
     /// Draws the title of `target`; `None` draws nothing. Returns the bar rectangle.
@@ -323,26 +482,52 @@ impl TargetLayout {
         let style = self.title_style(target);
         let scale = h as f32 / LAYOUT_HEIGHT;
         let text_width = fonts.measure(style.face, em_px(style.size, scale), style.kerning, &title);
-        let g = self.geometry(text_width, target.life, target.corpse, w, h);
+        let terrorized = target.terrorized && !target.corpse;
+        let badge_extra = if terrorized { 56.0 * scale } else { 0.0 };
+        let g = self.geometry(text_width + badge_extra, target.life, target.corpse, w, h);
         if g.fill.w > 0. || self.draw_when_empty {
             list.rect(g.bar, self.background);
-            list.rect(g.fill, self.fill);
+            list.rect(g.fill, self.fill_color(target));
+            if terrorized {
+                let rail = (2.0 * scale).max(1.0);
+                let accent = [self.desecrated_color[0], self.desecrated_color[1], self.desecrated_color[2], 0.9];
+                list.rect(Rect::new(g.bar.x, g.bar.y, g.bar.w, rail), accent);
+                list.rect(Rect::new(g.bar.x, g.bar.bottom() - rail, g.bar.w, rail), accent);
+                let pip = (16.0 * scale).round().max(6.0);
+                let inset = (24.0 * scale).max(pip + 4.0);
+                if g.bar.w > inset * 2.0 + text_width * 0.5 {
+                    let cy = g.bar.y + g.bar.h * 0.5;
+                    draw_pip(list, g.bar.x + inset, cy, pip, self.desecrated_color);
+                    draw_pip(list, g.bar.right() - inset, cy, pip, self.desecrated_color);
+                }
+            }
         }
         fonts.draw(list, &title, &style, g.bar, scale);
-        let has_unique = target.unique_line.is_some_and(|t| !t.is_empty());
         let unique_y = if monster_immunities_on() {
             self.unique_y.max(self.bar_y + self.bar_height + 6.0)
         } else {
             self.unique_y
         };
+        // Keep centered affix lines clear of top-left /fps readout and top-right HUD info.
+        let safe_line_w = ((w as f32) - 2.0 * (240.0 * scale)).max((w as f32) * 0.65).max(200.0);
+        let unique_em = em_px(self.unique.size, scale);
+        let unique_lines = target
+            .unique_line
+            .filter(|t| !t.trim().is_empty())
+            .map(|text| wrap_centered_lines(text, safe_line_w, |s| fonts.measure(self.unique.face, unique_em, self.unique.kerning, s)))
+            .unwrap_or_default();
+        let has_unique = !unique_lines.is_empty();
+        let line_step = self.unique.size * 1.25;
+        for (idx, line) in unique_lines.iter().enumerate() {
+            let y = unique_y + (idx as f32) * line_step;
+            fonts.draw(list, line, &self.unique, Rect::new(0., y * scale, w as f32, 0.), scale);
+        }
         let additional_y = if monster_immunities_on() {
-            self.additional_y.max(unique_y + self.unique.size * 1.25)
+            let after_unique = unique_y + (unique_lines.len().max(1) as f32) * line_step;
+            self.additional_y.max(after_unique)
         } else {
             self.additional_y
         };
-        if let Some(text) = target.unique_line.filter(|t| !t.is_empty()) {
-            fonts.draw(list, text, &self.unique, Rect::new(0., unique_y * scale, w as f32, 0.), scale);
-        }
         if let Some(text) = target.additional.filter(|t| !t.is_empty()) {
             let y = if has_unique { additional_y } else { unique_y };
             draw_colored_centered_line(list, fonts, text, &self.additional, y * scale, w as f32, scale);
@@ -668,5 +853,67 @@ mod tests {
         normal.name.size = 38.0;
         assert_eq!(normal.name_style(Rank::Unique).color, [0.78, 0.70, 0.47, 1.0]);
         assert_eq!(normal.name_style(Rank::Champion).color, [0.43, 0.63, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn wire_life_clamping_keeps_living_one_hp_visible_and_corpses_empty() {
+        let l = layout();
+        assert_eq!(wire_life_fraction(0, false), 0.0);
+        assert_eq!(wire_life_fraction(128, false), 0.0);
+        assert_eq!(wire_life_fraction(0, true), 1.0 / 128.0, "living monster truncated to 0 never empties");
+        assert_eq!(wire_life_fraction(1, true), 1.0 / 128.0);
+        assert_eq!(wire_life_fraction(64, true), 0.5);
+        assert_eq!(wire_life_fraction(128, true), 1.0);
+        assert_eq!(wire_life_fraction(255, true), 1.0);
+
+        // Even at 720p on a compact bar, 1 HP (1/128) keeps at least a 1px visible sliver.
+        let low_720 = l.geometry(80.0, wire_life_fraction(0, true), false, 1280, 720);
+        assert!(low_720.fill.w >= 1.0 && low_720.fill.w < low_720.bar.w);
+        let low_4k = l.geometry(120.0, wire_life_fraction(1, true), false, 3840, 2160);
+        assert!(low_4k.fill.w >= 2.0 && low_4k.fill.w < low_4k.bar.w);
+        // Corpse and NaN always produce an empty bar.
+        assert_eq!(l.geometry(100.0, wire_life_fraction(128, true), true, 1920, 1080).fill.w, 0.0);
+        assert_eq!(l.geometry(100.0, f32::NAN, false, 1920, 1080).fill.w, 0.0);
+    }
+
+    #[test]
+    fn poison_cold_tints_sunder_mask_pips_and_four_affix_wrap_stay_clear_of_hud_banners() {
+        let l = layout();
+        let mut t = MonsterTarget::resolved(Some("Ancient Kaa the Soulless (Level 96)"), 0.5, false).unwrap();
+        assert_eq!(l.fill_color(&t), l.fill);
+        t.bar_tint = HealthTint::Poisoned;
+        assert_eq!(l.fill_color(&t), l.poison_fill);
+        assert!(l.poison_fill[1] > l.poison_fill[0] && l.poison_fill[1] > l.poison_fill[2]);
+        t.bar_tint = HealthTint::Chilled;
+        assert_eq!(l.fill_color(&t), l.cold_fill);
+        assert!(l.cold_fill[2] > l.cold_fill[0] && l.cold_fill[2] > l.cold_fill[1]);
+        t.corpse = true;
+        assert_eq!(l.fill_color(&t), l.fill, "corpse ignores elemental fill tint");
+
+        // All 6 immunity color codes resolve to distinct element pip colors; non-immunity codes do not.
+        for code in ['1', '2', '3', '4', '8', '9'] {
+            assert!(immunity_pip_color(code).is_some(), "code {code}");
+        }
+        assert!(immunity_pip_color('0').is_none());
+        assert!(immunity_pip_color('M').is_none());
+        assert_eq!(immunity_code_color('M', [0.; 4]), DESECRATED_PURPLE);
+
+        // Sundered immunities mask identifies base immunities removed by live observer status.
+        assert_eq!(sundered_immunities_mask(0b00_0011, 0b00_0001), 0b00_0010, "Cold sundered, Fire remains");
+        assert_eq!(sundered_immunities_mask(0b00_0011, 0), 0b00_0011, "both immunities broken");
+        assert_eq!(sundered_immunities_mask(0b00_0001, 0b00_0001), 0, "still immune");
+
+        // 4-affix line wraps cleanly when wider than safe central width, keeping well above Terror Zone
+        // entry banner (y = 0.25 * 2160 = 540.0) and clear of top-left /fps readout (x = 24..224 in 2160p).
+        let four_affixes = "Undead Extra Strong Extra Fast Magic Resistant Lightning Enchanted";
+        let wrapped = wrap_centered_lines(four_affixes, 420.0, |s| s.len() as f32 * 10.0);
+        assert_eq!(wrapped.len(), 2, "wraps into 2 lines: {wrapped:?}");
+        assert_eq!(wrapped.join(" "), four_affixes);
+        let unique_y = l.unique_y.max(l.bar_y + l.bar_height + 6.0);
+        let additional_y = l.additional_y.max(unique_y + (wrapped.len() as f32) * (l.unique.size * 1.25));
+        assert!(additional_y >= unique_y + 2.0 * (l.unique.size * 1.25));
+        assert!(additional_y + l.additional.size < 540.0, "stays well above Terror Zone entry banner");
+        let long_bar = l.geometry(460.0, 0.8, false, 1920, 1080);
+        assert!(long_bar.bar.x > 112.0, "stays clear of top-left /fps readout at 1080p");
     }
 }

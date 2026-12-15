@@ -101,9 +101,9 @@ pub const DESCRIPTOR_STRINGS: [u32; 44] = [
     0, 0, 0, 0, 0, 3205, 3206, 3207, 3208, 3209, 0, 0, 0, 0, 0, 0, 0, 3211, 3210, 0, 0, 0, 0, 0, 3217, 3212, 3214, 3213, 3215, 3216, 3218, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0,
 ];
-/// Classes with a fixed unique name, by monstats `Id` (classic class ids 156, 211, 242, 243, 333, 256, 544, 704..=709;
-/// the installed `*hcIdx` of each `Id` is the same: title4 probe).
-pub const BOSS_NAMES: [(&str, u32); 13] = [
+/// Classes with a fixed unique name, by monstats `Id` (classic class ids 156, 211, 242, 243, 333, 256, 544, 570, 704..=709;
+/// the installed `*hcIdx` of each `Id` is the same).
+pub const BOSS_NAMES: [(&str, u32); 14] = [
     ("andariel", sid::ANDARIEL),
     ("duriel", sid::DURIEL),
     ("mephisto", sid::MEPHISTO),
@@ -111,6 +111,7 @@ pub const BOSS_NAMES: [(&str, u32); 13] = [
     ("diabloclone", sid::DIABLO),
     ("izual", sid::IZUAL),
     ("baalcrab", sid::BAAL),
+    ("baalclone", sid::BAAL),
     ("ubermephisto", sid::MEPHISTO),
     ("uberdiablo", sid::DIABLO),
     ("uberizual", sid::IZUAL),
@@ -289,6 +290,24 @@ impl TitleTables {
     }
     pub fn is_undead(&self, class: MonsterClassId) -> bool {
         self.undead.contains(&class)
+    }
+    /// True for fixed-name Act Boss, Uber, and Clone classes in [`BOSS_NAMES`].
+    pub fn is_boss(&self, class: MonsterClassId) -> bool {
+        self.bosses.contains_key(&class)
+    }
+    /// Localized `Demon` / `Undead` classification subtitle for a monster class, or `None` for beasts/other classes.
+    pub fn type_descriptor(&self, class: MonsterClassId) -> Result<Option<&str>, String> {
+        let kind = if self.is_demon(class) {
+            Some(sid::DEMON)
+        } else if self.is_undead(class) {
+            Some(sid::UNDEAD)
+        } else {
+            None
+        };
+        match kind {
+            Some(id) => self.piece(id).map(Some),
+            None => Ok(None),
+        }
     }
     /// The localized string of a classic id, when loaded.
     pub fn string(&self, id: u32) -> Option<&str> {
@@ -626,6 +645,103 @@ mod tests {
         assert!(matches!(t.name, InstanceName::Unresolved(_)) && t.descriptor.is_none(), "{t:?}");
         assert_eq!(fill("%0 %1 %2", &["a", "b"]), "a b ");
         assert_eq!(fill("100% %x", &[]), "100% %x");
+    }
+
+    #[test]
+    fn all_monumod_affixes_champion_titles_boss_clone_and_type_descriptors() {
+        let mut f = fake();
+        f.0.insert(
+            MONSTATS,
+            b"Id\t*hcIdx\tNameStr\tdemon\tlUndead\thUndead\n\
+              skeleton1\t0\tSkeleton\t\t1\t\n\
+              fallen1\t1\tFallen\t1\t\t\n\
+              cow\t2\tCow\t\t\t\n\
+              baalclone\t6\tBaal Crab Clone\t1\t\t\n\
+              wraith1\t5\tGhost\t\t\t1\n"
+                .to_vec(),
+        );
+        f.0.insert(
+            STRING_FILES[0],
+            strs(&[
+                (1, "Skeleton", "Skeleton"),
+                (2, "Fallen", "Fallen"),
+                (3, "Cow", "Cow"),
+                (4, "Ghost", "Ghost"),
+                (sid::BAAL, "Baal", "Baal"),
+                (sid::GHOSTLY, "champghostlyX", "Ghostly"),
+                (sid::POSSESSED, "champpossessedX", "Possessed"),
+                (sid::MINION, "minion", "Minion"),
+                (sid::UNDEAD, "UndeadDescriptX", "Undead"),
+                (sid::DEMON, "DemonID", "Demon"),
+                (3205, "uniquextrastrong", "Extra Strong"),
+                (3206, "uniqueextrafast", "Extra Fast"),
+                (3207, "uniquecursed", "Cursed"),
+                (3208, "uniquemagicresistance", "Magic Resistant"),
+                (3209, "uniquefireenchanted", "Fire Enchanted"),
+                (3210, "monsteruniqueprop1", "Cold Enchanted"),
+                (3211, "monsteruniqueprop2", "Lightning Enchanted"),
+                (3212, "monsteruniqueprop3", "Mana Burn"),
+                (3213, "monsteruniqueprop4", "Spectral Hit"),
+                (3214, "monsteruniqueprop5", "Teleportation"),
+                (3215, "monsteruniqueprop6", "Stone Skin"),
+                (3216, "monsteruniqueprop7", "Multiple Shots"),
+                (3217, "monsteruniqueprop8", "Thief"),
+                (3218, "monsteruniqueprop9", "Aura Enchanted"),
+            ]),
+        );
+        let c = MonsterCatalog::load(&f, DEFAULT_LANGUAGE);
+        let t = c.titles();
+
+        // Plain classification subtitle helper covers Demon, lUndead, hUndead, and neutral beast.
+        assert_eq!(t.type_descriptor(MonsterClassId(1)), Ok(Some("Demon")));
+        assert_eq!(t.type_descriptor(MonsterClassId(0)), Ok(Some("Undead")));
+        assert_eq!(t.type_descriptor(MonsterClassId(5)), Ok(Some("Undead")));
+        assert_eq!(t.type_descriptor(MonsterClassId(2)), Ok(None));
+
+        // Baal Clone resolves fixed boss name and is recognized as a boss class.
+        assert!(t.is_boss(MonsterClassId(6)));
+        assert!(!t.is_boss(MonsterClassId(1)));
+        let clone_text = c.instance_text(MonsterClassId(6), UNIQUE, &[umod::RNDNAME], 0x1234);
+        assert_eq!(clone_text.name, InstanceName::Unique("Baal".into()));
+        assert_eq!(clone_text.descriptor.as_deref(), Some("Demon"));
+
+        // Every visible monumod affix resolves to its D2R string.
+        for (mod_id, label) in [
+            (5u8, "Extra Strong"),
+            (6, "Extra Fast"),
+            (7, "Cursed"),
+            (8, "Magic Resistant"),
+            (9, "Fire Enchanted"),
+            (17, "Lightning Enchanted"),
+            (18, "Cold Enchanted"),
+            (24, "Thief"),
+            (25, "Mana Burn"),
+            (26, "Teleportation"),
+            (27, "Spectral Hit"),
+            (28, "Stone Skin"),
+            (29, "Multiple Shots"),
+            (30, "Aura Enchanted"),
+        ] {
+            let text = c.instance_text(MonsterClassId(2), UNIQUE, &[umod::RNDNAME, mod_id], 0);
+            assert_eq!(text.descriptor.as_deref(), Some(label), "monumod {mod_id}");
+        }
+
+        // All 5 Champion prefixes resolve cleanly.
+        for (mod_id, expected) in [
+            (umod::CHAMPION, "Champion Fallen"),
+            (umod::GHOSTLY, "Ghostly Fallen"),
+            (umod::FANATIC, "Fanatic Fallen"),
+            (umod::POSSESSED, "Possessed Fallen"),
+            (umod::BERSERK, "Berserker Fallen"),
+        ] {
+            let text = c.instance_text(MonsterClassId(1), CHAMPION, &[mod_id], 0);
+            assert_eq!(text.name, InstanceName::Champion(expected.into()), "champion mod {mod_id}");
+            assert_eq!(text.descriptor.as_deref(), Some("Demon"));
+        }
+
+        // 4-affix Hell Unique preserves order and Demon subtitle.
+        let four = c.instance_text(MonsterClassId(1), UNIQUE, &[umod::RNDNAME, 5, 6, 7, 30], 0);
+        assert_eq!(four.descriptor.as_deref(), Some("Demon Extra Strong Extra Fast Cursed Aura Enchanted"));
     }
 
     /// Installed ids, keys and tables (bestiaryreuse title3 / title4 / title5 probes).

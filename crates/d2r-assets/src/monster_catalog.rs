@@ -232,6 +232,8 @@ pub struct MonsterEntry {
     /// Monstats2 `SpawnUniqueMod == "hidedead"` (umod 37, e.g.
     /// `dopplezon`, `valkyrie`, `shadowwarrior`, `shadowmaster`, `hydra1..3`, Druid summons, `bonewall`).
     pub hidedead: bool,
+    /// Installed monstats `primeevil` flag (Act Bosses, Diablo Clone, Baal Clone, Ubers, Colossal Ancients).
+    pub prime_evil: bool,
     /// Installed `monstats.txt` base resistances per difficulty (`[Normal, Nightmare, Hell]`)
     /// in `[Fire, Cold, Lightning, Poison, Physical, Magic]` order matching `ui.json` `strScaryMonDesc1..=6`.
     pub resists: [[i16; 6]; 3],
@@ -262,6 +264,7 @@ pub fn monster_immunities_mask(base: [i16; 6], umods: &[u8]) -> u8 {
             18 => add_res(1, 75), // Cold Enchanted
             17 => add_res(2, 75), // Lightning Enchanted
             28 => add_res(4, 50), // Stone Skin (Physical)
+            36 => add_res(4, 80), // Ghostly Champion (+80 Physical)
             8 => {
                 // Magic Resistant (+40 Fire, Cold, Lightning)
                 add_res(0, 40);
@@ -462,6 +465,7 @@ impl MonsterCatalog {
                 pet_pattern: (get("npc").trim() == "1" || get("inTown").trim() == "1") && get("interact").trim() != "1",
                 pet_presence: (get("npc").trim() == "1" || get("inTown").trim() == "1") && get("interact").trim() != "1",
                 hidedead,
+                prime_evil: get("primeevil").trim() == "1",
                 resists,
                 id,
             };
@@ -1045,6 +1049,11 @@ mod tests {
         assert_eq!(monster_immunities_mask([80, 79, 80, 0, 0, 0], &[27]), 5, "Spectral Hit");
         assert_eq!(monster_immunities_mask([25, 100, 100, 0, 0, 0], &[9]), 6, "two base immunities");
         assert_eq!(monster_immunities_mask([100, 100, 100, 0, 0, 0], &[9]), 7, "preserve all base immunities");
+        // Ghostly Champion (umod 36, +80 Physical) grants Physical Immunity from 20% base Physical resist,
+        // and respects the 2-immunity cap when two base immunities already exist.
+        assert_eq!(monster_immunities_mask([0, 0, 0, 0, 19, 0], &[36]), 0, "Ghostly below 100");
+        assert_eq!(monster_immunities_mask([0, 0, 0, 0, 20, 0], &[36]), 0b01_0000, "Ghostly Physical immune");
+        assert_eq!(monster_immunities_mask([100, 100, 0, 0, 20, 0], &[36]), 0b00_0011, "Ghostly capped at 2 immunities");
     }
 
     #[test]
