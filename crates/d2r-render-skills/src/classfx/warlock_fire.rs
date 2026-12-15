@@ -634,6 +634,10 @@ impl CastSkill for SigilRancorFx {
     }
 }
 
+fn is_warlock_demon_monstats(monstats: &str) -> bool {
+    WARLOCK_DEMONS.iter().any(|k| monstats.eq_ignore_ascii_case(k))
+}
+
 struct BloodBoilFx;
 
 impl CastSkill for BloodBoilFx {
@@ -681,9 +685,7 @@ impl CastSkill for BloodBoilFx {
                     if matches!(u.mode, UnitMode::Death | UnitMode::Dead) {
                         return None;
                     }
-                    let is_demon = WARLOCK_DEMONS
-                        .iter()
-                        .any(|k| u.monstats.eq_ignore_ascii_case(k));
+                    let is_demon = is_warlock_demon_monstats(&u.monstats);
                     (is_demon && u.pos.into_iter().all(f32::is_finite)).then_some(u.pos)
                 })
                 .collect()
@@ -780,6 +782,12 @@ mod tests {
         assert_eq!(wave.speed_at(0.3), 0.0);
         assert!((wave.speed_at(0.7) - 56.25).abs() < 1e-5);
         assert!((wave.path(1.64).0[2] - 56.25).abs() < 1e-4);
+
+        assert!(is_warlock_demon_monstats("wargoatman"));
+        assert!(is_warlock_demon_monstats("WarBigHead"));
+        assert!(is_warlock_demon_monstats("warputriddefiler"));
+        assert!(!is_warlock_demon_monstats("skeleton"));
+        assert!(!is_warlock_demon_monstats("fallen1"));
     }
 
     #[test]

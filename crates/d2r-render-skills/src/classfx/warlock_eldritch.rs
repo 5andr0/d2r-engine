@@ -31,7 +31,7 @@ use crate::map_particles::castapi::firewall::{range_expr, source_program};
 use crate::map_particles::castapi::meteor_indicator::{root_rotation, Root};
 use crate::map_particles::castapi::miasma::ChainPrograms;
 use crate::map_particles::castapi::{
-    unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Straight,
+    push_hit, unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, HitEvent, Straight,
 };
 use crate::map_particles::diablo::CLASSIC_HZ;
 use crate::map_units::UnitMode;
@@ -76,6 +76,7 @@ struct MiasmaConfig {
     cloud: MissilePlan,
     cloud_base_frames: u32,
     cloud_per_level: u32,
+    maker_sound: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -632,10 +633,12 @@ impl CastSkill for MiasmaChainsFx {
         let cloud_row = missile_row(&missiles, &cloud.missile)?;
         let cloud_base_frames = int(cloud_row, "Param2").filter(|&v| v > 0).unwrap_or(50) as u32;
         let cloud_per_level = int(cloud_row, "Param3").filter(|&v| v >= 0).unwrap_or(5) as u32;
+        let maker_sound = miasma_maker_sound(s, &missiles);
         let _ = MIASMA_CONFIG.set(MiasmaConfig {
             cloud: cloud.clone(),
             cloud_base_frames,
             cloud_per_level,
+            maker_sound,
         });
         plan.subs.push(unit_sub(cloud));
         attach_caster(read, &mut plan, s, &overlays);
@@ -796,8 +799,32 @@ impl CastSkill for MiasmaChainsFx {
             seed: None,
             policies: Vec::new(),
         };
+        if let Some(sound) = &cfg.maker_sound {
+            push_hit(HitEvent {
+                skill: "Miasma Chains".into(),
+                missile: "miasmachainsmaker".into(),
+                after_cast_s: release_s + flight_s,
+                world: dest,
+                hit_sound: Some(sound.clone()),
+                wall: false,
+            });
+        }
         Some(Ok(vec![link_unit, cloud_unit]))
     }
+}
+
+/// Resolves `missiles.txt` `TravelSound` for Miasma Chains' invisible `srvmissilea` maker row
+/// (`miasmachainsmaker` *ID 711 -> `Warlock_Skill_Miasma_Chain_Impact_03`).
+fn miasma_maker_sound(skill_row: &Row, missiles: &[Row]) -> Option<String> {
+    let maker = skill_row.get("srvmissilea")?.trim();
+    if maker.is_empty() {
+        return None;
+    }
+    let row = missile_row(missiles, maker).ok()?;
+    row.get("TravelSound")
+        .map(|v| v.trim())
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
 }
 
 struct AbyssFx;
@@ -982,6 +1009,16 @@ mod tests {
             motion.host_float3_at(0.1),
             Some((TARGET_ATTR, [0.0, 4.0, 0.0], FLOAT3_TYPE))
         );
+
+        let skill_row = Row::from([("srvmissilea".into(), "miasmachainsmaker".into())]);
+        let missiles = vec![Row::from([
+            ("Missile".into(), "miasmachainsmaker".into()),
+            ("TravelSound".into(), "Warlock_Skill_Miasma_Chain_Impact_03".into()),
+        ])];
+        assert_eq!(
+            miasma_maker_sound(&skill_row, &missiles).as_deref(),
+            Some("Warlock_Skill_Miasma_Chain_Impact_03")
+        );
     }
 
     #[test]
@@ -1034,6 +1071,14 @@ mod tests {
                     assert!(units[1].motion.host_float3_at(0.1).is_some());
                     assert!(units[1].delay_s > units[0].delay_s);
                     assert!(units[1].hide_at_end);
+                    let hits = crate::map_particles::castapi::take_hit_events();
+                    assert!(
+                        hits.iter().any(|h| {
+                            h.missile == "miasmachainsmaker"
+                                && h.hit_sound.as_deref() == Some("Warlock_Skill_Miasma_Chain_Impact_03")
+                        }),
+                        "expected miasmachainsmaker impact sound cue, got {hits:?}"
+                    );
                 }
                 ABYSS => {
                     assert_eq!(units.len(), 2);

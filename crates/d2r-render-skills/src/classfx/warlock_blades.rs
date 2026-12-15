@@ -98,9 +98,16 @@ struct CleaveConfig {
     default_sweep: CleaveSweep,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct MirroredRelease {
+    time: f32,
+    bone: String,
+    from_release_point: bool,
+}
+
 #[derive(Clone, Debug)]
 struct MirroredConfig {
-    strike_times: BTreeMap<String, f32>,
+    strike_releases: BTreeMap<String, MirroredRelease>,
 }
 
 static WARP_CONFIG: OnceLock<WarpConfig> = OnceLock::new();
@@ -152,20 +159,29 @@ pub(crate) fn release(skill: u32, clip: &str, clip_s: f32) -> Option<(Release, S
             ))
         }
         MIRRORED_BLADES => {
-            let (time, note) = match MIRRORED_CONFIG.get().and_then(|c| c.strike_times.get(clip)) {
-                Some(&t) => (
-                    t.clamp(0.0, clip_s.max(0.0)),
-                    format!("{clip}: Mirrored Blades AnimateMirroredAttachmentProperty strike at {t:.3} s (combined.timelines)"),
-                ),
+            let (time, bone, note) = match MIRRORED_CONFIG.get().and_then(|c| c.strike_releases.get(clip)) {
+                Some(entry) => {
+                    let t = entry.time.clamp(0.0, clip_s.max(0.0));
+                    let source = if entry.from_release_point {
+                        "AnimationReleasePoint"
+                    } else {
+                        "AnimateMirroredAttachmentProperty"
+                    };
+                    (
+                        t,
+                        entry.bone.clone(),
+                        format!("{clip}: Mirrored Blades {source} strike at {:.3} s (combined.timelines)", entry.time),
+                    )
+                }
                 None => {
                     let t = (clip_s * 0.5).clamp(0.0, clip_s.max(0.0));
-                    (t, format!("{clip}: Mirrored Blades clip strike fallback at {t:.3} s"))
+                    (t, String::new(), format!("{clip}: Mirrored Blades clip strike fallback at {t:.3} s"))
                 }
             };
             Some((
                 Release {
                     time,
-                    bone: String::new(),
+                    bone,
                     offset: [0.0; 3],
                 },
                 note,
@@ -482,11 +498,7 @@ impl CastSkill for BladeWarpFx {
         };
         let travel_s = (dist / speed).clamp(1.0 / CLASSIC_HZ, max_range_s);
         let travel_frames = (travel_s * CLASSIC_HZ).max(1.0);
-        let end_anchor = [
-            cast.origin[0] + dir[0] * dist,
-            cast.target[1],
-            cast.origin[2] + dir[2] * dist,
-        ];
+        let end_anchor = warp_end_anchor(cast.origin, cast.target, dir, target_dist, dist);
         let track = plan.track_transition.zip(cast.release_rel);
 
         if let Some(hit_sound) = &cfg.hit_sound {
@@ -688,10 +700,68 @@ impl CastSkill for CleaveFx {
     }
 }
 
+fn warp_end_anchor(origin: [f32; 3], target: [f32; 3], dir: [f32; 3], target_dist: f32, dist: f32) -> [f32; 3] {
+    let y = if target_dist > 1e-4 {
+        let frac = (dist / target_dist).clamp(0.0, 1.0);
+        origin[1] + (target[1] - origin[1]) * frac
+    } else {
+        target[1]
+    };
+    [origin[0] + dir[0] * dist, y, origin[2] + dir[2] * dist]
+}
+
+fn parse_mirrored_release(events: &[Value]) -> Option<MirroredRelease> {
+    // Melee Mirrored Blades timelines ramp mirror alpha 0->1 then fade 1->0 starting at the strike moment.
+    let fade_out_start = events
+        .iter()
+        .filter(|e| e["type"] == "AnimateMirroredAttachmentProperty")
+        .filter(|e| {
+            e["eventParams"].as_array().is_some_and(|params| {
+                params.iter().any(|p| {
+                    p["parameterName"] == "startValue"
+                        && p["value"].as_f64().is_some_and(|v| v > 0.5)
+                })
+            })
+        })
+        .filter_map(|e| e["eventTimestamp"].as_f64())
+        .next();
+    if let Some(t) = fade_out_start {
+        return Some(MirroredRelease {
+            time: t as f32,
+            bone: String::new(),
+            from_release_point: false,
+        });
+    }
+    // Ranged Mirrored Blades timelines (`bow_skill3_A1/A2`, `xbw_skill3_A1`) carry an explicit
+    // `AnimationReleasePoint` (e.g. `eventTimestamp = 0.333333373`, `boneName = "L_weapon_attach"`).
+    events
+        .iter()
+        .filter(|e| e["type"] == "AnimationReleasePoint")
+        .find_map(|e| {
+            let t = e["eventTimestamp"].as_f64()?;
+            let bone = e["eventParams"]
+                .as_array()
+                .and_then(|params| {
+                    params.iter().find_map(|p| {
+                        (p["parameterName"] == "boneName")
+                            .then(|| p["value"].as_str())
+                            .flatten()
+                    })
+                })
+                .unwrap_or("")
+                .to_owned();
+            Some(MirroredRelease {
+                time: t as f32,
+                bone,
+                from_release_point: true,
+            })
+        })
+}
+
 fn load_mirrored_strike_times(read: Read) -> Result<MirroredConfig, String> {
     let graph = json_of(read, WARLOCK_GRAPH)?;
     let timelines = json_of(read, WARLOCK_TIMELINES)?;
-    let mut strike_times = BTreeMap::new();
+    let mut strike_releases = BTreeMap::new();
     for state in graph["states"].as_array().ok_or("missing Warlock states")? {
         if state["skillIndex"] != MIRRORED_BLADES {
             continue;
@@ -709,26 +779,12 @@ fn load_mirrored_strike_times(read: Read) -> Result<MirroredConfig, String> {
             let Some(events) = timeline["animationEvents"].as_array() else {
                 continue;
             };
-            // Melee Mirrored Blades timelines ramp mirror alpha 0->1 then fade 1->0 starting at the strike moment.
-            let fade_out_start = events
-                .iter()
-                .filter(|e| e["type"] == "AnimateMirroredAttachmentProperty")
-                .filter(|e| {
-                    e["eventParams"].as_array().is_some_and(|params| {
-                        params.iter().any(|p| {
-                            p["parameterName"] == "startValue"
-                                && p["value"].as_f64().is_some_and(|v| v > 0.5)
-                        })
-                    })
-                })
-                .filter_map(|e| e["eventTimestamp"].as_f64())
-                .next();
-            if let Some(t) = fade_out_start {
-                strike_times.insert(clip.to_owned(), t as f32);
+            if let Some(release) = parse_mirrored_release(events) {
+                strike_releases.insert(clip.to_owned(), release);
             }
         }
     }
-    Ok(MirroredConfig { strike_times })
+    Ok(MirroredConfig { strike_releases })
 }
 
 struct MirroredBladesFx;
@@ -898,6 +954,44 @@ mod tests {
         assert!((warp.path(0.25).0[2] - 18.0).abs() < 1e-4);
         assert!((warp.path(1.0).0[2] - 18.0).abs() < 1e-4);
         assert_eq!(warp.speed_at(0.25), 0.0);
+
+        // Clamped Blade Warp interpolates elevation along the horizontal clamp fraction.
+        let clamped = warp_end_anchor([0.0, 2.0, 0.0], [40.0, 10.0, 0.0], [1.0, 0.0, 0.0], 40.0, 20.0);
+        assert_eq!(clamped, [20.0, 6.0, 0.0]);
+        let unclamped = warp_end_anchor([0.0, 2.0, 0.0], [10.0, 10.0, 0.0], [1.0, 0.0, 0.0], 10.0, 10.0);
+        assert_eq!(unclamped, [10.0, 10.0, 0.0]);
+
+        // Mirrored Blades release parser handles both melee AnimateMirroredAttachmentProperty and
+        // ranged AnimationReleasePoint (bow/xbw).
+        let melee_events: Value = serde_json::json!([
+            {
+                "type": "AnimateMirroredAttachmentProperty",
+                "eventTimestamp": 0.333333373,
+                "eventParams": [{"parameterName": "startValue", "value": 1.0}]
+            }
+        ]);
+        let melee_rel = parse_mirrored_release(melee_events.as_array().unwrap()).unwrap();
+        assert!((melee_rel.time - (1.0 / 3.0)).abs() < 1e-5);
+        assert!(melee_rel.bone.is_empty());
+        assert!(!melee_rel.from_release_point);
+
+        let ranged_events: Value = serde_json::json!([
+            {
+                "type": "AnimateMirroredAttachmentProperty",
+                "eventTimestamp": 0.0,
+                "eventParams": [{"parameterName": "startValue", "value": 0.0}]
+            },
+            {
+                "type": "AnimationReleasePoint",
+                "eventTimestamp": 0.333333373,
+                "eventParams": [{"parameterName": "boneName", "value": "L_weapon_attach"}]
+            }
+        ]);
+        let ranged_rel = parse_mirrored_release(ranged_events.as_array().unwrap()).unwrap();
+        assert!((ranged_rel.time - (1.0 / 3.0)).abs() < 1e-5);
+        assert_eq!(ranged_rel.bone, "L_weapon_attach");
+        assert!(ranged_rel.from_release_point);
+        assert_eq!(parse_mirrored_release(&[]), None);
     }
 
     #[test]
@@ -982,12 +1076,17 @@ mod tests {
             assert!(cu[0].program.to_ascii_lowercase().ends_with(suffix), "{clip}: {}", cu[0].program);
         }
 
-        // Mirrored Blades scales strike overlays 2..=5 and provides melee strike release timing.
+        // Mirrored Blades scales strike overlays 2..=5 and provides melee and ranged release timing.
         let mb_skill = skill(MIRRORED_BLADES).unwrap();
         let mb_plan = mb_skill.plan(&read).unwrap();
         assert_eq!(mb_plan.subs.len(), 4);
         let (rel, _) = release(MIRRORED_BLADES, "1hs_MirroredBlades_A1", 0.6).unwrap();
         assert!((rel.time - (1.0 / 3.0)).abs() < 1e-3);
+        for ranged_clip in ["bow_skill3_A1", "bow_skill3_A2", "xbw_skill3_A1"] {
+            let (ranged_rel, _) = release(MIRRORED_BLADES, ranged_clip, 0.8333).unwrap();
+            assert!((ranged_rel.time - (1.0 / 3.0)).abs() < 1e-3, "{ranged_clip}");
+            assert_eq!(ranged_rel.bone, "L_weapon_attach", "{ranged_clip}");
+        }
         crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, Some(1));
         let m2 = mb_skill
             .spawn(&mb_plan, &test_cast([0.0; 3], [3.0, 0.0, 0.0], "1hs_MirroredBlades_A1", rel.time))

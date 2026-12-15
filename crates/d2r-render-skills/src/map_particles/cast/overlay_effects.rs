@@ -158,19 +158,31 @@ impl CastFx {
             fx.report.class_skill = Some(aura_skill);
             fx.report.aura = Some(aura_skill);
         }
-        // Energy Shield damage absorption overlays (`energyshieldhit0..7`, overlay.txt *ID 87..=94) play
-        // `sorceress_energyshield_hit_1` (sounds.txt 2405, 5-variant HD redirect group).
-        if matches!(id, 87..=94) {
+        // S2C 0x11 one-shot overlays whose `overlay.txt` `StartSound` row is not emitted by `unit_overlays`.
+        if let Some((skill, missile, sound)) = overlay_hit_sound(id) {
             crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
-                skill: "Energy Shield".into(),
-                missile: "energyshield".into(),
+                skill: skill.into(),
+                missile: missile.into(),
                 after_cast_s: 0.0,
                 world: origin,
-                hit_sound: Some("sorceress_energyshield_hit_1".into()),
+                hit_sound: Some(sound.into()),
                 wall: false,
             });
         }
         Ok(fx)
+    }
+}
+
+/// Installed `overlay.txt` `StartSound` cues for one-shot S2C 0x11 overlays routed through `castapi::HitEvent`:
+/// - `energyshieldhit0..7` (*ID 87..=94): `sorceress_energyshield_hit_1` (sounds.txt 2405)
+/// - `hex_purge_explosion` (*ID 314): `Warlock_Skill_Hex_Purge_Layer` (sounds.txt 6826)
+/// - `psychicward_hit0..7` (*ID 316..=323): `Warlock_Skill_Psychic_Ward_03` (sounds.txt 11787)
+fn overlay_hit_sound(id: u16) -> Option<(&'static str, &'static str, &'static str)> {
+    match id {
+        87..=94 => Some(("Energy Shield", "energyshield", "sorceress_energyshield_hit_1")),
+        314 => Some(("Hex Purge", "hex_purge_explosion", "Warlock_Skill_Hex_Purge_Layer")),
+        316..=323 => Some(("Psychic Ward", "psychicward", "Warlock_Skill_Psychic_Ward_03")),
+        _ => None,
     }
 }
 
@@ -244,6 +256,29 @@ impl EffectSimulation for OneShotOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn warlock_overlay_hit_sounds_match_tables() {
+        for id in 87..=94 {
+            assert_eq!(
+                overlay_hit_sound(id),
+                Some(("Energy Shield", "energyshield", "sorceress_energyshield_hit_1"))
+            );
+        }
+        assert_eq!(
+            overlay_hit_sound(314),
+            Some(("Hex Purge", "hex_purge_explosion", "Warlock_Skill_Hex_Purge_Layer"))
+        );
+        for id in 316..=323 {
+            assert_eq!(
+                overlay_hit_sound(id),
+                Some(("Psychic Ward", "psychicward", "Warlock_Skill_Psychic_Ward_03"))
+            );
+        }
+        for id in [296u16, 301, 302, 308, 310, 312] {
+            assert_eq!(overlay_hit_sound(id), None, "overlay {id} has no StartSound");
+        }
+    }
 
     #[test]
     fn installed_unit_overlay_plans_all_resolve() {

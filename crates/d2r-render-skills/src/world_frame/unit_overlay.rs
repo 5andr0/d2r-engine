@@ -81,7 +81,7 @@ pub const HORADRIC_LIGHT_ID: u16 = 182;
 pub const TELEPORT_OVERLAY_ID: u16 = 45;
 
 /// Retained live IDs with the installed HD definition and single authored particle program verified.
-pub const OVERLAY_ASSETS: [OverlayAsset; 55] = [
+pub const OVERLAY_ASSETS: [OverlayAsset; 68] = [
     OverlayAsset { id: 42, name: "frozenarmor_hit", definition: "data/hd/overlays/sorceress/frozenarmor_hit.json" },
     // Overlay.txt *ID 1 `lightning` (Static Field, Thunder Storm, Nova, Chain Lightning, Charged Bolt, Lightning).
     OverlayAsset { id: 1, name: "lightning", definition: "data/hd/overlays/common/lightning.json" },
@@ -158,8 +158,26 @@ pub const OVERLAY_ASSETS: [OverlayAsset; 55] = [
     OverlayAsset { id: 292, name: "cobrastrike3", definition: "data/hd/overlays/assassin/cobrastrike_3.json" },
     // Warlock Apocalypse target crack eruption (`skills.txt` 401 `srvoverlay = apocalypse`, S2C 0x11 *ID 296).
     OverlayAsset { id: 296, name: "apocalypse", definition: "data/hd/overlays/common/apocalypse.json" },
+    // Warlock Eldritch Blast detonation (`skills.txt` 384 `srvoverlay = surge_hex_explode`, S2C 0x11 *ID 301).
+    OverlayAsset { id: 301, name: "surge_hex_explode", definition: "data/hd/overlays/common/surge_hex_explode.json" },
     // Warlock Engorge demon buff burst (`skills.txt` 379 `srvoverlay = engorgecast`, S2C 0x11 *ID 302).
     OverlayAsset { id: 302, name: "engorgecast", definition: "data/hd/overlays/warlock/engorgecast.json" },
+    // Warlock Death Mark demon teleport burst (`skills.txt` 375 `sumoverlay = warlock_death_mark_pet`, S2C 0x11 *ID 308).
+    OverlayAsset { id: 308, name: "warlock_death_mark_pet", definition: "data/hd/overlays/warlock/warlock_death_mark_pet.json" },
+    // Warlock psychic and shadow hit bursts (`overlay.txt` *ID 310 / 312).
+    OverlayAsset { id: 310, name: "psychic_hit", definition: "data/hd/overlays/common/psychic_hit.json" },
+    OverlayAsset { id: 312, name: "shadow_hit", definition: "data/hd/overlays/common/shadow_hit.json" },
+    // Warlock Hex: Purge explosion (`skills.txt` 389 `srvoverlay = hex_purge_explosion`, S2C 0x11 *ID 314).
+    OverlayAsset { id: 314, name: "hex_purge_explosion", definition: "data/hd/overlays/common/hex_purge_explosion.json" },
+    // Warlock Psychic Ward hit absorption bursts (`skills.txt` 387 `prgoverlay = psychicward_hit0`, S2C 0x11 *ID 316..=323).
+    OverlayAsset { id: 316, name: "psychicward_hit0", definition: "data/hd/overlays/warlock/psychicward_hit_0.json" },
+    OverlayAsset { id: 317, name: "psychicward_hit1", definition: "data/hd/overlays/warlock/psychicward_hit_1.json" },
+    OverlayAsset { id: 318, name: "psychicward_hit2", definition: "data/hd/overlays/warlock/psychicward_hit_2.json" },
+    OverlayAsset { id: 319, name: "psychicward_hit3", definition: "data/hd/overlays/warlock/psychicward_hit_3.json" },
+    OverlayAsset { id: 320, name: "psychicward_hit4", definition: "data/hd/overlays/warlock/psychicward_hit_4.json" },
+    OverlayAsset { id: 321, name: "psychicward_hit5", definition: "data/hd/overlays/warlock/psychicward_hit_5.json" },
+    OverlayAsset { id: 322, name: "psychicward_hit6", definition: "data/hd/overlays/warlock/psychicward_hit_6.json" },
+    OverlayAsset { id: 323, name: "psychicward_hit7", definition: "data/hd/overlays/warlock/psychicward_hit_7.json" },
     // Corpse soul-rise `redemption` missile (`states.txt` 99 `redeemed`).
     OverlayAsset { id: REDEEMED_GHOST_ID, name: "redemption", definition: "data/hd/missiles/redemption_ghost.json" },
 ];
@@ -639,6 +657,60 @@ mod valkyrie_start_view_tests {
             assert!(!hard_kill, "{name}: expected soft stop on state end");
             assert!(offset.into_iter().all(f32::is_finite), "{name}: non-finite offset");
             EffectProgram::bind(&read(&program).unwrap()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+
+    #[test]
+    fn warlock_oneshot_overlays_registered_with_unique_ids() {
+        let mut ids: Vec<u16> = OVERLAY_ASSETS.iter().map(|a| a.id).collect();
+        let total = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), total, "duplicate overlay ID in OVERLAY_ASSETS");
+
+        for (id, name, def) in [
+            (296, "apocalypse", "data/hd/overlays/common/apocalypse.json"),
+            (301, "surge_hex_explode", "data/hd/overlays/common/surge_hex_explode.json"),
+            (302, "engorgecast", "data/hd/overlays/warlock/engorgecast.json"),
+            (308, "warlock_death_mark_pet", "data/hd/overlays/warlock/warlock_death_mark_pet.json"),
+            (310, "psychic_hit", "data/hd/overlays/common/psychic_hit.json"),
+            (312, "shadow_hit", "data/hd/overlays/common/shadow_hit.json"),
+            (314, "hex_purge_explosion", "data/hd/overlays/common/hex_purge_explosion.json"),
+            (316, "psychicward_hit0", "data/hd/overlays/warlock/psychicward_hit_0.json"),
+            (317, "psychicward_hit1", "data/hd/overlays/warlock/psychicward_hit_1.json"),
+            (318, "psychicward_hit2", "data/hd/overlays/warlock/psychicward_hit_2.json"),
+            (319, "psychicward_hit3", "data/hd/overlays/warlock/psychicward_hit_3.json"),
+            (320, "psychicward_hit4", "data/hd/overlays/warlock/psychicward_hit_4.json"),
+            (321, "psychicward_hit5", "data/hd/overlays/warlock/psychicward_hit_5.json"),
+            (322, "psychicward_hit6", "data/hd/overlays/warlock/psychicward_hit_6.json"),
+            (323, "psychicward_hit7", "data/hd/overlays/warlock/psychicward_hit_7.json"),
+        ] {
+            let asset = OVERLAY_ASSETS
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("missing Warlock overlay *ID {id}"));
+            assert_eq!(asset.name, name);
+            assert_eq!(asset.definition, def);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
+    fn installed_warlock_oneshot_overlays_bind_original_programs() {
+        use d2r_particles::pvm::EffectProgram;
+        let files = d2r_assets::gamefiles::require();
+        let read = |rel: &str| files.read(rel).map_err(|e| e.to_string());
+        for id in [301u16, 308, 310, 312, 314, 316, 317, 318, 319, 320, 321, 322, 323] {
+            let asset = OVERLAY_ASSETS
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("Warlock one-shot overlay {id} not registered"));
+            let def = crate::map_particles::cast::json_of(&read, asset.definition).unwrap();
+            let (program, offset, hard_kill) =
+                crate::map_particles::castapi::castoverlay::overlay_program(&def, asset.definition).unwrap();
+            assert!(!hard_kill, "{}: one-shot overlay must not set hardKillOnDestroy", asset.name);
+            assert!(offset.into_iter().all(f32::is_finite), "{}: non-finite offset", asset.name);
+            EffectProgram::bind(&read(&program).unwrap()).unwrap_or_else(|e| panic!("{}: {e}", asset.name));
         }
     }
 }
