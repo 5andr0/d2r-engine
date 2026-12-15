@@ -41,8 +41,17 @@ impl Policy {
         if !self.native {
             return false;
         }
-        self.skill == 399
-            || plan.skill != self.skill
+        if self.skill == 399 {
+            return plan.skill != 399
+                || plan.creation != Creation::Single
+                || plan.missile != "miasmachains"
+                || plan.entity != "miasma_chains"
+                || !plan
+                    .program
+                    .ends_with("/vfx_chaos_miasma_bolt_chain.particles")
+                || plan.explosion.is_some();
+        }
+        plan.skill != self.skill
             || plan.creation != Creation::Single
             || plan.missile != "miasmabolt"
             || plan.entity != "miasma_bolt_missile"
@@ -354,10 +363,9 @@ mod tests {
         assert!(plan(&read, 399).is_err());
         let programs = ChainPrograms::load(&read).unwrap();
         let chains = Policy::new(399, Some(|| true));
-        for entry in [&programs.link, &programs.cloud] {
-            assert!(chains.caster_only(&entry.plan));
-            assert!(!Policy::new(399, Some(|| false)).caster_only(&entry.plan));
-        }
+        assert!(!chains.caster_only(&programs.link.plan));
+        assert!(chains.caster_only(&programs.cloud.plan));
+        assert!(!Policy::new(399, Some(|| false)).caster_only(&programs.cloud.plan));
         // A changed source cannot send either the ring or link through Bolt.
         bolt.creation = Creation::Ring;
         assert!(native.caster_only(&bolt));

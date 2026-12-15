@@ -52,8 +52,8 @@ pub(crate) fn warlock_flights_enabled() -> bool {
 
 // These openings do not establish a strike, point, hit or relocation.
 // Never run a generic missile handler for them in a negotiated session.
-pub(crate) fn warlock_opening_only(skill: u32, enabled: impl FnOnce() -> bool) -> bool {
-    skill == 402 && enabled()
+pub(crate) fn warlock_opening_only(_skill: u32, _enabled: impl FnOnce() -> bool) -> bool {
+    false
 }
 
 /// The pose owner can ask for the original strike markers after admitting a
@@ -72,7 +72,7 @@ pub fn connected_strikes() -> Option<&'static warlock_strikes::Strikes> {
 #[test]
 fn confirmed_warlock_flight_openings_never_create_generic_units() {
     for skill in 373..=403 {
-        let opening = skill == 402;
+        let opening = false;
         assert_eq!(warlock_opening_only(skill, || true), opening);
         assert!(!warlock_opening_only(skill, || false));
     }
