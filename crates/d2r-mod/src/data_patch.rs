@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hooks::{
-    AssetParseJson, AssetReadRaw, HookFlow, Phase, PluginId, ShaderResolveWgsl, TableParseTsv,
+    AssetParseJson, AssetReadRaw, HookFlow, LocalizationResolve, Phase, PluginId,
+    ShaderResolveWgsl, TableParseTsv,
 };
 use crate::plugin::{LogLevel, ModContext, ModPlugin, PluginMetadata};
 use crate::tsv::TsvTable;
@@ -67,6 +68,9 @@ pub struct ModManifest {
     /// Optional custom WGSL shader overrides keyed by shader slot name.
     #[serde(default)]
     pub shader_overrides: Vec<ShaderOverride>,
+    /// Optional localization string overrides keyed by localization key.
+    #[serde(default)]
+    pub localization_overrides: Vec<LocalizationOverride>,
 }
 
 impl ModManifest {
@@ -95,6 +99,7 @@ impl ModManifest {
             || !self.data_patches.json.is_empty()
             || !self.raw_overrides.is_empty()
             || !self.shader_overrides.is_empty()
+            || !self.localization_overrides.is_empty()
     }
 
     pub fn to_metadata(&self) -> PluginMetadata {
@@ -227,6 +232,18 @@ pub struct ShaderOverride {
     pub wgsl_path: Option<String>,
     #[serde(default)]
     pub wgsl: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+}
+
+/// Declarative localization override registered onto `localization.resolve`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalizationOverride {
+    pub key: String,
+    /// Optional locale filter (e.g. `"enUS"`); when omitted, applies to all locales.
+    #[serde(default)]
+    pub locale: Option<String>,
+    pub text: String,
     #[serde(default)]
     pub priority: Option<i32>,
 }
@@ -444,6 +461,29 @@ impl ModPlugin for DataPatchPlugin {
             ctx.register_hook::<ShaderResolveWgsl, _>(Phase::Replace, prio, move |payload| {
                 if payload.slot == slot {
                     payload.wgsl = wgsl_source.clone();
+                }
+                HookFlow::Continue
+            });
+        }
+
+        // 5. Register localization overrides grouped by priority.
+        let mut loc_groups: BTreeMap<i32, Vec<LocalizationOverride>> = BTreeMap::new();
+        for ov in &self.manifest.localization_overrides {
+            let prio = ov.priority.unwrap_or(default_prio);
+            loc_groups.entry(prio).or_default().push(ov.clone());
+        }
+        for (prio, overrides) in loc_groups {
+            ctx.register_hook::<LocalizationResolve, _>(Phase::Replace, prio, move |payload| {
+                for ov in &overrides {
+                    if payload.key != ov.key {
+                        continue;
+                    }
+                    if let Some(target_locale) = &ov.locale {
+                        if !payload.locale.eq_ignore_ascii_case(target_locale) {
+                            continue;
+                        }
+                    }
+                    payload.text = Some(ov.text.clone());
                 }
                 HookFlow::Continue
             });

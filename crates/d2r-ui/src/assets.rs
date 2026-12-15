@@ -13,6 +13,7 @@
 //! - strings: `data/local/lng/strings/*.json`, `Key` -> `enUS` (SOURCE; `@Key` in a layout).
 use crate::jsonc::{self, Profile};
 use ab_glyph::FontArc;
+use d2r_mod::{HookPoint, HookRegistry, LocalizationResolve, LocalizationResolvePayload};
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -582,11 +583,36 @@ impl Assets {
     /// `@Key` -> enUS text; other text unchanged; unknown keys keep the key (visible, never invented).
     /// A layout text: `@Key` from the strings, else the text as written. Leading spaces stay and the key after them
     /// is resolved (SOURCE `soundoptionspanelhd.json` indents the Sound Effects sub-rows: `"        @AdvancedUI"`).
+    ///
+    /// When mod hooks are active, key lookups pass through `localization.resolve` with zero
+    /// overhead when unmodded (`d2r_mod::has_global_hooks()`).
     pub fn text(&self, s: &str) -> String {
+        if !d2r_mod::has_global_hooks() {
+            return self.text_unhooked(s);
+        }
+        self.text_with_hooks(d2r_mod::global_hooks(), s)
+    }
+
+    fn text_unhooked(&self, s: &str) -> String {
         let body = s.trim_start_matches(' ');
         let lead = &s[..s.len() - body.len()];
         match body.strip_prefix('@') {
             Some(k) => format!("{lead}{}", self.strings.get(k).cloned().unwrap_or_else(|| k.to_string())),
+            None => s.to_string(),
+        }
+    }
+
+    /// Resolves `@Key` layout text through an explicit [`HookRegistry`]'s `localization.resolve` hooks.
+    pub fn text_with_hooks(&self, hooks: &HookRegistry, s: &str) -> String {
+        let body = s.trim_start_matches(' ');
+        let lead = &s[..s.len() - body.len()];
+        match body.strip_prefix('@') {
+            Some(k) => {
+                let base = self.strings.get(k).map(String::as_str);
+                let resolved = resolve_localized_with(hooks, k, "enUS", base)
+                    .unwrap_or_else(|| k.to_string());
+                format!("{lead}{resolved}")
+            }
             None => s.to_string(),
         }
     }
@@ -690,6 +716,36 @@ impl Assets {
             *self.lower_hud.borrow_mut() = None;
         }
     }
+}
+
+/// Resolves a localization key through the process-wide `localization.resolve` hook.
+///
+/// Fast-paths immediately when no global hooks are registered (`d2r_mod::has_global_hooks()`).
+#[inline]
+pub fn resolve_localized(key: &str, locale: &str, default_text: Option<&str>) -> Option<String> {
+    if !d2r_mod::has_global_hooks() {
+        return default_text.map(str::to_owned);
+    }
+    resolve_localized_with(d2r_mod::global_hooks(), key, locale, default_text)
+}
+
+/// Resolves a localization key through an explicit [`HookRegistry`]'s `localization.resolve` hooks.
+pub fn resolve_localized_with(
+    hooks: &HookRegistry,
+    key: &str,
+    locale: &str,
+    default_text: Option<&str>,
+) -> Option<String> {
+    if !hooks.has_hooks(LocalizationResolve::ID) {
+        return default_text.map(str::to_owned);
+    }
+    let mut payload = LocalizationResolvePayload {
+        key: key.to_owned(),
+        locale: locale.to_owned(),
+        text: default_text.map(str::to_owned),
+    };
+    hooks.dispatch::<LocalizationResolve>(&mut payload);
+    payload.text
 }
 
 #[cfg(test)]
@@ -875,5 +931,71 @@ mod tests {
         assert_eq!(a.text("@AdvancedUI"), "User Interface");
         assert_eq!(a.text("  plain"), "  plain");
         assert_eq!(a.text("@Missing"), "Missing");
+    }
+
+    #[test]
+    fn localization_resolve_hook_overrides_and_restores_ui_strings() {
+        use d2r_mod::{HookFlow, ModManager, ModManifest, Phase};
+
+        let strings = HashMap::from([
+            ("AdvancedUI".to_string(), "User Interface".to_string()),
+            ("hax".to_string(), "Hand Axe".to_string()),
+        ]);
+        let assets = Assets::synthetic(Profile::default(), Vec::new(), strings);
+        let hooks = Arc::new(HookRegistry::new());
+
+        // Zero-hook fast path preserves default behavior.
+        assert_eq!(assets.text_with_hooks(&hooks, "  @AdvancedUI"), "  User Interface");
+        assert_eq!(assets.text_with_hooks(&hooks, "@Missing"), "Missing");
+
+        // Declarative mod.toml localization override + Rust After hook compose cleanly.
+        let mut manager = ModManager::new(Arc::clone(&hooks));
+        let manifest = ModManifest::parse_toml(
+            r#"
+id = "loc-override"
+name = "Localization Override"
+load_order = 10
+
+[[localization_overrides]]
+key = "AdvancedUI"
+locale = "enUS"
+text = "Modded UI"
+
+[[localization_overrides]]
+key = "Missing"
+text = "Injected Label"
+"#,
+        )
+        .expect("parse manifest");
+        manager.register_manifest(manifest, None).unwrap();
+        manager.enable_all().unwrap();
+
+        let after_handle = hooks.register::<LocalizationResolve, _>(
+            "loc-suffix",
+            Phase::After,
+            0,
+            |payload| {
+                if payload.key == "AdvancedUI" {
+                    if let Some(t) = payload.text.as_mut() {
+                        t.push_str(" [Ext]");
+                    }
+                }
+                HookFlow::Continue
+            },
+        );
+
+        assert_eq!(
+            assets.text_with_hooks(&hooks, "  @AdvancedUI"),
+            "  Modded UI [Ext]"
+        );
+        assert_eq!(assets.text_with_hooks(&hooks, "@Missing"), "Injected Label");
+        assert_eq!(assets.text_with_hooks(&hooks, "@hax"), "Hand Axe");
+
+        // Teardown cleanly restores default strings.
+        assert_eq!(manager.disable_mod("loc-override").unwrap(), 1);
+        assert!(hooks.deregister(after_handle));
+        assert!(!hooks.has_any_hooks());
+        assert_eq!(assets.text_with_hooks(&hooks, "  @AdvancedUI"), "  User Interface");
+        assert_eq!(assets.text_with_hooks(&hooks, "@Missing"), "Missing");
     }
 }

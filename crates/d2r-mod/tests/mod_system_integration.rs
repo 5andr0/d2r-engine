@@ -14,10 +14,11 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use d2r_mod::{
-    define_hooks, AssetParseJson, AssetParseJsonPayload, AssetReader, BuiltinPluginRegistry,
-    HookFlow, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload, LogLevel, ModContext,
-    ModError, ModLogger, ModManager, ModManifest, ModPlugin, PatchConflictKind, Phase, PluginId,
-    PluginMetadata, SerializedHookOutcome, ShaderResolveWgsl, ShaderResolveWgslPayload,
+    define_hooks, is_custom_hook_id, AssetParseJson, AssetParseJsonPayload, AssetReader,
+    BuiltinPluginRegistry, HookFlow, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload,
+    LocalizationResolve, LocalizationResolvePayload, LogLevel, LootEvaluate, LootEvaluatePayload,
+    ModContext, ModError, ModLogger, ModManager, ModManifest, ModPlugin, PatchConflictKind, Phase,
+    PluginId, PluginMetadata, SerializedHookOutcome, ShaderResolveWgsl, ShaderResolveWgslPayload,
     TableParseTsv, TableParseTsvPayload, TsvTable, WasmLimits, WasmPlugin, BUILTIN_HOOK_IDS,
 };
 use serde::{Deserialize, Serialize};
@@ -1210,4 +1211,587 @@ enabled = false
         reg.create("nonexistent"),
         Err(ModError::UnknownBuiltinPlugin(_))
     ));
+}
+
+/// Builds a generic Core Wasm module that registers a callback on `hook_name` and replaces the
+/// first occurrence of `needle` with `replacement` in the JSON payload bytes.
+fn build_generic_replacer_wasm(
+    hook_name: &str,
+    phase: i32,
+    priority: i32,
+    needle: &[u8],
+    replacement: &[u8],
+) -> Vec<u8> {
+    let hook_bytes = hook_name.as_bytes();
+    let off_hook: i32 = 0;
+    let off_needle: i32 = 256;
+    let off_repl: i32 = 512;
+    let n_len = needle.len() as i32;
+    let r_len = replacement.len() as i32;
+    let delta = r_len - n_len;
+
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+    // Types: 0 register_hook, 1 alloc, 2 init, 3 invoke
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 4);
+    sec.extend_from_slice(&encode_func_type(
+        &[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+        &[VAL_I64],
+    ));
+    sec.extend_from_slice(&encode_func_type(&[VAL_I32], &[VAL_I32]));
+    sec.extend_from_slice(&encode_func_type(&[], &[]));
+    sec.extend_from_slice(&encode_func_type(&[VAL_I32, VAL_I32, VAL_I32], &[VAL_I64]));
+    push_section(&mut wasm, 1, &sec);
+
+    // Import func 0 = d2r_host.register_hook
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 1);
+    push_name(&mut sec, "d2r_host");
+    push_name(&mut sec, "register_hook");
+    sec.push(0x00);
+    push_uleb(&mut sec, 0);
+    push_section(&mut wasm, 2, &sec);
+
+    // Functions: 1=alloc, 2=init, 3=invoke
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 3);
+    push_uleb(&mut sec, 1);
+    push_uleb(&mut sec, 2);
+    push_uleb(&mut sec, 3);
+    push_section(&mut wasm, 3, &sec);
+
+    // Memory: 4 pages
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 1);
+    sec.push(0x00);
+    push_uleb(&mut sec, 4);
+    push_section(&mut wasm, 5, &sec);
+
+    // Global 0: mut i32 bump_ptr = 4096
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 1);
+    sec.push(VAL_I32);
+    sec.push(0x01);
+    sec.push(0x41);
+    push_sleb_i32(&mut sec, 4096);
+    sec.push(0x0B);
+    push_section(&mut wasm, 6, &sec);
+
+    // Exports
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 4);
+    push_name(&mut sec, "memory");
+    sec.push(0x02);
+    push_uleb(&mut sec, 0);
+    for (name, idx) in [
+        ("d2r_mod_alloc", 1u32),
+        ("d2r_mod_init", 2),
+        ("d2r_mod_invoke", 3),
+    ] {
+        push_name(&mut sec, name);
+        sec.push(0x00);
+        push_uleb(&mut sec, idx);
+    }
+    push_section(&mut wasm, 7, &sec);
+
+    // Code: alloc
+    let mut body_alloc = Vec::new();
+    body_alloc.extend_from_slice(&[0x23, 0x00, 0x21, 0x01]);
+    body_alloc.extend_from_slice(&[0x20, 0x01, 0x20, 0x00, 0x6A, 0x24, 0x00, 0x20, 0x01]);
+    let code_alloc = encode_code_body(&[(1, VAL_I32)], &body_alloc);
+
+    // Code: init
+    let mut body_init = Vec::new();
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, off_hook);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, hook_bytes.len() as i32);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, phase);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, priority);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, 1);
+    body_init.extend_from_slice(&[0x10, 0x00, 0x1A]); // call register_hook; drop
+    let code_init = encode_code_body(&[], &body_init);
+
+    // Code: invoke(cb=0, in_ptr=1, in_len=2) -> i64
+    // locals: 3=i, 4=match_pos, 5=out_ptr, 6=out_len, 7=j, 8=limit, 9=k, 10=matched
+    let mut b = Vec::new();
+    // match_pos = -1; i = 0; limit = in_len - n_len
+    b.push(0x41);
+    push_sleb_i32(&mut b, -1);
+    b.extend_from_slice(&[0x21, 0x04, 0x41, 0x00, 0x21, 0x03, 0x20, 0x02, 0x41]);
+    push_sleb_i32(&mut b, n_len);
+    b.extend_from_slice(&[0x6B, 0x21, 0x08]);
+
+    // scan loop
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x03, 0x20, 0x08, 0x4A, 0x0D, 0x01]); // if i > limit br $done
+    // matched = 1; k = 0
+    b.extend_from_slice(&[0x41, 0x01, 0x21, 0x0A, 0x41, 0x00, 0x21, 0x09]);
+    b.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x09, 0x41]);
+    push_sleb_i32(&mut b, n_len);
+    b.extend_from_slice(&[0x4E, 0x0D, 0x01]); // if k >= n_len br $inner_done
+    // if mem[in_ptr + i + k] != mem[off_needle + k] { matched = 0; br $inner_done }
+    b.extend_from_slice(&[0x20, 0x01, 0x20, 0x03, 0x6A, 0x20, 0x09, 0x6A, 0x2D, 0x00, 0x00]);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_needle);
+    b.extend_from_slice(&[0x20, 0x09, 0x6A, 0x2D, 0x00, 0x00]);
+    b.extend_from_slice(&[0x47, 0x04, 0x40, 0x41, 0x00, 0x21, 0x0A, 0x0C, 0x02, 0x0B]);
+    b.extend_from_slice(&[0x20, 0x09, 0x41, 0x01, 0x6A, 0x21, 0x09, 0x0C, 0x00, 0x0B, 0x0B]);
+    // if matched != 0 { match_pos = i; br $done }
+    b.extend_from_slice(&[0x20, 0x0A, 0x04, 0x40, 0x20, 0x03, 0x21, 0x04, 0x0C, 0x02, 0x0B]);
+    b.extend_from_slice(&[0x20, 0x03, 0x41, 0x01, 0x6A, 0x21, 0x03, 0x0C, 0x00, 0x0B, 0x0B]);
+
+    // if match_pos < 0 return 0
+    b.extend_from_slice(&[0x20, 0x04, 0x41, 0x00, 0x48, 0x04, 0x40, 0x42, 0x00, 0x0F, 0x0B]);
+
+    // out_len = in_len + delta; out_ptr = alloc(out_len)
+    b.extend_from_slice(&[0x20, 0x02, 0x41]);
+    push_sleb_i32(&mut b, delta);
+    b.extend_from_slice(&[0x6A, 0x21, 0x06, 0x20, 0x06, 0x10, 0x01, 0x21, 0x05]);
+
+    // Copy prefix [0..match_pos)
+    b.extend_from_slice(&[0x41, 0x00, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x07, 0x20, 0x04, 0x4E, 0x0D, 0x01]);
+    b.extend_from_slice(&[0x20, 0x05, 0x20, 0x07, 0x6A, 0x20, 0x01, 0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+    b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00, 0x0B, 0x0B]);
+
+    // Copy replacement [0..r_len)
+    b.extend_from_slice(&[0x41, 0x00, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x07, 0x41]);
+    push_sleb_i32(&mut b, r_len);
+    b.extend_from_slice(&[0x4E, 0x0D, 0x01]);
+    b.extend_from_slice(&[0x20, 0x05, 0x20, 0x04, 0x6A, 0x20, 0x07, 0x6A]);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_repl);
+    b.extend_from_slice(&[0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+    b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00, 0x0B, 0x0B]);
+
+    // Copy suffix [match_pos + n_len .. in_len) -> out_ptr + j + delta
+    b.extend_from_slice(&[0x20, 0x04, 0x41]);
+    push_sleb_i32(&mut b, n_len);
+    b.extend_from_slice(&[0x6A, 0x21, 0x07, 0x02, 0x40, 0x03, 0x40]);
+    b.extend_from_slice(&[0x20, 0x07, 0x20, 0x02, 0x4E, 0x0D, 0x01]);
+    b.extend_from_slice(&[0x20, 0x05, 0x20, 0x07, 0x6A, 0x41]);
+    push_sleb_i32(&mut b, delta);
+    b.extend_from_slice(&[0x6A, 0x20, 0x01, 0x20, 0x07, 0x6A, 0x2D, 0x00, 0x00, 0x3A, 0x00, 0x00]);
+    b.extend_from_slice(&[0x20, 0x07, 0x41, 0x01, 0x6A, 0x21, 0x07, 0x0C, 0x00, 0x0B, 0x0B]);
+
+    // return ((out_ptr as u64) << 32) | (out_len as u64)
+    b.extend_from_slice(&[0x20, 0x05, 0xAD, 0x42]);
+    push_sleb_i64(&mut b, 32);
+    b.extend_from_slice(&[0x86, 0x20, 0x06, 0xAD, 0x84]);
+    let code_invoke = encode_code_body(&[(8, VAL_I32)], &b);
+
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 3);
+    sec.extend_from_slice(&code_alloc);
+    sec.extend_from_slice(&code_init);
+    sec.extend_from_slice(&code_invoke);
+    push_section(&mut wasm, 10, &sec);
+
+    // Data segments
+    let segs: [(i32, &[u8]); 3] = [
+        (off_hook, hook_bytes),
+        (off_needle, needle),
+        (off_repl, replacement),
+    ];
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, segs.len() as u32);
+    for (offset, bytes) in segs {
+        sec.push(0x00);
+        sec.push(0x41);
+        push_sleb_i32(&mut sec, offset);
+        sec.push(0x0B);
+        push_uleb(&mut sec, bytes.len() as u32);
+        sec.extend_from_slice(bytes);
+    }
+    push_section(&mut wasm, 11, &sec);
+
+    wasm
+}
+
+/// Builds a Core Wasm module that listens on `listen_hook`, attempts an illegal dispatch on
+/// `"asset.read_raw"` (expecting `-4`), and then dispatches a valid custom `"mod:*"` hook,
+/// returning the custom hook's mutated JSON directly via `log`.
+fn build_custom_emitter_wasm(
+    listen_hook: &str,
+    emit_hook: &str,
+    emit_payload: &[u8],
+) -> Vec<u8> {
+    let bad_hook = b"asset.read_raw";
+    let off_listen: i32 = 0;
+    let off_emit: i32 = 128;
+    let off_payload: i32 = 256;
+    let off_bad: i32 = 512;
+    let off_out: i32 = 1024;
+
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+
+    // Types:
+    // 0: register_hook (i32*5)->i64
+    // 1: dispatch_hook (i32*6)->i32
+    // 2: log (i32*3)->()
+    // 3: alloc (i32)->i32
+    // 4: init ()->()
+    // 5: invoke (i32*3)->i64
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 6);
+    sec.extend_from_slice(&encode_func_type(
+        &[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+        &[VAL_I64],
+    ));
+    sec.extend_from_slice(&encode_func_type(
+        &[VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32, VAL_I32],
+        &[VAL_I32],
+    ));
+    sec.extend_from_slice(&encode_func_type(&[VAL_I32, VAL_I32, VAL_I32], &[]));
+    sec.extend_from_slice(&encode_func_type(&[VAL_I32], &[VAL_I32]));
+    sec.extend_from_slice(&encode_func_type(&[], &[]));
+    sec.extend_from_slice(&encode_func_type(&[VAL_I32, VAL_I32, VAL_I32], &[VAL_I64]));
+    push_section(&mut wasm, 1, &sec);
+
+    // Imports: 0 register_hook, 1 dispatch_hook, 2 log
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 3);
+    for (name, ty) in [("register_hook", 0u32), ("dispatch_hook", 1), ("log", 2)] {
+        push_name(&mut sec, "d2r_host");
+        push_name(&mut sec, name);
+        sec.push(0x00);
+        push_uleb(&mut sec, ty);
+    }
+    push_section(&mut wasm, 2, &sec);
+
+    // Functions: 3=alloc, 4=init, 5=invoke
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 3);
+    push_uleb(&mut sec, 3);
+    push_uleb(&mut sec, 4);
+    push_uleb(&mut sec, 5);
+    push_section(&mut wasm, 3, &sec);
+
+    // Memory: 2 pages
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 1);
+    sec.push(0x00);
+    push_uleb(&mut sec, 2);
+    push_section(&mut wasm, 5, &sec);
+
+    // Exports
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 4);
+    push_name(&mut sec, "memory");
+    sec.push(0x02);
+    push_uleb(&mut sec, 0);
+    for (name, idx) in [
+        ("d2r_mod_alloc", 3u32),
+        ("d2r_mod_init", 4),
+        ("d2r_mod_invoke", 5),
+    ] {
+        push_name(&mut sec, name);
+        sec.push(0x00);
+        push_uleb(&mut sec, idx);
+    }
+    push_section(&mut wasm, 7, &sec);
+
+    // Code: alloc returns 2048
+    let mut body_alloc = Vec::new();
+    body_alloc.push(0x41);
+    push_sleb_i32(&mut body_alloc, 2048);
+    let code_alloc = encode_code_body(&[], &body_alloc);
+
+    // Code: init registers listen_hook
+    let mut body_init = Vec::new();
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, off_listen);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, listen_hook.len() as i32);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, 0);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, 0);
+    body_init.push(0x41);
+    push_sleb_i32(&mut body_init, 1);
+    body_init.extend_from_slice(&[0x10, 0x00, 0x1A]);
+    let code_init = encode_code_body(&[], &body_init);
+
+    // Code: invoke
+    // local 3: i32 rc
+    let mut b = Vec::new();
+    // 1. Call dispatch_hook("asset.read_raw", ...) -> expect -4; if != -4 return -99
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_bad);
+    b.push(0x41);
+    push_sleb_i32(&mut b, bad_hook.len() as i32);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_payload);
+    b.push(0x41);
+    push_sleb_i32(&mut b, emit_payload.len() as i32);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_out);
+    b.push(0x41);
+    push_sleb_i32(&mut b, 512);
+    b.extend_from_slice(&[0x10, 0x01, 0x41]);
+    push_sleb_i32(&mut b, -4);
+    b.extend_from_slice(&[0x47, 0x04, 0x40, 0x42]);
+    push_sleb_i64(&mut b, -99);
+    b.extend_from_slice(&[0x0F, 0x0B]);
+
+    // 2. Call dispatch_hook(emit_hook, emit_payload, off_out, 512) -> local 3 (written len)
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_emit);
+    b.push(0x41);
+    push_sleb_i32(&mut b, emit_hook.len() as i32);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_payload);
+    b.push(0x41);
+    push_sleb_i32(&mut b, emit_payload.len() as i32);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_out);
+    b.push(0x41);
+    push_sleb_i32(&mut b, 512);
+    b.extend_from_slice(&[0x10, 0x01, 0x21, 0x03]);
+
+    // 3. log(2, off_out, local 3)
+    b.push(0x41);
+    push_sleb_i32(&mut b, 2);
+    b.push(0x41);
+    push_sleb_i32(&mut b, off_out);
+    b.extend_from_slice(&[0x20, 0x03, 0x10, 0x02]);
+    // return 0 (unchanged continue)
+    b.extend_from_slice(&[0x42, 0x00]);
+    let code_invoke = encode_code_body(&[(1, VAL_I32)], &b);
+
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, 3);
+    sec.extend_from_slice(&code_alloc);
+    sec.extend_from_slice(&code_init);
+    sec.extend_from_slice(&code_invoke);
+    push_section(&mut wasm, 10, &sec);
+
+    let segs: [(i32, &[u8]); 4] = [
+        (off_listen, listen_hook.as_bytes()),
+        (off_emit, emit_hook.as_bytes()),
+        (off_payload, emit_payload),
+        (off_bad, bad_hook),
+    ];
+    let mut sec = Vec::new();
+    push_uleb(&mut sec, segs.len() as u32);
+    for (offset, bytes) in segs {
+        sec.push(0x00);
+        sec.push(0x41);
+        push_sleb_i32(&mut sec, offset);
+        sec.push(0x0B);
+        push_uleb(&mut sec, bytes.len() as u32);
+        sec.extend_from_slice(bytes);
+    }
+    push_section(&mut wasm, 11, &sec);
+
+    wasm
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EconomyPricePayload {
+    pub item_code: String,
+    pub price: i32,
+}
+
+mod custom_economy_hooks {
+    use super::EconomyPricePayload;
+    use d2r_mod::define_hooks;
+
+    define_hooks! {
+        pub struct EconomyPriceCalc => "mod:economy.price_calc" : EconomyPricePayload;
+    }
+}
+
+use custom_economy_hooks::EconomyPriceCalc;
+
+struct RustEconomyBonusPlugin;
+
+impl ModPlugin for RustEconomyBonusPlugin {
+    fn metadata(&self) -> PluginMetadata {
+        PluginMetadata::new("rust-economy-bonus", "Rust Economy Bonus", "1.0.0")
+    }
+
+    fn on_enable(&mut self, ctx: &mut ModContext) -> d2r_mod::ModResult<()> {
+        // Native typed hook participating even when dispatched via Wasm `dispatch_hook`!
+        ctx.register_hook::<EconomyPriceCalc, _>(Phase::Before, 0, |payload| {
+            payload.price += 50;
+            HookFlow::Continue
+        });
+        // Dynamic JSON hook in After phase.
+        ctx.register_json_hook("mod:economy.price_calc", Phase::After, 0, |val| {
+            if let Some(p) = val.get("price").and_then(serde_json::Value::as_i64) {
+                val["price"] = serde_json::json!(p + 7);
+            }
+            HookFlow::Continue
+        });
+        Ok(())
+    }
+}
+
+#[test]
+fn custom_inter_mod_hooks_bridge_rust_json_typed_and_wasm_plugins() {
+    // 1. Custom hook ID validation
+    assert!(is_custom_hook_id("mod:economy.price_calc"));
+    assert!(is_custom_hook_id("mod:loot-ext.drop.scored"));
+    assert!(!is_custom_hook_id("asset.read_raw"));
+    assert!(!is_custom_hook_id("mod:"));
+    assert!(!is_custom_hook_id("mod:economy"));
+    assert!(!is_custom_hook_id("mod:.price"));
+    assert!(!is_custom_hook_id("mod:economy."));
+
+    let hooks = Arc::new(HookRegistry::new());
+    let logger = Arc::new(CaptureLogger::default());
+    let mut manager = ModManager::new(Arc::clone(&hooks));
+    manager.set_logger(logger.clone());
+
+    // Mod A (Wasm): listens on `loot.evaluate`, verifies built-in spoofing is blocked (-4),
+    // and emits custom hook `"mod:economy.price_calc"` with `{"item_code":"r30","price":100}`.
+    let emitter_wasm = build_custom_emitter_wasm(
+        "loot.evaluate",
+        "mod:economy.price_calc",
+        br#"{"item_code":"r30","price":100}"#,
+    );
+    manager
+        .register_plugin(Box::new(WasmPlugin::from_bytes(
+            PluginMetadata::new("wasm-emitter", "Wasm Emitter", "1.0.0"),
+            emitter_wasm,
+            WasmLimits::default(),
+        )))
+        .unwrap();
+
+    // Mod B (Rust): registers typed Before (+50 => 150) and dynamic JSON After (+7).
+    manager
+        .register_plugin(Box::new(RustEconomyBonusPlugin))
+        .unwrap();
+
+    // Mod C (Wasm): registers Replace hook on `"mod:economy.price_calc"` rewriting `150` -> `300`.
+    let replacer_wasm = build_generic_replacer_wasm(
+        "mod:economy.price_calc",
+        1, // Phase::Replace
+        0,
+        b"150",
+        b"300",
+    );
+    manager
+        .register_plugin(Box::new(WasmPlugin::from_bytes(
+            PluginMetadata::new("wasm-price-doubler", "Wasm Price Doubler", "1.0.0"),
+            replacer_wasm,
+            WasmLimits::default(),
+        )))
+        .unwrap();
+
+    manager.enable_all().unwrap();
+    assert_eq!(hooks.hook_count("mod:economy.price_calc"), 3);
+
+    // Trigger `loot.evaluate` -> Wasm Mod A emits `mod:economy.price_calc` ->
+    // Rust Before (100+50=150) -> Wasm Replace (150->300) -> Rust JSON After (300+7=307)!
+    let mut loot_payload = LootEvaluatePayload {
+        item_code: "r30".to_owned(),
+        item_name: "Ber Rune".to_owned(),
+        quality: 2,
+        item_level: 85,
+        rarity: Some("normal".to_owned()),
+        sockets: Some(0),
+        visible: true,
+        glow: false,
+        label: None,
+        alert: None,
+        highlight_color: None,
+        sound_cue: None,
+    };
+    let report = hooks.dispatch::<LootEvaluate>(&mut loot_payload);
+    assert_eq!(report.invoked, 1);
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+
+    let logged_json = logger
+        .lines
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(id, _, _)| id == "wasm-emitter")
+        .map(|(_, _, msg)| msg.clone())
+        .expect("expected emitter log with mutated custom hook JSON");
+    let parsed: serde_json::Value = serde_json::from_str(&logged_json).expect("valid json");
+    assert_eq!(parsed["item_code"], "r30");
+    assert_eq!(parsed["price"], 307);
+
+    // Direct Rust `dispatch_json` also exercises the exact same 3-mod pipeline cleanly.
+    let mut direct = serde_json::json!({"item_code": "r31", "price": 100});
+    let direct_report = hooks.dispatch_json("mod:economy.price_calc", &mut direct);
+    assert_eq!(direct_report.invoked, 3);
+    assert!(direct_report.errors.is_empty());
+    assert_eq!(direct["price"], 307);
+
+    // Clean teardown removes all custom and built-in hooks.
+    manager.disable_all();
+    assert!(!hooks.has_any_hooks());
+}
+
+#[test]
+fn localization_override_manifest_rust_and_wasm_compose_with_clean_teardown() {
+    let hooks = Arc::new(HookRegistry::new());
+    let mut manager = ModManager::new(Arc::clone(&hooks));
+
+    let manifest = ModManifest::parse_toml(
+        r#"
+id = "loc-data"
+name = "Loc Data"
+load_order = 10
+
+[[localization_overrides]]
+key = "hax"
+locale = "enUS"
+text = "Mod Axe"
+"#,
+    )
+    .unwrap();
+    manager.register_manifest(manifest, None).unwrap();
+
+    // Wasm plugin in After phase rewrites `"Mod Axe"` -> `"Wasm Axe"`
+    let wasm_loc = build_generic_replacer_wasm(
+        "localization.resolve",
+        2, // Phase::After
+        0,
+        br#""Mod Axe""#,
+        br#""Wasm Axe""#,
+    );
+    manager
+        .register_plugin(Box::new(WasmPlugin::from_bytes(
+            PluginMetadata::new("loc-wasm", "Loc Wasm", "1.0.0"),
+            wasm_loc,
+            WasmLimits::default(),
+        )))
+        .unwrap();
+
+    manager.enable_all().unwrap();
+
+    let mut en_payload = LocalizationResolvePayload {
+        key: "hax".to_owned(),
+        locale: "enUS".to_owned(),
+        text: Some("Hand Axe".to_owned()),
+    };
+    let report = hooks.dispatch::<LocalizationResolve>(&mut en_payload);
+    assert_eq!(report.invoked, 2);
+    assert!(report.errors.is_empty(), "{:?}", report.errors);
+    assert_eq!(en_payload.text.as_deref(), Some("Wasm Axe"));
+
+    // Locale-filtered override does not touch deDE.
+    let mut de_payload = LocalizationResolvePayload {
+        key: "hax".to_owned(),
+        locale: "deDE".to_owned(),
+        text: Some("Handaxt".to_owned()),
+    };
+    hooks.dispatch::<LocalizationResolve>(&mut de_payload);
+    assert_eq!(de_payload.text.as_deref(), Some("Handaxt"));
+
+    assert_eq!(manager.disable_mod("loc-wasm").unwrap(), 1);
+    assert_eq!(manager.disable_mod("loc-data").unwrap(), 1);
+    assert!(!hooks.has_any_hooks());
 }

@@ -17,6 +17,12 @@
 //! - `read_asset(path_ptr: i32, path_len: i32, out_ptr: i32, out_cap: i32) -> i32`
 //!   If `out_cap == 0`, returns the asset byte length without copying. Otherwise copies up to
 //!   `out_cap` bytes into `out_ptr` and returns bytes written (or negative error code).
+//! - `dispatch_hook(name_ptr: i32, name_len: i32, payload_ptr: i32, payload_len: i32, out_ptr: i32, out_cap: i32) -> i32`
+//!   Emits a custom inter-mod hook (`"mod:<namespace>.<event>"`) with a UTF-8 JSON payload.
+//!   If `out_cap == 0`, returns the mutated payload length without copying. Otherwise writes the
+//!   mutated JSON bytes into `out_ptr` and returns the byte count (or negative error code:
+//!   `-1` invalid memory/UTF-8, `-2` output buffer too small, `-3` memory write failed,
+//!   `-4` hook name is not a valid custom `"mod:<namespace>.<event>"` ID, `-5` recursion depth exceeded).
 //!
 //! ### Guest exports
 //! - `memory` (linear memory)
@@ -31,6 +37,7 @@
 //!   - `< -1`: guest error code
 //!   - `> 0`: packed `((out_ptr as u64) << 32) | ((cancel_bit << 31) | (out_len & 0x7FFF_FFFF))`
 
+use std::cell::Cell;
 use std::path::Path;
 use std::sync::{Arc, Mutex, Weak};
 
@@ -39,9 +46,39 @@ use wasmi::{
     TrapCode, TypedFunc,
 };
 
-use crate::hooks::{HookFlow, HookHandle, HookRegistry, Phase, PluginId, SerializedHookOutcome};
+use crate::hooks::{
+    is_custom_hook_id, HookFlow, HookHandle, HookRegistry, Phase, PluginId, SerializedHookOutcome,
+};
 use crate::plugin::{AssetReader, LogLevel, ModContext, ModLogger, ModPlugin, PluginMetadata};
 use crate::{ModError, ModResult};
+
+const MAX_CUSTOM_DISPATCH_DEPTH: u32 = 8;
+
+thread_local! {
+    static CUSTOM_DISPATCH_DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
+struct DispatchDepthGuard;
+
+impl DispatchDepthGuard {
+    fn enter() -> Option<Self> {
+        CUSTOM_DISPATCH_DEPTH.with(|depth| {
+            let cur = depth.get();
+            if cur >= MAX_CUSTOM_DISPATCH_DEPTH {
+                None
+            } else {
+                depth.set(cur + 1);
+                Some(Self)
+            }
+        })
+    }
+}
+
+impl Drop for DispatchDepthGuard {
+    fn drop(&mut self) {
+        CUSTOM_DISPATCH_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// Execution limits enforced on every `wasmi` guest mod instance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -339,7 +376,13 @@ impl ModPlugin for WasmPlugin {
                             let Some(rt_arc) = weak.upgrade() else {
                                 return Ok(SerializedHookOutcome::Unchanged(HookFlow::Continue));
                             };
-                            let mut rt = rt_arc.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut rt = match rt_arc.try_lock() {
+                                Ok(guard) => guard,
+                                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                                Err(std::sync::TryLockError::WouldBlock) => {
+                                    return Err("re-entrant wasm callback invocation rejected".to_owned());
+                                }
+                            };
                             rt.invoke_callback(callback_id, payload_json)
                         },
                     );
@@ -437,6 +480,65 @@ impl ModPlugin for WasmPlugin {
                 },
             )
             .map_err(|e| ModError::Wasm(format!("linker error (read_asset): {e}")))?;
+
+        // Hostcall: dispatch_hook(name_ptr, name_len, payload_ptr, payload_len, out_ptr, out_cap) -> i32
+        let max_payload_bytes = self.limits.max_memory_bytes;
+        linker
+            .func_wrap(
+                "d2r_host",
+                "dispatch_hook",
+                move |mut caller: Caller<'_, WasmHostState>,
+                      name_ptr: i32,
+                      name_len: i32,
+                      payload_ptr: i32,
+                      payload_len: i32,
+                      out_ptr: i32,
+                      out_cap: i32|
+                      -> i32 {
+                    let Some(name_bytes) = read_guest_bytes(&caller, name_ptr, name_len, 256)
+                    else {
+                        return -1;
+                    };
+                    let Ok(hook_name) = String::from_utf8(name_bytes) else {
+                        return -1;
+                    };
+                    if !is_custom_hook_id(&hook_name) {
+                        return -4;
+                    }
+                    let Some(mut payload_bytes) =
+                        read_guest_bytes(&caller, payload_ptr, payload_len, max_payload_bytes)
+                    else {
+                        return -1;
+                    };
+                    let Some(_depth_guard) = DispatchDepthGuard::enter() else {
+                        return -5;
+                    };
+                    let hooks = Arc::clone(&caller.data().hooks);
+                    hooks.dispatch_serialized(&hook_name, &mut payload_bytes);
+                    let Ok(len_i32) = i32::try_from(payload_bytes.len()) else {
+                        return -2;
+                    };
+                    if out_cap == 0 {
+                        return len_i32;
+                    }
+                    if out_ptr < 0 || out_cap < len_i32 {
+                        return -2;
+                    }
+                    let Some(memory) = caller.get_export("memory").and_then(Extern::into_memory)
+                    else {
+                        return -3;
+                    };
+                    if !payload_bytes.is_empty()
+                        && memory
+                            .write(&mut caller, out_ptr as usize, &payload_bytes)
+                            .is_err()
+                    {
+                        return -3;
+                    }
+                    len_i32
+                },
+            )
+            .map_err(|e| ModError::Wasm(format!("linker error (dispatch_hook): {e}")))?;
 
         let instance = linker
             .instantiate_and_start(&mut store, &module)

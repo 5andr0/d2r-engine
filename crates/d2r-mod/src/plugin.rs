@@ -8,7 +8,10 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::hooks::{HookFlow, HookHandle, HookPoint, HookRegistry, Phase, PluginId};
+use crate::hooks::{
+    DispatchReport, HookFlow, HookHandle, HookPoint, HookRegistry, Phase, PluginId,
+    SerializedHookOutcome,
+};
 use crate::{ModError, ModResult};
 
 /// Severity level for mod log messages (also used by the Wasm `log` hostcall).
@@ -142,6 +145,56 @@ impl ModContext {
     {
         self.hooks
             .register::<H, F>(self.plugin_id.clone(), phase, priority, callback)
+    }
+
+    /// Registers a serialized callback on any hook by string ID (built-in or custom
+    /// `"mod:<namespace>.<event>"`), automatically owned by this plugin.
+    pub fn register_serialized_hook<F>(
+        &self,
+        hook_id: impl Into<String>,
+        phase: Phase,
+        priority: i32,
+        callback: F,
+    ) -> HookHandle
+    where
+        F: Fn(&[u8]) -> Result<SerializedHookOutcome, String> + Send + Sync + 'static,
+    {
+        self.hooks
+            .register_serialized(hook_id, self.plugin_id.clone(), phase, priority, callback)
+    }
+
+    /// Registers a dynamic JSON callback on any hook by string ID (such as a custom
+    /// `"mod:<namespace>.<event>"` hook), automatically owned by this plugin.
+    pub fn register_json_hook<F>(
+        &self,
+        hook_id: impl Into<String>,
+        phase: Phase,
+        priority: i32,
+        callback: F,
+    ) -> HookHandle
+    where
+        F: Fn(&mut serde_json::Value) -> HookFlow + Send + Sync + 'static,
+    {
+        self.hooks
+            .register_json(hook_id, self.plugin_id.clone(), phase, priority, callback)
+    }
+
+    /// Dispatches a custom or built-in hook by string ID with a UTF-8 JSON byte payload.
+    pub fn dispatch_serialized(
+        &self,
+        hook_id: &str,
+        payload_json: &mut Vec<u8>,
+    ) -> DispatchReport {
+        self.hooks.dispatch_serialized(hook_id, payload_json)
+    }
+
+    /// Dispatches a custom or built-in hook by string ID with a [`serde_json::Value`] payload.
+    pub fn dispatch_json(
+        &self,
+        hook_id: &str,
+        payload: &mut serde_json::Value,
+    ) -> DispatchReport {
+        self.hooks.dispatch_json(hook_id, payload)
     }
 
     /// Deregisters a hook handle owned by this plugin.

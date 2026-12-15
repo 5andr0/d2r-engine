@@ -285,7 +285,17 @@ pub struct LootEvaluatePayload {
     pub item_name: String,
     pub quality: u8,
     pub item_level: u8,
+    #[serde(default)]
+    pub rarity: Option<String>,
+    #[serde(default)]
+    pub sockets: Option<u32>,
     pub visible: bool,
+    #[serde(default)]
+    pub glow: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub alert: Option<String>,
     pub highlight_color: Option<String>,
     pub sound_cue: Option<String>,
 }
@@ -327,6 +337,26 @@ define_hooks! {
 /// Complete catalog of built-in hook IDs exported by `d2r-mod`.
 pub const BUILTIN_HOOK_IDS: &[&str] = HOOK_IDS;
 
+/// Validates a custom inter-mod hook identifier (`"mod:<namespace>.<event>"`).
+///
+/// Both `<namespace>` and `<event>` must be non-empty ASCII segments containing only
+/// alphanumeric characters, `-`, `_`, or `.` (with no empty dot segments).
+pub fn is_custom_hook_id(hook_id: &str) -> bool {
+    let Some(rest) = hook_id.strip_prefix("mod:") else {
+        return false;
+    };
+    let Some((namespace, event)) = rest.split_once('.') else {
+        return false;
+    };
+    let valid_part = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    };
+    valid_part(namespace) && event.split('.').all(valid_part)
+}
+
 // ---------------------------------------------------------------------------
 // Unified HookRegistry implementation
 // ---------------------------------------------------------------------------
@@ -336,6 +366,8 @@ enum CallbackHandler {
     Native {
         payload_type: TypeId,
         func: Arc<dyn Fn(&mut dyn Any) -> HookFlow + Send + Sync>,
+        serialized_bridge:
+            Arc<dyn Fn(&[u8]) -> Result<SerializedHookOutcome, String> + Send + Sync>,
     },
     Serialized(Arc<dyn Fn(&[u8]) -> Result<SerializedHookOutcome, String> + Send + Sync>),
 }
@@ -449,13 +481,24 @@ impl HookRegistry {
         H: HookPoint,
         F: Fn(&mut H::Payload) -> HookFlow + Send + Sync + 'static,
     {
+        let cb = Arc::new(callback);
+        let cb_native = Arc::clone(&cb);
         let wrapped = Arc::new(move |any: &mut dyn Any| -> HookFlow {
             if let Some(payload) = any.downcast_mut::<H::Payload>() {
-                callback(payload)
+                cb_native(payload)
             } else {
                 HookFlow::Continue
             }
         });
+        let serialized_bridge =
+            Arc::new(move |json_in: &[u8]| -> Result<SerializedHookOutcome, String> {
+                let mut payload: H::Payload = serde_json::from_slice(json_in)
+                    .map_err(|e| format!("failed to deserialize payload for native callback: {e}"))?;
+                let flow = cb(&mut payload);
+                let payload_json = serde_json::to_vec(&payload)
+                    .map_err(|e| format!("failed to serialize payload from native callback: {e}"))?;
+                Ok(SerializedHookOutcome::Mutated { payload_json, flow })
+            });
         self.insert_entry(
             H::ID.to_owned(),
             plugin_id.into(),
@@ -464,12 +507,13 @@ impl HookRegistry {
             CallbackHandler::Native {
                 payload_type: TypeId::of::<H::Payload>(),
                 func: wrapped,
+                serialized_bridge,
             },
         )
     }
 
     /// Registers a serialized callback (used by `wasmi` Wasm guests and dynamic observers)
-    /// on any hook by string ID.
+    /// on any hook by string ID (built-in or custom `"mod:<namespace>.<event>"`).
     pub fn register_serialized<F>(
         &self,
         hook_id: impl Into<String>,
@@ -488,6 +532,29 @@ impl HookRegistry {
             priority,
             CallbackHandler::Serialized(Arc::new(callback)),
         )
+    }
+
+    /// Registers a dynamic JSON callback on any hook by string ID (useful for native Rust plugins
+    /// hooking custom `"mod:<namespace>.<event>"` hooks without sharing a Rust payload struct).
+    pub fn register_json<F>(
+        &self,
+        hook_id: impl Into<String>,
+        plugin_id: impl Into<PluginId>,
+        phase: Phase,
+        priority: i32,
+        callback: F,
+    ) -> HookHandle
+    where
+        F: Fn(&mut serde_json::Value) -> HookFlow + Send + Sync + 'static,
+    {
+        self.register_serialized(hook_id, plugin_id, phase, priority, move |bytes| {
+            let mut val: serde_json::Value = serde_json::from_slice(bytes)
+                .map_err(|e| format!("invalid JSON payload: {e}"))?;
+            let flow = callback(&mut val);
+            let payload_json = serde_json::to_vec(&val)
+                .map_err(|e| format!("failed to encode JSON payload: {e}"))?;
+            Ok(SerializedHookOutcome::Mutated { payload_json, flow })
+        })
     }
 
     fn insert_entry(
@@ -621,7 +688,11 @@ impl HookRegistry {
         for cb in snapshot {
             report.invoked += 1;
             let flow = match &cb.handler {
-                CallbackHandler::Native { payload_type, func } => {
+                CallbackHandler::Native {
+                    payload_type,
+                    func,
+                    ..
+                } => {
                     if *payload_type == TypeId::of::<H::Payload>() {
                         func(payload as &mut dyn Any)
                     } else {
@@ -681,6 +752,101 @@ impl HookRegistry {
             if flow == HookFlow::Cancel {
                 report.cancelled = true;
                 break;
+            }
+        }
+        report
+    }
+
+    /// Dispatches any hook by string ID using a UTF-8 JSON byte payload.
+    ///
+    /// Enables custom inter-mod hooks (such as `"mod:<namespace>.<event>"`) emitted by Rust or
+    /// `wasmi` Wasm plugins without modifying engine code. Both serialized callbacks (Wasm /
+    /// [`Self::register_serialized`] / [`Self::register_json`]) and typed native callbacks
+    /// ([`Self::register`]) participate in deterministic `(Phase, priority, seq)` order.
+    pub fn dispatch_serialized(
+        &self,
+        hook_id: &str,
+        payload_json: &mut Vec<u8>,
+    ) -> DispatchReport {
+        if !self.has_any_hooks() {
+            return DispatchReport::unchanged();
+        }
+        let snapshot: Vec<RegisteredCallback> = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            match guard.get(hook_id) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => return DispatchReport::unchanged(),
+            }
+        };
+
+        let mut report = DispatchReport::default();
+        for cb in snapshot {
+            report.invoked += 1;
+            let outcome = match &cb.handler {
+                CallbackHandler::Native {
+                    serialized_bridge, ..
+                } => serialized_bridge(payload_json),
+                CallbackHandler::Serialized(func) => func(payload_json),
+            };
+            let flow = match outcome {
+                Ok(SerializedHookOutcome::Unchanged(flow)) => flow,
+                Ok(SerializedHookOutcome::Mutated {
+                    payload_json: updated,
+                    flow,
+                }) => {
+                    *payload_json = updated;
+                    flow
+                }
+                Err(err) => {
+                    report.errors.push(HookDispatchError {
+                        hook_id: hook_id.to_owned(),
+                        plugin_id: cb.plugin_id.clone(),
+                        handle: cb.handle,
+                        message: err,
+                    });
+                    HookFlow::Continue
+                }
+            };
+            if flow == HookFlow::Cancel {
+                report.cancelled = true;
+                break;
+            }
+        }
+        report
+    }
+
+    /// Convenience wrapper over [`Self::dispatch_serialized`] operating on a [`serde_json::Value`].
+    pub fn dispatch_json(
+        &self,
+        hook_id: &str,
+        payload: &mut serde_json::Value,
+    ) -> DispatchReport {
+        if !self.has_hooks(hook_id) {
+            return DispatchReport::unchanged();
+        }
+        let mut bytes = match serde_json::to_vec(payload) {
+            Ok(b) => b,
+            Err(err) => {
+                let mut report = DispatchReport::default();
+                report.errors.push(HookDispatchError {
+                    hook_id: hook_id.to_owned(),
+                    plugin_id: PluginId::from("host"),
+                    handle: HookHandle(0),
+                    message: format!("failed to serialize JSON hook payload: {err}"),
+                });
+                return report;
+            }
+        };
+        let mut report = self.dispatch_serialized(hook_id, &mut bytes);
+        if report.invoked > 0 {
+            match serde_json::from_slice::<serde_json::Value>(&bytes) {
+                Ok(updated) => *payload = updated,
+                Err(err) => report.errors.push(HookDispatchError {
+                    hook_id: hook_id.to_owned(),
+                    plugin_id: PluginId::from("host"),
+                    handle: HookHandle(0),
+                    message: format!("failed to parse mutated JSON hook payload: {err}"),
+                }),
             }
         }
         report

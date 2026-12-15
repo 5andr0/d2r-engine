@@ -33,6 +33,7 @@ glam.workspace = true
 bytemuck.workspace = true
 png.workspace = true
 d2r-assets = { path = "../d2r-assets" }
+d2r-mod = { path = "../d2r-mod" }
 d2r-audio = { path = "../d2r-audio", optional = true }
 # In-game overlay UI framework (pause menu, options window) in map-viewer.
 d2r-ui = { path = "../d2r-ui", features = ["gpu"], optional = true }

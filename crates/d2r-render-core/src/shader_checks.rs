@@ -4,7 +4,10 @@
 //! with `create_shader_module`. The scene programs are the original, hash-pinned programs, so the
 //! clamps guard nothing the original did not already do. `D2R_SHADER_UNCHECKED=1` makes the
 //! scene passes' modules with `ShaderRuntimeChecks::unchecked()` (experiment switch, default off).
+use std::borrow::Cow;
 use std::sync::OnceLock;
+
+pub use crate::wgsl_hooks::{resolve_wgsl, resolve_wgsl_with};
 
 /// `D2R_SHADER_UNCHECKED=1`.
 pub fn unchecked() -> bool {
@@ -76,26 +79,43 @@ pub fn memo_counts() -> (u64, u64) {
 
 /// `device.create_shader_module(desc)`, or the trusted form without runtime checks when the switch is on.
 /// A WGSL text this device already has a module of returns that module.
-pub fn module(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
+///
+/// Named WGSL shader slots pass through `shader.resolve_wgsl` when mod hooks are active; modded
+/// WGSL modules always use full wgpu runtime checks even when `D2R_SHADER_UNCHECKED=1`.
+pub fn module(device: &wgpu::Device, mut desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
     if let wgpu::ShaderSource::Wgsl(text) = &desc.source {
-        let kind = unchecked() as usize;
-        let key = memo_on().then(|| wgsl_key(text));
+        let slot = desc.label.unwrap_or("");
+        let resolved = resolve_wgsl(slot, text);
+        let modded = matches!(resolved, Cow::Owned(_));
+        if let Cow::Owned(overridden) = resolved {
+            desc.source = wgpu::ShaderSource::Wgsl(Cow::Owned(overridden));
+        }
+        let wgpu::ShaderSource::Wgsl(final_text) = &desc.source else {
+            unreachable!()
+        };
+        let allow_unchecked = !modded && unchecked();
+        let kind = allow_unchecked as usize;
+        let key = memo_on().then(|| wgsl_key(final_text));
         if let Some(k) = key.as_ref() {
             if let Some(module) = memo_get(device, kind, k) {
                 return module;
             }
         }
-        let module = module_new(device, desc);
+        let module = module_new(device, desc, allow_unchecked);
         if let Some(k) = key {
             memo_put(device, kind, k, &module);
         }
         return module;
     }
-    module_new(device, desc)
+    module_new(device, desc, unchecked())
 }
 
-fn module_new(device: &wgpu::Device, desc: wgpu::ShaderModuleDescriptor) -> wgpu::ShaderModule {
-    if unchecked() {
+fn module_new(
+    device: &wgpu::Device,
+    desc: wgpu::ShaderModuleDescriptor,
+    allow_unchecked: bool,
+) -> wgpu::ShaderModule {
+    if allow_unchecked {
         // SAFETY: the scene modules are the pinned original programs (or their fixed host companions);
         // the switch is an explicit experiment.
         unsafe { device.create_shader_module_trusted(desc, wgpu::ShaderRuntimeChecks::unchecked()) }
@@ -144,19 +164,26 @@ pub fn invariant_vertex_position(module: &mut naga::Module) -> Result<(), &'stat
 /// Import the original WGSL vertex stage once and apply the same position contract used
 /// for IR stages. Fragment shaders still use their normal submission path.
 pub fn depth_vertex_wgsl(device: &wgpu::Device, label: &str, text: &str) -> Result<wgpu::ShaderModule, String> {
-    let kind = 2 + unchecked() as usize; // loadperf (module memo)
-    let key = memo_on().then(|| wgsl_key(text));
+    let resolved = resolve_wgsl(label, text);
+    let modded = matches!(resolved, Cow::Owned(_));
+    let allow_unchecked = !modded && unchecked();
+    let kind = 2 + allow_unchecked as usize; // loadperf (module memo)
+    let key = memo_on().then(|| wgsl_key(&resolved));
     if let Some(k) = key.as_ref() {
         if let Some(module) = memo_get(device, kind, k) {
             return Ok(module);
         }
     }
-    let mut ir = naga::front::wgsl::parse_str(text).map_err(|e| e.emit_to_string(text))?;
+    let mut ir = naga::front::wgsl::parse_str(&resolved).map_err(|e| e.emit_to_string(&resolved))?;
     invariant_vertex_position(&mut ir).map_err(|e| format!("{label}: {e}"))?;
-    let module = module(device, wgpu::ShaderModuleDescriptor {
-        label: Some(label),
-        source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
-    });
+    let module = module_new(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some(label),
+            source: wgpu::ShaderSource::Naga(Cow::Owned(ir)),
+        },
+        allow_unchecked,
+    );
     if let Some(k) = key {
         memo_put(device, kind, k, &module);
     }

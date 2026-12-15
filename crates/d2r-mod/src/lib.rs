@@ -21,17 +21,17 @@ pub mod wasm_host;
 use std::sync::{Arc, OnceLock};
 
 pub use data_patch::{
-    DataPatchPlugin, JsonPatch, JsonPatchOp, ModManifest, PatchConflict, PatchConflictKind,
-    PatchLog, RawAssetOverride, ShaderOverride, TablePatch, TablePatchOp,
+    DataPatchPlugin, JsonPatch, JsonPatchOp, LocalizationOverride, ModManifest, PatchConflict,
+    PatchConflictKind, PatchLog, RawAssetOverride, ShaderOverride, TablePatch, TablePatchOp,
 };
 pub use hooks::{
-    AssetParseJson, AssetParseJsonPayload, AssetReadRaw, AssetReadRawPayload, DispatchReport,
-    HookFlow, HookHandle, HookPoint, HookRegistry, ItemTooltipBuild, ItemTooltipBuildPayload,
-    LifecycleFrameTick, LifecycleFrameTickPayload, LifecycleShutdown, LifecycleShutdownPayload,
-    LifecycleStartup, LifecycleStartupPayload, LifecycleWorldEnter, LifecycleWorldEnterPayload,
-    LifecycleWorldLeave, LifecycleWorldLeavePayload, LocalizationResolve,
-    LocalizationResolvePayload, LootEvaluate, LootEvaluatePayload, Phase, PluginId,
-    SerializedHookOutcome, ShaderResolveWgsl, ShaderResolveWgslPayload, TableParseTsv,
+    is_custom_hook_id, AssetParseJson, AssetParseJsonPayload, AssetReadRaw, AssetReadRawPayload,
+    DispatchReport, HookFlow, HookHandle, HookPoint, HookRegistry, ItemTooltipBuild,
+    ItemTooltipBuildPayload, LifecycleFrameTick, LifecycleFrameTickPayload, LifecycleShutdown,
+    LifecycleShutdownPayload, LifecycleStartup, LifecycleStartupPayload, LifecycleWorldEnter,
+    LifecycleWorldEnterPayload, LifecycleWorldLeave, LifecycleWorldLeavePayload,
+    LocalizationResolve, LocalizationResolvePayload, LootEvaluate, LootEvaluatePayload, Phase,
+    PluginId, SerializedHookOutcome, ShaderResolveWgsl, ShaderResolveWgslPayload, TableParseTsv,
     TableParseTsvPayload, BUILTIN_HOOK_IDS,
 };
 pub use manager::{ModManager, ModSource, ModStatus};
