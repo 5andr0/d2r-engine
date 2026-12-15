@@ -423,8 +423,10 @@ pub struct TickHost {
     pub owner_teleporting: bool,
     /// skills: `InstanceConfig::native_axes` (native axis selector 0 on any owner rotation).
     pub native_axes: bool,
-    /// hitend: `InstanceConfig::no_scene_hit`.
+    /// `InstanceConfig::no_scene_hit`.
     pub no_scene_hit: bool,
+    /// `InstanceConfig::scene_collider`: optional world collider answered by `scene.intersect`.
+    pub scene_collider: Option<super::SceneCollider>,
 }
 /// Owner (object) inputs of the 887b host functions.
 #[derive(Clone, Copy, Debug)]

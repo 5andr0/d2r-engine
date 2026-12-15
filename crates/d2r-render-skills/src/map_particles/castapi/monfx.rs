@@ -202,6 +202,10 @@ pub const FALLEN_BLOODARC: &str = "data/hd/vfx/particles/character/enemy/fallen1
 pub const VAMPIRE_CAST: &str = "data/hd/vfx/particles/character/enemy/vampire1/vfx_vampire1_cast.particles";
 /// Installed Maggot Baby Attack 2 head spray (FastLit billboard layer 2 + collision-gated slime decal layer 4).
 pub const MAGGOTBABY_ATTACK2: &str = "data/hd/vfx/particles/character/enemy/maggotbaby1/vfx_maggotbaby1_attack2.particles";
+/// Installed Duriel death root pool/decal program (`__a_MonsterState` = DT).
+pub const DURIEL_DEATH: &str = "data/hd/vfx/particles/character/enemy/duriel/duriel_death.particles";
+/// Installed Duriel death connected liquid gush program (6 torso/flank sockets).
+pub const DURIEL_DEATH_GUSH: &str = "data/hd/vfx/particles/character/enemy/duriel/duriel_death_gush.particles";
 
 /// Monster clip programs whose plain `Diablo_Uber.pkma` `FastLit` billboards require `spec.lit` and
 /// `PackOptions::cinematic_fastlit_billboards` so the original lit VS/PS and normal sidecars bind.
@@ -215,15 +219,22 @@ pub fn decal_clip_program(program: &str) -> bool {
         || program.eq_ignore_ascii_case(FALLEN_BLOODARC)
         || program.eq_ignore_ascii_case(FALLEN_BLOODSPRAY)
         || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
+        || program.eq_ignore_ascii_case(DURIEL_DEATH)
 }
 
-/// Monster clip programs that must run with `no_scene_hit = true` until a real world `scene.intersect` filter-0
-/// collision provider exists; without this, the zero-distance stub manufactures fake mid-air contacts at the bone.
-pub fn no_scene_hit_clip_program(program: &str) -> bool {
+/// Monster clip programs wired to the real horizontal ground-plane `scene.intersect` collider so falling
+/// droplets/sprays miss while airborne and emit ground decals at `y = ground_y` instead of mid-air.
+pub fn ground_contact_clip_program(program: &str) -> bool {
     program.eq_ignore_ascii_case(FALLEN_BLOODSPRAY)
-        || program.eq_ignore_ascii_case(FALLEN_BLOODARC)
-        || program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
         || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
+        || program.eq_ignore_ascii_case(DURIEL_DEATH)
+        || program.eq_ignore_ascii_case(DURIEL_DEATH_GUSH)
+}
+
+/// Monster clip programs that remain on `no_scene_hit = true` (detached decal pools without falling droplets).
+pub fn no_scene_hit_clip_program(program: &str) -> bool {
+    program.eq_ignore_ascii_case(FALLEN_BLOODARC)
+        || program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
 }
 
 /// Monster clip programs whose authored point light layer is admitted to the world light grid.
@@ -232,9 +243,13 @@ pub fn clip_light_enabled(program: &str) -> bool {
 }
 
 /// Host integer attributes supplied to a monster clip effect at spawn time.
-/// Arachnid's detached slime pool selects its death decal branch from `__a_MonsterState == 0` (`DT` in `monmode.txt`).
+/// Arachnid's detached slime pool and Duriel's death pool select their death decal branch from
+/// `__a_MonsterState == 0` (`DT` in `monmode.txt`).
 pub fn clip_host_ints(clip: &str, program: &str) -> Vec<(String, f32, i32)> {
-    if clip.eq_ignore_ascii_case("death") && program.eq_ignore_ascii_case(ARACH_SLIME_POOL) {
+    if clip.eq_ignore_ascii_case("death")
+        && (program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
+            || program.eq_ignore_ascii_case(DURIEL_DEATH))
+    {
         vec![("__a_MonsterState".into(), 0.0, 0)]
     } else {
         Vec::new()
@@ -629,6 +644,8 @@ pub struct BoneFollow {
     pub bone: String,
     pub anchor: [f32; 3],
     pub dir: [f32; 3],
+    /// World-space ground elevation beneath the unit at spawn (`unit_world[13]`, or `0.0` if absent).
+    ground_y: f32,
     /// The spawn transform local to the socket and the start displacement the unit carries as its `offset`.
     local: Option<([f32; 16], [f32; 3])>,
     last: Mutex<[f32; 16]>,
@@ -638,11 +655,13 @@ impl BoneFollow {
     pub fn new(unit: u64, bone: &str, anchor: [f32; 3], dir: [f32; 3]) -> Self {
         let mut last = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         last[12..15].copy_from_slice(&anchor);
+        let ground_y = crate::map_monfx_bones::unit_world(unit).map_or(0.0, |w| w[13]);
         Self {
             unit,
             bone: bone.to_string(),
             anchor,
             dir,
+            ground_y,
             local: None,
             last: Mutex::new(last),
             ended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -723,6 +742,9 @@ impl super::EffectMotion for BoneFollow {
     }
     fn range_end(&self) -> Option<f32> {
         self.ended.load(std::sync::atomic::Ordering::Acquire).then_some(0.0)
+    }
+    fn ground_y(&self) -> Option<f32> {
+        Some(crate::map_monfx_bones::unit_world(self.unit).map_or(self.ground_y, |w| w[13]))
     }
 }
 
@@ -2049,15 +2071,22 @@ mod tests {
         assert!(decal_clip_program(FALLEN_BLOODARC));
         assert!(decal_clip_program(FALLEN_BLOODSPRAY));
         assert!(decal_clip_program(MAGGOTBABY_ATTACK2));
+        assert!(decal_clip_program(DURIEL_DEATH));
         assert!(!decal_clip_program(VAMPIRE_CAST));
-        assert!(no_scene_hit_clip_program(FALLEN_BLOODSPRAY));
+        assert!(ground_contact_clip_program(FALLEN_BLOODSPRAY));
+        assert!(ground_contact_clip_program(MAGGOTBABY_ATTACK2));
+        assert!(ground_contact_clip_program(DURIEL_DEATH));
+        assert!(ground_contact_clip_program(DURIEL_DEATH_GUSH));
+        assert!(!ground_contact_clip_program(VAMPIRE_CAST));
+        assert!(!no_scene_hit_clip_program(FALLEN_BLOODSPRAY));
         assert!(no_scene_hit_clip_program(FALLEN_BLOODARC));
         assert!(no_scene_hit_clip_program(ARACH_SLIME_POOL));
-        assert!(no_scene_hit_clip_program(MAGGOTBABY_ATTACK2));
+        assert!(!no_scene_hit_clip_program(MAGGOTBABY_ATTACK2));
         assert!(!no_scene_hit_clip_program(VAMPIRE_CAST));
         assert!(clip_light_enabled(VAMPIRE_CAST));
         assert!(!clip_light_enabled(ARACH_SLIME_SPURT));
         assert_eq!(clip_host_ints("death", ARACH_SLIME_POOL), vec![("__a_MonsterState".into(), 0.0, 0)]);
+        assert_eq!(clip_host_ints("death", DURIEL_DEATH), vec![("__a_MonsterState".into(), 0.0, 0)]);
         assert!(clip_host_ints("neutral", ARACH_SLIME_POOL).is_empty());
         assert!(clip_host_ints("death", FALLEN_BLOODARC).is_empty());
 
@@ -2066,6 +2095,9 @@ mod tests {
         let uw = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 14.0, 0.5, -8.0, 1.0];
         crate::map_monfx_bones::set_wanted("monfx-detached-unit-test", vec!["root".into()]);
         crate::map_monfx_bones::put(unit, "monfx-detached-unit-test", &|_| None, &[], &uw);
+        // BoneFollow reports the unit's world floor elevation (0.5) even when anchored at an elevated bone.
+        let elevated_follow = BoneFollow::new(unit, "head", [14.0, 2.2, -8.0], [1.0, 0.0, 0.0]);
+        assert_eq!(crate::map_particles::castapi::EffectMotion::ground_y(&elevated_follow), Some(0.5));
         let pool_ev = ClipEvent {
             program: ARACH_SLIME_POOL.into(),
             time: 0.633_333_45,

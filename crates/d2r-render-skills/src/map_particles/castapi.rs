@@ -714,6 +714,11 @@ pub trait EffectMotion: Send + Sync {
     fn residence_s(&self) -> Option<f32> {
         None
     }
+    /// World-space ground elevation `y = ground_y` beneath this effect for `scene.intersect`
+    /// ground-plane contact. `None` falls back to the effect's anchor elevation.
+    fn ground_y(&self) -> Option<f32> {
+        None
+    }
 }
 
 /// Straight flight along `dir` at `speed` world/s up to `range_s`, then at rest (the basic missile, pSrvDoFunc 1).

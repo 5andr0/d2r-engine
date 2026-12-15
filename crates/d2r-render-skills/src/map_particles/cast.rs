@@ -3773,9 +3773,11 @@ impl CastFx {
             native_axes: true,
             ..Default::default()
         };
-        // Hit-effect host profile of the program (fireexplode: WeaponState 0, no scene hit).
+        // Hit-effect host profile of the program (fireexplode: WeaponState 0, no scene hit;
+        // ground-contact clip programs: horizontal terrain ground plane in simulation space).
         let mut cfg = cfg;
         super::hitend::impact_host(&u.program, &mut cfg);
+        super::hitend::apply_ground_contact(&u.program, &mut cfg, u.anchor[1], u.motion.ground_y());
         let mut inst = new_instance(effect.program.clone(), cfg).map_err(|e| bad(e.0))?;
         // ce-pool 1211 HOOK: a missile resident after its Range (Corpse Explosion guts) keeps isRunning to its residence.
         if let (Some(r), Some((_, hz))) = (u.motion.residence_s(), u.missile_frames) {
@@ -4162,6 +4164,15 @@ impl CastFx {
             }
             self.inst.set_owner_velocity(velocity);
             self.inst.set_owner_pose(owner_t, q);
+            if self.inst.cfg.scene_collider.is_some()
+                && let Some(gy) = self.motion.as_ref().and_then(|m| m.ground_y())
+            {
+                self.inst.set_scene_collider(Some(
+                    d2r_particles::pvm::SceneCollider::GroundPlane {
+                        ground_y: gy - self.anchor[1],
+                    },
+                ));
+            }
             // The warp frame of a Teleport: the manager teleport byte for every instance, the owner's
             // `effect.isTeleporting` bit for the instances attached to the player (wiki/Technical/Teleport movement).
             let warp = d2r_game::teleport_rules::teleported();

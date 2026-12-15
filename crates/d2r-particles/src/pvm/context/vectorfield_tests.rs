@@ -177,6 +177,7 @@ fn invoke(
         owner_teleporting: false,
         native_axes: false,
         no_scene_hit: false,
+        scene_collider: None,
         effect_age: age,
         effect_is_running: true,
         scene_l2w: [[99., 0., 0., 0.], [0., 99., 0., 0.], [0., 0., 99., 0.]],

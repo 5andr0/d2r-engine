@@ -124,6 +124,7 @@ impl InstanceSet {
             missile_frames: None,
             native_axes: false,
             no_scene_hit: false,
+            scene_collider: None,
             host_ints: Vec::new(),
         };
         let mut inst = EffectInstance::new(program, cfg)?;

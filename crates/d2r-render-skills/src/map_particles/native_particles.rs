@@ -64,6 +64,7 @@ impl NativeConfig {
                 || stage_axes::native_axes(instance)
                 || map_native_axes(instance),
             no_scene_hit: false,
+            scene_collider: None,
             host_ints: Vec::new(),
         }
     }

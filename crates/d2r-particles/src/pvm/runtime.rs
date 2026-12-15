@@ -55,7 +55,7 @@ pub struct Particle {
     pub life_ratio: f32,
 }
 impl Particle {
-    fn new(regs: [usize; 4]) -> Particle {
+    pub(crate) fn new(regs: [usize; 4]) -> Particle {
         Particle {
             regs: std::array::from_fn(|b| vec![Rv::default(); regs[b]]),
             rng: Rng(0),
@@ -199,11 +199,13 @@ pub struct InstanceConfig {
     /// `scene.orientation_fu_norm` = the basis Z = forward, Y = up (reproduces the three captured selector-0
     /// cases, `scene_orientation`). Off = the reference (887/904) Z-up mapping (Up = column 2, Forward = column 1).
     pub native_axes: bool,
-    /// hitend: `scene.intersect` reports no hit (distance +inf), the probe `D2R_NOVA_NO_SCENE_HIT` host
-    /// contract of the hydra-worker captures (impact / projectile / muzzle / cast). Off = the reference stub (all
-    /// lanes 0: a hit at distance 0 on every query).
+    /// `scene.intersect` reports no hit (distance +inf), taking precedence over `scene_collider`.
+    /// Off without `scene_collider` falls back to the reference stub (distance 0).
     pub no_scene_hit: bool,
-    /// hitend: int host attributes (native type 25) set once at creation, before the first tick, through
+    /// Optional world collider answered by `scene.intersect` (e.g. horizontal ground plane at
+    /// simulation-space elevation `y = ground_y`) when `no_scene_hit` is false.
+    pub scene_collider: Option<super::SceneCollider>,
+    /// Int host attributes (native type 25) set once at creation, before the first tick, through
     /// [`EffectInstance::set_host_int`] (e.g. `__a_WeaponState`); a program without the attribute ignores it.
     pub host_ints: Vec<(String, i32)>,
 }
@@ -227,6 +229,7 @@ impl Default for InstanceConfig {
             missile_frames: None,
             native_axes: false,
             no_scene_hit: false,
+            scene_collider: None,
             host_ints: Vec::new(),
         }
     }
@@ -341,7 +344,10 @@ fn same_config(a:&InstanceConfig,b:&InstanceConfig)->bool {
         && a.object_state==b.object_state && a.color_variant==b.color_variant && a.allow_reference_stubs==b.allow_reference_stubs
         && a.missile_frames.map(|(frames, hz)| (frames.to_bits(), hz.to_bits()))
             == b.missile_frames.map(|(frames, hz)| (frames.to_bits(), hz.to_bits()))
-        && a.native_axes==b.native_axes && a.no_scene_hit==b.no_scene_hit && a.host_ints==b.host_ints
+        && a.native_axes==b.native_axes
+        && a.no_scene_hit==b.no_scene_hit
+        && super::SceneCollider::same_bits(a.scene_collider, b.scene_collider)
+        && a.host_ints==b.host_ints
 }
 
 impl EffectInstance {
@@ -582,6 +588,10 @@ impl EffectInstance {
     /// update; the viewer forces it in the frame of a unit warp.
     pub fn set_owner_teleporting(&mut self, v: bool) {
         self.owner_teleporting = v;
+    }
+    /// Updates the host world collider answered by `scene.intersect` for subsequent ticks.
+    pub fn set_scene_collider(&mut self, collider: Option<super::SceneCollider>) {
+        self.cfg.scene_collider = collider;
     }
     /// skills caster overlays: `effect.isRunning` for an instance without `missile_frames` (an overlay
     /// whose owner went away with `hardKillOnDestroy=false` keeps ticking with isRunning false so its born
@@ -833,6 +843,7 @@ impl EffectInstance {
                 owner_teleporting: false,
                 native_axes: false,
                 no_scene_hit: false,
+                scene_collider: None,
             };
         }
         let mut l2w = [[1.0f32, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]];
@@ -863,7 +874,7 @@ impl EffectInstance {
             l2w[2][3] = p.t[2];
         }
         let (camera_position, camera_basis) = self.view.unwrap_or_else(|| ViewInput::probe(self.cfg.camera_position)).camera();
-        TickHost { source_scene_side, effect_age: age, effect_is_running: self.effect_running, scene_l2w: l2w, camera_position, camera_basis, teleported: self.teleported, owner_teleporting: self.owner_teleporting, native_axes: self.cfg.native_axes, no_scene_hit: self.cfg.no_scene_hit }
+        TickHost { source_scene_side, effect_age: age, effect_is_running: self.effect_running, scene_l2w: l2w, camera_position, camera_basis, teleported: self.teleported, owner_teleporting: self.owner_teleporting, native_axes: self.cfg.native_axes, no_scene_hit: self.cfg.no_scene_hit, scene_collider: self.cfg.scene_collider }
     }
     /// `EffectRuntime::tick`
     fn tick(&mut self, dt: f32, age: f32) -> Result<(), RuntimeError> {

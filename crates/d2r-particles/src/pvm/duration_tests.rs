@@ -450,6 +450,7 @@ fn duration_one_authenticated_original_selected_receiver_call() {
         owner_teleporting: false,
         native_axes: false,
         no_scene_hit: false,
+        scene_collider: None,
         effect_age: ctx.inputs().times.effect_age,
         effect_is_running: true,
         scene_l2w: scene.scene_l2w,

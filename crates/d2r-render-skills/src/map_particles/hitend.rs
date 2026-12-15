@@ -77,6 +77,26 @@ pub fn impact_policy(program: &str) -> String {
     }
 }
 
+/// Programs that receive a real horizontal terrain ground-plane `scene.intersect` collider.
+pub fn ground_contact_program(program: &str) -> bool {
+    super::castapi::monfx::ground_contact_clip_program(program)
+}
+
+/// Configures the simulation-space ground plane `y = world_ground_y - anchor_y` for programs
+/// that use world-contact `scene.intersect` collision.
+pub fn apply_ground_contact(
+    program: &str,
+    cfg: &mut InstanceConfig,
+    anchor_y: f32,
+    world_ground_y: Option<f32>,
+) {
+    if impact_host_on() && ground_contact_program(program) {
+        let ground_y = world_ground_y.unwrap_or(anchor_y) - anchor_y;
+        cfg.no_scene_hit = false;
+        cfg.scene_collider = Some(d2r_particles::pvm::SceneCollider::GroundPlane { ground_y });
+    }
+}
+
 /// Pack simulation (and the live instance when on): the profile's inputs into `cfg`, so both run the same program.
 pub fn impact_host_pack(program: &str, cfg: &mut InstanceConfig) {
     if let Some(h) = impact_host_of(program) {
@@ -88,7 +108,10 @@ pub fn impact_host_pack(program: &str, cfg: &mut InstanceConfig) {
         cfg.no_scene_hit |= h.no_scene_hit;
     }
     super::castapi::state::ice_impact_host(program, cfg); // Ice Bolt impact no-hit scene (D2R_ICEBOLT_NOHIT=0 off)
-    if super::castapi::monfx::no_scene_hit_clip_program(program) {
+    if ground_contact_program(program) {
+        cfg.no_scene_hit = false;
+        cfg.scene_collider = Some(d2r_particles::pvm::SceneCollider::GroundPlane { ground_y: 0.0 });
+    } else if super::castapi::monfx::no_scene_hit_clip_program(program) {
         cfg.no_scene_hit = true;
     }
 }
@@ -1738,5 +1761,48 @@ Normal	1	1
         assert!(s.iter().all(|x| !x.removed), "Frost Nova passes through");
         assert_eq!(s.iter().filter(|x| x.dealt).count(), before.len(), "one damage per cow: {s:?}");
         assert!(d.iter().all(|(_, m)| m.as_deref() == Some("frostnova")));
+    }
+
+    #[test]
+    fn ground_contact_hookup_configures_world_clip_programs() {
+        use super::super::castapi::monfx;
+        use d2r_particles::pvm::SceneCollider;
+
+        for prog in [
+            monfx::FALLEN_BLOODSPRAY,
+            monfx::MAGGOTBABY_ATTACK2,
+            monfx::DURIEL_DEATH,
+            monfx::DURIEL_DEATH_GUSH,
+        ] {
+            let mut c = InstanceConfig::default();
+            impact_host_pack(prog, &mut c);
+            assert!(!c.no_scene_hit, "{prog} must not suppress scene.intersect");
+            assert_eq!(
+                c.scene_collider,
+                Some(SceneCollider::GroundPlane { ground_y: 0.0 }),
+                "{prog} pack default ground plane"
+            );
+
+            // Live elevated bone anchor at y = 2.4 over ground at y = 0.5 -> sim ground_y = -1.9.
+            apply_ground_contact(prog, &mut c, 2.4, Some(0.5));
+            assert!(!c.no_scene_hit);
+            match c.scene_collider {
+                Some(SceneCollider::GroundPlane { ground_y }) => {
+                    assert!((ground_y - (-1.9)).abs() < 1e-6, "{prog}: got {ground_y}");
+                }
+                other => panic!("{prog}: unexpected collider {other:?}"),
+            }
+        }
+
+        // Non-ground-contact programs keep their existing host policies.
+        let mut fire_cfg = InstanceConfig::default();
+        impact_host_pack(EXPLODE, &mut fire_cfg);
+        assert!(fire_cfg.no_scene_hit);
+        assert_eq!(fire_cfg.scene_collider, None);
+
+        let mut arc_cfg = InstanceConfig::default();
+        impact_host_pack(monfx::FALLEN_BLOODARC, &mut arc_cfg);
+        assert!(arc_cfg.no_scene_hit);
+        assert_eq!(arc_cfg.scene_collider, None);
     }
 }

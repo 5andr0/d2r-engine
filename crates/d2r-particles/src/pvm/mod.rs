@@ -19,6 +19,7 @@ pub mod lod;
 pub mod model;
 pub mod noise;
 pub mod runtime;
+pub mod scene_intersect;
 mod scene_view;
 pub mod set;
 mod schema29;
@@ -32,3 +33,4 @@ mod snow_tests;
 
 pub use bind::EffectProgram;
 pub use runtime::{EffectInstance, InstanceConfig, SeedPolicy, SlotRule, UpdateContext, pvm_evolve_par_on};
+pub use scene_intersect::{SceneCollider, SceneHit};

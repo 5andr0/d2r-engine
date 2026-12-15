@@ -321,6 +321,40 @@ fn read_value_arg(r: &Run, ins: &Ins, n: u32) -> VmResult<Option<Rv>> {
     }
     Ok(None)
 }
+fn eval_scene_intersect(
+    r: &Run,
+    ins: &Ins,
+    collider: super::SceneCollider,
+) -> VmResult<Option<super::SceneHit>> {
+    let Some(origin_rv) = read_value_arg(r, ins, 0)? else {
+        return Ok(None);
+    };
+    let Some(dir_rv) = read_value_arg(r, ins, 1)? else {
+        return Ok(None);
+    };
+    let Some(len_rv) = read_value_arg(r, ins, 2)? else {
+        return Ok(None);
+    };
+    if let Some(a3) = read_value_arg(r, ins, 3)? {
+        if a3.b == bank::BOOL {
+            if a3.l[0] == 0 {
+                return Ok(None);
+            }
+        } else if a3.b == bank::FLOAT {
+            // Sweep overload (`scene.intersectExt`): optional bool lane mask follows radius at arg 4.
+            if let Some(a4) = read_value_arg(r, ins, 4)?
+                && a4.b == bank::BOOL
+                && a4.l[0] == 0
+            {
+                return Ok(None);
+            }
+        }
+    }
+    let origin = [origin_rv.f(0), origin_rv.f(1), origin_rv.f(2)];
+    let dir = [dir_rv.f(0), dir_rv.f(1), dir_rv.f(2)];
+    let length = len_rv.f(0);
+    Ok(collider.intersect(origin, dir, length))
+}
 fn obj_slot(_r: &Run, ins: &Ins) -> Option<u32> {
     // V2.9 bindings have symbolSlot unbound: the instruction's object operand is used.
     let s = ins.o[1];
@@ -1045,8 +1079,20 @@ fn call_inner(ins: &Ins, r: &mut Run) -> VmResult<()> {
         SceneIntersect => {
             out = Rv::typed(bank::FLOAT4, 4);
             if r.host.no_scene_hit || r.probe_state.is_some_and(|h| h.no_scene_hit) {
-                // probe D2R_NOVA_NO_SCENE_HIT
+                // Explicit no-hit host policy: miss (+inf distance).
                 out.setf(3, f32::INFINITY);
+            } else if let Some(collider) = r.host.scene_collider {
+                if let Some(hit) = eval_scene_intersect(r, ins, collider)? {
+                    out.setf(0, hit.normal[0]);
+                    out.setf(1, hit.normal[1]);
+                    out.setf(2, hit.normal[2]);
+                    out.setf(3, hit.distance);
+                } else {
+                    out.setf(0, 1.0);
+                    out.setf(1, 0.0);
+                    out.setf(2, 0.0);
+                    out.setf(3, f32::INFINITY);
+                }
             }
         }
         ExtractPayload => extract_payload(r, ins, canonical(&fb.symbol), &mut out)?,
