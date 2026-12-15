@@ -104,8 +104,24 @@ impl FadeRecord {
         self.duration = FADE_SECONDS;
     }
 
+    /// Immediately snap channel 0 to `value` (0.0 = fully faded, 1.0 = opaque) with idle ramp and settle state.
+    /// Used when teleporting directly into or out of a roofed room or binding a window while already inside.
+    pub fn snap_to(&mut self, value: f32) {
+        let v = if value.is_finite() { value.clamp(0., 1.) } else { 1. };
+        self.ch0 = v;
+        self.start = v;
+        self.target = v;
+        self.elapsed = 0.;
+        self.duration = 0.;
+        self.mode = 0;
+        self.settle = 1.;
+        self.settle_elapsed = 0.;
+        self.settle_duration = 0.;
+    }
+
     /// One tick of `dt` seconds (the original order: channel-0 ramp, arrival, then settle).
     pub fn tick(&mut self, dt: f32) {
+        let dt = if dt.is_finite() { dt.max(0.) } else { 0. };
         if self.duration > 0. {
             self.elapsed += dt;
             let q = self.elapsed / self.duration;
@@ -190,6 +206,15 @@ impl<K: Ord + Clone> FadeSet<K> {
     pub fn place(&mut self, key: K, target_id: &str) {
         self.records.entry(key).or_insert_with(|| (target_id.to_owned(), FadeRecord::default()));
     }
+    /// Emplace with an explicit starting channel-0 opacity (e.g. `0.0` when a window streams in while the hero is
+    /// already inside its `VisualDataBox`).
+    pub fn place_with_fade(&mut self, key: K, target_id: &str, initial_ch0: f32) {
+        self.records.entry(key).or_insert_with(|| {
+            let mut r = FadeRecord::default();
+            r.snap_to(initial_ch0);
+            (target_id.to_owned(), r)
+        });
+    }
     pub fn remove(&mut self, key: &K) {
         self.records.remove(key);
     }
@@ -198,6 +223,14 @@ impl<K: Ord + Clone> FadeSet<K> {
         for (id, r) in self.records.values_mut() {
             r.set_box_target(inside_target_ids.contains(&id.as_str()));
             r.tick(dt);
+        }
+    }
+    /// Instant teleport transition: snap matching INSIDE targets to `0.0` (immediately faded so no opaque roof
+    /// blocks the hero) and non-matching targets to `1.0` (restored cleanly without leaving vacated rooms open).
+    pub fn snap_targets(&mut self, inside_target_ids: &[&str]) {
+        for (id, r) in self.records.values_mut() {
+            let target = if inside_target_ids.contains(&id.as_str()) { 0. } else { 1. };
+            r.snap_to(target);
         }
     }
     pub fn get(&self, key: &K) -> Option<&FadeRecord> {
@@ -325,5 +358,33 @@ mod tests {
         assert!(close(set.get(&(7, 3792088387)).unwrap().ch0, 0.5));
         assert_eq!(set.get(&(7, 1)).unwrap().ch0, 1.);
         assert_eq!(set.fading().count(), 1);
+    }
+
+    #[test]
+    fn teleport_snap_clears_roof_immediately_and_walking_out_restores_smoothly() {
+        let mut set = FadeSet::<u32>::default();
+        set.place(1, "cottage_a");
+        set.place(2, "cottage_b");
+        // Instant teleport into cottage_a: immediately faded even with zero dt.
+        set.snap_targets(&["cottage_a"]);
+        assert_eq!(set.get(&1).unwrap().instance_fade(), 0.);
+        assert!(set.get(&1).unwrap().fading());
+        assert_eq!(set.get(&2).unwrap().instance_fade(), 1.);
+        // Window streaming in while hero is already inside cottage_a starts already faded.
+        set.place_with_fade(3, "cottage_a", 0.);
+        assert_eq!(set.get(&3).unwrap().instance_fade(), 0.);
+        // Walking back outside smoothly ramps back to 1.0 over 0.5 s and triggers the 0.4 s settle ramp.
+        set.frame(&[], 0.25);
+        assert!(close(set.get(&1).unwrap().ch0, 0.5));
+        assert!(close(set.get(&3).unwrap().ch0, 0.5));
+        set.frame(&[], 0.25);
+        assert_eq!(set.get(&1).unwrap().ch0, 1.);
+        assert!(close(set.get(&1).unwrap().ao_weight(), 0.25 / SETTLE_SECONDS));
+        // Non-finite or negative dt never produces NaN or rewinds the ramp.
+        let mut r = FadeRecord::default();
+        r.set_box_target(true);
+        r.tick(-0.2);
+        r.tick(f32::NAN);
+        assert_eq!(r.ch0, 1.);
     }
 }

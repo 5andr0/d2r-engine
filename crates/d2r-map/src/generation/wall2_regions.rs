@@ -184,16 +184,27 @@ impl Wall2Regions {
 
     fn from_presets(presets: &[Preset]) -> Self {
         let mut out = Self { parent: vec![0, OUTSIDE], presets: presets.len(), ..Self::default() };
-        // Region wall flags of every placed preset tile, including the closing east/south perimeter row/column
-        // (`0..=size`) that DS1 presets store on their outer edge (e.g. Andy3.ds1 x=22, y=31).
-        let mut region_walls: std::collections::HashSet<[i64; 2]> = std::collections::HashSet::new();
+        // Region wall orientations of every placed preset tile, including the closing east/south perimeter
+        // row/column (`0..=size`) that DS1 presets store on their outer edge (e.g. Andy3.ds1 x=22, y=31).
+        // Keeping the orientation lets cross-preset shared border cells flood-fill with the neighbour's true
+        // wall orientation instead of falling back to 0 (unclaimed).
+        let mut region_walls: HashMap<[i64; 2], u32> = HashMap::new();
         for p in presets {
             for (layer, (w, o)) in p.walls.iter().enumerate() {
                 for y in 0..=p.size[1] {
                     for x in 0..=p.size[0] {
                         let (raw, kind) = (p.cell(w, x, y), p.cell(o, x, y) & 0xff);
                         if region_wall(raw, kind, layer as u32) {
-                            region_walls.insert([p.origin[0] + x, p.origin[1] + y]);
+                            let key = [p.origin[0] + x, p.origin[1] + y];
+                            let valid = ORIENT_CLASS.get(kind as usize).copied().unwrap_or(-1) >= 0;
+                            region_walls
+                                .entry(key)
+                                .and_modify(|prev| {
+                                    if valid && ORIENT_CLASS.get(*prev as usize).copied().unwrap_or(-1) < 0 {
+                                        *prev = kind;
+                                    }
+                                })
+                                .or_insert(kind);
                         }
                     }
                 }
@@ -227,8 +238,18 @@ impl Wall2Regions {
             out.logical_presets += 1;
             let origin = [p.origin[0] + lo[0], p.origin[1] + lo[1]];
             let (gw, gh) = (sz[0] + 1, sz[1] + 1);
-            let wall: Vec<bool> = (0..gh).flat_map(|y| (0..gw).map(move |x| (x, y))).map(|(x, y)| region_walls.contains(&[origin[0] + x, origin[1] + y])).collect();
-            let orient: Vec<u32> = (0..gh).flat_map(|y| (0..gw).map(move |x| (x, y))).map(|(x, y)| p.walls.first().map_or(0, |(_, o)| p.cell(o, lo[0] + x, lo[1] + y) & 0xff)).collect();
+            let wall: Vec<bool> = (0..gh).flat_map(|y| (0..gw).map(move |x| (x, y))).map(|(x, y)| region_walls.contains_key(&[origin[0] + x, origin[1] + y])).collect();
+            let orient: Vec<u32> = (0..gh)
+                .flat_map(|y| (0..gw).map(move |x| (x, y)))
+                .map(|(x, y)| {
+                    let own = p.walls.first().map_or(0, |(_, o)| p.cell(o, lo[0] + x, lo[1] + y) & 0xff);
+                    if own != 0 {
+                        own
+                    } else {
+                        region_walls.get(&[origin[0] + x, origin[1] + y]).copied().unwrap_or(0)
+                    }
+                })
+                .collect();
             let floor: Vec<u32> = (0..gh).flat_map(|y| (0..gw).map(move |x| (x, y))).map(|(x, y)| p.floor0.as_ref().map_or(0, |f| p.cell(f, lo[0] + x, lo[1] + y))).collect();
             let mut coord = vec![0u32; (gw * gh) as usize];
             // `DRLGLOGIC_PopulateGridCoordIndices`.
@@ -358,12 +379,24 @@ impl Wall2Regions {
     }
 
     /// The player's region (classic `GetGridIndex` of the room holding the player tile; non-logical rooms share one).
+    /// Prefers a room holding `tile` in its half-open interior `[origin, origin + size)`, falling back to an
+    /// inclusive terminal east/south perimeter cell when no interior owns `tile`. Unclaimed cells (`0`) map to
+    /// [`OUTSIDE`] so they never masquerade as a distinct region from every real wall.
     pub fn player_region(&self, tile: [i64; 2]) -> u32 {
+        let interior = self
+            .rooms
+            .iter()
+            .filter(|r| tile[0] >= r.origin[0] && tile[1] >= r.origin[1] && tile[0] < r.origin[0] + r.size[0] && tile[1] < r.origin[1] + r.size[1])
+            .filter_map(|r| r.at(tile[0], tile[1]).map(|v| v & 0xfff_ffff))
+            .find(|&id| id != 0);
+        if let Some(id) = interior {
+            return id;
+        }
         self.rooms
             .iter()
-            .find(|r| tile[0] >= r.origin[0] && tile[1] >= r.origin[1] && tile[0] < r.origin[0] + r.size[0] && tile[1] < r.origin[1] + r.size[1])
-            .and_then(|r| r.at(tile[0], tile[1]))
-            .map_or(OUTSIDE, |v| v & 0xfff_ffff)
+            .filter_map(|r| r.at(tile[0], tile[1]).map(|v| v & 0xfff_ffff))
+            .find(|&id| id != 0)
+            .unwrap_or(OUTSIDE)
     }
 
     /// Whether wall tile `t` at `at` occludes the player at tile `player` in region `region` (AddWallTile bit 0).
@@ -386,6 +419,11 @@ impl Wall2Regions {
         (0..20).contains(&dx) && (0..20).contains(&dy)
     }
 
+    /// Whether `at` lies inside the 20x20 Wall2 occlusion window of at least one subject tile.
+    pub fn in_any_window(at: [i64; 2], subjects: &[[i64; 2]]) -> bool {
+        subjects.iter().any(|&s| Self::in_window(at, s))
+    }
+
     /// The retail 20x20 window cells around `player` (origin `player - 10`): `Some(true)` when a wall tile there
     /// occludes, `Some(false)` when wall tiles are there but none occludes, `None` without wall tiles or outside.
     pub fn cell(&self, at: [i64; 2], player: [i64; 2], region: u32) -> Option<bool> {
@@ -395,6 +433,26 @@ impl Wall2Regions {
         let list = self.tiles.get(&at)?;
         let box_path = box_occluder_on();
         Some(list.iter().any(|t| Self::occludes(t, at, player, region, box_path)))
+    }
+
+    /// Evaluates whether a wall tile at `at` occludes any active subject (hero, nearby party member, or hovered
+    /// monster) whose 20x20 window includes `at`. Returns `Some(true)` if any subject is occluded, `Some(false)`
+    /// if wall tiles exist and at least one subject's window covers `at` without occlusion, or `None` if no wall
+    /// tile exists or every subject is outside the 20x20 window.
+    pub fn cell_for_subjects(&self, at: [i64; 2], subjects: &[([i64; 2], u32)]) -> Option<bool> {
+        let list = self.tiles.get(&at)?;
+        let box_path = box_occluder_on();
+        let mut seen_in_window = false;
+        for &(subject, region) in subjects {
+            if !Self::in_window(at, subject) {
+                continue;
+            }
+            seen_in_window = true;
+            if list.iter().any(|t| Self::occludes(t, at, subject, region, box_path)) {
+                return Some(true);
+            }
+        }
+        seen_in_window.then_some(false)
     }
 
     pub fn wall_tiles(&self) -> usize {
@@ -645,5 +703,63 @@ mod tests {
         assert_eq!(r.cell([8, 5], chamber, rc), Some(true), "dividing doorway wall fades from inside the chamber");
         assert_eq!(r.cell([8, 3], chamber, rc), Some(true), "dividing solid wall fades together with the doorway");
         assert_eq!(r.cell([11, 2], chamber, rc), Some(false), "entry stairs stay opaque from the chamber");
+    }
+
+    #[test]
+    fn cross_preset_border_wall_uses_neighbour_orientation_and_perimeter_lookup() {
+        // West logical preset at [0, 0] (8x8) with open east edge; east logical preset at [8, 0] (8x8)
+        // supplies the dividing left wall (kind 1) along x = 8 and an east closing wall at x = 16.
+        let mut west_walls = vec![(0, 0, 3)];
+        for x in 1..8 {
+            west_walls.push((x, 0, 2));
+            west_walls.push((x, 8, 2));
+        }
+        for y in 1..8 {
+            west_walls.push((0, y, 1));
+        }
+        let mut east_walls = vec![(0, 0, 3), (8, 0, 5), (0, 8, 6), (8, 8, 7)];
+        for x in 1..8 {
+            east_walls.push((x, 0, 2));
+            east_walls.push((x, 8, 2));
+        }
+        for y in 1..8 {
+            east_walls.push((0, y, 1));
+            east_walls.push((8, y, 1));
+        }
+        let r = Wall2Regions::from_presets(&[
+            preset([8, 8], [0, 0], true, &west_walls),
+            preset([8, 8], [8, 0], true, &east_walls),
+        ]);
+        let west_inside = [4, 4];
+        let east_inside = [12, 4];
+        let (rw, re) = (r.player_region(west_inside), r.player_region(east_inside));
+        assert_ne!(rw, 0);
+        assert_ne!(re, 0);
+        assert_ne!(rw, re, "shared preset border wall separates west and east rooms");
+        assert_eq!(r.cell([8, 4], west_inside, rw), Some(true), "dividing border wall cuts away from west room");
+        assert_eq!(r.cell([8, 4], east_inside, re), Some(false), "dividing border wall stays opaque from east room");
+        // Terminal east perimeter tile x = 16 resolves to a valid non-zero room region instead of 0.
+        let perim_region = r.player_region([16, 4]);
+        assert_ne!(perim_region, 0);
+    }
+
+    #[test]
+    fn multi_subject_cutaway_reveals_hovered_target_behind_wall_and_restores_when_cleared() {
+        let r = Wall2Regions::from_presets(&[preset([8, 8], [100, 200], true, &chamber())]);
+        let hero_outside = [104, 208];
+        let monster_inside = [104, 204];
+        let rh = r.player_region(hero_outside);
+        let rm = r.player_region(monster_inside);
+        let south_wall = [104, 206];
+        // Hero standing outside in front of south wall: wall stays opaque.
+        assert_eq!(r.cell_for_subjects(south_wall, &[(hero_outside, rh)]), Some(false));
+        // Hovered monster / party member behind the south wall inside the chamber: south wall cuts away.
+        assert_eq!(
+            r.cell_for_subjects(south_wall, &[(hero_outside, rh), (monster_inside, rm)]),
+            Some(true),
+            "south wall cuts away to keep target silhouette readable"
+        );
+        // Once hover clears or target leaves the chamber, wall immediately evaluates opaque again.
+        assert_eq!(r.cell_for_subjects(south_wall, &[(hero_outside, rh)]), Some(false));
     }
 }

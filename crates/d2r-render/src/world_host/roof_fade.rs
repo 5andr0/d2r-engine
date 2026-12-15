@@ -80,6 +80,132 @@ pub const WALL_TRANSPARENT_ALPHA: f32 = 0.35;
 /// walls fade almost completely clear so the wooden beams and hero stay crisp).
 pub const STANDALONE_WALL_ALPHA: f32 = 0.12;
 
+/// Instant roof/wall fade snap on teleport discontinuities (Sorceress Teleport / Enigma / Blade Warp) so
+/// teleporting directly inside a roofed room or dungeon chamber never leaves an opaque roof or wall blocking
+/// the hero. Off: `D2R_TELEPORT_ROOF_SNAP=0`.
+pub fn teleport_snap_on() -> bool {
+    std::env::var("D2R_TELEPORT_ROOF_SNAP").map_or(true, |v| v.trim() != "0")
+}
+
+/// Minimum single-frame XZ displacement (HD units) to classify a focus jump as a teleport rather than normal
+/// walking/running.
+pub const TELEPORT_DIST_HD: f32 = 12.0;
+/// Minimum implied horizontal speed (HD units / second) to classify a focus jump as a teleport (~3x max run speed).
+pub const TELEPORT_SPEED_HD_S: f32 = 180.0;
+
+/// Maximum Manhattan tile distance from the hero for auxiliary cutaway subjects (nearby party members or hovered
+/// monsters) so distant units never keep unrelated adjacent rooms transparent.
+const EXTRA_SUBJECT_MAX_TILES: i64 = 14;
+
+/// Whether a single-frame focus transition from `prev` to `next` over `dt` seconds is a teleport discontinuity
+/// (e.g. Sorceress Teleport, Enigma, Blade Warp) rather than continuous walking/running.
+pub fn is_teleport_jump(prev: [f32; 3], next: [f32; 3], dt: f32) -> bool {
+    let dist = (next[0] - prev[0]).hypot(next[2] - prev[2]);
+    if !dist.is_finite() || dist < TELEPORT_DIST_HD {
+        return false;
+    }
+    !dt.is_finite() || dt <= 0.0 || (dist / dt) >= TELEPORT_SPEED_HD_S
+}
+
+/// Camera matrices used by ray-based sightline occlusion checks for both Orthographic and Perspective + Zoom modes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SightlineCamera {
+    pub view: crate::map_viewer::M4,
+    pub projection: crate::map_viewer::M4,
+}
+
+/// Geometric corridor for camera-to-subject wall cutaway checks (in view-space HD units).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SightlineEnvelope {
+    /// Maximum view-space depth in front of the subject (`z_target - z_wall`) that triggers cutaway.
+    pub max_front_depth: f32,
+    /// Tolerance behind the subject (`z_wall - z_target`) for framing doorway walls.
+    pub behind_margin: f32,
+    /// Maximum perpendicular horizontal offset from the camera sightline ray at the wall's depth.
+    pub lateral_radius: f32,
+    /// Vertical clearance around the wall segment's projected span relative to the sightline ray.
+    pub vertical_margin: f32,
+    /// Representative architectural wall height (HD units) above `wall_pos[1]`.
+    pub wall_height: f32,
+    /// Representative subject torso height (HD units) above `target[1]`.
+    pub target_height: f32,
+}
+
+impl SightlineEnvelope {
+    pub const DEFAULT: Self = Self {
+        max_front_depth: 32.0,
+        behind_margin: 8.0,
+        lateral_radius: 22.0,
+        vertical_margin: 4.0,
+        wall_height: 22.0,
+        target_height: 3.0,
+    };
+}
+
+/// View-space offset `[ray_dx, ray_dy, depth_in_front]` of `point` relative to the camera sightline ray through
+/// `target` under `view` and `projection`.
+///
+/// Works identically for Orthographic (parallel rays), reversed-infinite Perspective (converging rays through the
+/// eye), zoomed projections (`1.0` and `2.25`), and arbitrary aspect ratios because projection scale factors
+/// `P00` / `P11` cancel when converting clip-space NDC deltas back to view-space units at `point`'s depth.
+/// Returns `None` if either point lies behind the camera or the projection matrix is degenerate.
+pub fn sightline_ray_offset(
+    point: [f32; 3],
+    target: [f32; 3],
+    view: &crate::map_viewer::M4,
+    projection: &crate::map_viewer::M4,
+) -> Option<[f32; 3]> {
+    let p00 = projection[0];
+    let p11 = projection[5];
+    if !(p00.is_finite() && p11.is_finite() && p00.abs() > 1e-6 && p11.abs() > 1e-6) {
+        return None;
+    }
+    let vp = crate::map_viewer::mul(view, projection);
+    let v_target = crate::map_viewer::transform([target[0], target[1], target[2], 1.0], view);
+    let v_point = crate::map_viewer::transform([point[0], point[1], point[2], 1.0], view);
+    let c_target = crate::map_viewer::transform([target[0], target[1], target[2], 1.0], &vp);
+    let c_point = crate::map_viewer::transform([point[0], point[1], point[2], 1.0], &vp);
+    if !(v_target[2] > 0.0 && v_point[2] > 0.0 && c_target[3] > 1e-4 && c_point[3] > 1e-4) {
+        return None;
+    }
+    let ndc_tx = c_target[0] / c_target[3];
+    let ndc_ty = c_target[1] / c_target[3];
+    let ndc_px = c_point[0] / c_point[3];
+    let ndc_py = c_point[1] / c_point[3];
+    let ray_dx = (ndc_px - ndc_tx) * c_point[3] / p00;
+    let ray_dy = (ndc_py - ndc_ty) * c_point[3] / p11;
+    let depth_in_front = v_target[2] - v_point[2];
+    (ray_dx.is_finite() && ray_dy.is_finite() && depth_in_front.is_finite()).then_some([ray_dx, ray_dy, depth_in_front])
+}
+
+/// Whether a wall/pillar rooted at `wall_pos` occludes a subject at `target` along the active camera sightline
+/// ray for either Orthographic or Perspective + Zoom projections.
+pub fn sightline_wall_occludes(
+    wall_pos: [f32; 3],
+    target: [f32; 3],
+    view: &crate::map_viewer::M4,
+    projection: &crate::map_viewer::M4,
+    env: SightlineEnvelope,
+) -> bool {
+    let target_torso = [target[0], target[1] + env.target_height, target[2]];
+    let Some(base) = sightline_ray_offset(wall_pos, target_torso, view, projection) else {
+        return false;
+    };
+    let wall_top = [wall_pos[0], wall_pos[1] + env.wall_height, wall_pos[2]];
+    let Some(top) = sightline_ray_offset(wall_top, target_torso, view, projection) else {
+        return false;
+    };
+    if base[2] < -env.behind_margin || base[2] > env.max_front_depth {
+        return false;
+    }
+    if base[0].abs().min(top[0].abs()) > env.lateral_radius {
+        return false;
+    }
+    let y_lo = base[1].min(top[1]) - env.vertical_margin;
+    let y_hi = base[1].max(top[1]) + env.vertical_margin;
+    y_lo <= 0.0 && y_hi >= 0.0
+}
+
 /// Hovered `LitVersion == 1` warp doorway highlight (`D2R_WARP_HIGHLIGHT=0` off).
 pub fn warp_highlight_on() -> bool {
     std::env::var("D2R_WARP_HIGHLIGHT").map_or(true, |v| v.trim() != "0")
@@ -270,8 +396,13 @@ impl WallFade {
         }
     }
     fn step(&mut self, dt: f32) {
-        self.elapsed = (self.elapsed + dt.max(0.)).min(WALL2_RAMP_S);
+        let dt = if dt.is_finite() { dt.max(0.) } else { 0. };
+        self.elapsed = (self.elapsed + dt).min(WALL2_RAMP_S);
         self.value = self.start + (self.target - self.start) * (self.elapsed / WALL2_RAMP_S);
+    }
+    fn snap(&mut self, target: f32) {
+        let v = if target.is_finite() { target.clamp(0., 1.) } else { 1. };
+        *self = Self { value: v, start: v, target: v, elapsed: WALL2_RAMP_S };
     }
 }
 
@@ -511,33 +642,141 @@ pub struct RoofFade {
     said: BTreeSet<String>,
     /// fade: per `WallTransparencyComponent` entity, its wall fade.
     wall: BTreeMap<Key, WallFade>,
+    /// Last focus position seen by [`Self::frame`] for teleport discontinuity detection.
+    last_focus: Option<[f32; 3]>,
+    /// INSIDE visual-box targetIds active on the prior frame (used so windows streaming in while the hero is
+    /// already inside a roofed room start faded rather than popping opaque over the hero).
+    prev_inside: BTreeSet<String>,
+    /// Optional auxiliary sightline subjects (nearby party members or hovered monsters) evaluated alongside the hero.
+    extra_subjects: Vec<[f32; 3]>,
+    /// Optional active camera matrices for Perspective / Orthographic + Zoom sightline ray checks.
+    camera: Option<SightlineCamera>,
 }
 
 impl RoofFade {
+    /// Provide the active camera view and projection matrices so ray-based wall cutaway checks honor
+    /// Orthographic, Perspective, and Zoom modes accurately.
+    pub fn set_camera(&mut self, view: crate::map_viewer::M4, projection: crate::map_viewer::M4) {
+        self.camera = Some(SightlineCamera { view, projection });
+    }
+
+    /// Clear the active camera override (reverts ray-based fallback to horizontal `eye - focus` corridor).
+    pub fn clear_camera(&mut self) {
+        self.camera = None;
+    }
+
+    /// Set auxiliary sightline subjects (e.g. nearby party members or hovered monsters) for foreground wall cutaway.
+    pub fn set_extra_subjects(&mut self, subjects: &[[f32; 3]]) {
+        self.extra_subjects.clear();
+        self.extra_subjects.extend_from_slice(subjects);
+    }
+
+    /// Clear auxiliary sightline subjects so only the local hero drives foreground wall cutaway.
+    pub fn clear_extra_subjects(&mut self) {
+        self.extra_subjects.clear();
+    }
+
+    /// Reset transient tracking state (e.g. on level/act transitions).
+    pub fn reset_tracking(&mut self) {
+        self.last_focus = None;
+        self.prev_inside.clear();
+        self.extra_subjects.clear();
+    }
+
+    fn standalone_occludes_any(&self, wall_pos: [f32; 3], focus: [f32; 3], eye: [f32; 3]) -> bool {
+        let check = |subject: [f32; 3]| match self.camera {
+            Some(cam) => sightline_wall_occludes(wall_pos, subject, &cam.view, &cam.projection, SightlineEnvelope::DEFAULT),
+            None => standalone_wall_occludes(wall_pos, subject, eye),
+        };
+        if check(focus) {
+            return true;
+        }
+        let max_hd = EXTRA_SUBJECT_MAX_TILES as f32 * 10.0;
+        self.extra_subjects
+            .iter()
+            .copied()
+            .filter(|s| (s[0] - focus[0]).abs() <= max_hd && (s[2] - focus[2]).abs() <= max_hd)
+            .any(check)
+    }
+
     /// fade: step every `WallTransparencyComponent` entity from the Wall2 window cell of its tile around the
     /// player at `focus` (plan-local HD; tile = HD / 10): occluding cell -> `transparentWallAlpha`, cell with walls
     /// but none occluding -> 1, no wall tile or outside the 20x20 window -> unchanged. Each target change ramps
     /// linearly over [`WALL2_RAMP_S`]. Without regions every wall goes back to 1.
     pub fn step_walls(&mut self, regions: Option<&d2r_map::generation::wall2_regions::Wall2Regions>, focus: [f32; 3], dt: f32) -> Vec<String> {
+        self.step_walls_with_snap(regions, focus, dt, false)
+    }
+
+    /// Step every `WallTransparencyComponent` entity; when `snap` is true (teleport discontinuity), immediately
+    /// cuts away newly occluded walls and restores vacated/out-of-window walls without a lingering ramp.
+    pub fn step_walls_with_snap(
+        &mut self,
+        regions: Option<&d2r_map::generation::wall2_regions::Wall2Regions>,
+        focus: [f32; 3],
+        dt: f32,
+        snap: bool,
+    ) -> Vec<String> {
         let mut lines = Vec::new();
         let player = [(focus[0] / 10.).floor() as i64, (focus[2] / 10.).floor() as i64];
         let region = regions.map_or(0, |r| r.player_region(player));
         let alpha = regions.map_or(1., |r| r.wall_alpha.unwrap_or(d2r_map::generation::wall2_regions::WALL_ALPHA_DEFAULT));
+        let mut subject_tiles: Vec<[i64; 2]> = Vec::with_capacity(1 + self.extra_subjects.len());
+        let mut subject_regions: Vec<([i64; 2], u32)> = Vec::with_capacity(1 + self.extra_subjects.len());
+        subject_tiles.push(player);
+        subject_regions.push((player, region));
+        if let Some(r) = regions {
+            for &s in &self.extra_subjects {
+                let st = [(s[0] / 10.).floor() as i64, (s[2] / 10.).floor() as i64];
+                if (st[0] - player[0]).abs() <= EXTRA_SUBJECT_MAX_TILES
+                    && (st[1] - player[1]).abs() <= EXTRA_SUBJECT_MAX_TILES
+                    && !subject_tiles.contains(&st)
+                {
+                    subject_tiles.push(st);
+                    subject_regions.push((st, r.player_region(st)));
+                }
+            }
+        }
         let mut fading = 0usize;
         for (k, entities) in &self.windows {
             for ((entity, world), e) in entities.iter().filter(|(_, e)| e.wall_transparency) {
                 let key = (k.clone(), entity.clone(), world.clone());
                 let st = self.wall.entry(key).or_insert(WallFade::OPAQUE);
                 let tile = e.wall_cell();
-                let cell = regions.and_then(|r| r.cell(tile, player, region));
-                let outside_window = !d2r_map::generation::wall2_regions::Wall2Regions::in_window(tile, player);
+                let cell = regions.and_then(|r| {
+                    if subject_regions.len() == 1 {
+                        r.cell(tile, player, region)
+                    } else {
+                        r.cell_for_subjects(tile, &subject_regions)
+                    }
+                });
+                let outside_window = !d2r_map::generation::wall2_regions::Wall2Regions::in_any_window(tile, &subject_tiles);
                 match (regions, cell) {
-                    (None, _) | (_, Some(false)) => st.retarget(1.),
-                    (_, Some(true)) => st.retarget(alpha),
-                    (Some(_), None) if outside_window => st.retarget(1.),
+                    (None, _) | (_, Some(false)) => {
+                        if snap {
+                            st.snap(1.);
+                        } else {
+                            st.retarget(1.);
+                        }
+                    }
+                    (_, Some(true)) => {
+                        if snap {
+                            st.snap(alpha);
+                        } else {
+                            st.retarget(alpha);
+                        }
+                    }
+                    (Some(_), None) if outside_window => {
+                        if snap {
+                            st.snap(1.);
+                        } else {
+                            st.retarget(1.);
+                        }
+                    }
                     (_, None) => {}
                 }
-                st.step(dt);
+                if !snap {
+                    st.step(dt);
+                }
                 if st.value < 1. {
                     fading += 1;
                 }
@@ -574,6 +813,8 @@ impl RoofFade {
             self.warp_draws.remove(&k);
             self.wall.retain(|key, _| key.0 != k);
         }
+        let teleport = teleport_snap_on() && self.last_focus.is_some_and(|prev| is_teleport_jump(prev, focus, dt));
+        self.last_focus = Some(focus);
         let keys: Vec<String> = models.keys().cloned().collect();
         for k in keys {
             if self.windows.contains_key(&k) {
@@ -600,7 +841,14 @@ impl RoofFade {
                 } else {
                     e.target.clone()
                 };
-                self.set.place((k.clone(), entity.clone(), world.clone()), &target);
+                // A window streaming in while the hero is already standing inside its VisualDataBox (e.g. after
+                // teleporting across the map) starts already faded instead of popping an opaque roof over the hero.
+                let already_inside = !e.target.is_empty() && inside.contains(&e.target.as_str()) && (teleport || self.prev_inside.contains(&e.target));
+                if already_inside {
+                    self.set.place_with_fade((k.clone(), entity.clone(), world.clone()), &target, 0.);
+                } else {
+                    self.set.place((k.clone(), entity.clone(), world.clone()), &target);
+                }
             }
             if !entities.is_empty() && self.said.insert(format!("window {k}")) {
                 let n: usize = entities.values().map(|e| e.meshes.len()).sum();
@@ -615,16 +863,16 @@ impl RoofFade {
         let wall2 = d2r_map::generation::wall2_regions::wall2_fade_on();
         if wall2 {
             let regions = super::generated::wall2_regions();
-            for l in self.step_walls(regions.as_deref(), focus, dt) {
+            for l in self.step_walls_with_snap(regions.as_deref(), focus, dt, teleport) {
                 lines.push(l);
             }
         }
         // Standalone `WallTransparencyComponent` entities (without a `VisualDataBox`, e.g. burning hut `cott7.json`)
-        // activate whenever the wall lies in front of the hero relative to the camera eye.
+        // activate whenever the wall lies in front of the hero (or an auxiliary subject) along the camera sightline.
         let mut active_standalone: Vec<String> = Vec::new();
         for (k, entities) in self.windows.iter().filter(|_| !wall2) {
             for ((entity, world), e) in entities {
-                if e.target.is_empty() && e.wall_transparency && standalone_wall_occludes(e.pos, focus, eye) {
+                if e.target.is_empty() && e.wall_transparency && self.standalone_occludes_any(e.pos, focus, eye) {
                     active_standalone.push(standalone_target(k, entity, world));
                 }
             }
@@ -632,7 +880,13 @@ impl RoofFade {
         let mut all_inside: Vec<&str> = Vec::with_capacity(inside.len() + active_standalone.len());
         all_inside.extend_from_slice(inside);
         all_inside.extend(active_standalone.iter().map(String::as_str));
-        self.set.frame(&all_inside, dt);
+        if teleport {
+            self.set.snap_targets(&all_inside);
+        } else {
+            self.set.frame(&all_inside, dt);
+        }
+        self.prev_inside.clear();
+        self.prev_inside.extend(inside.iter().map(|s| (*s).to_owned()));
 
         // `ChangeVisibilityOnDataEventComponent` (`popGroup > 0`, e.g. River of Flame knight statue heads):
         // compute each group's XZ centroid across resident windows.
@@ -709,8 +963,12 @@ impl RoofFade {
                     hidden.extend(e.meshes.iter().copied());
                     if ghost {
                         let g = fading_alpha(e, fade, wall2);
-                        for &m in &e.meshes {
-                            ghost_values.insert(m, (g, settle, gid as u32));
+                        // Below 2^-23 the item assembler emits no colour/dither draw (fully hidden while
+                        // FadeTarget parts still keep their slice-0 key shadow caster via `fading_shadowless`).
+                        if g >= CASTER_OPACITY_MIN {
+                            for &m in &e.meshes {
+                                ghost_values.insert(m, (g, settle, gid as u32));
+                            }
                         }
                     } else if let Some(a) = alpha {
                         for &m in &e.meshes {
@@ -999,5 +1257,206 @@ mod tests {
         clear_warp_hover();
         clear_warp_hover();
         assert_eq!(active_warp_hover([100.0, 0.0, 200.0], 121.0), None);
+    }
+
+    #[test]
+    fn roof_walk_enter_and_exit_fade_smoothly_and_settle() {
+        let mut rf = RoofFade::default();
+        let key = ("w0".to_owned(), "roof01".to_owned(), "world0".to_owned());
+        rf.set.place(key.clone(), "1870059252");
+        let rows = BTreeMap::new();
+        let mut models = BTreeMap::new();
+        let mut alpha = BTreeMap::new();
+        let mut casters = BTreeMap::new();
+        // Start outside at [100, 0, 100].
+        rf.frame(&rows, &[], [100., 0., 100.], [150., 60., 150.], 0.016, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&key).unwrap().instance_fade(), 1.0);
+        // Walk slowly under the roof (2 HD step in 0.1 s = 20 HD/s -> smooth 0.5 s ramp, NOT teleport).
+        rf.frame(&rows, &["1870059252"], [102., 0., 100.], [152., 60., 150.], 0.1, &mut models, &mut alpha, &mut casters);
+        assert!((rf.set.get(&key).unwrap().instance_fade() - 0.8).abs() < 1e-4);
+        rf.frame(&rows, &["1870059252"], [104., 0., 100.], [154., 60., 150.], 0.15, &mut models, &mut alpha, &mut casters);
+        assert!((rf.set.get(&key).unwrap().instance_fade() - 0.5).abs() < 1e-4);
+        rf.frame(&rows, &["1870059252"], [106., 0., 100.], [156., 60., 150.], 0.25, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&key).unwrap().instance_fade(), 0.0);
+        // Walk back outside: smoothly restores over 0.5 s and runs the 0.4 s AO settle ramp.
+        rf.frame(&rows, &[], [108., 0., 100.], [158., 60., 150.], 0.25, &mut models, &mut alpha, &mut casters);
+        assert!((rf.set.get(&key).unwrap().instance_fade() - 0.5).abs() < 1e-4);
+        rf.frame(&rows, &[], [110., 0., 100.], [160., 60., 150.], 0.25, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&key).unwrap().instance_fade(), 1.0);
+        assert!(rf.set.get(&key).unwrap().ao_weight() < 1.0, "AO settle starts upon returning to opaque");
+        rf.frame(&rows, &[], [112., 0., 100.], [162., 60., 150.], 0.4, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&key).unwrap().ao_weight(), 1.0);
+    }
+
+    #[test]
+    fn teleport_into_roofed_room_fades_immediately_without_opaque_frame() {
+        assert!(!is_teleport_jump([0., 0., 0.], [1.0, 0., 0.], 0.016));
+        assert!(!is_teleport_jump([0., 0., 0.], [30.0, 0., 0.], 0.25), "120 HD/s stays smooth");
+        assert!(is_teleport_jump([0., 0., 0.], [25.0, 0., 0.], 0.016), "Sorceress Teleport / Enigma / Blade Warp");
+        assert!(is_teleport_jump([0., 0., 0.], [15.0, 0., 0.], 0.0), "zero-dt teleport jump");
+
+        let mut rf = RoofFade::default();
+        let roof_a = ("w0".to_owned(), "roof_a".to_owned(), "world_a".to_owned());
+        let roof_b = ("w1".to_owned(), "roof_b".to_owned(), "world_b".to_owned());
+        rf.set.place(roof_a.clone(), "891859145");
+        rf.set.place(roof_b.clone(), "124612289");
+        let rows = BTreeMap::new();
+        let mut models = BTreeMap::new();
+        let mut alpha = BTreeMap::new();
+        let mut casters = BTreeMap::new();
+        // Hero starts outside in town.
+        rf.frame(&rows, &[], [100., 0., 100.], [150., 60., 150.], 0.016, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&roof_a).unwrap().instance_fade(), 1.0);
+        // Teleport directly inside roof_a (even with dt = 0.0): roof immediately clears to 0.0.
+        rf.frame(&rows, &["891859145"], [160., 0., 140.], [210., 60., 190.], 0.0, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&roof_a).unwrap().instance_fade(), 0.0, "teleported-into roof must not block hero");
+        assert_eq!(rf.set.get(&roof_b).unwrap().instance_fade(), 1.0, "unrelated roof stays opaque");
+        // Teleport directly from roof_a into roof_b: roof_a restores cleanly while roof_b clears immediately.
+        rf.frame(&rows, &["124612289"], [320., 12., 260.], [370., 72., 310.], 0.016, &mut models, &mut alpha, &mut casters);
+        assert_eq!(rf.set.get(&roof_a).unwrap().instance_fade(), 1.0, "vacated roof restores cleanly");
+        assert_eq!(rf.set.get(&roof_b).unwrap().instance_fade(), 0.0, "destination roof clears immediately");
+        // Walk back outside from roof_b: smoothly restores over 0.5 s.
+        rf.frame(&rows, &[], [321., 12., 261.], [371., 72., 311.], 0.25, &mut models, &mut alpha, &mut casters);
+        assert!((rf.set.get(&roof_b).unwrap().instance_fade() - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn wall_cutaway_restores_on_shadow_exit_teleport_and_unhover() {
+        let mut regions = d2r_map::generation::wall2_regions::fixture::chamber_regions([100, 200]);
+        regions.wall_alpha = Some(0.5);
+        let w = |x: f32, z: f32| json!([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [x, 0., z, 1.]]);
+        let draws = vec![
+            json!({"entity": "south_wall", "world": w(1045., 2065.), "wallTransparency": true}),
+            json!({"entity": "east_wall", "world": w(1065., 2045.), "wallTransparency": true}),
+        ];
+        let mut rf = RoofFade::default();
+        rf.windows.insert("w0".to_owned(), entities(&draws));
+        let alpha_of = |rf: &RoofFade, name: &str| {
+            rf.wall.iter().find(|(k, _)| k.1 == name).map(|(_, v)| v.value).unwrap_or(1.0)
+        };
+        // Hero outside south of chamber: both south and east walls stay opaque.
+        rf.step_walls(Some(&regions), [1045., 0., 2085.], 1.0);
+        assert_eq!(alpha_of(&rf, "south_wall"), 1.0);
+        assert_eq!(alpha_of(&rf, "east_wall"), 1.0);
+        // Hover a monster / track a party member inside the chamber behind south & east walls: cutaway activates.
+        rf.set_extra_subjects(&[[1045., 0., 2045.]]);
+        rf.step_walls(Some(&regions), [1045., 0., 2085.], 0.5);
+        assert_eq!(alpha_of(&rf, "south_wall"), 0.5);
+        assert_eq!(alpha_of(&rf, "east_wall"), 0.5);
+        // Clear hover / party member leaves shadow: cutaway smoothly restores to opaque.
+        rf.clear_extra_subjects();
+        rf.step_walls(Some(&regions), [1045., 0., 2085.], 0.25);
+        assert!((alpha_of(&rf, "south_wall") - 0.75).abs() < 1e-4);
+        rf.step_walls(Some(&regions), [1045., 0., 2085.], 0.25);
+        assert_eq!(alpha_of(&rf, "south_wall"), 1.0);
+        assert_eq!(alpha_of(&rf, "east_wall"), 1.0);
+        // Distant subject (> 14 tiles away) never cuts away walls in an unrelated room.
+        rf.set_extra_subjects(&[[1045., 0., 2045.]]);
+        rf.step_walls(Some(&regions), [1245., 0., 2085.], 1.0);
+        assert_eq!(alpha_of(&rf, "south_wall"), 1.0);
+        rf.clear_extra_subjects();
+        // Teleport directly into chamber: instant cutaway; teleport out: instant restoration.
+        rf.step_walls_with_snap(Some(&regions), [1045., 0., 2045.], 0.0, true);
+        assert_eq!(alpha_of(&rf, "south_wall"), 0.5);
+        assert_eq!(alpha_of(&rf, "east_wall"), 0.5);
+        rf.step_walls_with_snap(Some(&regions), [1045., 0., 2085.], 0.0, true);
+        assert_eq!(alpha_of(&rf, "south_wall"), 1.0);
+        assert_eq!(alpha_of(&rf, "east_wall"), 1.0);
+    }
+
+    #[test]
+    fn perspective_and_zoom_sightline_occlusion_rays() {
+        use crate::camera::{foot_projection_mode, pose, zoom};
+        use crate::map_viewer::ORIGINAL_MODE1_DISTANCE;
+
+        let focus = [100.0, 0.0, 200.0];
+        let cam = pose(focus, ORIGINAL_MODE1_DISTANCE);
+        let view = cam.view();
+        let p_ortho_1x = foot_projection_mode(1920., 1080., ORIGINAL_MODE1_DISTANCE, false, 1.0);
+        let p_ortho_zoom = foot_projection_mode(1920., 1080., ORIGINAL_MODE1_DISTANCE, false, zoom::ZOOM_TO);
+        let p_persp_1x = foot_projection_mode(1920., 1080., ORIGINAL_MODE1_DISTANCE, true, 1.0);
+        let p_persp_zoom = foot_projection_mode(1920., 1080., ORIGINAL_MODE1_DISTANCE, true, zoom::ZOOM_TO);
+        let p_persp_ultra = foot_projection_mode(2560., 1080., ORIGINAL_MODE1_DISTANCE, true, 1.0);
+
+        // Front wall 14 HD toward camera along (+X, +Z) occludes hero in ALL 5 projection modes.
+        let front_wall = [focus[0] + 10.0, 0.0, focus[2] + 10.0];
+        // Rear wall behind hero along (-X, -Z) never occludes in ANY projection mode.
+        let rear_wall = [focus[0] - 15.0, 0.0, focus[2] - 15.0];
+        // Far-side wall laterally outside corridor never occludes in ANY projection mode.
+        let side_wall = [focus[0] + 35.0, 0.0, focus[2] - 25.0];
+
+        for (label, proj) in [
+            ("ortho 1x", &p_ortho_1x),
+            ("ortho zoom", &p_ortho_zoom),
+            ("persp 1x", &p_persp_1x),
+            ("persp zoom", &p_persp_zoom),
+            ("persp 21:9", &p_persp_ultra),
+        ] {
+            assert!(
+                sightline_wall_occludes(front_wall, focus, &view, proj, SightlineEnvelope::DEFAULT),
+                "{label}: front wall must occlude hero"
+            );
+            assert!(
+                !sightline_wall_occludes(rear_wall, focus, &view, proj, SightlineEnvelope::DEFAULT),
+                "{label}: rear wall must stay opaque"
+            );
+            assert!(
+                !sightline_wall_occludes(side_wall, focus, &view, proj, SightlineEnvelope::DEFAULT),
+                "{label}: lateral wall outside sightline must stay opaque"
+            );
+        }
+
+        // Zoom invariance: 1x and 2.25x produce identical world-space ray offsets for both Orthographic and Perspective.
+        let off_o1 = sightline_ray_offset(front_wall, focus, &view, &p_ortho_1x).unwrap();
+        let off_oz = sightline_ray_offset(front_wall, focus, &view, &p_ortho_zoom).unwrap();
+        let off_p1 = sightline_ray_offset(front_wall, focus, &view, &p_persp_1x).unwrap();
+        let off_pz = sightline_ray_offset(front_wall, focus, &view, &p_persp_zoom).unwrap();
+        let off_pu = sightline_ray_offset(front_wall, focus, &view, &p_persp_ultra).unwrap();
+        for i in 0..3 {
+            assert!((off_o1[i] - off_oz[i]).abs() < 1e-4, "ortho zoom invariance axis {i}");
+            assert!((off_p1[i] - off_pz[i]).abs() < 1e-4, "persp zoom invariance axis {i}");
+            assert!((off_p1[i] - off_pu[i]).abs() < 1e-4, "persp aspect invariance axis {i}");
+        }
+
+        // Perspective ray convergence on an off-center target (side panel / party member / hovered monster):
+        // Place target 40 HD to screen-left and a wall 20 HD closer to the camera along the parallel ortho axis.
+        // Under Orthographic the wall sits squarely on the parallel ray (`ray_dx == 0`); under Perspective the
+        // converging ray from `eye` to `off_target` shifts inward toward camera center so `ray_dx < 0`.
+        let r = cam.right();
+        let f = cam.forward();
+        let off_target = [focus[0] - r[0] * 40.0, focus[1], focus[2] - r[2] * 40.0];
+        let ortho_aligned_wall = [off_target[0] - f[0] * 25.0, off_target[1] - f[1] * 25.0, off_target[2] - f[2] * 25.0];
+        let ray_ortho = sightline_ray_offset(ortho_aligned_wall, off_target, &view, &p_ortho_1x).unwrap();
+        let ray_persp = sightline_ray_offset(ortho_aligned_wall, off_target, &view, &p_persp_1x).unwrap();
+        assert!(ray_ortho[0].abs() < 1e-3, "ortho ray is parallel: {ray_ortho:?}");
+        assert!(ray_persp[0] < -0.5, "perspective ray converges inward toward eye: {ray_persp:?}");
+        // A point on the true eye -> off_target line hits `ray_dx == 0` in Perspective!
+        let t = 25.0 / ORIGINAL_MODE1_DISTANCE;
+        let persp_aligned_wall = [
+            off_target[0] + (cam.eye[0] - off_target[0]) * t,
+            off_target[1] + (cam.eye[1] - off_target[1]) * t,
+            off_target[2] + (cam.eye[2] - off_target[2]) * t,
+        ];
+        let ray_persp_hit = sightline_ray_offset(persp_aligned_wall, off_target, &view, &p_persp_1x).unwrap();
+        assert!(ray_persp_hit[0].abs() < 1e-3 && ray_persp_hit[1].abs() < 1e-3, "true perspective ray hits zero offset: {ray_persp_hit:?}");
+    }
+
+    #[test]
+    fn fully_faded_roof_early_outs_ghost_pass_at_opacity_min() {
+        let roof = Entity {
+            target: "891859145".into(),
+            meshes: vec![1, 2],
+            keep_shadow: false,
+            wall_transparency: false,
+            pos: [313., 0., 102.],
+            wall_tile: None,
+        };
+        // At fade = 0.0: fading_colour still hides it from opaque passes, fading_alpha is below CASTER_OPACITY_MIN
+        // (early-out from ghost OIT / dither passes), and slice-0 key shadow caster stays enabled.
+        assert_eq!(fading_colour(&roof, 0.0, true, true), Some(None));
+        assert!(fading_alpha(&roof, 0.0, true) < CASTER_OPACITY_MIN);
+        assert!(!fading_shadowless(&roof, 0.0, 1.0, true, true));
+        // Mid-fade at 0.5: emitted to ghost OIT passes.
+        assert!(fading_alpha(&roof, 0.5, true) >= CASTER_OPACITY_MIN);
     }
 }
