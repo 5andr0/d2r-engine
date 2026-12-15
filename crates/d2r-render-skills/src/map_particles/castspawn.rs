@@ -517,10 +517,17 @@ pub(super) fn streaming() -> bool {
 /// The client: the connected hero's class id (`None` = not known).
 pub fn set_hero_class(id: Option<u8>) {
     HERO.store(id.unwrap_or(u8::MAX), Ordering::Relaxed);
+    if let Some(class_id) = id {
+        super::cast::prebind_hero_class_if_loaded(class_id);
+    }
 }
 pub(super) fn hero_class() -> Option<u8> {
     let h = HERO.load(Ordering::Relaxed);
     (h != u8::MAX && on()).then_some(h)
+}
+pub(super) fn hero_class_raw() -> Option<u8> {
+    let h = HERO.load(Ordering::Relaxed);
+    (h != u8::MAX).then_some(h)
 }
 
 /// One world's times in ms after the catalogue (the arm), for the one timing line.

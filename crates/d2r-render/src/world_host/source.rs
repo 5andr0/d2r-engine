@@ -350,16 +350,21 @@ impl Source {
                         }
                         Ok(Arc::new(HeightField::from_raw28(&vb, &ib)?))
                     })();
-                    let layers = r.as_ref().ok().and_then(|h| {
-                        if hybrid {
-                            super::height_layers::prepare_window_layers(&window.key, h.bounds, &src)
-                        } else {
-                            permit.publish(|| super::height_layers::note_window_layers(&window.key, h.bounds, &src));
-                            None
-                        }
-                    });
                     if !permit.active() { break 'outer; }
                     let footprint = r.as_ref().ok().and_then(|h| crate::footprint::layers::prepare_owned(&window.key, h.bounds, &src));
+                    let layers = if footprint.is_some() {
+                        // Footstep audio shares the single packed LayerMap decoded by `footprint::layers`.
+                        None
+                    } else {
+                        r.as_ref().ok().and_then(|h| {
+                            if hybrid {
+                                super::height_layers::prepare_window_layers(&window.key, h.bounds, &src)
+                            } else {
+                                permit.publish(|| super::height_layers::note_window_layers(&window.key, h.bounds, &src));
+                                None
+                            }
+                        })
+                    };
                     drop(src);
                     if permit.publish(|| htx.send((window, r, layers, footprint)).is_ok()) != Some(true) {
                         break 'outer;
@@ -833,8 +838,9 @@ impl Source {
             let _ = self.drop_tx.send(Box::new(payload));
         }
         if self.floor.fields.remove(key).is_some() {
-            self.footprint_layers.forget(key);
-            super::height_layers::forget_window_layers(key);
+            if !self.footprint_layers.forget(key) {
+                super::height_layers::forget_window_layers(key);
+            }
         }
         if self.desired.contains_key(key) {
             return Ok(());
@@ -1056,8 +1062,9 @@ impl Source {
             total -= c.bytes;
             seats -= usize::from(frees_slot);
             self.floor.fields.remove(&vk);
-            self.footprint_layers.forget(&vk);
-            super::height_layers::forget_window_layers(&vk); // Its footstep layer map goes with its floor
+            if !self.footprint_layers.forget(&vk) {
+                super::height_layers::forget_window_layers(&vk); // Its footstep layer map goes with its floor
+            }
             let event = kind.event();
             let _ = self.drop_tx.send(Box::new(c));
             self.cache_evictions += 1;
@@ -1230,8 +1237,9 @@ impl Source {
                     self.floor.fields.insert(k, h);
                 }
                 Ok(_) => {
-                    self.footprint_layers.forget(&k);
-                    super::height_layers::forget_window_layers(&k); // Evicted while its floor was read
+                    if !self.footprint_layers.forget(&k) && layers.is_some() {
+                        super::height_layers::forget_window_layers(&k); // Evicted while its floor was read
+                    }
                 }
                 Err(e) => self.events.push(json!({"frame":frame,"event":"floor_failed","window":k,"error":e})),
             }

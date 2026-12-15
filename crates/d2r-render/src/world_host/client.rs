@@ -1116,6 +1116,7 @@ fn release_world_caches() -> Result<(), String> {
     crate::map_particles::castapi::storm_server::reset();
     crate::map_particles::cast::reset_druid();
     crate::map_particles::castapi::set_collision(None);
+    let _ = d2r_map::generation::window_producer::release_idle_caches();
     WorldScene::release_cold_caches();
     hair
 }

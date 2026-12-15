@@ -85,6 +85,7 @@ fn installed_blessed_hammer_ordinary_release_spiral_contacts_and_retires() {
         plans, timelines: Some(json_of(&read, SORC_TIMELINES).unwrap()),
         effects: native, announced: BTreeSet::new(),
         missiles: Some(Arc::new(d2r_game::skills::Tsv::parse(&missiles))),
+        lazy: None,
     });
     let mut assets = d2r_assets::source::ExtractedFolder::new(extracted).unwrap();
     #[cfg(feature = "map-viewer")]

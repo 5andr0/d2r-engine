@@ -553,7 +553,7 @@ fn catalogue_with_preload(root: &Path, live_orbs: bool, player_actor: bool, lit:
     let extensions = |cat: &mut mp::Catalogue| {
         // An entry that needs a conversion is prepared after the first frame.
         if !mp::castbg::start_late(root, late) {
-            mp::cast::extend_catalogue(cat, root);
+            mp::cast::extend_catalogue_lazy(cat, root);
         }
     };
     // The connected client host loads the cast and buff programs without the viewer's player path.
@@ -915,8 +915,39 @@ pub const NPH: usize = 16;
 /// so the viewer starts it on a scoped worker at the light pack, beside the stage phase (GPU run t3on: the frame
 /// thread waited 2.7 ms per frame for it when it started after the stage). `D2R_PARTICLE_EARLY_SELECT=0`: inside
 /// `particles_cpu` as before.
+/// Debounced background release of lazy-bind shader/direct caches (`pair_cache`, `DirectSession`,
+/// `actor_prepare_cache`) after 5 s of quiet following an on-demand GPU effect registration.
+fn schedule_lazy_cache_release() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static GEN: AtomicU64 = AtomicU64::new(0);
+    let ticket = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let _ = std::thread::Builder::new().name("lazy-cache-trim".into()).spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        if GEN.load(Ordering::Acquire) != ticket || d2r_assets::stop::requested() {
+            return;
+        }
+        let pairs = crate::map_particles::pair_cache::release_memory();
+        let actor = crate::actor_prepare_cache::release_memory();
+        let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
+        let total = pairs + actor + direct;
+        if total >= (1 << 20) {
+            println!(
+                "906 lazy cache release: {:.1} MiB (pairs {:.1}, actor {:.1}, direct {:.1})",
+                total as f64 / (1u64 << 20) as f64,
+                pairs as f64 / (1u64 << 20) as f64,
+                actor as f64 / (1u64 << 20) as f64,
+                direct as f64 / (1u64 << 20) as f64,
+            );
+            d2r_assets::mem_hooks::request_worker_collect();
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            crate::workers::trim_abandoned_and_purge();
+        }
+    });
+}
+
 pub fn particles_select(p_streamer: &mut mp::ParticleStreamer, mut st: mp::ParticleFrameStats, env: &envm::MapEnvironment, root: &Path, f: &AuthoredFrame, now: f64, unit_at: Option<[f32; 3]>) -> (Vec<mp::ParticleDraw>, mp::ParticleFrameStats) {
     let trace_start = Instant::now();
+    mp::cast::absorb_lazy_catalogue(p_streamer);
     mp::vis::frame_hook(p_streamer, env, &f.view, now, root);
     mp::rain::frame_hook_at(p_streamer, unit_at, super::generated::plan_levels(), &f.view, now, root);
     let mut draws = p_streamer.select(now, &f.view, &f.projection, &mut st);
@@ -956,9 +987,22 @@ pub fn particles_cpu(
 ) -> Result<(Vec<mp::ParticleDraw>, mp::ParticleFrameStats, mp::particle_gpu::ParticleGpuStats), Any> {
     // Sync + select already ran beside the stage phase, or run here as before.
     let (draws, st) = match selected_particles {
-        Some(s) => s,
+        Some(s) => {
+            mp::cast::absorb_lazy_catalogue(p_streamer);
+            s
+        }
         None => particles_select(p_streamer, sync_stats.clone(), env, root, f, now, unit_at),
     };
+    if mp::cast::has_lazy_gpu() && p_gpu.late_idle() {
+        let newly = mp::cast::take_lazy_gpu();
+        if !newly.is_empty() {
+            if let Err(e) = p_gpu.add_immediate(device, queue, root, newly, &f.projection) {
+                eprintln!("map_particles: lazy GPU registration skipped ({e})");
+            } else {
+                schedule_lazy_cache_release();
+            }
+        }
+    }
     let trace_start = Instant::now();
     if p_gpu.lit() {
         if let Some((k, w)) = drawn.first().map(|(k, _)| (k, &bound[k])).or_else(|| bound.iter().next()) {
@@ -3609,8 +3653,25 @@ impl Scene {
             self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
             let _ = std::thread::Builder::new().name("srccache-trim".into()).spawn(|| {
                 std::thread::sleep(std::time::Duration::from_millis(200));
-                let _ = d2r_map::generation::window_packets::grass::release_idle_caches();
-                let _ = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
+                let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
+                let producer = d2r_map::generation::window_producer::release_idle_caches();
+                let pairs = crate::map_particles::pair_cache::release_memory();
+                let actor = crate::actor_prepare_cache::release_memory();
+                let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
+                let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
+                let total = grass + producer + pairs + actor + direct + gamefiles;
+                if total >= (1 << 20) {
+                    println!(
+                        "906 SRCCACHE idle release: {:.1} MiB (producer {:.1}, grass {:.1}, pairs {:.1}, actor {:.1}, direct {:.1}, gamefiles {:.1})",
+                        total as f64 / (1u64 << 20) as f64,
+                        producer as f64 / (1u64 << 20) as f64,
+                        grass as f64 / (1u64 << 20) as f64,
+                        pairs as f64 / (1u64 << 20) as f64,
+                        actor as f64 / (1u64 << 20) as f64,
+                        direct as f64 / (1u64 << 20) as f64,
+                        gamefiles as f64 / (1u64 << 20) as f64,
+                    );
+                }
                 d2r_assets::mem_hooks::request_worker_collect();
                 std::thread::sleep(std::time::Duration::from_millis(60));
                 crate::workers::trim_abandoned_and_purge();

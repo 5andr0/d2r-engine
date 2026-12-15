@@ -285,7 +285,7 @@ impl PreloadCatalogue {
     }
 
     fn build(self, cat: &mut Catalogue, repo: &Path) -> Option<Pending> {
-        self.run(|| Pending::build(cat, repo))
+        self.run(|| Pending::build_lazy(cat, repo))
     }
 }
 
@@ -412,7 +412,7 @@ pub fn start_late(repo: &Path, late: bool) -> bool {
         let pending = match &own {
             Err(why) => {
                 println!("906 castbg first: one pass ({why})");
-                Pending::build(&mut cat, &repo)
+                Pending::build_lazy(&mut cat, &repo)
             }
             Ok((code, own)) => {
                 let first_tx = tx.clone();
@@ -573,6 +573,9 @@ impl Background {
 
     fn install(&mut self, pending: Pending, line: String) -> bool {
         pending.install();
+        if let Some(class_id) = super::castspawn::hero_class_raw() {
+            super::cast::prebind_hero_class_if_loaded(class_id);
+        }
         PERCENT.store(IDLE, Ordering::Relaxed);
         println!("906 castbg: Sorceress skill effects ready {:.1} s after the catalogue; {line}", self.started.elapsed().as_secs_f64());
         true

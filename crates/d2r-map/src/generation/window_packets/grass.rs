@@ -196,7 +196,7 @@ impl GrassTemplate {
             Self::load_bytes(biome_json, &dir, self.environment_detail).map(Arc::new).map_err(|e| format!("biome {stem} grass template: {e}"))
         })();
         match &r {
-            Ok(t) => eprintln!("906 GRASS biome {stem}: grass rows, atlas and wind of the biome (tier {}, tail {:.1} MiB)", self.environment_detail, t.tail.len() as f64 / (1u64 << 20) as f64),
+            Ok(t) => eprintln!("906 GRASS biome {stem}: grass rows, atlas and wind of the biome (tier {}, tail {:.1} MiB)", self.environment_detail, t.tail_len as f64 / (1u64 << 20) as f64),
             Err(e) => eprintln!("906 GRASS biome {stem}: UNRESOLVED {e}"),
         }
         cache.lock().map_err(|_| "biome grass lock")?.insert(key, r.clone());
@@ -205,7 +205,14 @@ impl GrassTemplate {
     /// Whether a window of `self`'s biome can take `other`'s tiles with one table and atlas (same grass rows
     /// addressable by `other`'s layers and the same atlas bytes).
     pub(in crate::generation) fn same_grass(&self, other: &GrassTemplate) -> bool {
-        self.layer_tables == other.layer_tables && Arc::ptr_eq(&self.tail, &other.tail) || self.layer_tables == other.layer_tables && self.tail == other.tail
+        if self.layer_tables != other.layer_tables {
+            return false;
+        }
+        if let (Ok(a), Ok(b)) = (self.tail_arc(), other.tail_arc()) {
+            Arc::ptr_eq(&a, &b) || a == b
+        } else {
+            self.tail_len == other.tail_len && self.parts == other.parts
+        }
     }
 }
 
@@ -287,7 +294,7 @@ pub fn release_idle_caches() -> usize {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
         for v in g.values() {
             if let Ok(t) = v {
-                freed += t.codes.len() + t.tail.len() + t.wind.len();
+                freed += t.codes.len() + t.release_idle() + t.wind.len();
             }
         }
         g.clear();
@@ -458,7 +465,9 @@ impl MeshDigest {
 /// `None` unless `input` has the ring-resident layout: the uploaded form (`D2R_GRASS_RING_RESIDENT=0`)
 /// carries the compute's ring texels, which only the bytes name, so the caller hashes them as before.
 pub(crate) fn input_identity(input: &[u8], key: [i32; 2], mesh: &MeshDigest) -> Option<[u8; 32]> {
-    if input.len() != RESIDENT_HEAD + HEIGHT_BYTES || input.get(..8) != Some(&b"D2GRASS1"[..]) {
+    if (input.len() != RESIDENT_HEAD + HEIGHT_BYTES && input.len() != RESIDENT_HEAD)
+        || input.get(..8) != Some(&b"D2GRASS1"[..])
+    {
         return None;
     }
     let head = &input[..RESIDENT_HEAD];
@@ -504,11 +513,15 @@ fn prefix_identity_with(input_path: &str, codes: &[u8], mesh: &MeshDigest, prefi
 /// Shared immutable grass inputs (biome table, runtime template, wind).
 pub struct GrassTemplate {
     layer_tables: Vec<u8>,
-    /// perfb envgrass: the Environment Detail stored value (2..5) whose biome block `layer_tables` came
+    /// Environment Detail stored value (2..5) whose biome block `layer_tables` came
     /// from; River of Flame plans ([`Self::with_lava_biomes`]) read their biomes at the same value.
     environment_detail: u8,
     codes: Arc<[u8]>,
-    tail: Arc<[u8]>,
+    /// Uncompressed runtime grass tail (~53 MiB). For direct CASC templates (`tail_stem` = `Some`),
+    /// may be dropped during idle periods and reloaded lazily from CASC on demand.
+    tail: Mutex<Option<Arc<[u8]>>>,
+    tail_len: usize,
+    tail_stem: Option<Arc<str>>,
     wind: Arc<[u8]>,
     /// [`Self::identity`].
     identity: Arc<str>,
@@ -530,19 +543,61 @@ impl GrassTemplate {
     }
 
     fn assemble(layer_tables: Vec<u8>, environment_detail: u8, (codes, tail, wind): Parts, parts: &str, layers: &Value) -> Self {
+        Self::assemble_with_stem(layer_tables, environment_detail, (codes, tail, wind), parts, layers, None)
+    }
+
+    fn assemble_with_stem(
+        layer_tables: Vec<u8>,
+        environment_detail: u8,
+        (codes, tail, wind): Parts,
+        parts: &str,
+        layers: &Value,
+        tail_stem: Option<Arc<str>>,
+    ) -> Self {
+        let tail_len = tail.len();
         Self {
             identity: identity_of(parts, environment_detail, layers),
             parts: Arc::from(parts),
             layer_tables,
             environment_detail,
             codes,
-            tail,
+            tail: Mutex::new(Some(tail)),
+            tail_len,
+            tail_stem,
             wind,
         }
     }
 
-    pub(super) fn runtime_tail(&self) -> &Arc<[u8]> { &self.tail }
-    pub(super) fn cache_inputs(&self) -> [&[u8]; 4] { [&self.layer_tables, &self.codes, &self.tail, &self.wind] }
+    pub(super) fn tail_arc(&self) -> Result<Arc<[u8]>> {
+        if let Some(t) = self.tail.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            return Ok(t.clone());
+        }
+        let stem = self.tail_stem.as_deref().ok_or_else(|| super::WindowError("grass template tail missing".into()))?;
+        let (_, tail, _) = direct_biome_grass_parts(stem)
+            .ok_or_else(|| super::WindowError(format!("grass template reload unavailable for {stem}")))??;
+        let mut g = self.tail.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(g.get_or_insert(tail).clone())
+    }
+
+    /// Release the ~53 MiB runtime grass tail when window production is idle (direct CASC templates only).
+    /// Reloads lazily on demand if another window is produced later.
+    pub fn release_idle(&self) -> usize {
+        if self.tail_stem.is_none() {
+            return 0;
+        }
+        self.tail
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .map_or(0, |t| t.len())
+    }
+
+    pub(super) fn runtime_tail_weak(&self) -> Option<Weak<[u8]>> {
+        self.tail.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(Arc::downgrade)
+    }
+    pub(super) fn cache_input_lengths(&self) -> (&[u8], [usize; 3]) {
+        (&self.layer_tables, [self.codes.len(), self.tail_len, self.wind.len()])
+    }
 
     /// `biome`: `data/hd/env/biome/act1_outdoors.json`; `material`: folder with
     /// `runtime-grass.d12` and `source-wind.d12`. The grass layers come from the biome block of the process's
@@ -570,7 +625,14 @@ impl GrassTemplate {
         Some((|| {
             let layers = Self::biome_layers(biome_bytes, environment_detail)?;
             let layer_tables = Self::layer_tables(&layers)?;
-            Ok(Self::assemble(layer_tables, environment_detail, parts?, &direct_parts(Some(stem)), &layers))
+            Ok(Self::assemble_with_stem(
+                layer_tables,
+                environment_detail,
+                parts?,
+                &direct_parts(Some(stem)),
+                &layers,
+                Some(Arc::from(stem)),
+            ))
         })())
     }
 
@@ -594,7 +656,14 @@ impl GrassTemplate {
             && !material.join("runtime-grass.d12").is_file()
         {
             if let Some(direct) = direct_grass_parts() {
-                return Ok(Self::assemble(layer_tables, environment_detail, direct?, &direct_parts(None), &layers));
+                return Ok(Self::assemble_with_stem(
+                    layer_tables,
+                    environment_detail,
+                    direct?,
+                    &direct_parts(None),
+                    &layers,
+                    Some(Arc::from("act1_outdoors")),
+                ));
             }
         }
         // The file identities also name the parts ([`Self::identity`]).
@@ -680,12 +749,14 @@ impl GrassTemplate {
                 return Ok(None);
             }
         }
-        Ok(Some(Self::assemble(
+        let tail = self.tail_arc()?;
+        Ok(Some(Self::assemble_with_stem(
             layer_tables,
             self.environment_detail,
-            (self.codes.clone(), self.tail.clone(), self.wind.clone()),
+            (self.codes.clone(), tail, self.wind.clone()),
             &self.parts,
             &layers,
+            self.tail_stem.clone(),
         )))
     }
 
@@ -735,24 +806,39 @@ impl GrassTemplate {
     /// `grass-height-X-Z/input.d12` (D2GRASS1), written in place into the shared bytes the
     /// window holds (bank_template: exact size, no copy of a `Vec` into an `Arc`).
     pub fn input(&self, key: [i32; 2], terrain: &WindowTerrain, ring: &RingOutputs) -> Result<Arc<[u8]>> {
-        self.input_form(key, terrain, ring, ring_resident())
+        self.input_form_with(key, terrain, ring, ring_resident(), height_resident())
     }
 
     /// [`Self::input`] in a chosen form. `ring_resident`: t35/t36 keep their headers (ring extent)
     /// with 0 texel bytes; the viewer binds the window's resident terrain ring instead
     /// and CB10[3].zw is the ring origin ([`Self::constants_for`]).
     pub fn input_form(&self, key: [i32; 2], terrain: &WindowTerrain, ring: &RingOutputs, ring_resident: bool) -> Result<Arc<[u8]>> {
+        self.input_form_with(key, terrain, ring, ring_resident, false)
+    }
+
+    /// [`Self::input_form`] with optional `height_resident`: when true, t41 keeps its header
+    /// with 0 texel bytes (skipping the 20.25 MiB CPU height rasterization because the GPU height
+    /// pass provides t41).
+    pub fn input_form_with(
+        &self,
+        key: [i32; 2],
+        terrain: &WindowTerrain,
+        ring: &RingOutputs,
+        ring_resident: bool,
+        height_resident: bool,
+    ) -> Result<Arc<[u8]>> {
         if ring.resident.is_some() && !ring_resident {
             return err("b3ring: a GPU-resident terrain ring needs the ring-resident grass form (D2R_GRASS_RING_RESIDENT=0 is refused)");
         }
         // t35/t36 carry the ring in its own texel form (RGBA8 UNORM like the game, or the old
-        // RGBA32F); t41 is R32Float, 4 B/texel (bank_template A5: only .r is read).
+        // RGBA32F); t41 is R32Float, 4 B/texel (only .r is read) or 0 B when height-resident.
         let texel = ring.format.texel_bytes();
         let Some(rn) = ring.u4.get(8..12).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize) else {
             return err("ring output header");
         };
         let ring_bytes = if ring_resident { 0 } else { rn * rn * texel };
-        let bytes_len = 20 + CONSTANT_BYTES + 4 + 40 + 2 * (24 + ring_bytes) + 24 + HEIGHT_BYTES;
+        let height_bytes = if height_resident { 0 } else { HEIGHT_BYTES };
+        let bytes_len = 20 + CONSTANT_BYTES + 4 + 40 + 2 * (24 + ring_bytes) + 24 + height_bytes;
         // Zeroed: the height raster leaves no gaps, the zeroing is only the safe initialiser.
         // SAFETY: an all-zero byte slice is initialised `[u8]`.
         let mut bytes = unsafe { Arc::<[u8]>::new_zeroed_slice(bytes_len).assume_init() };
@@ -781,8 +867,10 @@ impl GrassTemplate {
                 out.extend_from_slice(&data[src..src + split]);
             }
         }
-        head(&mut out, [41, N as u32, N as u32, 1, 0, HEIGHT_BYTES as u32]);
-        height_texture(out.take(HEIGHT_BYTES), terrain, [key[0] as f64 * 10.0, key[1] as f64 * 10.0]);
+        head(&mut out, [41, N as u32, N as u32, 1, 0, height_bytes as u32]);
+        if !height_resident {
+            height_texture(out.take(HEIGHT_BYTES), terrain, [key[0] as f64 * 10.0, key[1] as f64 * 10.0]);
+        }
         if out.at != bytes_len {
             return err(format!("grass input wrote {} of {bytes_len} bytes", out.at));
         }
@@ -792,9 +880,10 @@ impl GrassTemplate {
     /// `grass-height-X-Z/runtime-grass.d12` (D2GRRUN1) with `input_path` as the
     /// host path string of the matching `input.d12`.
     pub fn runtime(&self, terrain: &WindowTerrain, input_path: &str) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.prefix_len(terrain, input_path) + self.tail.len());
+        let tail = self.tail_arc().expect("grass template tail");
+        let mut out = Vec::with_capacity(self.prefix_len(terrain, input_path) + tail.len());
         self.write_prefix(terrain, input_path, &mut out);
-        out.extend_from_slice(&self.tail);
+        out.extend_from_slice(&tail);
         out
     }
 
@@ -802,16 +891,17 @@ impl GrassTemplate {
     pub(in crate::generation) fn segmented_runtime(&self, terrain: &WindowTerrain, input_path: &str) -> Result<crate::generation::stream_source::GrassRuntimePacket> {
         let mut prefix = Vec::with_capacity(self.prefix_len(terrain, input_path));
         self.write_prefix(terrain, input_path, &mut prefix);
-        crate::generation::stream_source::GrassRuntimePacket::segmented(prefix.into(), self.tail.clone())
+        let tail = self.tail_arc()?;
+        crate::generation::stream_source::GrassRuntimePacket::segmented(prefix.into(), tail)
             .map_err(|error| super::WindowError(error.to_string()))
     }
 
-    /// deps 1209 lh-grass: the content address the runtime producer gives the template tail
+    /// The content address the runtime producer gives the template tail
     /// (the ~53 MiB blade atlas and the rest of D2GRRUN1 after the window prefix), formed from
     /// [`Self::identity`] (equal identities hold equal bytes) and the tail length instead of
     /// hashing the tail once per template per process (`snapshot.rs` `memoized_suffix_sha`).
     pub(crate) fn tail_identity(&self) -> [u8; 32] {
-        tail_identity_with(&self.identity, self.tail.len())
+        tail_identity_with(&self.identity, self.tail_len)
     }
 
     /// [`Self::segmented_runtime`] for the runtime window producer: the packet is admitted with
@@ -832,7 +922,8 @@ impl GrassTemplate {
         let mut prefix = Vec::with_capacity(self.prefix_len(terrain, input_path));
         self.write_prefix(terrain, input_path, &mut prefix);
         let prefix_id = prefix_identity_with(input_path, &self.codes, mesh, prefix.len());
-        crate::generation::stream_source::GrassRuntimePacket::segmented_hashed(prefix.into(), self.tail.clone(), prefix_id, self.tail_identity())
+        let tail = self.tail_arc()?;
+        crate::generation::stream_source::GrassRuntimePacket::segmented_hashed(prefix.into(), tail, prefix_id, self.tail_identity())
             .map_err(|error| super::WindowError(error.to_string()))
     }
 
@@ -884,14 +975,41 @@ fn ring_resident_mode(v: Option<&str>) -> bool {
     v != Some("0")
 }
 
+/// Height-resident grass inputs omit the 20.25 MiB CPU t41 height raster when the GPU height
+/// pass is active (frame grass mode or `D2R_GRASS_HEIGHT_PASS=1`), unless disabled with
+/// `D2R_GRASS_HEIGHT_RESIDENT=0` or `D2R_GRASS_RING_RESIDENT=0`.
+fn height_resident() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        height_resident_mode(
+            ring_resident(),
+            std::env::var("D2R_GRASS_FRAME").ok().as_deref(),
+            std::env::var("D2R_GRASS_HEIGHT_PASS").ok().as_deref(),
+            std::env::var("D2R_GRASS_HEIGHT_RESIDENT").ok().as_deref(),
+        )
+    })
+}
+
+fn height_resident_mode(ring: bool, frame: Option<&str>, pass: Option<&str>, opt: Option<&str>) -> bool {
+    if !ring || opt.is_some_and(|v| v.trim() == "0") {
+        return false;
+    }
+    pass.is_some_and(|v| v.trim() == "1") || frame.map_or(true, |v| v.trim() != "0")
+}
+
 #[cfg(test)]
 mod ring_resident_default_tests {
-    /// bank_template A5: ring-resident is the default; only `D2R_GRASS_RING_RESIDENT=0` turns it off.
+    /// ring-resident is the default; only `D2R_GRASS_RING_RESIDENT=0` turns it off.
     #[test]
     fn ring_resident_default_on() {
         assert!(super::ring_resident_mode(None));
         assert!(super::ring_resident_mode(Some("1")));
         assert!(!super::ring_resident_mode(Some("0")));
+        assert!(super::height_resident_mode(true, None, None, None));
+        assert!(!super::height_resident_mode(false, None, None, None));
+        assert!(!super::height_resident_mode(true, Some("0"), None, None));
+        assert!(super::height_resident_mode(true, Some("0"), Some("1"), None));
+        assert!(!super::height_resident_mode(true, None, None, Some("0")));
     }
 }
 
@@ -1032,13 +1150,13 @@ mod segmented_packet_tests {
             offset += chunk.len();
         }
         assert_eq!(offset, expected.len());
-        assert!(std::ptr::eq(packet.chunks().last().unwrap(), grass.tail.as_ref()));
+        assert!(std::ptr::eq(packet.chunks().last().unwrap(), grass.tail_arc().unwrap().as_ref()));
     }
 
     #[test]
     fn source_packets_keep_bytes_hashes_and_share_the_template_tail() {
         let grass = GrassTemplate {
-            layer_tables: vec![], environment_detail: 5, codes: vec![1, 2, 3, 4].into(), tail: vec![42; 8192].into(), wind: Arc::default(),
+            layer_tables: vec![], environment_detail: 5, codes: vec![1, 2, 3, 4].into(), tail: Mutex::new(Some(vec![42; 8192].into())), tail_len: 8192, tail_stem: None, wind: Arc::default(),
             identity: Arc::from("test"), parts: Arc::from("test"),
         };
         let terrain = WindowTerrain {
@@ -1081,7 +1199,9 @@ mod segmented_packet_tests {
                 terrain.indices.push(terrain.vertices.len() as u32);
                 terrain.vertices.push([x, 0., z, 0., 0., 0., 0.]);
             }
-            let template = GrassTemplate { codes: codes.into(), tail: Arc::from(&original[at + triangles * 24..]), layer_tables: vec![], environment_detail: 5, wind: Arc::default(), identity: Arc::from("test"), parts: Arc::from("test") };
+            let raw_tail: Arc<[u8]> = Arc::from(&original[at + triangles * 24..]);
+            let tail_len = raw_tail.len();
+            let template = GrassTemplate { codes: codes.into(), tail: Mutex::new(Some(raw_tail)), tail_len, tail_stem: None, layer_tables: vec![], environment_detail: 5, wind: Arc::default(), identity: Arc::from("test"), parts: Arc::from("test") };
             check_packet(&template, &terrain, path_label, &original);
             checked += 1;
         }
@@ -1111,22 +1231,25 @@ mod segmented_packet_tests {
         std::fs::write(dir.join("runtime-grass.d12"), runtime(&[7; 64])).unwrap();
         std::fs::write(dir.join("source-wind.d12"), [9u8; 16]).unwrap();
         let first = GrassTemplate::load(&biome, &dir).unwrap();
-        assert_eq!(&first.tail[..], &[7; 64][..]);
+        let first_tail = first.tail_arc().unwrap();
+        assert_eq!(&first_tail[..], &[7; 64][..]);
         assert_eq!(&first.codes[..], &[2, 0, 0, 0, 1, 2, 3, 0, 0, 0, 3, 4, 5][..]);
         let second = GrassTemplate::load(&biome, &dir).unwrap();
-        assert!(Arc::ptr_eq(&first.tail, &second.tail) && Arc::ptr_eq(&first.codes, &second.codes) && Arc::ptr_eq(&first.wind, &second.wind));
+        let second_tail = second.tail_arc().unwrap();
+        assert!(Arc::ptr_eq(&first_tail, &second_tail) && Arc::ptr_eq(&first.codes, &second.codes) && Arc::ptr_eq(&first.wind, &second.wind));
         assert_eq!(first.layer_tables, second.layer_tables);
 
         std::fs::write(dir.join("runtime-grass.d12"), runtime(&[8; 80])).unwrap();
         let changed = GrassTemplate::load(&biome, &dir).unwrap();
-        assert!(!Arc::ptr_eq(&first.tail, &changed.tail));
-        assert_eq!(&changed.tail[..], &[8; 80][..]);
+        let changed_tail = changed.tail_arc().unwrap();
+        assert!(!Arc::ptr_eq(&first_tail, &changed_tail));
+        assert_eq!(&changed_tail[..], &[8; 80][..]);
 
-        let tail = Arc::downgrade(&changed.tail);
-        drop((first, second, changed));
+        let tail = Arc::downgrade(&changed_tail);
+        drop((first_tail, second_tail, changed_tail, first, second, changed));
         assert!(tail.upgrade().is_none(), "the registry holds no strong reference");
         let again = GrassTemplate::load(&biome, &dir).unwrap();
-        assert_eq!(&again.tail[..], &[8; 80][..]);
+        assert_eq!(&again.tail_arc().unwrap()[..], &[8; 80][..]);
         drop(again);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1159,8 +1282,10 @@ mod segmented_packet_tests {
             })
             .collect();
         let loaded: Vec<GrassTemplate> = loads.into_iter().map(|t| t.join().unwrap()).collect();
-        assert_eq!(loaded[0].tail.len(), 4 << 20);
-        assert!(loaded.iter().all(|g| Arc::ptr_eq(&g.tail, &loaded[0].tail) && Arc::ptr_eq(&g.codes, &loaded[0].codes)));
+        let tail0 = loaded[0].tail_arc().unwrap();
+        assert_eq!(tail0.len(), 4 << 20);
+        assert!(loaded.iter().all(|g| Arc::ptr_eq(&g.tail_arc().unwrap(), &tail0) && Arc::ptr_eq(&g.codes, &loaded[0].codes)));
+        drop(tail0);
         drop(loaded);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1205,7 +1330,7 @@ mod segmented_packet_tests {
     #[test]
     fn shared_plan_grass_checks_every_bridge_layer() {
         let template = GrassTemplate {
-            layer_tables: vec![], environment_detail: 5, codes: Arc::default(), tail: Arc::default(), wind: Arc::default(),
+            layer_tables: vec![], environment_detail: 5, codes: Arc::default(), tail: Mutex::new(Some(Arc::default())), tail_len: 0, tail_stem: None, wind: Arc::default(),
             identity: Arc::from("test"), parts: Arc::from("files:a|1|2;"),
         };
         let lava = br#"{"terrainDataUltra":{"terrainLayers":[{"GrassDensity":0,"GrassWidthScale":{"x":1}},{"GrassDensity":0}]}}"#;
@@ -1243,7 +1368,7 @@ mod segmented_packet_tests {
         std::fs::write(dir.join("runtime-grass.d12"), &runtime).unwrap();
         std::fs::write(dir.join("source-wind.d12"), [9u8; 16]).unwrap();
         let [low, med, high, ultra] = [2u8, 3, 4, 5].map(|v| GrassTemplate::load_tier(&biome, &dir, v).unwrap());
-        let key = |g: &GrassTemplate| g.cache_inputs()[0].to_vec();
+        let key = |g: &GrassTemplate| g.cache_input_lengths().0.to_vec();
         // Former reader (Ultra at every value): the layer table a pre-selection Low / Med packet was keyed by.
         let former = GrassTemplate::layer_tables(&serde_json::from_slice::<Value>(&std::fs::read(&biome).unwrap()).unwrap()["terrainDataUltra"]["terrainLayers"]).unwrap();
         assert_eq!(key(&ultra), former, "Ultra reads the former block");
@@ -1251,7 +1376,8 @@ mod segmented_packet_tests {
         assert_ne!(key(&med), former);
         assert_ne!(key(&low), key(&med));
         assert_eq!(key(&high), key(&ultra), "equal blocks give equal content");
-        assert!([&low, &med, &high].iter().all(|g| Arc::ptr_eq(&g.tail, &ultra.tail) && Arc::ptr_eq(&g.codes, &ultra.codes) && Arc::ptr_eq(&g.wind, &ultra.wind)));
+        let ultra_tail = ultra.tail_arc().unwrap();
+        assert!([&low, &med, &high].iter().all(|g| Arc::ptr_eq(&g.tail_arc().unwrap(), &ultra_tail) && Arc::ptr_eq(&g.codes, &ultra.codes) && Arc::ptr_eq(&g.wind, &ultra.wind)));
         // River of Flame plans read their biome at the template's value.
         let lava = format!(r#"{{"terrainDataLow":{},"terrainDataUltra":{}}}"#, block(0.0, 0.0), block(0.7, 0.65));
         let lava_low = low.with_lava_biomes(lava.as_bytes(), None).unwrap().unwrap();
@@ -1332,13 +1458,13 @@ mod identity_tests {
 
         // The same bytes under other labels are other identities; the bytes are never read.
         let template = GrassTemplate {
-            layer_tables: vec![], environment_detail: 5, codes: Arc::default(), tail: vec![9; 64].into(), wind: Arc::default(),
+            layer_tables: vec![], environment_detail: 5, codes: Arc::default(), tail: Mutex::new(Some(vec![9; 64].into())), tail_len: 64, tail_stem: None, wind: Arc::default(),
             identity: identity_of("files:a|1|2;", 5, &layers), parts: Arc::from("files:a|1|2;"),
         };
         let lava = br#"{"terrainDataUltra":{"terrainLayers":[{"GrassDensity":0,"GrassWidthScale":{"x":1}}]}}"#;
         let plan = template.with_lava_biomes(lava, None).unwrap().unwrap();
         assert_eq!(&*plan.parts, "files:a|1|2;");
-        assert!(Arc::ptr_eq(plan.runtime_tail(), template.runtime_tail()));
+        assert!(Arc::ptr_eq(&plan.tail_arc().unwrap(), &template.tail_arc().unwrap()));
         let plan_layers = GrassTemplate::biome_layers(lava, 5).unwrap();
         assert_eq!(plan.identity(), &*identity_of("files:a|1|2;", 5, &plan_layers));
         assert_ne!(plan.identity(), template.identity());
@@ -1361,13 +1487,17 @@ mod input_identity_tests {
 
     fn template(codes: &[u8]) -> GrassTemplate {
         GrassTemplate {
-            layer_tables: vec![0; CONSTANT_BYTES], environment_detail: 5, codes: codes.into(), tail: vec![42; 4096].into(), wind: Arc::default(),
+            layer_tables: vec![0; CONSTANT_BYTES], environment_detail: 5, codes: codes.into(), tail: Mutex::new(Some(vec![42; 4096].into())), tail_len: 4096, tail_stem: None, wind: Arc::default(),
             identity: Arc::from("test-template"), parts: Arc::from("test"),
         }
     }
 
     fn ring() -> RingOutputs {
-        let h: Arc<[u8]> = vec![0; 16].into();
+        let mut raw = [0u8; 16];
+        raw[..8].copy_from_slice(b"D2TCGPU1");
+        raw[8..12].copy_from_slice(&(N as u32).to_le_bytes());
+        raw[12..16].copy_from_slice(&(N as u32).to_le_bytes());
+        let h: Arc<[u8]> = Arc::from(raw.as_slice());
         RingOutputs { u4: h.clone(), u5: h.clone(), u6: h.clone(), u7: h, format: RingFormat::Rgba8Unorm, resident: None }
     }
 
@@ -1442,6 +1572,16 @@ mod input_identity_tests {
         let mut longer = input.to_vec();
         longer.extend_from_slice(&[0; 24]);
         assert_eq!(input_identity(&longer, key, &mesh), None);
+
+        // Height-resident form omits t41 texels (57,864 B), parses cleanly, and gets a distinct identity.
+        let compact = g.input_form_with(key, &t, &ring(), true, true).unwrap();
+        assert_eq!(compact.len(), RESIDENT_HEAD);
+        let compact_id = input_identity(&compact, key, &mesh).expect("height-resident form is named");
+        assert_ne!(compact_id, id);
+        let parsed = crate::inputs::grass(&mut std::io::Cursor::new(&compact[..])).expect("inputs::grass parses height-resident");
+        let t41 = parsed.textures.iter().find(|tex| tex.slot == 41).expect("slot 41");
+        assert_eq!(t41.format, crate::inputs::Format::R32Float);
+        assert_eq!(t41.subresources[0].bytes, 0);
     }
 
     /// deps 1209 lh-grass (CPU test): the runtime prefix and tail identities are stable and change

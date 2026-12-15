@@ -648,11 +648,225 @@ pub fn direct_pvm_on() -> bool {
         && std::env::var(DIRECT_PVM_ENV).map_or(true, |v| v.trim() != "0")
 }
 
-/// Bind all wanted server object & shrine programs directly from CASC in parallel (zero `.pack` files).
-fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<String> {
-    use crate::prepared::packaging::direct::{DirectSession, bind_direct_effect_in};
+/// Defer non-portal server object & shrine direct PVM programs until first placed in the world.
+/// On by default (`D2R_OBJECT_LAZY_BIND=0` restores eager binding of all 153 object programs at startup).
+pub const LAZY_BIND_ENV: &str = "D2R_OBJECT_LAZY_BIND";
+
+pub fn lazy_bind_on() -> bool {
+    lazy_bind_mode(std::env::var(LAZY_BIND_ENV).ok().as_deref())
+}
+
+fn lazy_bind_mode(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+fn is_eager_object_key(key: &str) -> bool {
+    matches!(
+        key,
+        "1314townportal" | "chronicleportal" | "redportal_h" | "redversionportal_h" | "1314shrinecave1"
+    )
+}
+
+fn program_allowed(key: &str) -> bool {
+    !((key.ends_with("portal_h") && !red_portals_enabled())
+        || (key.starts_with("1319") && !shrines_enabled())
+        || (key == "1204forestaltar" && !forest_altar_fx_enabled())
+        || !only(key))
+}
+
+static LAZY_LIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static LAZY_FAILED: Mutex<std::collections::BTreeSet<String>> = Mutex::new(std::collections::BTreeSet::new());
+
+fn bind_one_direct_entry(
+    session: &crate::prepared::packaging::direct::DirectSession,
+    source: &str,
+    key: &str,
+    state: i32,
+    lit: bool,
+    omit_unported_env: bool,
+    use_object_host: bool,
+    base_options: &packaging::PackOptions,
+) -> (Result<std::sync::Arc<ParticleEffect>, String>, Vec<String>) {
+    use crate::prepared::packaging::direct::bind_direct_effect_in;
     use d2r_particles::pvm::{EffectInstance, InstanceConfig, SeedPolicy, SlotRule};
+    let is_shrine = key.starts_with("1319");
+    let ns = if is_shrine { "objshrine" } else { "objfx" };
+    let name = source.rsplit('/').next().unwrap_or(source);
+    let sim = InstanceConfig {
+        seed: SeedPolicy::Native { root_word: 0 },
+        slot_rule: SlotRule::ReferenceAddsSlot,
+        owner_q: Some(PACK_Q),
+        object_state: Some(state),
+        ..Default::default()
+    };
+    let spec = packaging::EffectSpec {
+        key: key.into(),
+        source: source.into(),
+        frames: 1,
+        sim: sim.clone(),
+        soft_ps: true,
+        atlas_screen_aligned: false,
+        lit,
+        withhold_capsule_quads: false,
+    };
+    let is_shrine_icon = crate::map_particles::shrinepair::pair(source);
+    let omit_unported = !is_shrine && omit_unported_env;
+    let options = packaging::PackOptions {
+        default_billboard_mode0: is_shrine_icon,
+        default_mesh_adapter: is_shrine_icon,    // Diablo_Default_Mesh for shrine overlays
+        omit_standard_mesh: omit_unported,   // Shrines keep GR2 WaterMaterial tinted via water_tint; wells omit unported Standard_Mesh
+        omit_liquid: omit_unported_env,          // Omit Diablo_Liquid.pkma on shrines & base objects
+        ..base_options.clone()
+    };
+    let mut job_lines = Vec::new();
+    // Bind effect (with exact lit -> unlit fallback as ObjectFxPrep).
+    let bound = match bind_direct_effect_in(session, &spec, &options, None, ns) {
+        Ok(e) => Ok((e, None)),
+        Err(e) if lit => {
+            let unlit = packaging::EffectSpec { key: format!("{key}-unlit"), lit: false, ..spec.clone() };
+            match bind_direct_effect_in(session, &unlit, &options, None, ns) {
+                Ok(e2) => Ok((e2, Some(e.0))),
+                Err(e2) => Err(e2.0),
+            }
+        }
+        Err(e) => Err(e.0),
+    };
+    let result = match bound {
+        Ok((e, lit_refused)) => {
+            // Zero-tick EffectInstance check to enforce exact ObjectHost + dxformdt_l2w ProbeHost parity.
+            let prog = e.direct_pvm.as_ref().map(|d| d.program.clone());
+            let inst_ok = match prog {
+                Some(program) => {
+                    if use_object_host && program_uses_dxformdt_l2w(&program) {
+                        let cfg = InstanceConfig { allow_reference_stubs: true, ..sim };
+                        match new_probe_host_object(program, cfg) {
+                            Ok(_) => Ok(Some("cast host rule (HYPOTHESIS); program uses dxformdt_l2w".into())),
+                            Err(e2) => Err(e2.0),
+                        }
+                    } else {
+                        match EffectInstance::new(program.clone(), sim.clone()) {
+                            Ok(_) => Ok(None),
+                            Err(err) if use_object_host && (err.0.contains("new_host") || err.0.contains("need allow_reference_stubs") || err.0.contains("unported particle functions") || err.0.contains("dxformdt_l2w")) => {
+                                let cfg = InstanceConfig { allow_reference_stubs: true, ..sim };
+                                match new_probe_host_object(program, cfg) {
+                                    Ok(_) => Ok(Some(format!("cast host rule (HYPOTHESIS); default host refused: {}", err.0))),
+                                    Err(e2) => Err(e2.0),
+                                }
+                            }
+                            Err(err) => Err(err.0),
+                        }
+                    }
+                }
+                None => Ok(None),
+            };
+            match inst_ok {
+                Ok(host_note) => {
+                    if let Some(why) = lit_refused {
+                        job_lines.push(format!("clientportal object effect {name} packed UNLIT ({why})"));
+                    }
+                    if let Some(why) = host_note {
+                        job_lines.push(format!("clientportal object effect {name} packed under the object host: {why}"));
+                    }
+                    job_lines.push(format!("clientportal object effect {name} loaded ({} template records, direct {ns})", e.records.len()));
+                    Ok(e)
+                }
+                Err(why) => {
+                    job_lines.push(format!("clientportal object effect {name} WITHHELD (direct: {why})"));
+                    Err(why)
+                }
+            }
+        }
+        Err(why) => {
+            if is_light_only_object_fx(source) {
+                job_lines.push(format!("clientportal object effect {name} light-only: no particle bundle (direct: {why}); its GeometryLight layers are admitted by object_lights"));
+            } else {
+                job_lines.push(format!("clientportal object effect {name} WITHHELD (direct: {why})"));
+            }
+            Err(why)
+        }
+    };
+    (result, job_lines)
+}
+
+/// Bind one server object or shrine program from [`PROGRAMS`] on demand via direct PVM.
+/// Returns `None` if `source` is not a known/allowed [`PROGRAMS`] entry.
+pub fn bind_one_direct(root: &Path, source: &str, lit: bool) -> Option<Result<std::sync::Arc<ParticleEffect>, String>> {
+    let norm = source.replace('\\', "/").to_ascii_lowercase();
+    let &(prog_source, key, state) = PROGRAMS
+        .iter()
+        .find(|&&(p, k, _)| program_allowed(k) && p.eq_ignore_ascii_case(&norm))?;
+    let legacy = root.join(".local/extracted");
+    let session = match crate::prepared::packaging::direct::DirectSession::shared(&legacy) {
+        Ok(s) => s,
+        Err(e) => return Some(Err(format!("direct session: {}", e.0))),
+    };
+    let base_options = packaging::PackOptions {
+        soft_all_records: true,
+        soft_billboards: crate::map_particles::castapi::druid::soft_billboard_on(),
+        painted_meshes: true,
+        axial_quads: true,
+        ..Default::default()
+    };
+    let omit_unported_env = std::env::var("D2R_OBJFX_OMIT_UNPORTED").map_or(true, |v| v.trim() != "0");
+    let (res, _) = bind_one_direct_entry(
+        &session,
+        prog_source,
+        key,
+        state,
+        lit,
+        omit_unported_env,
+        object_host_enabled(),
+        &base_options,
+    );
+    Some(res)
+}
+
+fn ensure_lazy_program(streamer: &mut ParticleStreamer, root: Option<&Path>, filename: &str, lines: &mut Vec<String>) {
+    if !direct_pvm_on() || !lazy_bind_on() {
+        return;
+    }
+    let cat_key = filename.replace('\\', "/").to_ascii_lowercase();
+    if streamer.catalogue.effects.contains_key(&cat_key) {
+        return;
+    }
+    if LAZY_FAILED.lock().unwrap_or_else(|p| p.into_inner()).contains(&cat_key) {
+        return;
+    }
+    let Some(root) = root else { return };
+    let lit = LAZY_LIT.load(std::sync::atomic::Ordering::Relaxed);
     let t0 = std::time::Instant::now();
+    let Some(res) = bind_one_direct(root, &cat_key, lit) else { return };
+    match res {
+        Ok(effect) => {
+            lines.push(format!(
+                "clientportal object effect {} lazy direct bind ({} records) in {:.1} ms",
+                filename.rsplit('/').next().unwrap_or(filename),
+                effect.records.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            ));
+            let mut effects = streamer.catalogue.effects.clone();
+            effects.insert(cat_key.clone(), effect.clone());
+            streamer.catalogue = std::sync::Arc::new(Catalogue { effects });
+            crate::map_particles::cast::enqueue_lazy_effect(cat_key, effect);
+        }
+        Err(why) => {
+            LAZY_FAILED.lock().unwrap_or_else(|p| p.into_inner()).insert(cat_key);
+            lines.push(format!(
+                "clientportal object effect {} lazy direct bind WITHHELD ({why})",
+                filename.rsplit('/').next().unwrap_or(filename)
+            ));
+        }
+    }
+}
+
+/// Bind wanted server object & shrine programs directly from CASC in parallel (zero `.pack` files).
+/// With lazy binding enabled (default), only universal portals and the Act I cave shrine bind at startup;
+/// all other entries in [`PROGRAMS`] bind on demand when first placed.
+fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<String> {
+    use crate::prepared::packaging::direct::DirectSession;
+    let t0 = std::time::Instant::now();
+    LAZY_LIT.store(lit, std::sync::atomic::Ordering::Relaxed);
+    LAZY_FAILED.lock().unwrap_or_else(|p| p.into_inner()).clear();
     let legacy = root.join(".local/extracted");
     let session = match DirectSession::shared(&legacy) {
         Ok(s) => s,
@@ -667,17 +881,19 @@ fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<S
     };
     let omit_unported_env = std::env::var("D2R_OBJFX_OMIT_UNPORTED").map_or(true, |v| v.trim() != "0");
     let use_object_host = object_host_enabled();
-    let jobs: Vec<(&'static str, &'static str, i32)> = PROGRAMS
+    let lazy_active = lazy_bind_on() && std::env::var_os("D2R_OBJECT_FX_ONLY").is_none();
+    let all_allowed: Vec<(&'static str, &'static str, i32)> = PROGRAMS
         .iter()
         .copied()
-        .filter(|&(_, key, _)| {
-            !((key.ends_with("portal_h") && !red_portals_enabled())
-                || (key.starts_with("1319") && !shrines_enabled())
-                || (key == "1204forestaltar" && !forest_altar_fx_enabled())
-                || !only(key))
-        })
+        .filter(|&(_, key, _)| program_allowed(key))
         .collect();
+    let jobs: Vec<(&'static str, &'static str, i32)> = if lazy_active {
+        all_allowed.iter().copied().filter(|&(_, key, _)| is_eager_object_key(key)).collect()
+    } else {
+        all_allowed.clone()
+    };
     let total = jobs.len();
+    let deferred = all_allowed.len().saturating_sub(total);
     struct DirectJobOut {
         source: &'static str,
         key: &'static str,
@@ -695,103 +911,22 @@ fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<S
                 }
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let Some(&(source, key, state)) = jobs.get(i) else { break };
-                let is_shrine = key.starts_with("1319");
-                let ns = if is_shrine { "objshrine" } else { "objfx" };
-                let name = source.rsplit('/').next().unwrap_or(source);
-                let sim = InstanceConfig {
-                    seed: SeedPolicy::Native { root_word: 0 },
-                    slot_rule: SlotRule::ReferenceAddsSlot,
-                    owner_q: Some(PACK_Q),
-                    object_state: Some(state),
-                    ..Default::default()
-                };
-                let spec = packaging::EffectSpec {
-                    key: key.into(),
-                    source: source.into(),
-                    frames: 1,
-                    sim: sim.clone(),
-                    soft_ps: true,
-                    atlas_screen_aligned: false,
+                let (res, job_lines) = bind_one_direct_entry(
+                    &session,
+                    source,
+                    key,
+                    state,
                     lit,
-                    withhold_capsule_quads: false,
-                };
-                let is_shrine_icon = crate::map_particles::shrinepair::pair(source);
-                let omit_unported = !is_shrine && omit_unported_env;
-                let options = packaging::PackOptions {
-                    default_billboard_mode0: is_shrine_icon,
-                    default_mesh_adapter: is_shrine_icon,    // Diablo_Default_Mesh for shrine overlays
-                    omit_standard_mesh: omit_unported,   // Shrines keep GR2 WaterMaterial tinted via water_tint; wells omit unported Standard_Mesh
-                    omit_liquid: omit_unported_env,          // Omit Diablo_Liquid.pkma on shrines & base objects
-                    ..base_options.clone()
-                };
-                let mut job_lines = Vec::new();
-                // Bind effect (with exact lit -> unlit fallback as ObjectFxPrep).
-                let bound = match bind_direct_effect_in(&session, &spec, &options, None, ns) {
-                    Ok(e) => Ok((e, None)),
-                    Err(e) if lit => {
-                        let unlit = packaging::EffectSpec { key: format!("{key}-unlit"), lit: false, ..spec.clone() };
-                        match bind_direct_effect_in(&session, &unlit, &options, None, ns) {
-                            Ok(e2) => Ok((e2, Some(e.0))),
-                            Err(e2) => Err(e2.0),
-                        }
-                    }
-                    Err(e) => Err(e.0),
-                };
-                let effect = match bound {
-                    Ok((e, lit_refused)) => {
-                        // Zero-tick EffectInstance check to enforce exact ObjectHost + dxformdt_l2w ProbeHost parity.
-                        let prog = e.direct_pvm.as_ref().map(|d| d.program.clone());
-                        let inst_ok = match prog {
-                            Some(program) => {
-                                if use_object_host && program_uses_dxformdt_l2w(&program) {
-                                    let cfg = InstanceConfig { allow_reference_stubs: true, ..sim };
-                                    match new_probe_host_object(program, cfg) {
-                                        Ok(_) => Ok(Some("cast host rule (HYPOTHESIS); program uses dxformdt_l2w".into())),
-                                        Err(e2) => Err(e2.0),
-                                    }
-                                } else {
-                                    match EffectInstance::new(program.clone(), sim.clone()) {
-                                        Ok(_) => Ok(None),
-                                        Err(err) if use_object_host && (err.0.contains("new_host") || err.0.contains("need allow_reference_stubs") || err.0.contains("unported particle functions") || err.0.contains("dxformdt_l2w")) => {
-                                            let cfg = InstanceConfig { allow_reference_stubs: true, ..sim };
-                                            match new_probe_host_object(program, cfg) {
-                                                Ok(_) => Ok(Some(format!("cast host rule (HYPOTHESIS); default host refused: {}", err.0))),
-                                                Err(e2) => Err(e2.0),
-                                            }
-                                        }
-                                        Err(err) => Err(err.0),
-                                    }
-                                }
-                            }
-                            None => Ok(None),
-                        };
-                        match inst_ok {
-                            Ok(host_note) => {
-                                if let Some(why) = lit_refused {
-                                    job_lines.push(format!("clientportal object effect {name} packed UNLIT ({why})"));
-                                }
-                                if let Some(why) = host_note {
-                                    job_lines.push(format!("clientportal object effect {name} packed under the round 1319h host: {why}"));
-                                }
-                                job_lines.push(format!("clientportal object effect {name} loaded ({} template records, direct {ns})", e.records.len()));
-                                Some(e)
-                            }
-                            Err(why) => {
-                                job_lines.push(format!("clientportal object effect {name} WITHHELD (direct: {why})"));
-                                None
-                            }
-                        }
-                    }
-                    Err(why) => {
-                        if is_light_only_object_fx(source) {
-                            job_lines.push(format!("clientportal object effect {name} light-only: no particle bundle (direct: {why}); its GeometryLight layers are admitted by object_lights"));
-                        } else {
-                            job_lines.push(format!("clientportal object effect {name} WITHHELD (direct: {why})"));
-                        }
-                        None
-                    }
-                };
-                *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(DirectJobOut { source, key, effect, lines: job_lines });
+                    omit_unported_env,
+                    use_object_host,
+                    &base_options,
+                );
+                *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(DirectJobOut {
+                    source,
+                    key,
+                    effect: res.ok(),
+                    lines: job_lines,
+                });
             });
         }
     });
@@ -813,10 +948,17 @@ fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<S
             }
         }
     }
-    lines.push(format!(
-        "clientportal object effects direct: {loaded} of {total} programs bound ({templates} template records, 0 .pack files) in {:.0} ms ({DIRECT_PVM_ENV}=0: prepared .pack)",
-        t0.elapsed().as_secs_f64() * 1000.0
-    ));
+    if lazy_active {
+        lines.push(format!(
+            "clientportal object effects direct (lazy): prebound {loaded} of {total} eager programs ({templates} template records, {deferred} deferred on-demand) in {:.0} ms ({LAZY_BIND_ENV}=0: eager)",
+            t0.elapsed().as_secs_f64() * 1000.0
+        ));
+    } else {
+        lines.push(format!(
+            "clientportal object effects direct: {loaded} of {total} programs bound ({templates} template records, 0 .pack files) in {:.0} ms ({DIRECT_PVM_ENV}=0: prepared .pack)",
+            t0.elapsed().as_secs_f64() * 1000.0
+        ));
+    }
     lines
 }
 
@@ -1702,6 +1844,7 @@ pub fn frame(streamer: &mut ParticleStreamer, bound: &dyn Fn(u64) -> bool, groun
                             || p.filename.eq_ignore_ascii_case(CHRONICLE_PORTAL_FX)) => start,
                     _ => now,
                 };
+                ensure_lazy_program(streamer, root.as_deref(), &p.filename, &mut lines);
                 match streamer.spawn_dynamic(&p, owner.clone(), start) {
                     Ok(serial) => {
                         serials.push(serial);
@@ -1792,7 +1935,9 @@ fn cairn_storm_frame(
                 },
             ];
             let wanted = if storm.seq % 3 == 0 { &bolt_vfx[..] } else { &bolt_vfx[..1] };
+            let root = s.root.clone();
             for p in placements(bolt_key, "cairnstones", [0., 0., 0., 1.], wanted, [fx, fz], y) {
+                ensure_lazy_program(streamer, root.as_deref(), &p.filename, lines);
                 if let Ok(serial) = streamer.spawn_dynamic(&p, owner.clone(), now) {
                     storm.live_bolts.push((serial, now));
                 }
@@ -1848,7 +1993,9 @@ fn quest_bursts_frame(
                     hard_kill: false,
                 })
                 .collect();
+            let root = s.root.clone();
             for p in placements(b.key_seed, b.tag, [0., 0., 0., 1.], &vfx, [fx, fz], y) {
+                ensure_lazy_program(streamer, root.as_deref(), &p.filename, lines);
                 if let Ok(serial) = streamer.spawn_dynamic(&p, owner.clone(), now) {
                     b.serials.push(serial);
                 }
@@ -1951,6 +2098,7 @@ fn icons(s: &mut State, streamer: &mut ParticleStreamer, world: &Option<std::syn
         for mut p in placements(key, definition, overlay.0, &overlay.1, [fx, fz], y) {
             p.id |= ICON_ID;
             p.entity = format!("{} shrine type overlay", p.entity);
+            ensure_lazy_program(streamer, root, &p.filename, lines);
             match streamer.spawn_dynamic(&p, owner.clone(), now) {
                 Ok(serial) => {
                     serials.push(serial);
@@ -3397,5 +3545,19 @@ mod tests {
             }
         }
         assert!(changed_soft_billboards > 0, "expected town portal soft billboard records to switch to SOFT_PARTICLES=1 PS");
+    }
+
+    #[test]
+    fn lazy_bind_mode_and_eager_keys() {
+        assert!(lazy_bind_mode(None));
+        assert!(lazy_bind_mode(Some("")));
+        assert!(lazy_bind_mode(Some("1")));
+        assert!(!lazy_bind_mode(Some("0")));
+        assert!(!lazy_bind_mode(Some(" 0 ")));
+        for &(_, key, _) in &PROGRAMS[..5] {
+            assert!(is_eager_object_key(key), "expected {key} to prebind eagerly");
+        }
+        assert!(!is_eager_object_key("1319shrinehealth"));
+        assert!(!is_eager_object_key("1204wellfountain1"));
     }
 }

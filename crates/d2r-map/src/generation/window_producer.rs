@@ -415,21 +415,31 @@ pub struct LazyTerrainBase {
 }
 struct LazyTerrainBaseInner {
     repo: std::path::PathBuf,
-    slot: std::sync::OnceLock<std::result::Result<Arc<terrain_cache::BasePacket>, String>>,
+    slot: Mutex<Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>>,
 }
 impl LazyTerrainBase {
     fn new(repo: &Path) -> Self {
-        Self { inner: Arc::new(LazyTerrainBaseInner { repo: repo.to_path_buf(), slot: std::sync::OnceLock::new() }) }
+        Self { inner: Arc::new(LazyTerrainBaseInner { repo: repo.to_path_buf(), slot: Mutex::new(None) }) }
     }
     pub(crate) fn get(&self) -> Result<Arc<terrain_cache::BasePacket>> {
+        if let Some(res) = self.inner.slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            return res.clone().map_err(ProducerError::Failed);
+        }
+        let built = (|| {
+            let (bytes, identity) = terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()).map_err(|e| e.to_string())?;
+            terrain_cache::BasePacket::parse_named(bytes, identity).map(Arc::new).map_err(|e| e.to_string())
+        })();
+        let mut guard = self.inner.slot.lock().unwrap_or_else(|p| p.into_inner());
+        guard.get_or_insert(built).clone().map_err(ProducerError::Failed)
+    }
+    pub(crate) fn release_idle(&self) -> usize {
         self.inner
             .slot
-            .get_or_init(|| {
-                let (bytes, identity) = terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()).map_err(|e| e.to_string())?;
-                terrain_cache::BasePacket::parse_named(bytes, identity).map(Arc::new).map_err(|e| e.to_string())
-            })
-            .clone()
-            .map_err(ProducerError::Failed)
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .and_then(|r| r.ok())
+            .map_or(0, |b| b.byte_len())
     }
 }
 
@@ -478,6 +488,26 @@ struct SharedPipeline17Tables {
 fn pipeline17_table_cache() -> &'static Mutex<std::collections::HashMap<(std::path::PathBuf, Option<std::path::PathBuf>), SharedPipeline17Tables>> {
     static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<(std::path::PathBuf, Option<std::path::PathBuf>), SharedPipeline17Tables>>> = std::sync::OnceLock::new();
     MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Release heavy reloadable producer caches (terrain base packets, decoded mask chains,
+/// and direct grass template tails) once window production has settled or on world close.
+/// All released tables reload lazily on demand if another window is produced later.
+pub fn release_idle_caches() -> usize {
+    let tables: Vec<SharedPipeline17Tables> = pipeline17_table_cache()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let mut freed = crate::terrain_packet::release_direct_packet_cache();
+    for t in &tables {
+        freed += t.terrain_base.release_idle();
+        freed += t.terrain_bases.release_idle();
+        freed += t.masks.release_idle();
+        freed += t.window_grass.release_idle();
+    }
+    freed
 }
 
 impl ProducerInputs {

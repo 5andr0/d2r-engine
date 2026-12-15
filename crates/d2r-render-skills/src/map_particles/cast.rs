@@ -718,6 +718,200 @@ pub(crate) fn unit_overlay_plans_test(read: Read) -> Vec<(u32, std::result::Resu
     overlay_effects::plans(read)
 }
 
+/// Env switch for lazy on-demand direct PVM binding of cast/monster/overlay programs.
+/// On by default (`D2R_CAST_LAZY_BIND=0` restores eager binding of all ~476 programs at startup).
+pub const LAZY_BIND_ENV: &str = "D2R_CAST_LAZY_BIND";
+
+pub fn lazy_bind_on() -> bool {
+    lazy_bind_mode(std::env::var(LAZY_BIND_ENV).ok().as_deref())
+}
+
+fn lazy_bind_mode(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+struct LazyDirect {
+    repo: PathBuf,
+    legacy: PathBuf,
+    specs: std::collections::HashMap<
+        String,
+        (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions, String),
+    >,
+    failed: Mutex<std::collections::HashMap<String, String>>,
+}
+
+impl LazyDirect {
+    fn has_spec(&self, program: &str) -> bool {
+        let key = program.to_ascii_lowercase();
+        self.specs.contains_key(&key)
+            && !self.failed.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key)
+    }
+
+    fn bind_one(&self, program: &str) -> std::result::Result<(Arc<ParticleEffect>, Arc<NativeEffect>), String> {
+        let key = program.to_ascii_lowercase();
+        if let Some(err) = self.failed.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+            return Err(err.clone());
+        }
+        let Some((spec, opt, skill_name)) = self.specs.get(&key) else {
+            return Err(format!("{program} not in lazy direct spec table"));
+        };
+        let t0 = std::time::Instant::now();
+        let res = crate::prepared::packaging::direct::DirectSession::shared(&self.legacy)
+            .map_err(|e| format!("direct PVM session: {}", e.0))
+            .and_then(|session| {
+                crate::prepared::packaging::direct::bind_direct_effect(&session, spec, opt)
+                    .map_err(|e| format!("direct bind: {}", e.0))
+            })
+            .and_then(|e| {
+                let e = super::castapi::state::withhold_default_mesh(e, skill_name);
+                NativeEffect::load(&self.legacy, e.clone())
+                    .map(|n| (e, Arc::new(n)))
+                    .map_err(|x| format!("program bind: {x}"))
+            });
+        match res {
+            Ok((e, n)) => {
+                println!(
+                    "906 cast lazy direct bind {program} ({} records) in {:.1} ms",
+                    e.records.len(),
+                    t0.elapsed().as_secs_f64() * 1e3
+                );
+                Ok((e, n))
+            }
+            Err(err) => {
+                self.failed.lock().unwrap_or_else(|p| p.into_inner()).insert(key, err.clone());
+                Err(err)
+            }
+        }
+    }
+}
+
+static HAS_PENDING_CATALOGUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_CATALOGUE: Mutex<Vec<(String, Arc<ParticleEffect>)>> = Mutex::new(Vec::new());
+static HAS_PENDING_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_GPU: Mutex<BTreeMap<String, Arc<ParticleEffect>>> = Mutex::new(BTreeMap::new());
+static PREBOUND_CLASSES: Mutex<BTreeSet<u8>> = Mutex::new(BTreeSet::new());
+
+/// Enqueue a lazily bound `ParticleEffect` so the frame thread adds it to `ParticleStreamer::catalogue`
+/// and registers its GPU pipelines/records before the frame draws.
+pub fn enqueue_lazy_effect(key: String, effect: Arc<ParticleEffect>) {
+    PENDING_CATALOGUE.lock().unwrap_or_else(|p| p.into_inner()).push((key, effect));
+    HAS_PENDING_CATALOGUE.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// Absorb any lazily bound effects into `streamer.catalogue` and queue them for GPU registration.
+pub fn absorb_lazy_catalogue(streamer: &mut ParticleStreamer) {
+    if !HAS_PENDING_CATALOGUE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let items: Vec<(String, Arc<ParticleEffect>)> = {
+        let mut q = PENDING_CATALOGUE.lock().unwrap_or_else(|p| p.into_inner());
+        HAS_PENDING_CATALOGUE.store(false, std::sync::atomic::Ordering::Release);
+        std::mem::take(&mut *q)
+    };
+    if items.is_empty() {
+        return;
+    }
+    let mut effects = streamer.catalogue.effects.clone();
+    let mut for_gpu = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
+    for (k, e) in items {
+        effects.entry(k.clone()).or_insert_with(|| e.clone());
+        for_gpu.entry(k).or_insert(e);
+    }
+    streamer.catalogue = Arc::new(Catalogue { effects });
+    if !for_gpu.is_empty() {
+        HAS_PENDING_GPU.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Fast atomic check for pending lazily bound effects awaiting GPU pipeline registration.
+pub fn has_lazy_gpu() -> bool {
+    HAS_PENDING_GPU.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Drain pending lazily bound effects for `MapParticlesGpu::add_immediate`.
+pub fn take_lazy_gpu() -> BTreeMap<String, Arc<ParticleEffect>> {
+    if !HAS_PENDING_GPU.load(std::sync::atomic::Ordering::Acquire) {
+        return BTreeMap::new();
+    }
+    let mut g = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
+    HAS_PENDING_GPU.store(false, std::sync::atomic::Ordering::Release);
+    std::mem::take(&mut *g)
+}
+
+/// Prebind an active hero class's skills in the background when cast state is already
+/// initialized in lazy direct mode and that class has not been prebound yet.
+pub fn prebind_hero_class_if_loaded(class_id: u8) {
+    if !lazy_bind_on() {
+        return;
+    }
+    let lazy = {
+        let Ok(g) = STATE.lock() else { return };
+        let Some(state) = g.as_ref() else { return };
+        state.lazy.clone()
+    };
+    let Some(lazy) = lazy else { return };
+    {
+        let mut seen = PREBOUND_CLASSES.lock().unwrap_or_else(|p| p.into_inner());
+        if !seen.insert(class_id) {
+            return;
+        }
+    }
+    let repo = lazy.repo.clone();
+    let _ = std::thread::Builder::new().name("cast-prebind-class".into()).spawn(move || {
+        let Ok(code) = super::particle_gpu::classpre::hero_code(&repo, class_id) else { return };
+        let own = own_class(&repo, &code);
+        if own.is_empty() {
+            return;
+        }
+        let todo: Vec<String> = {
+            let Ok(g) = STATE.lock() else { return };
+            let Some(state) = g.as_ref() else { return };
+            let mut seen = BTreeSet::new();
+            let mut todo = Vec::new();
+            for skill in &own {
+                let Some(Ok(top)) = state.plans.get(skill) else { continue };
+                for p in top.all() {
+                    if !p.program.is_empty() && !state.effects.contains_key(&p.program) && seen.insert(p.program.clone()) {
+                        todo.push(p.program.clone());
+                    }
+                }
+                if let Some(c) = top.caster.as_ref()
+                    && !c.program.is_empty()
+                    && !state.effects.contains_key(&c.program)
+                    && seen.insert(c.program.clone())
+                {
+                    todo.push(c.program.clone());
+                }
+            }
+            todo
+        };
+        if todo.is_empty() {
+            return;
+        }
+        let mut bound = Vec::new();
+        for program in todo {
+            if d2r_assets::stop::requested() {
+                break;
+            }
+            if let Ok((pe, ne)) = lazy.bind_one(&program) {
+                bound.push((program, pe, ne));
+            }
+        }
+        if bound.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = STATE.lock()
+            && let Some(state) = g.as_mut()
+        {
+            for (program, pe, ne) in bound {
+                state.effects.entry(program.clone()).or_insert(ne);
+                enqueue_lazy_effect(program, pe);
+            }
+        }
+        crate::workers::collect_current_thread();
+    });
+}
+
 /// Start state of the module (filled by [`extend_catalogue`]): plan or missing link per admitted skill.
 /// `Clone` for the kept late load (`castspawn::keep`); the programs are shared `Arc`s.
 #[derive(Clone)]
@@ -730,6 +924,42 @@ struct State {
     announced: BTreeSet<String>,
     /// The installed missiles.txt (MissileRow per cast missile).
     missiles: Option<Arc<d2r_game::skills::Tsv>>,
+    /// Specs for programs deferred for lazy on-demand direct PVM binding.
+    lazy: Option<Arc<LazyDirect>>,
+}
+
+impl State {
+    fn has_effect_or_lazy(&self, program: &str) -> bool {
+        self.effects.contains_key(program)
+            || self.lazy.as_ref().is_some_and(|l| l.has_spec(program))
+    }
+
+    fn ensure_effect(&mut self, program: &str) -> Result<Arc<NativeEffect>> {
+        if let Some(e) = self.effects.get(program) {
+            return Ok(e.clone());
+        }
+        if let Some(lazy) = self.lazy.clone() {
+            let (pe, ne) = lazy.bind_one(program).map_err(bad)?;
+            self.effects.insert(program.to_owned(), ne.clone());
+            enqueue_lazy_effect(program.to_owned(), pe);
+            return Ok(ne);
+        }
+        Err(bad(format!("{program} not bound at start")))
+    }
+
+    fn try_ensure_lazy(&mut self, program: &str) -> Option<Arc<NativeEffect>> {
+        if let Some(e) = self.effects.get(program) {
+            return Some(e.clone());
+        }
+        let lazy = self.lazy.clone()?;
+        if !lazy.has_spec(program) {
+            return None;
+        }
+        let (pe, ne) = lazy.bind_one(program).ok()?;
+        self.effects.insert(program.to_owned(), ne.clone());
+        enqueue_lazy_effect(program.to_owned(), pe);
+        Some(ne)
+    }
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -1530,6 +1760,13 @@ pub fn extend_catalogue(cat: &mut Catalogue, repo: &Path) {
     }
 }
 
+/// Same as [`extend_catalogue`], using lazy on-demand direct PVM binding when [`lazy_bind_on`] is set.
+pub fn extend_catalogue_lazy(cat: &mut Catalogue, repo: &Path) {
+    if let Some(s) = build_phased_mode(cat, repo, None, lazy_bind_on()) {
+        install_cast_state(s);
+    }
+}
+
 /// castbg (root 12:42, P2): the cast state built off the frame thread, installed later by the frame
 /// thread ([`Pending::install`]) once the programs are in the streamer's catalogue and on the GPU.
 pub struct Pending(State);
@@ -1537,6 +1774,10 @@ impl Pending {
     /// [`extend_catalogue`] without the install: `cat` gets the programs, the state waits.
     pub fn build(cat: &mut Catalogue, repo: &Path) -> Option<Self> {
         build_cast_state(cat, repo).map(Self)
+    }
+    /// Runtime background build using lazy on-demand direct PVM binding when [`lazy_bind_on`] is set.
+    pub fn build_lazy(cat: &mut Catalogue, repo: &Path) -> Option<Self> {
+        build_phased_mode(cat, repo, None, lazy_bind_on()).map(Self)
     }
     /// clientload castclasses host check: (plan key -> castable) and the bound program keys.
     #[cfg(test)]
@@ -1584,7 +1825,8 @@ fn install_cast_state(s: State) {
 
 /// Share prepared immutable programs with independent preview instances.
 pub fn bound_effect(key: &str) -> Option<Arc<NativeEffect>> {
-    STATE.lock().ok()?.as_ref()?.effects.get(key).cloned()
+    let mut g = STATE.lock().ok()?;
+    g.as_mut()?.try_ensure_lazy(key)
 }
 
 /// The prepare pass records the actual key of the bundle shared by every plan for this source program.
@@ -1633,7 +1875,11 @@ fn cast_plan_memo_on() -> bool {
     std::env::var(CAST_PLAN_MEMO_ENV).map_or(true, |v| v.trim() != "0")
 }
 
-fn build_phased(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u32>, Deliver<'_>)>) -> Option<State> {
+fn build_phased(cat: &mut Catalogue, repo: &Path, first: Option<(&BTreeSet<u32>, Deliver<'_>)>) -> Option<State> {
+    build_phased_mode(cat, repo, first, false)
+}
+
+fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u32>, Deliver<'_>)>, lazy_direct: bool) -> Option<State> {
     let legacy = repo.join(EXTRACTED);
     let memo_on = cast_plan_memo_on();
     let read_memo = std::sync::RwLock::new(std::collections::HashMap::<String, std::result::Result<Vec<u8>, String>>::new());
@@ -1718,7 +1964,7 @@ fn build_phased(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u
         }
     }
     if crate::prepared::packaging::direct::direct_pvm_on() {
-        return build_phased_direct(cat, &legacy, plans, timelines, missiles, &read, actors_later, first, t_build, build_timings);
+        return build_phased_direct(cat, repo, &legacy, plans, timelines, missiles, &read, actors_later, first, lazy_direct, t_build, build_timings);
     }
     let (entry, actors) = std::thread::scope(|sc| {
         let actors = actors_later.then(|| sc.spawn(|| super::castapi::hydra::preload_actors(&read)));
@@ -1933,7 +2179,7 @@ fn build_phased(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u
         let ok = part.values().filter(|p| p.is_ok()).count();
         let programs = std::mem::take(&mut cat.effects);
         println!("906 cast first: the own class's {ok} of {} plans ({} programs) loaded and bound first in {:.1} s; the other {} plans follow", part.len(), programs.len(), t.elapsed().as_secs_f64(), plans.len() - part.len());
-        (*deliver)(Catalogue { effects: programs }, Pending(State { plans: part, timelines: timelines.clone(), effects: effects.clone(), announced: BTreeSet::new(), missiles: missiles.clone() }));
+        (*deliver)(Catalogue { effects: programs }, Pending(State { plans: part, timelines: timelines.clone(), effects: effects.clone(), announced: BTreeSet::new(), missiles: missiles.clone(), lazy: None }));
         let rest = |k: u32| !own(k);
         let mut ahead = ahead_of(&rest, &effects);
         if !pass(&rest, &mut ahead, &mut plans, &mut effects, cat) {
@@ -1953,7 +2199,7 @@ fn build_phased(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u
         format!("{n} {d:.0}")
     }).collect();
     println!("906 cast build phases (ms, each after the one before): {}; total {prev:.0}", line.join(", "));
-    Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles })
+    Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles, lazy: None })
 }
 
 /// Build cast plans directly in memory from `.particles`
@@ -1962,6 +2208,7 @@ fn build_phased(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u
 #[allow(clippy::too_many_arguments)]
 fn build_phased_direct(
     cat: &mut Catalogue,
+    repo: &Path,
     legacy: &Path,
     mut plans: BTreeMap<u32, std::result::Result<MissilePlan, String>>,
     timelines: Option<Value>,
@@ -1969,6 +2216,7 @@ fn build_phased_direct(
     read: &(dyn Fn(&str) -> std::result::Result<Vec<u8>, String> + Sync),
     actors_later: bool,
     mut first: Option<(&BTreeSet<u32>, Deliver<'_>)>,
+    lazy_direct: bool,
     t_build: std::time::Instant,
     mut build_timings: Vec<(&'static str, f64)>,
 ) -> Option<State> {
@@ -2012,19 +2260,19 @@ fn build_phased_direct(
         ..Default::default()
     };
     let unique: Vec<MissilePlan> = unique_programs(&ok_plans).into_iter().cloned().collect();
-    let mut job_specs: std::collections::HashMap<String, (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions)> =
+    let mut job_specs: std::collections::HashMap<String, (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions, String)> =
         std::collections::HashMap::new();
     for (spec, p) in pack_specs(&unique).into_iter().zip(&unique) {
         let opt = missile_pack_options(&spec, p, base_opt.clone());
         let opt = super::castapi::druid::armageddon_pack_options(p, &spec, opt);
         #[cfg(all(windows, feature = "map-viewer"))]
         let opt = super::castapi::revealed_missiles::fire_options(p, opt);
-        job_specs.entry(p.program.to_ascii_lowercase()).or_insert((spec, opt));
+        job_specs.entry(p.program.to_ascii_lowercase()).or_insert((spec, opt, p.skill_name.clone()));
     }
     for p in &ok_plans {
         let Some(c) = p.caster.as_ref() else { continue };
         let key = c.program.to_ascii_lowercase();
-        job_specs.entry(key).or_insert_with(|| (caster_spec(c), base_opt.clone()));
+        job_specs.entry(key).or_insert_with(|| (caster_spec(c), base_opt.clone(), p.skill_name.clone()));
     }
     lap("direct specs", &mut build_timings);
 
@@ -2045,15 +2293,15 @@ fn build_phased_direct(
             let Ok(top) = plan else { continue };
             for p in top.all() {
                 if !p.program.is_empty() && seen.insert(p.program.to_ascii_lowercase()) {
-                    if let Some((spec, opt)) = job_specs.get(&p.program.to_ascii_lowercase()) {
-                        jobs.push((p.program.clone(), spec.clone(), opt.clone(), p.skill_name.clone()));
+                    if let Some((spec, opt, skill_name)) = job_specs.get(&p.program.to_ascii_lowercase()) {
+                        jobs.push((p.program.clone(), spec.clone(), opt.clone(), skill_name.clone()));
                     }
                 }
             }
             if let Some(c) = top.caster.as_ref() {
                 if !c.program.is_empty() && seen.insert(c.program.to_ascii_lowercase()) {
-                    if let Some((spec, opt)) = job_specs.get(&c.program.to_ascii_lowercase()) {
-                        jobs.push((c.program.clone(), spec.clone(), opt.clone(), top.skill_name.clone()));
+                    if let Some((spec, opt, skill_name)) = job_specs.get(&c.program.to_ascii_lowercase()) {
+                        jobs.push((c.program.clone(), spec.clone(), opt.clone(), skill_name.clone()));
                     }
                 }
             }
@@ -2189,6 +2437,7 @@ fn build_phased_direct(
     };
 
     let all = |_: u32| true;
+    let mut lazy_out: Option<Arc<LazyDirect>> = None;
     if let Some((own_set, deliver)) = first.as_mut() {
         let t = std::time::Instant::now();
         let own = |k: u32| own_set.contains(&k);
@@ -2214,12 +2463,69 @@ fn build_phased_direct(
                 effects: effects.clone(),
                 announced: BTreeSet::new(),
                 missiles: missiles.clone(),
+                lazy: None,
             }),
         );
         let rest = |k: u32| !own(k);
         if !pass_direct(&rest, &mut plans, &mut effects, cat) {
             return None;
         }
+    } else if lazy_direct {
+        let mut eager_skills: BTreeSet<u32> = BTreeSet::new();
+        {
+            let mut seen = PREBOUND_CLASSES.lock().unwrap_or_else(|p| p.into_inner());
+            seen.clear();
+            if let Some(id) = super::castspawn::hero_class_raw() {
+                if let Ok(code) = super::particle_gpu::classpre::hero_code(repo, id) {
+                    eager_skills.extend(own_class(repo, &code));
+                    seen.insert(id);
+                }
+            }
+        }
+        // Keep vine-death programs eagerly bound so Druid liquid_ahead preloading stays intact.
+        let is_vine_death = |prog: &str| {
+            let lower = prog.to_ascii_lowercase();
+            lower.ends_with("vfx_vine_beast_death.particles")
+                || lower.ends_with("vfx_expansion_vines_death.particles")
+        };
+        for (&skill, plan) in &plans {
+            let Ok(top) = plan else { continue };
+            if crate::footprint::is_key(skill)
+                || top.all().into_iter().any(|p| is_vine_death(&p.program))
+                || top.caster.as_ref().is_some_and(|c| is_vine_death(&c.program))
+            {
+                eager_skills.insert(skill);
+            }
+        }
+        let eager = |k: u32| eager_skills.contains(&k);
+        if !pass_direct(&eager, &mut plans, &mut effects, cat) {
+            return None;
+        }
+        let total_specs = job_specs.len();
+        let deferred = total_specs.saturating_sub(effects.len());
+        lazy_out = Some(Arc::new(LazyDirect {
+            repo: repo.to_path_buf(),
+            legacy: legacy.to_path_buf(),
+            specs: job_specs,
+            failed: Mutex::new(std::collections::HashMap::new()),
+        }));
+        lap("direct binds", &mut build_timings);
+        println!(
+            "906 cast direct_pvm (lazy): prebound {} of {total_specs} programs ({total_templates} template records) in {:.2} s ({deferred} deferred on-demand; {LAZY_BIND_ENV}=0: eager)",
+            effects.len(),
+            t_direct.elapsed().as_secs_f64()
+        );
+        let mut prev = 0.0;
+        let line: Vec<String> = build_timings
+            .iter()
+            .map(|(n, ms)| {
+                let d = ms - prev;
+                prev = *ms;
+                format!("{n} {d:.0}")
+            })
+            .collect();
+        println!("906 cast build phases (ms, each after the one before): {}; total {prev:.0}", line.join(", "));
+        return Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles, lazy: lazy_out });
     } else if !pass_direct(&all, &mut plans, &mut effects, cat) {
         return None;
     }
@@ -2240,7 +2546,7 @@ fn build_phased_direct(
         })
         .collect();
     println!("906 cast build phases (ms, each after the one before): {}; total {prev:.0}", line.join(", "));
-    Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles })
+    Some(State { plans, timelines, effects, announced: BTreeSet::new(), missiles, lazy: lazy_out })
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -2514,8 +2820,8 @@ impl CastFx {
             *part = crate::runcast::Part::All;
             return Ok(caster_fx(state, &plan, c, caster.other, caster.clip_duration(&clip)?, &clip, 1)?.into_iter().collect());
         }
-        let effect = match state.effects.get(&plan.program) {
-            Some(e) => e.clone(),
+        let effect = match state.try_ensure_lazy(&plan.program) {
+            Some(e) => e,
             None => {
                 let e = catalogue.effects.get(&plan.program).ok_or_else(|| bad(format!("{} not in the catalogue", plan.program)))?;
                 let n = Arc::new(NativeEffect::load(&repo.join(EXTRACTED), e.clone())?);
@@ -2656,7 +2962,7 @@ impl CastFx {
         let subs: Vec<OrbTrack> = tracks.iter().skip(1).cloned().collect();
         let mut sub_effects = BTreeMap::new();
         for sp in plan.subs.iter().filter(|sp| matches!(sp.role, SubRole::Spiral { .. } | SubRole::EndRing { .. })) {
-            let e = state.effects.get(&sp.plan.program).cloned().ok_or_else(|| bad(format!("{} not bound at start", sp.plan.program)))?;
+            let e = state.ensure_effect(&sp.plan.program)?;
             sub_effects.insert(sp.plan.program.clone(), e);
         }
         let first = state.announced.insert(plan.program.clone());
@@ -2978,7 +3284,7 @@ impl CastFx {
             Some(Err(err)) => return Err(bad(err.clone())),
             None => return Ok(None),
         };
-        if !state.effects.contains_key(&plan.program) {
+        if !state.has_effect_or_lazy(&plan.program) {
             return Ok(None);
         }
         let unit = super::castapi::revealed_missiles::unit(missile, plan, anchor, life_s, owner, light)
@@ -3136,7 +3442,7 @@ impl CastFx {
     pub fn equipment_fx(repo: &Path, catalogue: &Catalogue, u: super::castapi::EffectUnit) -> Result<Self> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
-        if !state.effects.contains_key(&u.program) {
+        if state.try_ensure_lazy(&u.program).is_none() {
             let e = catalogue.effects.get(&u.program).ok_or_else(|| bad(format!("{} not in the catalogue", u.program)))?;
             let hitch_span = d2r_assets::hitch::span(format!("cast equipment effect load {}", u.program));
             // The program loaded off the frame thread at catalogue time (effect_preload), else inline.
@@ -3286,7 +3592,7 @@ impl CastFx {
 
     /// One castapi unit as a live instance of its bound program (index `i` of `count`).
     fn fx_of_unit(state: &mut State, u: super::castapi::EffectUnit, release: &Release, release_rel: Option<[f32; 3]>, i: usize, count: usize) -> Result<Self> {
-        let effect = state.effects.get(&u.program).cloned().ok_or_else(|| bad(format!("{} not bound at start (list it in the skill's plan)", u.program)))?;
+        let effect = state.ensure_effect(&u.program).map_err(|e| bad(format!("{e} (list it in the skill's plan)")))?;
         let first = !state.announced.contains(&u.program);
         let fx = Self::from_bound_unit(effect, u, release, release_rel, i, count, first)?;
         state.announced.insert(fx.key.clone());
@@ -4098,7 +4404,7 @@ fn caster_fx(state: &mut State, plan: &MissilePlan, c: &PendingCast, owner: Opti
 
 fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 3]; 2], life_s: f32, stage: &str, count: usize) -> Result<Option<CastFx>> {
     let Some(cp) = plan.caster.as_ref() else { return Ok(None) };
-    let effect = state.effects.get(&cp.program).cloned().ok_or_else(|| bad(format!("caster {} not bound at start", cp.program)))?;
+    let effect = state.ensure_effect(&cp.program).map_err(|e| bad(format!("caster {e}")))?;
     let facing = {
         let (dx, dz) = (target[0] - origin[0], target[2] - origin[2]);
         let l = (dx * dx + dz * dz).sqrt();
@@ -5700,8 +6006,8 @@ mod tests {
         // sampled roots local to this test instead of replacing global actors.
         let mut catalogue = Catalogue { effects: BTreeMap::new() };
         let mut state = build_phased_direct(
-            &mut catalogue, game.mirror(), BTreeMap::from([(skill, Ok(plan.clone()))]),
-            None, None, &read, false, None, std::time::Instant::now(), Vec::new(),
+            &mut catalogue, game.mirror(), game.mirror(), BTreeMap::from([(skill, Ok(plan.clone()))]),
+            None, None, &read, false, None, false, std::time::Instant::now(), Vec::new(),
         ).unwrap();
         let mut scene = ParticleStreamer::new(Arc::new(catalogue), BTreeMap::new()).unwrap();
         let origin = [1., 2., 3.];
@@ -7459,6 +7765,15 @@ mod shape_frame_tests {
             assert_eq!(prefix.len(), boundary, "frame tag moved within the cast key");
             assert!(suffix.starts_with(block.as_str()));
         }
+    }
+
+    #[test]
+    fn lazy_bind_mode_defaults_on_and_disables_on_zero() {
+        assert!(super::lazy_bind_mode(None));
+        assert!(super::lazy_bind_mode(Some("")));
+        assert!(super::lazy_bind_mode(Some("1")));
+        assert!(!super::lazy_bind_mode(Some("0")));
+        assert!(!super::lazy_bind_mode(Some(" 0 ")));
     }
 }
 

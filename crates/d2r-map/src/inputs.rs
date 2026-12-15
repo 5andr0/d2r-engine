@@ -230,11 +230,12 @@ pub fn grass<R: Read + Seek>(r: &mut R) -> Result<GrassInput> {
         // old RGBA32F (16 B/texel). t41 is R32Float (4 B/texel, bank_template A5: the CS reads only
         // .x) or the old RGBA32F. t10 is RGBA32F.
         let texels = u64::from(w) * u64::from(h);
-        // bank_template A5: a t35/t36 header with 0 bytes is ring-resident (the viewer binds the
-        // window's resident terrain ring); its descriptor says RGBA8 UNORM, the game's ring form.
+        // A t35/t36 header with 0 bytes is ring-resident (the viewer binds the window's resident
+        // terrain ring); a t41 header with 0 bytes is height-resident (the GPU height pass
+        // provides t41).
         let format = if matches!(slot, 35 | 36) && (u64::from(n) == texels * 4 || n == 0) {
             Format::Rgba8Unorm
-        } else if slot == 41 && u64::from(n) == texels * 4 {
+        } else if slot == 41 && (u64::from(n) == texels * 4 || n == 0) {
             Format::R32Float
         } else {
             Format::Rgba32Float

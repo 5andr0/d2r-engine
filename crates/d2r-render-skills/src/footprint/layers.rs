@@ -22,11 +22,25 @@
 //! Lifecycle (source.rs HOOKs): the floor worker decodes the window's ring into a pending map, the frame thread
 //! admits it with the window's floor field and drops it with the floor field.
 use std::collections::BTreeMap;
+use std::io::Read as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Ring outputs u4 / u5: 2304^2 texels over 180 HD units (terrain_cache RING_TILES 18 x 10).
 pub const RING_TEXELS: usize = 2304;
 pub const RING_SPAN: f32 = 180.0;
+const STRIP_ROWS: usize = 64;
+const STRIP_RAW: u8 = 0;
+const STRIP_ZSTD: u8 = 1;
+
+/// Enabled when an external consumer (such as footstep audio) shares this layer store so
+/// window layers are decoded even if footprint VFX are disabled.
+static SHARED_CONSUMER: AtomicBool = AtomicBool::new(false);
+
+/// Register a shared consumer (e.g. footstep audio) of the single packed terrain layer store.
+pub fn enable_shared_consumer() {
+    SHARED_CONSUMER.store(true, Ordering::Relaxed);
+}
 
 /// The ring extent of a square texel count (the default when `count` is not the square of a multiple of 18).
 fn ring_texels_of(count: usize) -> usize {
@@ -38,7 +52,8 @@ pub const QUERY_SHIFT: f32 = 1.224745;
 /// Fallback biome of windows with mixed or no biome (window producer, terrain_packet).
 pub const BASE_BIOME: &str = "act1_outdoors";
 
-/// One window's terrain layer map.
+/// One window's terrain layer map, stored as 64-row strips of 4-bit packed layer nibbles
+/// compressed with Zstd (raw 4-bit fallback if incompressible) and a lazy 1-strip decode cache.
 pub struct LayerMap {
     /// Window bounds [x0, z0, x1, z1] (HD).
     pub bounds: [f32; 4],
@@ -46,33 +61,15 @@ pub struct LayerMap {
     pub biome: String,
     /// Ring texels per axis (2304, or the switched size `terrain_cache::ring_texels`).
     n: usize,
-    /// Flat RLE byte stream across all `n` rows:
-    /// - Short run (1..=8): `((len - 1) << 4) | layer` (bit 7 clear).
-    /// - Long run (9..=2048): `[0x80 | (((len - 1) >> 8) << 4) | layer, (len - 1) & 0xFF]`.
-    runs: Box<[u8]>,
-    /// Byte offset in `runs` where each row begins (`len == n + 1`).
-    row_starts: Box<[u32]>,
+    /// Concatenated strip records: 1-byte tag (`STRIP_RAW` or `STRIP_ZSTD`) + payload.
+    strips: Box<[u8]>,
+    /// Byte offset in `strips` where each strip begins (`len == num_strips + 1`).
+    strip_starts: Box<[u32]>,
+    /// Lazily allocated 1-strip decoded 4-bit nibble cache `(strip_idx, nibbles)`.
+    cache: Mutex<Option<(usize, Box<[u8]>)>>,
 }
 
-fn push_rle_run(out: &mut Vec<u8>, layer: u8, mut count: usize) {
-    let layer = layer & 15;
-    while count > 0 {
-        let chunk = count.min(2048);
-        let enc = chunk - 1;
-        if chunk <= 8 {
-            out.push(((enc as u8) << 4) | layer);
-        } else {
-            out.push(0x80 | (((enc >> 8) as u8) << 4) | layer);
-            out.push((enc & 0xFF) as u8);
-        }
-        count -= chunk;
-    }
-}
-
-fn encode_u5_row(row_bytes: &[u8], n: usize, float: bool, out: &mut Vec<u8>) {
-    if n == 0 {
-        return;
-    }
+fn pack_u5_row_nibbles(row_bytes: &[u8], n: usize, float: bool, out: &mut Vec<u8>) {
     let layer_at = |x: usize| -> u8 {
         if float {
             let o = x * 16 + 8;
@@ -83,19 +80,48 @@ fn encode_u5_row(row_bytes: &[u8], n: usize, float: bool, out: &mut Vec<u8>) {
             row_bytes[x * 4 + 2] >> 4
         }
     };
-    let mut cur = layer_at(0);
-    let mut run_len = 1usize;
-    for x in 1..n {
-        let l = layer_at(x);
-        if l == cur {
-            run_len += 1;
-        } else {
-            push_rle_run(out, cur, run_len);
-            cur = l;
-            run_len = 1;
-        }
+    let mut x = 0usize;
+    while x + 1 < n {
+        let lo = layer_at(x) & 15;
+        let hi = layer_at(x + 1) & 15;
+        out.push(lo | (hi << 4));
+        x += 2;
     }
-    push_rle_run(out, cur, run_len);
+    if x < n {
+        out.push(layer_at(x) & 15);
+    }
+}
+
+fn finish_strip(strip_raw: &[u8], strips: &mut Vec<u8>, strip_starts: &mut Vec<u32>) -> Result<(), String> {
+    use structured_zstd::encoding::{CompressionLevel, compress_slice_to_vec};
+    let compressed = compress_slice_to_vec(strip_raw, CompressionLevel::from_level(1));
+    if compressed.len() < strip_raw.len() {
+        strips.push(STRIP_ZSTD);
+        strips.extend_from_slice(&compressed);
+    } else {
+        strips.push(STRIP_RAW);
+        strips.extend_from_slice(strip_raw);
+    }
+    strip_starts.push(u32::try_from(strips.len()).map_err(|_| "layer map strip overflow".to_string())?);
+    Ok(())
+}
+
+fn decode_strip(payload: &[u8], expected_len: usize) -> Box<[u8]> {
+    let Some((&tag, body)) = payload.split_first() else {
+        return vec![0u8; expected_len].into_boxed_slice();
+    };
+    if tag == STRIP_RAW {
+        return body.to_vec().into_boxed_slice();
+    }
+    use structured_zstd::decoding::{ContentChecksum, StreamingDecoder};
+    let mut out = Vec::with_capacity(expected_len);
+    let mut dec = StreamingDecoder::new(body);
+    dec.decoder_mut().set_content_checksum(ContentChecksum::None);
+    let _ = dec.read_to_end(&mut out);
+    if out.len() < expected_len {
+        out.resize(expected_len, 0);
+    }
+    out.into_boxed_slice()
 }
 
 impl LayerMap {
@@ -107,48 +133,66 @@ impl LayerMap {
         if texels.len() < n * row_bytes {
             return Err(format!("u5 has {} bytes, want {}", texels.len(), n * row_bytes));
         }
-        let mut runs = Vec::new();
-        let mut row_starts = Vec::with_capacity(n + 1);
-        row_starts.push(0u32);
+        let nibble_row_bytes = n.div_ceil(2);
+        let mut strips = Vec::new();
+        let mut strip_starts = Vec::with_capacity(n.div_ceil(STRIP_ROWS) + 1);
+        strip_starts.push(0u32);
+        let mut strip_buf = Vec::with_capacity(STRIP_ROWS * nibble_row_bytes);
         for y in 0..n {
             let start = y * row_bytes;
-            encode_u5_row(&texels[start..start + row_bytes], n, float, &mut runs);
-            row_starts.push(u32::try_from(runs.len()).map_err(|_| "layer map RLE overflow".to_string())?);
+            pack_u5_row_nibbles(&texels[start..start + row_bytes], n, float, &mut strip_buf);
+            if (y + 1) % STRIP_ROWS == 0 || y + 1 == n {
+                finish_strip(&strip_buf, &mut strips, &mut strip_starts)?;
+                strip_buf.clear();
+            }
         }
-        Ok(Self { bounds, biome, n, runs: runs.into_boxed_slice(), row_starts: row_starts.into_boxed_slice() })
+        Ok(Self {
+            bounds,
+            biome,
+            n,
+            strips: strips.into_boxed_slice(),
+            strip_starts: strip_starts.into_boxed_slice(),
+            cache: Mutex::new(None),
+        })
     }
 
-    /// Bytes held by the runs.
+    /// Bytes held by the compressed strips and index.
     pub fn bytes(&self) -> usize {
-        self.runs.len() + self.row_starts.len() * 4
+        self.strips.len() + self.strip_starts.len() * 4
+    }
+
+    /// Number of compressed strips stored.
+    pub fn strip_count(&self) -> usize {
+        self.strip_starts.len().saturating_sub(1)
     }
 
     /// The texel `(column, row)` and layer index the query reads for a unit at `at` (HD x, y, z).
     pub fn query(&self, at: [f32; 3]) -> ([usize; 2], u32) {
-        let t = texel_n(at, d2r_map::generation::game_ring::ring_anchor(), self.n);
-        let start = self.row_starts[t[1]] as usize;
-        let end = self.row_starts[t[1] + 1] as usize;
-        let slice = &self.runs[start..end];
-        let mut i = 0usize;
-        let mut col = 0usize;
-        let target = t[0];
-        while i < slice.len() {
-            let b0 = slice[i];
-            let layer = u32::from(b0 & 15);
-            let len = if b0 & 0x80 == 0 {
-                i += 1;
-                usize::from(b0 >> 4) + 1
-            } else {
-                let b1 = slice[i + 1];
-                i += 2;
-                ((usize::from((b0 >> 4) & 7) << 8) | usize::from(b1)) + 1
-            };
-            col += len;
-            if target < col {
-                return (t, layer);
-            }
+        self.query_with_anchor(at, d2r_map::generation::game_ring::ring_anchor())
+    }
+
+    /// [`Self::query`] using an explicit ring anchor.
+    pub fn query_with_anchor(&self, at: [f32; 3], anchor: [i32; 2]) -> ([usize; 2], u32) {
+        let t = texel_n(at, anchor, self.n);
+        let strip_idx = t[1] / STRIP_ROWS;
+        let local_row = t[1] % STRIP_ROWS;
+        let nibble_row_bytes = self.n.div_ceil(2);
+        let byte_idx = local_row * nibble_row_bytes + (t[0] >> 1);
+        let shift = (t[0] & 1) * 4;
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let needs_decode = cache.as_ref().is_none_or(|(idx, _)| *idx != strip_idx);
+        if needs_decode {
+            let start = self.strip_starts[strip_idx] as usize;
+            let end = self.strip_starts[strip_idx + 1] as usize;
+            let rows_in_strip = (self.n - strip_idx * STRIP_ROWS).min(STRIP_ROWS);
+            let decoded = decode_strip(&self.strips[start..end], rows_in_strip * nibble_row_bytes);
+            *cache = Some((strip_idx, decoded));
         }
-        (t, 0)
+        let layer = cache
+            .as_ref()
+            .and_then(|(_, buf)| buf.get(byte_idx))
+            .map_or(0, |&b| u32::from((b >> shift) & 15));
+        (t, layer)
     }
 
     /// How deep (x, z) lies inside the bounds (negative: outside).
@@ -222,15 +266,27 @@ pub fn decode_window(bounds: [f32; 4], biome: String, src: &d2r_map::renderer_pr
         return Err(format!("u5 has {} bytes, want {}", mip0.len(), width * row_bytes));
     }
     let mut row_buf = vec![0u8; row_bytes];
-    let mut runs = Vec::new();
-    let mut row_starts = Vec::with_capacity(width + 1);
-    row_starts.push(0u32);
+    let nibble_row_bytes = width.div_ceil(2);
+    let mut strips = Vec::new();
+    let mut strip_starts = Vec::with_capacity(width.div_ceil(STRIP_ROWS) + 1);
+    strip_starts.push(0u32);
+    let mut strip_buf = Vec::with_capacity(STRIP_ROWS * nibble_row_bytes);
     for y in 0..width {
         mip0.read_exact_at((y * row_bytes) as u64, &mut row_buf).map_err(|e| e.to_string())?;
-        encode_u5_row(&row_buf, width, float, &mut runs);
-        row_starts.push(u32::try_from(runs.len()).map_err(|_| "layer map RLE overflow".to_string())?);
+        pack_u5_row_nibbles(&row_buf, width, float, &mut strip_buf);
+        if (y + 1) % STRIP_ROWS == 0 || y + 1 == width {
+            finish_strip(&strip_buf, &mut strips, &mut strip_starts)?;
+            strip_buf.clear();
+        }
     }
-    Ok(LayerMap { bounds, biome, n: width, runs: runs.into_boxed_slice(), row_starts: row_starts.into_boxed_slice() })
+    Ok(LayerMap {
+        bounds,
+        biome,
+        n: width,
+        strips: strips.into_boxed_slice(),
+        strip_starts: strip_starts.into_boxed_slice(),
+        cache: Mutex::new(None),
+    })
 }
 
 /// source.rs HOOK (floor worker, after the window's height field): decode its layer map into the pending store.
@@ -241,7 +297,7 @@ pub fn decode(key: &str, bounds: [f32; 4], src: &d2r_map::renderer_prep::Rendere
 }
 
 fn read_map(key: &str, bounds: [f32; 4], src: &d2r_map::renderer_prep::RendererPrepared) -> Option<LayerMap> {
-    if !super::on() {
+    if !super::on() && !SHARED_CONSUMER.load(Ordering::Relaxed) {
         return None;
     }
     let biome = crate::world_host::plan_engines::window_biome(key).unwrap_or_else(|| BASE_BIOME.to_owned());
@@ -297,12 +353,15 @@ impl OwnedLayers {
         store().live.insert(key.to_owned(), pending.map.clone());
     }
 
-    pub fn forget(&mut self, key: &str) {
+    pub fn forget(&mut self, key: &str) -> bool {
         if let Some(mine) = self.0.remove(key) {
             let mut s = store();
             if s.live.get(key).is_some_and(|m| std::ptr::eq(mine.as_ptr(), Arc::as_ptr(m))) {
                 s.live.remove(key);
             }
+            true
+        } else {
+            false
         }
     }
 }
@@ -336,6 +395,19 @@ pub fn forget(key: &str) {
 /// Insert a live map directly (tests, and hosts without the source).
 pub fn insert(key: &str, m: LayerMap) {
     store().live.insert(key.to_owned(), Arc::new(m));
+}
+
+/// Remove a live map directly and return the compressed bytes it held.
+pub fn remove(key: &str) -> Option<usize> {
+    let mut s = store();
+    s.pending.remove(key);
+    s.live.remove(key).map(|m| m.bytes())
+}
+
+/// (live windows, live compressed bytes) held.
+pub fn live_stats() -> (usize, usize) {
+    let s = store();
+    (s.live.len(), s.live.values().map(|m| m.bytes()).sum())
 }
 
 /// The window that answers for (x, z), with its key.

@@ -102,7 +102,12 @@ pub(super) fn plans(read: Read) -> Vec<(u32, Result<MissilePlan, String>)> {
 fn plan<'a>(state: &'a super::State, catalogue: &Catalogue, id: u16) -> Option<(&'a MissilePlan, &'static OverlayAsset)> {
     let asset = connected_assets().find(|asset| asset.id == id)?;
     let plan = state.plans.get(&key(id))?.as_ref().ok()?;
-    (catalogue.effects.contains_key(&plan.program) && state.effects.contains_key(&plan.program)).then_some((plan, asset))
+    let ready = if state.lazy.is_some() {
+        state.has_effect_or_lazy(&plan.program)
+    } else {
+        catalogue.effects.contains_key(&plan.program) && state.effects.contains_key(&plan.program)
+    };
+    ready.then_some((plan, asset))
 }
 
 impl CastFx {

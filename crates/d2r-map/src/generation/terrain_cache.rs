@@ -233,6 +233,10 @@ pub struct BasePacket {
     identity: Arc<str>,
 }
 impl BasePacket {
+    /// Byte length of the retained base packet payload.
+    pub fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
     /// Parses `bytes` with a process-unique identity ([`UNIQUE_BASE`] and the base id): windows
     /// built on this instance share names, no other instance matches them. A caller that knows the
     /// source of the bytes names them with [`Self::parse_named`].
@@ -427,6 +431,11 @@ pub trait MaskChains: Send + Sync {
         let _ = path;
         None
     }
+    /// Release cached decoded mask mip chains when window production is idle.
+    /// Identities stay intact so subsequent decodes keep identical content names.
+    fn release_idle(&self) -> usize {
+        0
+    }
 }
 
 static NEXT_MASKS: AtomicU64 = AtomicU64::new(1);
@@ -485,6 +494,16 @@ impl<S: AssetSource + Send> MaskChains for SourceMasks<S> {
     }
     fn chain_identity(&self, path: &str) -> Option<Arc<str>> {
         self.ids.lock().unwrap().get(path).cloned()
+    }
+    fn release_idle(&self) -> usize {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let freed: usize = cache
+            .values()
+            .map(|chain| chain.iter().map(|lvl| lvl.rgba.len()).sum::<usize>())
+            .sum();
+        cache.clear();
+        cache.shrink_to_fit();
+        freed
     }
 }
 

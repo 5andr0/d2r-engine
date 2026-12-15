@@ -80,6 +80,7 @@ fn installed_teeth_ordinary_release_fan_hits_and_pays_once() {
         effects,
         announced: BTreeSet::new(),
         missiles: Some(Arc::new(d2r_game::skills::Tsv::parse(&missiles))),
+        lazy: None,
     });
     let mut asset_source = d2r_assets::source::ExtractedFolder::new(extracted).unwrap();
     let mut avatars = Avatars::load(&mut asset_source).unwrap();

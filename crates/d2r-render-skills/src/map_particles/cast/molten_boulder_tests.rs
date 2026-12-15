@@ -71,7 +71,7 @@ fn installed_molten_boulder_ordinary_release_moves_emits_and_hits() {
     ).unwrap();
     install_cast_state(State {
         plans: BTreeMap::from([(ID, Ok(plan))]), timelines: Some(json_of(&read, SORC_TIMELINES).unwrap()),
-        effects, announced: BTreeSet::new(), missiles: Some(Arc::new(d2r_game::skills::Tsv::parse(&missiles))),
+        effects, announced: BTreeSet::new(), missiles: Some(Arc::new(d2r_game::skills::Tsv::parse(&missiles))), lazy: None,
     });
     let mut assets = d2r_assets::source::ExtractedFolder::new(extracted).unwrap();
     let mut avatars = Avatars::load(&mut assets).unwrap();

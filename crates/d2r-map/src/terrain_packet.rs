@@ -289,6 +289,19 @@ pub fn terrain_direct_on() -> bool {
 type DirectPackets = std::collections::HashMap<(String, &'static str), (Arc<[u8]>, Arc<str>)>;
 static DIRECT_PACKET_CACHE: std::sync::OnceLock<std::sync::Mutex<DirectPackets>> = std::sync::OnceLock::new();
 
+/// Release cached process-wide direct terrain base packets (~42 MiB per biome) when window
+/// production is idle or on world close. Rebuilds lazily from CASC on demand.
+pub fn release_direct_packet_cache() -> usize {
+    let Some(map) = DIRECT_PACKET_CACHE.get() else {
+        return 0;
+    };
+    let mut g = map.lock().unwrap_or_else(|p| p.into_inner());
+    let freed: usize = g.values().map(|(bytes, _)| bytes.len()).sum();
+    g.clear();
+    g.shrink_to_fit();
+    freed
+}
+
 /// Build (or reuse from process cache) a `Form::Stored` terrain base packet directly from `gf`
 /// using parallel CASC reads (`terrain_arrays_parallel`), with zero disk writes.
 pub fn build_biome_direct(stem: &str, gf: &d2r_assets::gamefiles::GameFiles) -> Result<Arc<[u8]>> {
@@ -448,6 +461,15 @@ impl BiomeBases {
         let mut v: Vec<Arc<str>> = self.cache.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
         v.sort();
         v
+    }
+    /// Release cached biome base packets (~42 MiB each) when window production is idle.
+    /// Rebuilds lazily on demand if another window of that biome is produced later.
+    pub fn release_idle(&self) -> usize {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let freed: usize = cache.values().map(|b| b.byte_len()).sum();
+        cache.clear();
+        cache.shrink_to_fit();
+        freed
     }
     pub fn get(&self, stem: &str) -> Result<Arc<crate::generation::terrain_cache::BasePacket>> {
         self.load(stem, false)

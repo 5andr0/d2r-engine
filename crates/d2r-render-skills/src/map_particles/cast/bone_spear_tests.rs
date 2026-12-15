@@ -111,6 +111,7 @@ fn installed_bone_spear_ordinary_cast_packs_moves_contacts_and_ends() {
         effects,
         announced: BTreeSet::new(),
         missiles: Some(Arc::new(d2r_game::skills::Tsv::parse(&missiles))),
+        lazy: None,
     });
     let mut asset_source = d2r_assets::source::ExtractedFolder::new(extracted).unwrap();
     let mut avatars = Avatars::load(&mut asset_source).unwrap();

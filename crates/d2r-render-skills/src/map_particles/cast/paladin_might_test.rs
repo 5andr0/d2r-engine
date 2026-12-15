@@ -152,6 +152,7 @@ fn paladin_might_installed_attack_and_aura() {
         effects,
         announced: BTreeSet::new(),
         missiles: None,
+        lazy: None,
     });
     let catalogue = Arc::new(catalogue);
     let origin = [49., 0., 51.];

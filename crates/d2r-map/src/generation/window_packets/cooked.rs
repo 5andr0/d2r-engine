@@ -170,11 +170,11 @@ fn generated_input_identity_fields(inputs: &WindowInputs, field: &mut impl FnMut
     field(&inputs.base.global_count().to_le_bytes());
     field(cb);
     field(&len(globals));
-    let [layers, codes, tail, wind] = inputs.grass.cache_inputs();
+    let (layers, part_lens) = inputs.grass.cache_input_lengths();
     field(super::grass::GRASS_TEMPLATE_REVISION.as_bytes());
     field(layers);
-    for b in [codes, tail, wind] {
-        field(&len(b));
+    for n in part_lens {
+        field(&(n as u64).to_le_bytes());
     }
 }
 
@@ -264,6 +264,9 @@ impl StageCache {
             "D2R_FOLDER_PART_RULE",
             "D2R_FOLIAGE_OPAQUE",
             "D2R_FOLIAGE20",
+            "D2R_GRASS_FRAME",
+            "D2R_GRASS_HEIGHT_PASS",
+            "D2R_GRASS_HEIGHT_RESIDENT",
             "D2R_GRASS_RING_RESIDENT",
             "D2R_GRUNGE",
             "D2R_MISSING_MAP",
@@ -289,7 +292,7 @@ impl StageCache {
             key: key.into(),
             ring: ring.resident,
             window,
-            template: Some((Arc::from(inputs.grass.identity()), Arc::downgrade(inputs.grass.runtime_tail()))),
+            template: inputs.grass.runtime_tail_weak().map(|w| (Arc::from(inputs.grass.identity()), w)),
         })
     }
 
@@ -358,9 +361,10 @@ impl StageCache {
 
     /// [`Self::read_with_inputs`] with the time split of the read ([`ReadTiming`]).
     pub fn read_with_inputs_timed(&self, inputs: &WindowInputs) -> io::Result<(StageData, ReadTiming)> {
+        let tail = inputs.grass.tail_arc().map_err(|e| io::Error::other(e.to_string()))?;
         self.read_timed(
             crate::generation::stream_source::payload_share_enabled(),
-            Some((inputs.grass.identity(), inputs.grass.runtime_tail())),
+            Some((inputs.grass.identity(), &tail)),
         )
     }
 

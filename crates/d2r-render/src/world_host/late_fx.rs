@@ -188,7 +188,8 @@ impl LateFx {
         }
         let mut c = mp::Catalogue { effects: s.catalogue.effects.clone() };
         for (k, e) in added {
-            c.effects.entry(k).or_insert(e);
+            c.effects.entry(k.clone()).or_insert_with(|| e.clone());
+            mp::cast::enqueue_lazy_effect(k, e);
         }
         s.catalogue = Arc::new(c);
         let windows: Vec<WindowKey> = self.pending.keys().copied().collect();
@@ -212,6 +213,9 @@ impl LateFx {
 
 fn load(root: &Path, job: &Job) -> Result<Arc<ParticleEffect>, String> {
     if crate::prepared::packaging::direct::late_fx_direct_pvm_on() {
+        if let Some(res) = super::object_fx::bind_one_direct(root, &job.source, job.lit) {
+            return res;
+        }
         return crate::prepared::packaging::direct::bind_late_fx_direct(root, &job.source, &job.key(), job.owner, job.lit);
     }
     let cache = prepared::Cache::from_env().map_err(|e| e.0)?.ok_or("prepared cache disabled")?;

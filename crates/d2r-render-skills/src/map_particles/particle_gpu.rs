@@ -2539,6 +2539,82 @@ impl MapParticlesGpu {
     pub fn late_idle(&self) -> bool {
         self.late.is_none() && self.deferred.as_ref().is_none_or(|d| d.job.is_none() && d.stream.is_none())
     }
+    /// Synchronously build pipelines, textures, and records for a small batch of lazily bound
+    /// effects so they draw on the same frame without withholding. Caller must ensure [`Self::late_idle`].
+    pub fn add_immediate(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        repo: &Path,
+        effects: BTreeMap<String, Arc<ParticleEffect>>,
+        projection: &M4,
+    ) -> Result<()> {
+        if effects.is_empty() {
+            return Ok(());
+        }
+        need(self.late_idle(), "add_immediate requires idle late builder")?;
+        let compare = crate::map_terrain::depth_convention(projection)?.compare();
+        if super::liquid::ahead_on() && super::liquid::on()
+            && let Some(batch) = liquid_ahead::late_batch(&effects, super::castspawn::hero_class(), super::liquid::rest_on())
+        {
+            self.liquid.ahead(batch);
+        }
+        let base = self.pairs.len();
+        let known: Known = self.known.iter()
+            .filter(|(_, v)| self.pairs.get(v.0).is_some_and(|p| p.is_some()))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
+        let bindings: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)> = known.values()
+            .filter_map(|v| self.pairs[v.0].as_ref().map(|g| (v.0, (g.bindings.clone(), g.lit))))
+            .collect();
+        let new_known: Vec<((String, String), (usize, ParticlePass, bool, bool))> = {
+            let (unique, _) = late_unique(&effects, base, &known)?;
+            unique
+                .into_iter()
+                .enumerate()
+                .map(|(i, rec)| {
+                    (
+                        pair_key(rec),
+                        (base + i, particle_pass(rec), rec.billboard(), rec.files.contains_key("vertex-colors.d12")),
+                    )
+                })
+                .collect()
+        };
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (pairs, of_record) = late_pairs_until(&effects, repo, base, &known, &cancel)?;
+        let jobs: Vec<((String, usize), usize)> = of_record.into_iter().collect();
+        let to_build: BTreeMap<usize, ShaderPair> = pairs.into_iter().enumerate().map(|(i, p)| (base + i, p)).collect();
+        let (built, records, _images, _ms, shared) = build_deferred(
+            device,
+            queue,
+            effects,
+            jobs,
+            to_build,
+            bindings,
+            compare,
+            self.shared.clone(),
+            AheadImages::new(),
+        )
+        .map_err(bad)?;
+        self.absorb(shared);
+        if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
+            return Err(bad("lazy effect requires lit inputs unavailable on this scene"));
+        }
+        if built.iter().any(|(_, g)| g.bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))) && self.soft.is_none() {
+            return Err(bad("lazy effect requires soft depth unavailable on this scene"));
+        }
+        for (i, g) in built {
+            if self.pairs.len() <= i {
+                self.pairs.resize_with(i + 1, || None);
+            }
+            self.pairs[i] = Some(g);
+        }
+        for (k, v) in new_known {
+            self.known.entry(k).or_insert(v);
+        }
+        self.records.extend(records);
+        Ok(())
+    }
     /// castbg: `None` while the late build runs; then its result once (`Ok` = the console line).
     pub fn late_done(&mut self) -> Option<std::result::Result<String, String>> {
         if !self.late.as_ref()?.job.is_finished() {
