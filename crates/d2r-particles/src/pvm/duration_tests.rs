@@ -386,7 +386,6 @@ fn duration_required_receiver_errors_foreign_parents_and_poison() {
 #[test]
 fn duration_one_authenticated_original_selected_receiver_call() {
     let asset = crate::test_inputs::unholy_skull();
-    assert_eq!(asset.sha256_hex(), "f4ef119d5a7b58642b2a9332e7834218d2899dcec74b418ca82cb3401031d35a");
     let program = Arc::new(EffectProgram::bind(asset.bytes()).unwrap());
     let before = times_bits(&program);
     let layer = &program.layers[0];

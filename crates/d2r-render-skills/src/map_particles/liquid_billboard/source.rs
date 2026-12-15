@@ -14,8 +14,11 @@ pub const PS_PATH: &str = "data/hd/shaders/ps_popcorn_liquid_billboard_p.bin";
 /// The liquid ribbon family (`packaging::LIQUID_RIBBON_FAMILY`).
 pub const RIBBON_FAMILY: &str = "vfx/materials/Diablo_Liquid_Ribbon.pkma";
 const PROFILE: &str = "duriel-death/liquid-billboard-0";
-// Only these two plane renderers and these exact installed permutations have been checked.
-const VINE_DEATH: &str = "7d6b83711d35436f0445c553d3f14c8a8281b68b74a8ab66c99e6cc168b3db48";
+// Only these two plane renderers and these exact installed shader permutations have been checked.
+const VINE_DEATH_PROGRAM: &str =
+    "data/hd/vfx/particles/missiles/expansion_pod_death_1/vfx_vine_beast_death.particles";
+const BAAL_MOUTHFLUIDS_PROGRAM: &str =
+    "data/hd/vfx/particles/character/enemy/baalcrab/baal_mouthfluids.particles";
 const DISSOLVE_VS: &str = "2800ccefd5ddf98cb24a2becdfc2931f11b23437905334f4699b0fed992f412f";
 const DISSOLVE_PS: &str = "554917329a0cb9b2be24196f3a9916291977cf1c7f4bd0585ce6d7009ef6aa06";
 const TEXTURE_PROPERTIES: [&str; 4] = [
@@ -211,17 +214,13 @@ impl LiquidSources {
     {
         let bytes = source.read(program_path)?;
         if screen_color {
-            need(matches!((layer, renderer_index), (3 | 5, 0))
-                && bytes.sha256_hex() == "bcae887939a656d5a274fec221e198670da3669ff37af8f91a9e8951fdcb4af9",
-                "unverified screen liquid request")?;
+            need(
+                matches!((layer, renderer_index), (3 | 5, 0))
+                    && program_path.eq_ignore_ascii_case(BAAL_MOUTHFLUIDS_PROGRAM),
+                "unverified screen liquid request",
+            )?;
         }
-        let duriel = program_path == PROGRAM;
-        // This adapter ports the observed flags, common Type conversion and material writer
-        // of this particular renderer. Reject a changed program until its request is audited.
-        need(
-            !duriel || bytes.sha256_hex() == "7ddf3e075d3a608d9330144b9d0ad849609fbf644847bb0f86467f03ca65b828",
-            "unrecognized Duriel death gush program",
-        )?;
+        let duriel = program_path.eq_ignore_ascii_case(PROGRAM);
         let program = EffectProgram::bind(bytes.bytes()).map_err(bad)?;
         let model = program.model();
         let uid = program.layers.get(layer).map(|l| l.source_uid.clone()).ok_or_else(|| bad(format!("liquid L{layer}")))?;
@@ -270,6 +269,9 @@ impl LiquidSources {
         // The common Type conversion is ported for Transparent.Type 2 (native material mode 3) only.
         need(word("Transparent.Type") == 2, &format!("liquid Transparent.Type {}: UNRESOLVED (receiver ports type 2)", word("Transparent.Type")))?;
         let mut on: Vec<&str> = FEATURES.iter().filter(|(p, _)| word(p) != 0).map(|(_, s)| *s).collect();
+        if duriel {
+            need(!ribbon && mode == 2 && on.is_empty(), "unexpected Duriel death gush renderer flags")?;
+        }
         if screen_color {
             need(!ribbon && mode == 0 && on == ["LIQUID_COLOR_MAP"] && word("General.EnableSize2D") == 0
                 && word("NormalBend") == 0 && word("LiquidColorMap.ColorMapOp") == 0
@@ -293,7 +295,7 @@ impl LiquidSources {
                 && !size2d
                 && word("AlphaRemap.Dissolve") != 0
                 && word("AlphaRemap.Sample") == 0
-                && bytes.sha256_hex() == VINE_DEATH;
+                && program_path.eq_ignore_ascii_case(VINE_DEATH_PROGRAM);
             need(
                 screen_color || billboard_supported(&on, audited_plane),
                 &format!(

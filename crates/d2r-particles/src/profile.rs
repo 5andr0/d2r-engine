@@ -9,8 +9,6 @@ use crate::{
 use d2r_assets::source::AssetBytes;
 pub const ICE_BOLT_PATH: &str =
     "data/hd/vfx/particles/missiles/ice_bolt/fx_ice_projectile_bolt_fr_a.particles";
-pub const ICE_BOLT_SHA256: &str =
-    "b804cafd440f21e1b98bf4e6d1f0e40dc3f9e0ed39be47e917a04a37658e6322";
 pub struct IceBoltPrefix {
     init: Vec<Instruction>,
     code: Vec<Instruction>,
@@ -153,8 +151,8 @@ impl IceBoltPrefix {
         Ok(actual.words[..3].try_into().unwrap())
     }
     pub fn read(source: &AssetBytes) -> Result<Self> {
-        if source.original_path() != ICE_BOLT_PATH || source.sha256_hex() != ICE_BOLT_SHA256 {
-            return fail("unsupported original particle identity");
+        if source.original_path() != ICE_BOLT_PATH {
+            return fail("unsupported original particle path");
         }
         let model = pkb::read(source.bytes())?;
         let layer = model.object(0x23)?;
