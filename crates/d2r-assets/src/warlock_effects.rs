@@ -227,6 +227,22 @@ impl RuntimeState {
         }
     }
 
+    /// All arm Fresnel, weapon outline, and hand VFX intensities disabled (unarmed Warlock).
+    pub fn disabled() -> Self {
+        Self {
+            weapon_state: 0,
+            arm_fresnel_enabled: false,
+            arm_outline_enabled: false,
+            weapon_fresnel_enabled: false,
+            weapon_outline_enabled: false,
+            hand_fresnel_alpha: 0.0,
+            hand_outline_intensity: 0.0,
+            weapon_fresnel_alpha: 0.0,
+            weapon_outline_intensity: 0.0,
+            hand_effect_value: 0.0,
+        }
+    }
+
     /// Applies one `AnimateWarlockEffect` value update for `(effect_type, part)`.
     ///
     /// Mapping:
@@ -592,6 +608,17 @@ mod tests {
         assert_eq!(rd_u32(&r16, cb2::WEAPON_STATE), 0);
         assert_eq!(rd_u32(&r16, cb2::FRESNEL_ENABLE), 0);
         assert_eq!(rd_u32(&r16, cb2::OUTLINE_ENABLE), 0);
+
+        // Unarmed Warlock (`RuntimeState::disabled()`) keeps arm Fresnel and weapon outline off.
+        let unarmed = RuntimeState::disabled();
+        write_cb2_slice(&mut r16, Some(&def), ModelRole::Arm { mask_channel: 0 }, Some(&unarmed)).unwrap();
+        assert_eq!(rd_u32(&r16, cb2::FRESNEL_ENABLE), 0);
+        assert_eq!(rd_u32(&r16, cb2::OUTLINE_ENABLE), 0);
+        assert_eq!(rd_f32(&r16, cb2::FRESNEL_ALPHA), 0.0);
+        write_cb2_slice(&mut r16, Some(&def), ModelRole::Weapon, Some(&unarmed)).unwrap();
+        assert_eq!(rd_u32(&r16, cb2::FRESNEL_ENABLE), 0);
+        assert_eq!(rd_u32(&r16, cb2::OUTLINE_ENABLE), 0);
+        assert_eq!(rd_f32(&r16, cb2::OUTLINE_INTENSITY), 0.0);
     }
 
     #[test]

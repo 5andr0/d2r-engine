@@ -4081,6 +4081,15 @@ impl PlayerActor {
     pub fn warlock_state_mut(&mut self) -> Option<&mut d2r_assets::warlock_effects::RuntimeState> {
         self.warlock_state.as_mut()
     }
+    /// Whether the Warlock right-arm Fresnel shader override should draw this frame.
+    #[cfg(feature = "map-shadow")]
+    pub(crate) fn warlock_arm_fresnel_active(&self) -> bool {
+        crate::warlock_gpu::fresnel_enabled()
+            && self
+                .warlock_state
+                .as_ref()
+                .is_none_or(|s| s.arm_fresnel_enabled && s.hand_fresnel_alpha > 0.0)
+    }
     /// The shared set (for another actor of the same look).
     pub fn shared_set(&self) -> std::sync::Arc<ActorSet> {
         self.set.clone()
@@ -5749,7 +5758,7 @@ impl PlayerActor {
         if let (Some(def), Some(wt), Some((owner, root))) = (
             self.set.warlock_effects.as_ref(),
             self.warlock_textures.as_ref(),
-            hair.filter(|_| !self.warlock_rarm_withheld && crate::warlock_gpu::fresnel_enabled()),
+            hair.filter(|_| !self.warlock_rarm_withheld && self.warlock_arm_fresnel_active()),
         ) {
             let needs_bind = self.warlock_rarm.as_ref().is_none_or(|r| r.rebinds != self.rebinds);
             if needs_bind {
@@ -5866,7 +5875,11 @@ impl PlayerActor {
     fn record_plain(&self, pass: &mut wgpu::RenderPass<'_>, trace: &mut impl bench_draw::Draws) {
         if let (Some(g), Some(off)) = (&self.gpu, self.staged) {
             #[cfg(feature = "map-shadow")]
-            if let Some(rarm) = self.warlock_rarm.as_ref().filter(|r| !r.rarm_draws.is_empty()) {
+            if let Some(rarm) = self
+                .warlock_rarm
+                .as_ref()
+                .filter(|r| !r.rarm_draws.is_empty() && self.warlock_arm_fresnel_active())
+            {
                 let mut skip = self.skin_skip.clone();
                 skip.extend(&rarm.rarm_draws);
                 g.record_body(pass, off, off, &skip, "body", trace);
