@@ -142,7 +142,7 @@ fn active_warp_hover(focus: [f32; 3], now: f64) -> Option<[f32; 2]> {
     }
     let h = WARP_HOVER.lock().ok()?.as_ref().copied()?;
     let hold = if h.live { LIVE_WARP_HOLD_S } else { warp_hover_hold() };
-    if now - h.at > hold {
+    if now < h.at || now - h.at > hold {
         return None;
     }
     if let (Some(act), Some(origin)) = (h.act_hd, super::generated::with_plan(|p| p.origin_tiles)) {
@@ -987,5 +987,17 @@ mod tests {
         assert_eq!(select_warp_highlight_meshes(&wd, [344.0, 309.0]), BTreeSet::from([6usize]));
         // Far away from any doorway: highlights nothing!
         assert!(select_warp_highlight_meshes(&wd, [900.0, 900.0]).is_empty());
+    }
+
+    #[test]
+    fn warp_hover_expires_on_session_clock_wrap_and_clears_idempotently() {
+        clear_warp_hover();
+        hover_warp_live([10.0, 20.0], None, 120.0);
+        assert_eq!(active_warp_hover([100.0, 0.0, 200.0], 121.0), Some([110.0, 220.0]));
+        // World clock restarted at 0.0 in the next session: stale timestamp must not match.
+        assert_eq!(active_warp_hover([100.0, 0.0, 200.0], 0.5), None);
+        clear_warp_hover();
+        clear_warp_hover();
+        assert_eq!(active_warp_hover([100.0, 0.0, 200.0], 121.0), None);
     }
 }

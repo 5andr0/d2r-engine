@@ -73,6 +73,10 @@ impl HostScope {
 impl Drop for HostScope {
     fn drop(&mut self) {
         let _ = self.finish_jobs();
+        #[cfg(feature = "map-viewer")]
+        if self.0 != Host::Prepare {
+            crate::world_host::scene::reset_session_render_state(crate::world_host::app_device::has_live_app_gpu());
+        }
         if self.0 != Host::World {
             PROGRAMS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             SAID.store(false, Ordering::Relaxed);

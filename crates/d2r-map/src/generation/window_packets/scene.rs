@@ -798,6 +798,7 @@ mod srccache {
     static RELEASES: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
     static EVICTS: [AtomicI64; 2] = [const { AtomicI64::new(0) }; 2];
     static LAST_USE_MS: AtomicU64 = AtomicU64::new(0);
+    static USE_EPOCH: AtomicU64 = AtomicU64::new(0);
     static SEQ: AtomicU64 = AtomicU64::new(1);
     static EVICTING: Mutex<()> = Mutex::new(());
     static RELEASED_KEYS: Mutex<Option<HashSet<(usize, String)>>> = Mutex::new(None);
@@ -836,6 +837,10 @@ mod srccache {
     }
     pub(super) fn touch() {
         LAST_USE_MS.store(now_ms(), Relaxed);
+        USE_EPOCH.fetch_add(1, Relaxed);
+    }
+    pub(super) fn use_epoch() -> u64 {
+        USE_EPOCH.load(Relaxed)
     }
     pub(super) fn count(kind: usize, bytes: i64, n: i64) {
         LIVE[2 * kind].fetch_add(bytes, Relaxed);
@@ -1010,6 +1015,12 @@ pub fn source_cache_release_now() -> usize {
 /// Live catalogue cache bytes, evictions, releases and re-reads (one line, for status output).
 pub fn source_cache_census() -> String {
     srccache::census()
+}
+/// Monotonic counter bumped whenever any catalogue cache is touched or admitted.
+/// Deferred idle-trim helpers check this before releasing secondary caches so streaming that
+/// resumed mid-delay never has its freshly populated caches dropped underneath it.
+pub fn source_cache_use_epoch() -> u64 {
+    srccache::use_epoch()
 }
 
 impl SourceCatalog {

@@ -114,6 +114,15 @@ pub fn set_cloak_of_shadows(active: bool) {
     CLOAK_OF_SHADOWS.store(active, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Resets session-scoped environment globals (`CLOAK_OF_SHADOWS` and published character shadow
+/// orientation) at a session boundary so lighting or shadow direction from one world never leaks
+/// into the lobby or the next joined game. Idempotent.
+pub fn reset_session_state() {
+    CLOAK_OF_SHADOWS.store(false, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "map-shadow")]
+    publish_character_orientation(None);
+}
+
 const CLOAK_FADE_IN_S: f32 = 0.45;
 const CLOAK_FADE_OUT_S: f32 = 0.60;
 const CLOAK_IBL_ATTENUATION: f32 = 0.80;
@@ -1093,5 +1102,23 @@ mod generated_tests {
         assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/act3_kurast_day_1.act3_day.dds");
         assert_eq!(environment.bloom_fields().unwrap(), [0.7, 1.5, 0.5, 1.0]);
         assert_eq!(environment.wind_row().unwrap(), [1.0, 0.0, 0.0, 1.5]);
+    }
+
+    #[test]
+    fn reset_session_state_clears_cloak_and_shadow_orientation_idempotently() {
+        set_cloak_of_shadows(true);
+        #[cfg(feature = "map-shadow")]
+        publish_character_orientation(Some([0.0, 0.5, 0.0, 0.866]));
+
+        reset_session_state();
+        assert!(!CLOAK_OF_SHADOWS.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(feature = "map-shadow")]
+        assert_eq!(*ORIENTATION.lock().unwrap_or_else(|e| e.into_inner()), None);
+
+        // Idempotent second call.
+        reset_session_state();
+        assert!(!CLOAK_OF_SHADOWS.load(std::sync::atomic::Ordering::Relaxed));
+        #[cfg(feature = "map-shadow")]
+        assert_eq!(*ORIENTATION.lock().unwrap_or_else(|e| e.into_inner()), None);
     }
 }

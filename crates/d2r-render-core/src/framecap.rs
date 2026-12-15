@@ -92,9 +92,7 @@ impl Pacer {
         let work = interval_ns - self.limiter_ns;
         self.debt_ns += work - period;
         if self.debt_ns > period {
-            while self.debt_ns > period {
-                self.debt_ns -= period;
-            }
+            self.debt_ns = ((self.debt_ns - 1) % period) + 1;
         }
         if self.debt_ns >= 0 {
             return None;
@@ -190,6 +188,16 @@ pub mod viewer {
             println!("906 framecap change: {}", describe(value(), t.max(0)));
         }
     }
+    /// Resets transient frame-pacing debt and interval state at a session boundary without
+    /// altering the user's configured cap or target rate. Idempotent.
+    pub fn reset() {
+        let mut c = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+        c.pacer = Pacer::default();
+        c.last = None;
+        c.frames = 0;
+        c.sum_ns = 0;
+    }
+
     /// The single call, right after the viewer's present. Paces like the original and logs the mean
     /// frame interval every [`LOG_EVERY`] frames while a cap is set.
     pub fn after_present() {
@@ -315,5 +323,35 @@ mod tests {
         }
         let mean = total / n as f64;
         assert!((mean - period).abs() < 0.02 * period, "mean {mean} period {period}");
+    }
+
+    #[test]
+    fn framecap_large_stall_drops_whole_periods_in_constant_time() {
+        let period = period_ns(300);
+        for stall in [
+            60_000_000_000_i64,
+            period * 2,
+            period * 2 + 1,
+            period * 10_000 + 123_456,
+        ] {
+            let mut p = Pacer::default();
+            assert_eq!(p.plan(stall, Some(300)), None);
+            let mut expected = stall - period;
+            if expected > period {
+                expected = ((expected - 1) % period) + 1;
+            }
+            assert!(p.debt_ns > 0 && p.debt_ns <= period, "stall {stall} debt {}", p.debt_ns);
+            assert_eq!(p.debt_ns, expected, "stall {stall}");
+        }
+    }
+
+    #[test]
+    fn viewer_reset_is_idempotent_and_preserves_configured_cap() {
+        let prev_val = viewer::value();
+        viewer::set_target(90);
+        viewer::reset();
+        viewer::reset();
+        assert_eq!(viewer::value(), prev_val);
+        viewer::set_target(0);
     }
 }

@@ -1934,8 +1934,7 @@ impl RetainedStore {
         if let Some(old)=slot.as_ref(){
             if !Arc::ptr_eq(old,&q.store){return Err("app upload store identity changed".into());}
         }else{*slot=Some(q.store.clone());}
-        q.set_eager(false);
-        q.set_pending_rounds(false);
+        q.reset_for_session();
         Ok(())
     }
     pub fn status(&self)->std::result::Result<(),String>{
@@ -2378,6 +2377,14 @@ impl UploadQueue{
     pub fn set_loading(&self,on:bool){
         self.store.loading.store(on,Ordering::Release);
         if on{self.store.start_loading_helpers();}
+    }
+    /// Clears transient per-session upload pacing flags (`eager`, `loading`, `pending_rounds`)
+    /// and restarts the idle trim timer when binding a new scene to a retained store.
+    pub fn reset_for_session(&self) {
+        self.set_eager(false);
+        self.set_loading(false);
+        self.set_pending_rounds(false);
+        self.store.restart_idle_timer();
     }
     /// Eager rounds step uploading windows, not uploaded ones (see
     /// `Store::pending_rounds`). Off by default.

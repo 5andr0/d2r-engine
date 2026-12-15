@@ -710,3 +710,11 @@ fn tcidle_pool_only_while_another_window_is_on_its_way() {
     assert!(pool_reuse(1, true) && pool_reuse(3, true), "a waiting window reuses the set");
     assert!(pool_reuse(0, false) && pool_reuse(2, false), "D2R_TC_IDLE_RELEASE=0: 928 rule");
 }
+
+#[test]
+fn resident_ring_session_release_is_idempotent_when_empty() {
+    assert_eq!(release_pending_rings(), 0);
+    assert_eq!(release_pending_rings(), 0);
+    assert_eq!(release_resident_rings(), 0);
+    assert_eq!(release_resident_rings(), 0);
+}

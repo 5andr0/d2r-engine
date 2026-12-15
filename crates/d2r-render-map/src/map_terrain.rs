@@ -547,6 +547,82 @@ pub fn path_focus(points: &[[f32; 2]], distance: f32) -> ([f32; 3], [f32; 2], bo
 }
 
 // ---------------------------------------------------------------- GPU -------
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct TerrainPipelineKey {
+    vertex_wgsl_sha256: [u8; 32],
+    pixel_wgsl_sha256: [u8; 32],
+    colour_last: bool,
+    opaque_formats: [wgpu::TextureFormat; 2],
+    depth_format: wgpu::TextureFormat,
+    shader_unchecked: bool,
+}
+
+impl TerrainPipelineKey {
+    fn from_sources(vertex_wgsl: &str, pixel_wgsl: &str, colour_last: bool, opaque_formats: [wgpu::TextureFormat; 2], depth_format: wgpu::TextureFormat, shader_unchecked: bool) -> Self {
+        let vertex_resolved = crate::shader_checks::resolve_wgsl("878 original Terrain VS+HS+DS factor-1 prefix", vertex_wgsl);
+        let pixel_resolved = crate::shader_checks::resolve_wgsl("878 original Terrain PS projection", pixel_wgsl);
+        Self {
+            vertex_wgsl_sha256: Sha256::digest(vertex_resolved.as_bytes()).into(),
+            pixel_wgsl_sha256: Sha256::digest(pixel_resolved.as_bytes()).into(),
+            colour_last,
+            opaque_formats,
+            depth_format,
+            shader_unchecked,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedTerrainPipelines {
+    vertex: wgpu::ShaderModule,
+    pipeline: wgpu::RenderPipeline,
+    depth_only: wgpu::RenderPipeline,
+    layouts: [wgpu::BindGroupLayout; 3],
+}
+
+struct TerrainPipelineCache {
+    device: wgpu::Device,
+    entries: std::collections::HashMap<TerrainPipelineKey, CachedTerrainPipelines>,
+}
+
+static TERRAIN_PIPELINE_CACHE: std::sync::Mutex<Option<TerrainPipelineCache>> = std::sync::Mutex::new(None);
+static TERRAIN_PIPELINE_CACHE_STATS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Returns `(misses, hits)` for the device-scoped `TerrainPipeline` cache.
+pub fn pipeline_cache_stats() -> (u64, u64) {
+    (
+        TERRAIN_PIPELINE_CACHE_STATS[0].load(Ordering::Relaxed),
+        TERRAIN_PIPELINE_CACHE_STATS[1].load(Ordering::Relaxed),
+    )
+}
+
+/// Drops all cached `TerrainPipeline` handles (called when the shared GPU device retires or on
+/// standalone teardown). Returns the number of cached pipeline sets released. Idempotent.
+pub fn release_pipeline_cache() -> usize {
+    let Ok(mut slot) = TERRAIN_PIPELINE_CACHE.lock() else { return 0 };
+    slot.take().map_or(0, |c| c.entries.len())
+}
+
+fn terrain_pipeline_cache_get(device: &wgpu::Device, key: &TerrainPipelineKey) -> Option<CachedTerrainPipelines> {
+    let slot = TERRAIN_PIPELINE_CACHE.lock().ok()?;
+    let hit = slot.as_ref().filter(|c| c.device == *device)?.entries.get(key).cloned();
+    TERRAIN_PIPELINE_CACHE_STATS[hit.is_some() as usize].fetch_add(1, Ordering::Relaxed);
+    hit
+}
+
+fn terrain_pipeline_cache_put(device: &wgpu::Device, key: TerrainPipelineKey, value: CachedTerrainPipelines) {
+    let Ok(mut slot) = TERRAIN_PIPELINE_CACHE.lock() else { return };
+    if slot.as_ref().is_none_or(|c| c.device != *device) {
+        *slot = Some(TerrainPipelineCache { device: device.clone(), entries: std::collections::HashMap::new() });
+    }
+    if let Some(c) = slot.as_mut() {
+        c.entries.insert(key, value);
+    }
+}
+
 /// Pipeline and window-independent bindings, created once at startup. Clone shares the wgpu
 /// handles (a binder thread binds windows with the same pipeline).
 #[derive(Clone)]
@@ -606,99 +682,135 @@ impl TerrainPipeline {
         need(device.features().contains(Self::required_features()), "BC/float32-filterable features")?;
         need(1536 % device.limits().min_uniform_buffer_offset_alignment == 0, "1536B root offset alignment")?;
         need(device.limits().max_dynamic_uniform_buffers_per_pipeline_layout >= 8, "8 dynamic bank roots")?;
+        let opaque_formats = crate::formats::opaque_formats();
+        let depth_format = scene_depth_format();
+        let cache_key = TerrainPipelineKey::from_sources(
+            &programs.vertex_wgsl,
+            &programs.pixel_wgsl,
+            last,
+            opaque_formats,
+            depth_format,
+            crate::shader_checks::unchecked(),
+        );
         let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let vertex = programs.vertex_shader(device, last)?;
-        let fragment = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor {
-            label: Some("878 original Terrain PS projection"),
-            source: wgpu::ShaderSource::Wgsl(programs.pixel_wgsl.as_str().into()),
-        });
-        let vs = wgpu::ShaderStages::VERTEX;
-        let fs = wgpu::ShaderStages::FRAGMENT;
-        let mut g1 = vec![];
-        for b in PIXEL_BINDINGS {
-            g1.push(match b {
-                0..14 => uniform_dyn(b, fs, 1536, true),
-                36 => storage(b, fs, 4),
-                37 => storage(b, fs, 1024),
-                40 => storage(b, fs, 160),
-                128 | 129 => wgpu::BindGroupLayoutEntry {
-                    binding: b,
-                    visibility: fs,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                _ => wgpu::BindGroupLayoutEntry {
-                    binding: b,
-                    visibility: fs,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: if b == 66 { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 },
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+        let cached = if let Some(hit) = terrain_pipeline_cache_get(device, &cache_key) {
+            hit
+        } else {
+            let vertex = programs.vertex_shader(device, last)?;
+            let fragment = crate::shader_checks::module(&device, wgpu::ShaderModuleDescriptor {
+                label: Some("878 original Terrain PS projection"),
+                source: wgpu::ShaderSource::Wgsl(programs.pixel_wgsl.as_str().into()),
             });
+            let vs = wgpu::ShaderStages::VERTEX;
+            let fs = wgpu::ShaderStages::FRAGMENT;
+            let mut g1 = vec![];
+            for b in PIXEL_BINDINGS {
+                g1.push(match b {
+                    0..14 => uniform_dyn(b, fs, 1536, true),
+                    36 => storage(b, fs, 4),
+                    37 => storage(b, fs, 1024),
+                    40 => storage(b, fs, 160),
+                    128 | 129 => wgpu::BindGroupLayoutEntry {
+                        binding: b,
+                        visibility: fs,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    _ => wgpu::BindGroupLayoutEntry {
+                        binding: b,
+                        visibility: fs,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: if b == 66 { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 },
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                });
+            }
+            let entries: [Vec<wgpu::BindGroupLayoutEntry>; 3] = [
+                vec![uniform_dyn(0, vs, 1536, true), uniform_dyn(3, vs, 1536, true)],
+                g1,
+                vec![storage(0, vs, 4), storage(1, vs, 4), storage(2, vs, 4), uniform(3, vs, 32)],
+            ];
+            let layouts = std::array::from_fn(|g| {
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: Some("878 Terrain exact group"),
+                    entries: &entries[g],
+                })
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("878 Terrain pipeline layout"),
+                bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1]), Some(&layouts[2])],
+                immediate_size: 0,
+            });
+            let [o0, o1] = opaque_formats;
+            let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("878 Original Terrain full source PS"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &vertex,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face: wgpu::FrontFace::Cw,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                // With the original main-opaque order the colour pass
+                // tests EQUAL without a write; otherwise the terrain prepass state
+                depth_stencil: Some(terrain_colour_depth_state_for(last)),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &fragment,
+                    entry_point: Some("main"),
+                    compilation_options: Default::default(),
+                    targets: &[target(o0), target(o1)],
+                }),
+                multiview_mask: None,
+                cache: None,
+            });
+            // The terrain prepass depth alone (the same VS module and
+            // entry as the colour pipeline, so the EQUAL colour pass meets the same depth)
+            let depth_only = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("878 Original Terrain depth (terrainlast prepass)"),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState { module: &vertex, entry_point: Some("main"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
+                depth_stencil: Some(terrain_prepass_depth_state()),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            });
+            let built = CachedTerrainPipelines { vertex, pipeline, depth_only, layouts };
+            if let Some(e) = pollster_block(scope.pop()) {
+                return Err(bad(format!("Terrain shader/pipeline validation: {e}")));
+            }
+            terrain_pipeline_cache_put(device, cache_key, built.clone());
+            // Re-open error scope for per-scene sampler/buffer creation below.
+            let per_scene_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let samplers = Self::default_samplers(device);
+            let lights = Self::empty_lights(device);
+            if let Some(e) = pollster_block(per_scene_scope.pop()) {
+                return Err(bad(format!("Terrain sampler/light validation: {e}")));
+            }
+            return Ok(Self { pipeline: built.pipeline, depth_only: built.depth_only, layouts: built.layouts, samplers, lights, vertex: built.vertex, colour_last: last });
+        };
+        let samplers = Self::default_samplers(device);
+        let lights = Self::empty_lights(device);
+        if let Some(e) = pollster_block(scope.pop()) {
+            return Err(bad(format!("Terrain shader/pipeline validation: {e}")));
         }
-        let entries: [Vec<wgpu::BindGroupLayoutEntry>; 3] = [
-            vec![uniform_dyn(0, vs, 1536, true), uniform_dyn(3, vs, 1536, true)],
-            g1,
-            vec![storage(0, vs, 4), storage(1, vs, 4), storage(2, vs, 4), uniform(3, vs, 32)],
-        ];
-        let layouts = std::array::from_fn(|g| {
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("878 Terrain exact group"),
-                entries: &entries[g],
-            })
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("878 Terrain pipeline layout"),
-            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1]), Some(&layouts[2])],
-            immediate_size: 0,
-        });
-        let [o0, o1] = crate::formats::opaque_formats();
-        let target = |format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("878 Original Terrain full source PS"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &vertex,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                buffers: &[],
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                front_face: wgpu::FrontFace::Cw,
-                cull_mode: None,
-                ..Default::default()
-            },
-            // With the original main-opaque order the colour pass
-            // tests EQUAL without a write; otherwise the terrain prepass state
-            depth_stencil: Some(terrain_colour_depth_state_for(last)),
-            multisample: Default::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &fragment,
-                entry_point: Some("main"),
-                compilation_options: Default::default(),
-                targets: &[target(o0), target(o1)],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
-        // The terrain prepass depth alone (the same VS module and
-        // entry as the colour pipeline, so the EQUAL colour pass meets the same depth)
-        let depth_only = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("878 Original Terrain depth (terrainlast prepass)"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState { module: &vertex, entry_point: Some("main"), compilation_options: Default::default(), buffers: &[] },
-            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, front_face: wgpu::FrontFace::Cw, cull_mode: None, ..Default::default() },
-            depth_stencil: Some(terrain_prepass_depth_state()),
-            multisample: Default::default(),
-            fragment: None,
-            multiview_mask: None,
-            cache: None,
-        });
-        let samplers = std::array::from_fn(|i| {
+        Ok(Self { pipeline: cached.pipeline, depth_only: cached.depth_only, layouts: cached.layouts, samplers, lights, vertex: cached.vertex, colour_last: last })
+    }
+
+    fn default_samplers(device: &wgpu::Device) -> [wgpu::Sampler; 2] {
+        std::array::from_fn(|i| {
             let a = if i == 0 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some("878 retained SourceBank45 host Terrain sampler"),
@@ -713,21 +825,20 @@ impl TerrainPipeline {
                 anisotropy_clamp: 1,
                 ..Default::default()
             })
-        });
-        // Empty Grid26 light payloads (count 0, no unit bit, zero records). 1124: t8 sized for
-        // map_lights::MAX_POINTS point records + the unit record (AUTHORED host capacity).
-        let lights = LIGHT_BUFFER_BYTES.map(|n| {
+        })
+    }
+
+    fn empty_lights(device: &wgpu::Device) -> [wgpu::Buffer; 3] {
+        // Empty Grid26 light payloads (count 0, no unit bit, zero records). t8 is sized for
+        // map_lights::MAX_POINTS point records + the unit record.
+        LIGHT_BUFFER_BYTES.map(|n| {
             device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("878 empty light grid"),
                 size: n,
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })
-        });
-        if let Some(e) = pollster_block(scope.pop()) {
-            return Err(bad(format!("Terrain shader/pipeline validation: {e}")));
-        }
-        Ok(Self { pipeline, depth_only, layouts, samplers, lights, vertex, colour_last: last })
+        })
     }
 }
 /// Minimal bounded executor for wgpu's immediately-resolving native futures.
@@ -1682,5 +1793,21 @@ mod terrain_tests {
         let mut out = vec![];
         diagnostic_srgb(&[0, 0x3c, 0, 0, 0, 0x7c, 0, 0], &mut out);
         assert_eq!(out, vec![255, 0, 255]);
+    }
+
+    #[test]
+    fn terrain_pipeline_cache_key_discriminates_inputs_and_release_is_idempotent() {
+        let fmts = [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rg16Float];
+        let depth = wgpu::TextureFormat::Depth32Float;
+        let base = TerrainPipelineKey::from_sources("vs_a", "ps_a", true, fmts, depth, false);
+        assert_eq!(base, TerrainPipelineKey::from_sources("vs_a", "ps_a", true, fmts, depth, false));
+        assert_ne!(base, TerrainPipelineKey::from_sources("vs_b", "ps_a", true, fmts, depth, false));
+        assert_ne!(base, TerrainPipelineKey::from_sources("vs_a", "ps_b", true, fmts, depth, false));
+        assert_ne!(base, TerrainPipelineKey::from_sources("vs_a", "ps_a", false, fmts, depth, false));
+        assert_ne!(base, TerrainPipelineKey::from_sources("vs_a", "ps_a", true, fmts, wgpu::TextureFormat::Depth24Plus, false));
+        assert_ne!(base, TerrainPipelineKey::from_sources("vs_a", "ps_a", true, fmts, depth, true));
+        assert_eq!(release_pipeline_cache(), 0);
+        assert_eq!(release_pipeline_cache(), 0);
+        let _ = pipeline_cache_stats();
     }
 }

@@ -2,8 +2,18 @@
 use super::scene::{Device, Health};
 use crate::map_particles::particle_gpu::imageshare::AppImages;
 use crate::map_streaming_gpu as gpu;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Number of live shared `AppGpu` instances in this process.
+/// Device-scoped pipeline and resident-ring caches remain warm across `Stage <-> World`
+/// transitions while an `AppGpu` is live and are released when the last `AppGpu` drops.
+static LIVE_APP_GPUS: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns true while a shared `AppGpu` is alive in this process.
+pub(crate) fn has_live_app_gpu() -> bool {
+    LIVE_APP_GPUS.load(Ordering::Acquire) > 0
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Host {
@@ -24,6 +34,17 @@ pub struct AppGpu {
     generation: u64,
     health: Arc<Health>,
     admission: Mutex<Admission>,
+}
+
+impl Drop for AppGpu {
+    fn drop(&mut self) {
+        if LIVE_APP_GPUS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::map_terrain::release_pipeline_cache();
+            crate::map_standard::release_pipeline_cache();
+            crate::terrain_cache_compute::release_resident_rings();
+            crate::shader_checks::clear_memo();
+        }
+    }
 }
 pub struct ImmutableRetention {
     definitions: Arc<super::object_fx::Definitions>,
@@ -367,6 +388,7 @@ fn custody(dev: Device, adapter: wgpu::Adapter) -> Result<(Arc<AppGpu>, Arc<Immu
         generation,
         admission: Default::default(),
     });
+    LIVE_APP_GPUS.fetch_add(1, Ordering::AcqRel);
     let retained = Arc::new(ImmutableRetention {
         definitions: Default::default(),
         gpu: gpu.clone(),

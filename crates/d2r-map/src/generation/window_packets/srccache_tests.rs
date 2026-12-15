@@ -78,3 +78,13 @@ fn srccache_cap_evicts_least_recently_used_then_idle_release_empties_and_counts_
     drop(caches);
     println!("{DONE}");
 }
+
+#[test]
+fn source_cache_use_epoch_advances_on_activity() {
+    let e0 = source_cache_use_epoch();
+    srccache::touch();
+    let e1 = source_cache_use_epoch();
+    assert!(e1 > e0, "touch must advance use epoch ({e0} -> {e1})");
+    srccache::touch();
+    assert!(source_cache_use_epoch() > e1);
+}

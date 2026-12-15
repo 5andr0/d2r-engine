@@ -32,6 +32,14 @@ pub fn set_live() {
     LIVE.store(true, Ordering::Relaxed);
 }
 
+/// Resets `LIVE` and clears accumulated per-window warm/hold state at a session boundary so
+/// reused window keys in the next game still wait for their caster warms. Idempotent.
+pub fn reset() {
+    LIVE.store(false, Ordering::Relaxed);
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
 fn with<R>(f: impl FnOnce(&mut CasterWait) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(CasterWait::default))
@@ -128,5 +136,18 @@ mod tests {
         assert!(l.unwrap().contains("held 1 frames / 3000 ms from frame 5 until the 3000 ms cap was reached"));
         assert!(!s.hold("48-32#foliage", "foliage", true, 401, t0 + Duration::from_millis(3016)).0, "no second hold after the cap");
         assert_eq!((s.released, s.capped), (1, 1));
+    }
+
+    #[test]
+    fn reset_clears_live_flag_and_warmed_keys_idempotently() {
+        set_live();
+        warmed("48-32");
+        reset();
+        reset();
+        assert!(!LIVE.load(Ordering::Relaxed));
+        assert!(!hold("48-32", "standard", true, 1), "loading phase before set_live does not hold");
+        set_live();
+        assert!(hold("48-32", "standard", true, 2), "reused window key holds again after reset");
+        reset();
     }
 }

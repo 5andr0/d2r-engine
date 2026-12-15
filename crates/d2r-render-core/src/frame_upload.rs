@@ -54,9 +54,17 @@ pub fn install(device: &wgpu::Device, chunk: u64) {
         max_write: 0,
     });
 }
-/// Removes the belt (later writes use `queue.write_buffer`).
+/// Removes both the frame-thread and worker staging belts (later writes use `queue.write_buffer`).
 pub fn uninstall() {
-    drop(ACTIVE.lock().unwrap().take());
+    release();
+}
+
+/// Drops both the frame-thread and particle-worker staging belts, any unsubmitted copy encoders,
+/// and their held device handles on session teardown. Safe to call repeatedly.
+pub fn release() {
+    ON_WORKER.with(|w| w.set(false));
+    drop(ACTIVE.lock().unwrap_or_else(|e| e.into_inner()).take());
+    drop(WORKER.lock().unwrap_or_else(|e| e.into_inner()).take());
 }
 
 /// Writes `data` to `target` at `offset` (see the module docs).
@@ -116,9 +124,12 @@ pub fn recall() {
 pub fn begin_frame(device: &wgpu::Device, chunk: u64) {
     let mut g = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(u) = g.as_mut() {
-        u.thread = std::thread::current().id();
-        u.paused = false;
-        return;
+        if u.device == *device && u.chunk == chunk {
+            u.thread = std::thread::current().id();
+            u.paused = false;
+            return;
+        }
+        *g = None;
     }
     drop(g);
     install(device, chunk);
@@ -149,7 +160,7 @@ pub fn pause() {
 /// `Queue::write_buffer` (a fresh staging buffer, mapped, per call) because the belt was the frame thread's only.
 pub fn begin_worker(device: &wgpu::Device, chunk: u64) {
     let mut g = WORKER.lock().unwrap_or_else(|e| e.into_inner());
-    if g.is_none() {
+    if g.as_ref().is_none_or(|u| u.device != *device || u.chunk != chunk) {
         *g = Some(FrameUploads {
             device: device.clone(),
             belt: wgpu::util::StagingBelt::new(device.clone(), chunk),
@@ -165,13 +176,14 @@ pub fn begin_worker(device: &wgpu::Device, chunk: u64) {
     drop(g);
     ON_WORKER.with(|w| w.set(true));
 }
-/// cast-stability 1212: one worker-belt write. A write larger than the chunk takes a chunk of its size rounded up
-/// to a power of two (the belt keeps every chunk it made and makes an exact-size chunk for a larger write, so
-/// growing particle writes left one unreusable chunk per new size: soak-n3 held about 1.2 GB more wgpu memory
-/// than soak-n1 at the plateau). The copy and the destination bytes are the same as `StagingBelt::write_buffer`.
+fn worker_alloc_size(len: u64, chunk: u64, pow2: bool) -> u64 {
+    if len > chunk && pow2 { len.next_power_of_two() } else { len }
+}
+/// One worker-belt write. A write larger than the chunk takes a chunk of its size rounded up
+/// to a power of two so growing particle writes reuse buckets instead of pinning exact-size chunks.
 fn worker_write(belt: &mut wgpu::util::StagingBelt, e: &mut wgpu::CommandEncoder, target: &wgpu::Buffer, offset: u64, data: &[u8], chunk: u64) {
     let len = data.len() as u64;
-    let size = if len > chunk && pow2_on() { len.next_power_of_two() } else { len };
+    let size = worker_alloc_size(len, chunk, pow2_on());
     let slice = belt.allocate(wgpu::BufferSize::new(size).unwrap(), const { wgpu::BufferSize::new(wgpu::COPY_BUFFER_ALIGNMENT).unwrap() });
     e.copy_buffer_to_buffer(slice.buffer(), slice.offset(), target, offset, len);
     let mut view = slice.get_mapped_range_mut().expect("worker belt chunk mapped");
@@ -276,7 +288,7 @@ pub fn prewarm_command_memory(device: &wgpu::Device, queue: &wgpu::Queue, encode
     serde_json::json!({"encoders": encoders, "copies_per_encoder": copies, "recorded_ms": recorded_ms, "total_ms": t0.elapsed().as_secs_f64() * 1e3, "completed": waited})
 }
 
-/// 900f: `D2R_CBWARM=encoders,copies` (default 32,16384; `0` disables).
+/// `D2R_CBWARM=encoders,copies` (default 32,16384; `0` disables).
 pub fn command_prewarm_config() -> (usize, u32) {
     match std::env::var("D2R_CBWARM") {
         Ok(v) => {
@@ -285,5 +297,35 @@ pub fn command_prewarm_config() -> (usize, u32) {
             (e, it.next().unwrap_or(16384) as u32)
         }
         Err(_) => (32, 16384),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn release_is_idempotent_and_clears_worker_flag() {
+        ON_WORKER.with(|w| w.set(true));
+        release();
+        assert!(!ON_WORKER.with(|w| w.get()));
+        assert_eq!(stats(), (0, 0));
+        assert_eq!(worker_stats(), (0, 0, 0));
+        assert!(take_commands().is_none());
+        assert!(take_encoder().is_none());
+        assert!(take_worker().is_none());
+        release();
+        uninstall();
+        assert_eq!(stats(), (0, 0));
+        assert_eq!(worker_stats(), (0, 0, 0));
+    }
+
+    #[test]
+    fn worker_alloc_rounds_oversized_writes_to_power_of_two() {
+        let chunk = 1 << 20;
+        assert_eq!(worker_alloc_size(4096, chunk, true), 4096);
+        assert_eq!(worker_alloc_size(chunk, chunk, true), chunk);
+        assert_eq!(worker_alloc_size(chunk + 4, chunk, true), 2 << 20);
+        assert_eq!(worker_alloc_size(chunk + 4, chunk, false), chunk + 4);
     }
 }

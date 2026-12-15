@@ -40,7 +40,7 @@ mod grunge_dump; // grassref hook: diagnostic grunge placement dump (G4)
 
 pub use grass::{GrassTemplate, legacy_grass_input, set_grass_material, window_grass_on};
 pub use packet::{BasePacket, Camera, Family, PacketStats, PartSkip, PartStatus, RingFormat, RingOutputs, part_census};
-pub use scene::{source_cache_census, source_cache_idle_tick, source_cache_release_now, CatalogFolder, Place, SourceCatalog, SourceCheck, WindowScene, WindowTerrain};
+pub use scene::{source_cache_census, source_cache_idle_tick, source_cache_release_now, source_cache_use_epoch, CatalogFolder, Place, SourceCatalog, SourceCheck, WindowScene, WindowTerrain};
 pub(super) use scene::model_singleflight_on;
 
 use crate::generation::model_import::ModelRoots;

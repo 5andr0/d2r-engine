@@ -192,6 +192,15 @@ pub fn take_sounds_rel() -> Vec<(String, [f32; 2], [f32; 2])> {
     CRITTER_SOUNDS.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
 }
 
+/// Clears queued critter sound/splatter cues and session-scoped focus/snapshot state at a session
+/// boundary so no audio or decal from one game leaks into the lobby or the next game. Idempotent.
+pub fn reset_session() {
+    let _ = take_sounds_rel();
+    let _ = take_splatters();
+    *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = [0.0, 0.0];
+    *NEAREST_TRAMPLEABLE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 /// External unit key of ambient critter `id`.
 pub fn critter_key(id: u32) -> u64 {
     server_key(CRITTER_SPAWN, id).expect("CRITTER_SPAWN below 2^30")
@@ -2036,7 +2045,6 @@ bunny\tcreature_rat_1\t\t\t\n";
             println!("{}: {sm_path} {:?}", sp.monstats, modes.map(|m| sp.bound_clip(m)));
         }
         assert_eq!(overrides, ["bat walk->neutral", "bug skill1->run", "chicken skill1->run"], "installed state machine bindings");
-
         // The cow renderer loads the bound clips of the level critters (+ maggot), so `drawn_clip` takes them.
         let read = |rel: &str| g.read(rel).map_err(|e| format!("{rel}: {e}"));
         let mut unique: std::collections::BTreeSet<String> =
@@ -2060,5 +2068,24 @@ bunny\tcreature_rat_1\t\t\t\n";
                 }
             }
         }
+    }
+
+    #[test]
+    fn reset_session_drains_cues_and_focus_idempotently() {
+        *FOCUS.lock().unwrap_or_else(|e| e.into_inner()) = [42.0, 99.0];
+        *NEAREST_TRAMPLEABLE.lock().unwrap_or_else(|e| e.into_inner()) = Some(("rat".into(), [10.0, 20.0]));
+        queue_sound("critter_test_cue", [45.0, 100.0]);
+        queue_splatter("data/hd/vfx/test.particles", [1.0, 0.0, 2.0], 0.5);
+
+        reset_session();
+        assert!(take_sounds_rel().is_empty());
+        assert!(take_splatters().is_empty());
+        assert_eq!(*FOCUS.lock().unwrap_or_else(|e| e.into_inner()), [0.0, 0.0]);
+        assert!(nearest_trampleable_critter().is_none());
+
+        // Idempotent second call.
+        reset_session();
+        assert!(take_sounds_rel().is_empty());
+        assert!(take_splatters().is_empty());
     }
 }

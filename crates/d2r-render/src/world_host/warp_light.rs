@@ -371,6 +371,18 @@ pub fn preload_roomtile(name: &str) {
     });
 }
 
+/// Resets active hover state and live warp-light instances at a session boundary while preserving
+/// immutable parsed room-tile definitions and bound light programs. Idempotent.
+pub fn reset_session() {
+    clear_hover();
+    if let Ok(mut g) = STATE.lock()
+        && let Some(st) = g.as_mut()
+    {
+        st.warps.clear();
+        st.said.clear();
+    }
+}
+
 /// Scene HOOK, once per frame after the object lights: runs the hovered (and recently released) warps' light
 /// programs and admits their samples. `focus`: the player's plan HD point; `floor`: unit floor height at plan HD
 /// x, z; `now`: seconds on the hover clock (`door_anim::now`). Returns the admitted point count.
@@ -381,7 +393,7 @@ pub fn lights(sources: &mut MapLightSources, focus: [f32; 3], floor: &dyn Fn(f32
     }
     let hover = HOVER.lock().ok().and_then(|g| g.clone()).filter(|h| {
         let hold = if h.live { LIVE_HOLD_S } else { HOLD_S };
-        now - h.at <= hold
+        now >= h.at && now - h.at <= hold
     });
     let plan_origin = super::generated::with_plan(|p| p.origin_tiles);
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -490,7 +502,7 @@ pub fn lights(sources: &mut MapLightSources, focus: [f32; 3], floor: &dyn Fn(f32
             }
         }
     }
-    st.warps.retain(|_, w| now - w.hovered_at <= RELEASE_S);
+    st.warps.retain(|_, w| now >= w.hovered_at && now - w.hovered_at <= RELEASE_S);
     let mut admitted = 0;
     let State { programs, warps, said, .. } = st;
     for (key, w) in warps.iter_mut() {

@@ -1407,6 +1407,8 @@ pub struct Scene {
     /// Frame at which the shared model ring filled (one console line per episode).
     pub ring_m_full_since: Option<u64>,
     pub shadow_unfitted_since: Option<u64>,
+    near_set_done: bool,
+    copy_probe_tex: Option<wgpu::Texture>,
     pub receipt: Value,
     workers: SceneWorkers,
 }
@@ -1431,6 +1433,8 @@ impl Scene {
     }
 
     pub(super) fn new_on(dev: Device, args: SceneArgs, fact_frames: (AuthoredFrame, AuthoredFrame), window_keys: &[String], preload: Option<&mut super::frontend::fx::StagePreload>, app: Option<&super::app_device::Borrowed>) -> Result<Self, Any> {
+        // Ensure the production ramp bound starts fresh for every new scene/session.
+        super::generated::NEAR_SET_DONE.store(false, std::sync::atomic::Ordering::Release);
         let render_workers = b9::WorkerFailures::default();
         let mut scene = SceneWorkers::construct(|workers| Self::build(dev, args, fact_frames, window_keys, workers, &render_workers, preload, app))
             .map_err(|cause| match render_workers.result() {
@@ -2513,6 +2517,8 @@ impl Scene {
             terrain_ring_overflow_logged: false,
             ring_m_full_since: None,
             shadow_unfitted_since: None,
+            near_set_done: false,
+            copy_probe_tex: None,
             args,
             receipt,
             workers: std::mem::take(workers),
@@ -3655,8 +3661,22 @@ impl Scene {
         if let Some(line) = d2r_map::generation::window_packets::source_cache_idle_tick(settled) {
             println!("906 SRCCACHE frame {frame}: {line}");
             self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
-            let _ = std::thread::Builder::new().name("srccache-trim".into()).spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(200));
+            let epoch = d2r_map::generation::window_packets::source_cache_use_epoch();
+            let monitor = crate::host_jobs::WorkerOwner::capture().monitor();
+            let _ = crate::host_jobs::Builder::new().name("srccache-trim".into()).spawn(move || {
+                let stopped = match monitor.as_ref() {
+                    Some(m) => m.wait(std::time::Duration::from_millis(200)),
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        false
+                    }
+                };
+                if stopped
+                    || crate::host_jobs::closing()
+                    || d2r_map::generation::window_packets::source_cache_use_epoch() != epoch
+                {
+                    return;
+                }
                 let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
                 let producer = d2r_map::generation::window_producer::release_idle_caches();
                 let pairs = crate::map_particles::pair_cache::release_memory();
@@ -3677,8 +3697,16 @@ impl Scene {
                     );
                 }
                 d2r_assets::mem_hooks::request_worker_collect();
-                std::thread::sleep(std::time::Duration::from_millis(60));
-                crate::workers::trim_abandoned_and_purge();
+                let stopped_after = match monitor.as_ref() {
+                    Some(m) => m.wait(std::time::Duration::from_millis(60)),
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        false
+                    }
+                };
+                if !stopped_after && !crate::host_jobs::closing() {
+                    crate::workers::trim_abandoned_and_purge();
+                }
             });
         }
         { let _h = d2r_assets::hitch::span("upload pump_first"); self.uploads.pump_first(&mut budget, &first)?; } // Span
@@ -6289,18 +6317,30 @@ impl Scene {
         // texture (no effect on the image; off by default).
         {
             static PROBE_N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-            static PROBE_T: std::sync::OnceLock<wgpu::Texture> = std::sync::OnceLock::new();
             let n = *PROBE_N.get_or_init(|| std::env::var("D2R_COPY_PROBE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
             if n > 0 {
-                let t = PROBE_T.get_or_init(|| {
+                let hdr_size = self.hdr.size();
+                let hdr_format = self.hdr.format();
+                if self.copy_probe_tex.as_ref().is_none_or(|t| t.size() != hdr_size || t.format() != hdr_format) {
                     println!("906 COPY_PROBE {n} HDR copies per frame (diagnostic, timed as gpu_probe_ms)");
-                    device.create_texture(&wgpu::TextureDescriptor { label: Some("perf HDR copy probe"), size: self.hdr.size(), mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: self.hdr.format(), usage: wgpu::TextureUsages::COPY_DST, view_formats: &[] })
-                });
-                gpu_trace::begin(&mut encoder, gpu_trace::Pass::Probe);
-                for _ in 0..n {
-                    encoder.copy_texture_to_texture(self.hdr.as_image_copy(), t.as_image_copy(), self.hdr.size());
+                    self.copy_probe_tex = Some(device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("perf HDR copy probe"),
+                        size: hdr_size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: hdr_format,
+                        usage: wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    }));
                 }
-                gpu_trace::end(&mut encoder, gpu_trace::Pass::Probe);
+                if let Some(t) = self.copy_probe_tex.as_ref() {
+                    gpu_trace::begin(&mut encoder, gpu_trace::Pass::Probe);
+                    for _ in 0..n {
+                        encoder.copy_texture_to_texture(self.hdr.as_image_copy(), t.as_image_copy(), hdr_size);
+                    }
+                    gpu_trace::end(&mut encoder, gpu_trace::Pass::Probe);
+                }
             }
         }
         self.finisher.push(std::mem::replace(&mut encoder, device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("906 frame segment") }))); // segment 4 = particles (908-int5)
@@ -6803,6 +6843,11 @@ impl Scene {
         // parts tbind (perf cause 3): the terrain bind (source checks incl. the SHA-256 of the
         // terrain views, 4-50 ms on bind frames) runs on the 900 binder thread; the frame thread
         // submits it and inserts the finished window below.
+        // Bound synchronous frame-thread terrain binds during live gameplay so a burst of
+        // level-seam windows finishing upload in the same frame cannot hitch the frame thread.
+        // Loading/priming frames stay uncapped so the initial screen completes immediately.
+        let inline_bind_cap = if src.first_frame || travel_loading() { 0 } else { terrain_bind_per_frame() };
+        let mut inline_binds = 0usize;
         for w in self.uploads.resident_windows() {
             if self.bound.contains_key(&w.key) || !wanted.contains(&w.key) || self.bind_refused.contains(&(2, w.key.clone())) || self.bind_inflight.contains_key(&(2, w.key.clone())) {
                 continue;
@@ -6811,6 +6856,9 @@ impl Scene {
             // D2R_TERRAIN_BINDER=1 binds on the 900 binder
             // thread; default (unset/0) binds inline on the frame thread as before.
             if !terrain_binder_on() {
+                if inline_bind_cap > 0 && inline_binds >= inline_bind_cap {
+                    break;
+                }
                 // B10b site 24: a window whose terrain bind fails stays unbound for this residency (counted as
                 // missing; one line, counted) instead of ending the session.
                 let t_bind = Instant::now();
@@ -6823,6 +6871,7 @@ impl Scene {
                         continue;
                     }
                 };
+                inline_binds += 1;
                 if let Some(i0) = self.upload_started.remove(&w.key) {
                     if src.first_frame { println!("906 primeline t {:.0} frame {frame}: terrain bound {} {:.0} ms after its upload began", crate::world_limits::t_ms(), w.key, ms(i0.elapsed())); } // loadperf timing only
                     if std::mem::take(&mut self.upload_seeded) {
@@ -7250,16 +7299,14 @@ impl Scene {
         self.near_set_bound(src, frame);
         Ok(())
     }
-    /// bindgate measure (root 16:55 item 1): one line at the first frame after the first
-    /// presented frame on which every desired (near) window is bound in every domain (terrain bound
-    /// and GPU-only: bank_template P3 dropped its payload): the time to the full near set.
-    pub fn near_set_bound(&self, src: &Source, frame: u64) {
-        static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if src.first_frame || src.desired.is_empty() || DONE.load(std::sync::atomic::Ordering::Relaxed) || !src.desired.keys().all(|k| self.bound.contains_key(k) && src.gpu_only(k)) {
+    /// One line at the first frame after the first presented frame on which every desired (near)
+    /// window is bound in every domain (terrain bound and GPU-only): the time to the full near set.
+    pub fn near_set_bound(&mut self, src: &Source, frame: u64) {
+        if src.first_frame || src.desired.is_empty() || self.near_set_done || !src.desired.keys().all(|k| self.bound.contains_key(k) && src.gpu_only(k)) {
             return;
         }
-        DONE.store(true, std::sync::atomic::Ordering::Relaxed);
-        super::generated::NEAR_SET_DONE.store(true, std::sync::atomic::Ordering::Relaxed); // ramp: lifts the production bound
+        self.near_set_done = true;
+        super::generated::NEAR_SET_DONE.store(true, std::sync::atomic::Ordering::Release); // lifts the production bound
         println!(
             "906 NEAR SET BOUND at frame {frame}, {:.1} s after process start: {} desired windows all bound, every domain (bindgate measure; gated frames {})",
             crate::world_limits::PROCESS_T0.get().map_or(0., |t| t.elapsed().as_secs_f64()),
@@ -7573,6 +7620,78 @@ pub mod pairthread_tests {
         assert!(!super::hole_fast_upload_value(Some("0")));
         assert_eq!(super::camera_fallback_cull_xz([100.0, -50.0], 480.0), [-380.0, -530.0, 580.0, 430.0]);
     }
+
+    #[test]
+    fn terrain_bind_per_frame_cap_parses_defaults_and_overrides() {
+        assert_eq!(super::terrain_bind_per_frame_for(None), 2);
+        assert_eq!(super::terrain_bind_per_frame_for(Some("")), 2);
+        assert_eq!(super::terrain_bind_per_frame_for(Some("bad")), 2);
+        assert_eq!(super::terrain_bind_per_frame_for(Some("0")), 0);
+        assert_eq!(super::terrain_bind_per_frame_for(Some("1")), 1);
+        assert_eq!(super::terrain_bind_per_frame_for(Some(" 4 ")), 4);
+    }
+
+    #[test]
+    fn session_render_state_reset_is_idempotent() {
+        super::OTHER_FLIPS.store(3, std::sync::atomic::Ordering::Relaxed);
+        super::HAIR_DID_FLIP.store(1, std::sync::atomic::Ordering::Relaxed);
+        super::super::generated::NEAR_SET_DONE.store(true, std::sync::atomic::Ordering::Release);
+        super::super::caster_wait::set_live();
+        super::super::roof_fade::hover_warp_live([1.0, 2.0], None, 50.0);
+        crate::map_environment::set_cloak_of_shadows(true);
+
+        super::reset_session_render_state(true);
+        assert_eq!(super::OTHER_FLIPS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(super::HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!super::super::generated::NEAR_SET_DONE.load(std::sync::atomic::Ordering::Acquire));
+
+        // Second call with full device pipeline release must stay idempotent and clean.
+        super::reset_session_render_state(false);
+        super::reset_session_render_state(false);
+        assert_eq!(super::OTHER_FLIPS.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(super::HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!super::super::generated::NEAR_SET_DONE.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
+/// Default cap on synchronous frame-thread `TerrainWindow::bind` calls per live gameplay frame
+/// (`D2R_TERRAIN_BIND_PER_FRAME=0` uncapped). Loading and priming frames are always uncapped.
+pub const DEFAULT_TERRAIN_BIND_PER_FRAME: usize = 2;
+
+fn terrain_bind_per_frame_for(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(DEFAULT_TERRAIN_BIND_PER_FRAME)
+}
+
+fn terrain_bind_per_frame() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| terrain_bind_per_frame_for(std::env::var("D2R_TERRAIN_BIND_PER_FRAME").ok().as_deref()))
+}
+
+/// Resets shared GPU/CPU render state at a frontend <-> gameplay session boundary so buffers,
+/// timestamps, per-act lighting/shadow state, pending terrain rings and upload staging belts
+/// never leak across repeated joins. When `keep_device_pipelines` is true (shared `AppGpu` stays
+/// alive), compiled device pipelines stay warm for instant reuse on the next join; when false,
+/// device-scoped pipeline and resident-ring caches are also dropped. Idempotent.
+pub(crate) fn reset_session_render_state(keep_device_pipelines: bool) {
+    crate::frame_upload::release();
+    crate::framecap::viewer::reset();
+    crate::terrain_cache_compute::release_pending_rings();
+    crate::map_environment::reset_session_state();
+    super::caster_wait::reset();
+    super::roof_fade::clear_warp_hover();
+    super::warp_light::reset_session();
+    super::item_gleam::reset();
+    super::reveal_parts::reset();
+    super::ambient_critters::reset_session();
+    super::generated::NEAR_SET_DONE.store(false, std::sync::atomic::Ordering::Release);
+    OTHER_FLIPS.store(0, std::sync::atomic::Ordering::Relaxed);
+    HAIR_DID_FLIP.store(0, std::sync::atomic::Ordering::Relaxed);
+    if !keep_device_pipelines {
+        crate::terrain_cache_compute::release_resident_rings();
+        crate::map_terrain::release_pipeline_cache();
+        crate::map_standard::release_pipeline_cache();
+        crate::shader_checks::clear_memo();
+    }
 }
 
 /// Flips of the passes other than the hair last frame, and the hair's flips this frame.
@@ -7670,7 +7789,7 @@ impl Scene {
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
             vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,
-            terrain_ring_overflow_logged, ring_m_full_since, shadow_unfitted_since, receipt, workers, roof: _, glass: _, roof_ghost: _, world_spot: _,
+            terrain_ring_overflow_logged, ring_m_full_since, shadow_unfitted_since, near_set_done: _, copy_probe_tex, receipt, workers, roof: _, glass: _, roof_ghost: _, world_spot: _,
             model_decals: _, model_decals_logged: _, model_decals_traced: _, model_decals_boxed: _, // receives_decals / lightmask
         } = self;
         macro_rules! timed {
@@ -7713,7 +7832,7 @@ impl Scene {
                 });
                 let hc = s.spawn(move || {
                     let t = std::time::Instant::now();
-                    drop((atmosphere, display, smaa, assao, atmo_env, grass_dom, refl_gpu, refl_programs, display_bloom, hdr, hdr_v, normal_v, depth_v, caster_depth, kit_inputs));
+                    drop((atmosphere, display, smaa, assao, atmo_env, grass_dom, refl_gpu, refl_programs, display_bloom, hdr, hdr_v, normal_v, depth_v, caster_depth, copy_probe_tex, kit_inputs));
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     (ms >= 20.).then(|| format!("par_post_atmo {ms:.0}"))
                 });
@@ -7751,6 +7870,7 @@ impl Scene {
                 shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since
                 receipt dev
             );
+            reset_session_render_state(super::app_device::has_live_app_gpu());
             return format!(
                 "{:.0} ms in all (par_drop; D2R_CLOSE_PAR_DROP=0 seq); fields of 20 ms or more (ms): {}",
                 t0.elapsed().as_secs_f64() * 1e3,
@@ -7766,7 +7886,7 @@ impl Scene {
             uploads limits display atmosphere smaa assao atmo_env caster_pipe preview_alpha caster_warm
             caster_warm_sent caster_warm_checked caster_warm_rx shadow_targets decals terrain_shadow depth_policy bestiary_key_off bound_casters bound_alpha caster_bounds
             bounds_rx refl_programs census_job census generated refl_gpu p_streamer p_gpu p_slots castbg
-            p_lit_images hdr hdr_v normal_v depth_v caster_depth sr kit_inputs display_bloom ts
+            p_lit_images hdr hdr_v normal_v depth_v caster_depth copy_probe_tex sr kit_inputs display_bloom ts
             bound resident_keys bound_models bound_grass grass_released bound_foliage foliage_shared binder instance_models finisher dropper
             frames_done bind_inflight evict_gen frame_now clock_base world_time world_dt pair_rx pipes foliage_kind_refused
             gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls upload_seeded prime_waited upload_first facts_tx facts_rx
@@ -7775,6 +7895,7 @@ impl Scene {
             vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
             upload_progress_at shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since receipt workers
         );
+        reset_session_render_state(super::app_device::has_live_app_gpu());
         format!("{:.0} ms in all; fields of 20 ms or more (ms): {}", t0.elapsed().as_secs_f64() * 1e3, if slow.is_empty() { "none".to_owned() } else { slow.join(", ") })
     }
 }

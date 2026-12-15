@@ -2486,6 +2486,7 @@ impl FrontendScene {
         let shut = self.shutdown_inner();
         drop(self);
         let jobs = scope.as_ref().map_or(Ok(()), |s| s._host.finish_jobs());
+        super::scene::reset_session_render_state(app.is_some());
         let hair = super::client::release_device_caches();
         let (sent, received) = std::sync::mpsc::channel();
         queue.submit(std::iter::empty::<wgpu::CommandBuffer>()); // Flush any pending queue writes.

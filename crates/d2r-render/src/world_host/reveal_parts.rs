@@ -35,6 +35,12 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// Clears per-world Standard reveal timing entries at a session boundary. Idempotent.
+pub fn reset() {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
 fn with<R>(frame: u64, f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let s = g.get_or_insert_with(State::default);
@@ -118,5 +124,14 @@ mod tests {
             "906 standard t 5000 frame 120: window 96-128 Standard bound (42 draws): facts arrived 2000 ms before (source check 42 ms for 42 models on a facts thread), submitted 1000 ms before behind 2 binder job(s), queued 700 ms, binder job 300 ms"
         );
         assert!(bound_line("80-80", 3, 1, 5.0, 10.0, None, None, None).contains("facts before this world's frame log, submit not logged"));
+    }
+
+    #[test]
+    fn reset_clears_pending_and_entries_idempotently() {
+        facts("48-32", 1, Some((10.0, 5)));
+        pending(1, vec![("48-32".into(), "binder")]);
+        reset();
+        reset();
+        assert!(STATE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }

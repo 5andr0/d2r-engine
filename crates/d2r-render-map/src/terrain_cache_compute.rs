@@ -427,17 +427,36 @@ pub fn resident_ring(id: &str) -> Option<Arc<ResidentRing>> {
 pub fn release_resident_ring(id: &str) -> bool {
     RESIDENT.lock().map(|mut m| m.iter().position(|(i, _)| i == id).map(|p| m.remove(p)).is_some()).unwrap_or(false)
 }
+/// Drops unbound pending resident rings and prunes expired weak entries on session teardown.
+/// Bound rings still held by live consumers remain reachable until their last holder drops.
+pub fn release_pending_rings() -> usize {
+    let Ok(mut m) = RESIDENT.lock() else { return 0 };
+    let before = m.len();
+    m.retain(|(_, h)| match h {
+        Held::Pending(_) => false,
+        Held::Bound(w) => w.strong_count() > 0,
+    });
+    before.saturating_sub(m.len())
+}
+/// Drops every entry from the resident ring registry (used when retiring a standalone device).
+pub fn release_resident_rings() -> usize {
+    let Ok(mut m) = RESIDENT.lock() else { return 0 };
+    let n = m.len();
+    m.clear();
+    n
+}
 /// Registered rings that are alive, their device bytes, and rings dropped unbound
 /// at the [`pending_cap`].
 pub fn resident_rings() -> (usize, u64, u64) {
     let (n, b) = RESIDENT.lock().map(|m| m.iter().filter_map(|(_, h)| h.ring()).fold((0, 0), |a, r| (a.0 + 1, a.1 + r.bytes()))).unwrap_or((0, 0));
     (n, b, RESIDENT_DROPPED.load(std::sync::atomic::Ordering::Relaxed))
 }
-/// b3ring S1b: the ring texture a packet slot 35/36 declares by payload identity `id`, for a
+/// The ring texture a packet slot 35/36 declares by payload identity `id`, for a
 /// bind. The first bind takes the registry's hold (the caller keeps the returned ring alive);
 /// later binds of the same identity find it while any holder lives.
 pub fn bind_resident_texture(id: &[u8; 32]) -> Option<(wgpu::Texture, Arc<ResidentRing>)> {
     let mut m = RESIDENT.lock().ok()?;
+    m.retain(|(_, h)| h.ring().is_some());
     let e = m.iter_mut().find(|(_, h)| h.ring().is_some_and(|r| r.ids.contains(id)))?;
     let ring = e.1.ring()?;
     e.1 = Held::Bound(Arc::downgrade(&ring));

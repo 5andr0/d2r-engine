@@ -1004,34 +1004,125 @@ impl StandardThresholdPipeline {
     }
 }
 
+#[cfg(feature = "iridia-adapter")]
+struct ThresholdPipelineCache {
+    device: wgpu::Device,
+    entries: Vec<(crate::standard_translate::StandardVariant, u8, Arc<StandardThresholdPipeline>)>,
+}
+
+#[cfg(feature = "iridia-adapter")]
+static THRESHOLD_PIPELINE_CACHE: std::sync::Mutex<Option<ThresholdPipelineCache>> = std::sync::Mutex::new(None);
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct StandardPipelineKey {
+    vertex_sha256: String,
+    fragment_sha256: String,
+    vertex_entry: String,
+    fragment_entry: String,
+    vulkan_passthrough: bool,
+    prez: bool,
+    prez_group0: bool,
+    opaque_formats: [wgpu::TextureFormat; 2],
+    depth_format: wgpu::TextureFormat,
+    shader_unchecked: bool,
+}
+
+#[derive(Clone)]
+struct CachedStandardPipelines {
+    pipeline: wgpu::RenderPipeline,
+    pipeline_mirrored: wgpu::RenderPipeline,
+    prez: Option<Prez>,
+    transparent: [wgpu::RenderPipeline; 2],
+    highlight: [wgpu::RenderPipeline; 2],
+    layouts: [wgpu::BindGroupLayout; 2],
+    ps: (wgpu::ShaderModule, String),
+    ghost_vertex_shader: Option<(wgpu::ShaderModule, String)>,
+}
+
+struct StandardPipelineCache {
+    device: wgpu::Device,
+    entries: std::collections::HashMap<StandardPipelineKey, CachedStandardPipelines>,
+}
+
+static STANDARD_PIPELINE_CACHE: std::sync::Mutex<Option<StandardPipelineCache>> = std::sync::Mutex::new(None);
+static STANDARD_PIPELINE_CACHE_STATS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Returns `(misses, hits)` for the device-scoped `StandardPipeline` cache.
+pub fn pipeline_cache_stats() -> (u64, u64) {
+    (
+        STANDARD_PIPELINE_CACHE_STATS[0].load(Ordering::Relaxed),
+        STANDARD_PIPELINE_CACHE_STATS[1].load(Ordering::Relaxed),
+    )
+}
+
+/// Drops all cached `StandardPipeline` and `StandardThresholdPipeline` handles (called when the
+/// shared GPU device retires or on standalone teardown). Returns total cached entries released.
+/// Idempotent.
+pub fn release_pipeline_cache() -> usize {
+    let mut released = 0usize;
+    if let Ok(mut slot) = STANDARD_PIPELINE_CACHE.lock() {
+        released += slot.take().map_or(0, |c| c.entries.len());
+    }
+    #[cfg(feature = "iridia-adapter")]
+    if let Ok(mut slot) = THRESHOLD_PIPELINE_CACHE.lock() {
+        released += slot.take().map_or(0, |c| c.entries.len());
+    }
+    released
+}
+
+fn standard_pipeline_cache_get(device: &wgpu::Device, key: &StandardPipelineKey) -> Option<CachedStandardPipelines> {
+    let slot = STANDARD_PIPELINE_CACHE.lock().ok()?;
+    let hit = slot.as_ref().filter(|c| c.device == *device)?.entries.get(key).cloned();
+    STANDARD_PIPELINE_CACHE_STATS[hit.is_some() as usize].fetch_add(1, Ordering::Relaxed);
+    hit
+}
+
+fn standard_pipeline_cache_put(device: &wgpu::Device, key: StandardPipelineKey, value: CachedStandardPipelines) {
+    let Ok(mut slot) = STANDARD_PIPELINE_CACHE.lock() else { return };
+    if slot.as_ref().is_none_or(|c| c.device != *device) {
+        *slot = Some(StandardPipelineCache { device: device.clone(), entries: std::collections::HashMap::new() });
+    }
+    if let Some(c) = slot.as_mut() {
+        c.entries.insert(key, value);
+    }
+}
+
 /// Device-cached opaque threshold pipeline (`ALPHA_THRESHOLD` 2 or 3) matching `pipeline`'s shadow/decal variant.
+/// Holds only the active device's compiled pipelines and never caches transient build errors.
 #[cfg(feature = "iridia-adapter")]
 pub fn threshold_pipeline(
     device: &wgpu::Device,
     pipeline: &StandardPipeline,
     alpha_threshold: u8,
 ) -> Result<Arc<StandardThresholdPipeline>> {
-    use std::sync::{Mutex, OnceLock};
-    type Entry = (wgpu::Device, crate::standard_translate::StandardVariant, u8, std::result::Result<Arc<StandardThresholdPipeline>, String>);
-    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
     let variant = pipeline.variant();
-    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
-    if let Some((_, _, _, res)) = cache
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(d, v, a, _)| d == device && *v == variant && *a == alpha_threshold)
     {
-        return res.clone().map_err(bad);
+        let guard = THRESHOLD_PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, _, hit)) = guard
+            .as_ref()
+            .filter(|c| c.device == *device)
+            .and_then(|c| c.entries.iter().find(|(v, a, _)| *v == variant && *a == alpha_threshold))
+        {
+            return Ok(Arc::clone(hit));
+        }
     }
     let built = crate::standard_translate::threshold_program(alpha_threshold, variant)
-        .and_then(|(prog, _)| StandardThresholdPipeline::new(device, &prog).map(Arc::new).map_err(|e| e.to_string()));
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((_, _, _, res)) = guard.iter().find(|(d, v, a, _)| d == device && *v == variant && *a == alpha_threshold) {
-        return res.clone().map_err(bad);
+        .and_then(|(prog, _)| StandardThresholdPipeline::new(device, &prog).map(Arc::new).map_err(|e| e.to_string()))
+        .map_err(bad)?;
+    let mut guard = THRESHOLD_PIPELINE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_none_or(|c| c.device != *device) {
+        *guard = Some(ThresholdPipelineCache { device: device.clone(), entries: Vec::new() });
     }
-    guard.push((device.clone(), variant, alpha_threshold, built.clone()));
-    built.map_err(bad)
+    if let Some(cache) = guard.as_mut() {
+        if let Some((_, _, hit)) = cache.entries.iter().find(|(v, a, _)| *v == variant && *a == alpha_threshold) {
+            return Ok(Arc::clone(hit));
+        }
+        cache.entries.push((variant, alpha_threshold, Arc::clone(&built)));
+    }
+    Ok(built)
 }
 impl StandardPipeline {
     /// Layouts and reflected bindings for an actor draw in this pipeline.
@@ -1077,159 +1168,196 @@ impl StandardPipeline {
         need(device.limits().max_dynamic_uniform_buffers_per_pipeline_layout as usize >= DYNAMIC_PER_DRAW, "6 dynamic bank roots")?;
         let e0: Vec<_> = program.vertex.bindings.iter().map(|r| entry(r, wgpu::ShaderStages::VERTEX)).collect();
         let e1: Vec<_> = program.fragment.bindings.iter().map(|r| entry(r, wgpu::ShaderStages::FRAGMENT)).collect();
-        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-        let (vs, ps) = if vulkan_passthrough {
-            need(device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS), "Vulkan precise owner device (PASSTHROUGH_SHADERS)")?;
-            let mut dense: BTreeMap<(u32, u32), u32> = BTreeMap::new();
-            for (g, entries) in [(0u32, &e0), (1u32, &e1)] {
-                let mut b: Vec<u32> = entries.iter().map(|e| e.binding).collect();
-                b.sort();
-                for (i, binding) in b.into_iter().enumerate() {
-                    dense.insert((g, binding), i as u32);
-                }
-            }
-            let module = |s: &StandardStage, label: &str| -> Result<wgpu::ShaderModule> {
-                let declared = crate::precise_stage::SpirvInterface::scan(&s.words).map_err(|e| bad(format!("{label}: {e}")))?;
-                let mut map = dense.clone();
-                for (k, r) in declared.resources.iter().enumerate() {
-                    map.entry((r.group, r.binding)).or_insert(4096 + k as u32);
-                }
-                let words = crate::precise_stage::remap_vulkan_bindings(&s.words, &map).map_err(|e| bad(format!("{label}: {e}")))?;
-                let entry_points = [wgpu::PassthroughShaderEntryPoint { name: s.entry.clone().into(), workgroup_size: (0, 0, 0) }];
-                let desc = wgpu::ShaderModuleDescriptorPassthrough { label: Some(label), entry_points: entry_points[..].into(), spirv: Some(words[..].into()), ..Default::default() };
-                // SAFETY: the words are the hash-pinned qualified payload (validated by
-                // naga at load), only Binding operands renumbered to this layout.
-                Ok(unsafe { device.create_shader_module_passthrough(desc) })
-            };
-            (module(&program.vertex, "878c qualified Standard668 VS (Vulkan passthrough)")?, module(&program.fragment, "878c qualified Standard668 PS (Vulkan passthrough)")?)
-        } else {
-            let module = |ir, label| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
-                label: Some(label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
-            });
-            let mut vertex = program.vertex.module.clone();
-            if prez_on() {
-                crate::shader_checks::invariant_vertex_position(&mut vertex).map_err(bad)?;
-            }
-            (module(vertex, "878b qualified Standard668 VS (original vs_models_v)"), module(program.fragment.module.clone(), "878b qualified Standard668 PS (original ps_models_p)"))
-        };
-        let ghost_vertex_shader = (!vulkan_passthrough).then(|| (vs.clone(), program.vertex.entry.clone()));
         let dynamic = e0.iter().chain(&e1).filter(|e| matches!(e.ty, wgpu::BindingType::Buffer { has_dynamic_offset: true, .. })).count();
         need(dynamic == DYNAMIC_PER_DRAW, "qualified pair reads exactly the six per-frame roots")?;
-        let layouts = [e0, e1].map(|e| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("878b Standard exact group"), entries: &e }));
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("878b Standard pipeline layout"),
-            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
-            immediate_size: 0,
-        });
-        let depth_layout = std_prez_group0_on().then(|| {
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("878b Standard depth prepass layout (group 0 only, loadperf)"),
-                bind_group_layouts: &[Some(&layouts[0])],
-                immediate_size: 0,
-            })
-        });
-        let attrs: Vec<wgpu::VertexAttribute> = RAW20
-            .iter()
-            .enumerate()
-            .map(|(i, (f, o))| wgpu::VertexAttribute {
-                format: match f {
-                    src::VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
-                    src::VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
-                    _ => wgpu::VertexFormat::Float16x2,
-                },
-                offset: *o as u64,
-                shader_location: i as u32,
-            })
-            .collect();
-        let targets = crate::formats::opaque_formats()
-            .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
-        let transparent_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Constant,
-                dst_factor: wgpu::BlendFactor::OneMinusConstant,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent::OVER,
-        };
+        if vulkan_passthrough {
+            need(device.features().contains(wgpu::Features::PASSTHROUGH_SHADERS), "Vulkan precise owner device (PASSTHROUGH_SHADERS)")?;
+        }
         let opaque_fmts = crate::formats::opaque_formats();
-        let transparent_targets = [
-            Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(transparent_blend), write_mask: wgpu::ColorWrites::ALL }),
-            Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
-        ];
-        let highlight_blend = wgpu::BlendState {
-            color: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Constant,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
-            alpha: wgpu::BlendComponent {
-                src_factor: wgpu::BlendFactor::Zero,
-                dst_factor: wgpu::BlendFactor::One,
-                operation: wgpu::BlendOperation::Add,
-            },
+        let depth_fmt = crate::map_terrain::scene_depth_format();
+        let use_prez = prez_on();
+        let use_prez_group0 = std_prez_group0_on();
+        let cache_key = StandardPipelineKey {
+            vertex_sha256: program.vertex.payload_sha256.clone(),
+            fragment_sha256: program.fragment.payload_sha256.clone(),
+            vertex_entry: program.vertex.entry.clone(),
+            fragment_entry: program.fragment.entry.clone(),
+            vulkan_passthrough,
+            prez: use_prez,
+            prez_group0: use_prez_group0,
+            opaque_formats: opaque_fmts,
+            depth_format: depth_fmt,
+            shader_unchecked: crate::shader_checks::unchecked(),
         };
-        let highlight_targets = [
-            Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(highlight_blend), write_mask: wgpu::ColorWrites::ALL }),
-            Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
-        ];
-        // `kind` 0 = the host single pass (depth write, HOST_DEPTH), 1 = depth-only
-        // prepass (same VS, no PS, depth write), 2 = colour with depth EQUAL and no write (after the prepass),
-        // 3 = semi-transparent hut walls / fading roofs (constant-alpha blend, no depth write, HOST_DEPTH),
-        // 4 = Batch 25 warp doorway hover highlight (additive Constant*src + dst, depth EQUAL, no depth write).
-        let create_kind = |mirrored: bool, kind: u8| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(match (kind, mirrored) {
-                (1, false) => "878b Standard depth prepass (perf item 2)",
-                (1, true) => "878b Standard depth prepass (perf item 2, mirrored)",
-                (2, false) => "878b Original Standard props (depth EQUAL after the prepass, perf item 2)",
-                (2, true) => "878b Original Standard props (depth EQUAL, mirrored, perf item 2)",
-                (3, false) => "878b Original Standard props (semi-transparent wall fade)",
-                (3, true) => "878b Original Standard props (semi-transparent wall fade, mirrored)",
-                (4, false) => "878b Original Standard props (warp doorway highlight)",
-                (4, true) => "878b Original Standard props (warp doorway highlight, mirrored)",
-                (_, true) => "878b Original Standard props (910 mirrored, cull front)",
-                _ => "878b Original Standard props",
-            }),
-            layout: Some(if kind == 1 { depth_layout.as_ref().unwrap_or(&layout) } else { &layout }),
-            vertex: wgpu::VertexState {
-                module: &vs,
-                entry_point: Some(&program.vertex.entry),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
-            },
-            primitive: standard_primitive(mirrored),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: crate::map_terrain::scene_depth_format(), // depth24
-                depth_write_enabled: Some(kind != 2 && kind != 3 && kind != 4),
-                depth_compare: Some(if kind == 2 || kind == 4 { wgpu::CompareFunction::Equal } else { crate::map_terrain::HOST_DEPTH.compare() }),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            fragment: if kind == 1 {
-                None
+        let cached = if let Some(hit) = standard_pipeline_cache_get(device, &cache_key) {
+            hit
+        } else {
+            let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+            let (vs, ps) = if vulkan_passthrough {
+                let mut dense: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+                for (g, entries) in [(0u32, &e0), (1u32, &e1)] {
+                    let mut b: Vec<u32> = entries.iter().map(|e| e.binding).collect();
+                    b.sort();
+                    for (i, binding) in b.into_iter().enumerate() {
+                        dense.insert((g, binding), i as u32);
+                    }
+                }
+                let module = |s: &StandardStage, label: &str| -> Result<wgpu::ShaderModule> {
+                    let declared = crate::precise_stage::SpirvInterface::scan(&s.words).map_err(|e| bad(format!("{label}: {e}")))?;
+                    let mut map = dense.clone();
+                    for (k, r) in declared.resources.iter().enumerate() {
+                        map.entry((r.group, r.binding)).or_insert(4096 + k as u32);
+                    }
+                    let words = crate::precise_stage::remap_vulkan_bindings(&s.words, &map).map_err(|e| bad(format!("{label}: {e}")))?;
+                    let entry_points = [wgpu::PassthroughShaderEntryPoint { name: s.entry.clone().into(), workgroup_size: (0, 0, 0) }];
+                    let desc = wgpu::ShaderModuleDescriptorPassthrough { label: Some(label), entry_points: entry_points[..].into(), spirv: Some(words[..].into()), ..Default::default() };
+                    // SAFETY: the words are the hash-pinned qualified payload (validated by
+                    // naga at load), only Binding operands renumbered to this layout.
+                    Ok(unsafe { device.create_shader_module_passthrough(desc) })
+                };
+                (module(&program.vertex, "878c qualified Standard668 VS (Vulkan passthrough)")?, module(&program.fragment, "878c qualified Standard668 PS (Vulkan passthrough)")?)
             } else {
-                Some(wgpu::FragmentState {
-                    module: &ps,
-                    entry_point: Some(&program.fragment.entry),
-                    compilation_options: Default::default(),
-                    targets: if kind == 3 {
-                        &transparent_targets
-                    } else if kind == 4 {
-                        &highlight_targets
-                    } else {
-                        &targets
-                    },
+                let module = |ir, label| crate::shader_checks::module(device, wgpu::ShaderModuleDescriptor {
+                    label: Some(label), source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(ir)),
+                });
+                let mut vertex = program.vertex.module.clone();
+                if use_prez {
+                    crate::shader_checks::invariant_vertex_position(&mut vertex).map_err(bad)?;
+                }
+                (module(vertex, "878b qualified Standard668 VS (original vs_models_v)"), module(program.fragment.module.clone(), "878b qualified Standard668 PS (original ps_models_p)"))
+            };
+            let ghost_vertex_shader = (!vulkan_passthrough).then(|| (vs.clone(), program.vertex.entry.clone()));
+            let layouts = [e0, e1].map(|e| device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: Some("878b Standard exact group"), entries: &e }));
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("878b Standard pipeline layout"),
+                bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
+                immediate_size: 0,
+            });
+            let depth_layout = use_prez_group0.then(|| {
+                device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                    label: Some("878b Standard depth prepass layout (group 0 only, loadperf)"),
+                    bind_group_layouts: &[Some(&layouts[0])],
+                    immediate_size: 0,
                 })
-            },
-            multiview_mask: None,
-            cache: None,
-        });
-        let create = |mirrored: bool| create_kind(mirrored, 0);
-        let pipeline = create(false);
-        let pipeline_mirrored = create(true);
-        let prez = prez_on().then(|| Prez { depth: [create_kind(false, 1), create_kind(true, 1)], equal: [create_kind(false, 2), create_kind(true, 2)] });
-        let transparent = [create_kind(false, 3), create_kind(true, 3)];
-        let highlight = [create_kind(false, 4), create_kind(true, 4)];
+            });
+            let attrs: Vec<wgpu::VertexAttribute> = RAW20
+                .iter()
+                .enumerate()
+                .map(|(i, (f, o))| wgpu::VertexAttribute {
+                    format: match f {
+                        src::VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
+                        src::VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
+                        _ => wgpu::VertexFormat::Float16x2,
+                    },
+                    offset: *o as u64,
+                    shader_location: i as u32,
+                })
+                .collect();
+            let targets = opaque_fmts
+                .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
+            let transparent_blend = wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Constant,
+                    dst_factor: wgpu::BlendFactor::OneMinusConstant,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent::OVER,
+            };
+            let transparent_targets = [
+                Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(transparent_blend), write_mask: wgpu::ColorWrites::ALL }),
+                Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
+            ];
+            let highlight_blend = wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Constant,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            };
+            let highlight_targets = [
+                Some(wgpu::ColorTargetState { format: opaque_fmts[0], blend: Some(highlight_blend), write_mask: wgpu::ColorWrites::ALL }),
+                Some(wgpu::ColorTargetState { format: opaque_fmts[1], blend: None, write_mask: wgpu::ColorWrites::empty() }),
+            ];
+            // `kind` 0 = the host single pass (depth write, HOST_DEPTH), 1 = depth-only
+            // prepass (same VS, no PS, depth write), 2 = colour with depth EQUAL and no write (after the prepass),
+            // 3 = semi-transparent hut walls / fading roofs (constant-alpha blend, no depth write, HOST_DEPTH),
+            // 4 = warp doorway hover highlight (additive Constant*src + dst, depth EQUAL, no depth write).
+            let create_kind = |mirrored: bool, kind: u8| device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(match (kind, mirrored) {
+                    (1, false) => "878b Standard depth prepass (perf item 2)",
+                    (1, true) => "878b Standard depth prepass (perf item 2, mirrored)",
+                    (2, false) => "878b Original Standard props (depth EQUAL after the prepass, perf item 2)",
+                    (2, true) => "878b Original Standard props (depth EQUAL, mirrored, perf item 2)",
+                    (3, false) => "878b Original Standard props (semi-transparent wall fade)",
+                    (3, true) => "878b Original Standard props (semi-transparent wall fade, mirrored)",
+                    (4, false) => "878b Original Standard props (warp doorway highlight)",
+                    (4, true) => "878b Original Standard props (warp doorway highlight, mirrored)",
+                    (_, true) => "878b Original Standard props (910 mirrored, cull front)",
+                    _ => "878b Original Standard props",
+                }),
+                layout: Some(if kind == 1 { depth_layout.as_ref().unwrap_or(&layout) } else { &layout }),
+                vertex: wgpu::VertexState {
+                    module: &vs,
+                    entry_point: Some(&program.vertex.entry),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
+                },
+                primitive: standard_primitive(mirrored),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: depth_fmt,
+                    depth_write_enabled: Some(kind != 2 && kind != 3 && kind != 4),
+                    depth_compare: Some(if kind == 2 || kind == 4 { wgpu::CompareFunction::Equal } else { crate::map_terrain::HOST_DEPTH.compare() }),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: if kind == 1 {
+                    None
+                } else {
+                    Some(wgpu::FragmentState {
+                        module: &ps,
+                        entry_point: Some(&program.fragment.entry),
+                        compilation_options: Default::default(),
+                        targets: if kind == 3 {
+                            &transparent_targets
+                        } else if kind == 4 {
+                            &highlight_targets
+                        } else {
+                            &targets
+                        },
+                    })
+                },
+                multiview_mask: None,
+                cache: None,
+            });
+            let create = |mirrored: bool| create_kind(mirrored, 0);
+            let pipeline = create(false);
+            let pipeline_mirrored = create(true);
+            let prez = use_prez.then(|| Prez { depth: [create_kind(false, 1), create_kind(true, 1)], equal: [create_kind(false, 2), create_kind(true, 2)] });
+            let transparent = [create_kind(false, 3), create_kind(true, 3)];
+            let highlight = [create_kind(false, 4), create_kind(true, 4)];
+            if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
+                return Err(bad(format!("Standard shader/pipeline validation: {e}")));
+            }
+            let built = CachedStandardPipelines {
+                pipeline,
+                pipeline_mirrored,
+                prez,
+                transparent,
+                highlight,
+                layouts,
+                ps: (ps, program.fragment.entry.clone()),
+                ghost_vertex_shader,
+            };
+            standard_pipeline_cache_put(device, cache_key, built.clone());
+            built
+        };
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let samplers = std::array::from_fn(|i| {
             let a = if i == 0 { wgpu::AddressMode::Repeat } else { wgpu::AddressMode::ClampToEdge };
             device.create_sampler(&wgpu::SamplerDescriptor {
@@ -1257,23 +1385,23 @@ impl StandardPipeline {
             usage: wgpu::BufferUsages::UNIFORM,
         });
         if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
-            return Err(bad(format!("Standard shader/pipeline validation: {e}")));
+            return Err(bad(format!("Standard sampler/light validation: {e}")));
         }
         Ok(Self {
-            pipeline,
-            pipeline_mirrored,
-            prez,
-            transparent,
-            highlight,
+            pipeline: cached.pipeline,
+            pipeline_mirrored: cached.pipeline_mirrored,
+            prez: cached.prez,
+            transparent: cached.transparent,
+            highlight: cached.highlight,
             decal_arrays: None,
-            layouts,
+            layouts: cached.layouts,
             vertex_bindings: program.vertex.bindings.clone(),
             fragment_bindings: program.fragment.bindings.clone(),
             samplers,
             lights,
             draw_word,
-            ps: (ps.clone(), program.fragment.entry.clone()),
-            ghost_vertex_shader,
+            ps: cached.ps,
+            ghost_vertex_shader: cached.ghost_vertex_shader,
             ghost: None,
         })
     }
@@ -2988,5 +3116,32 @@ mod alpha_threshold_split {
     fn std_group1_dedup_gate() {
         assert_eq!(STD_GROUP1_DEDUP_ENV, "D2R_STD_GROUP1_DEDUP");
         assert!(std_group1_dedup_on());
+    }
+
+    #[test]
+    fn standard_pipeline_cache_key_discriminates_variants_and_release_is_idempotent() {
+        let fmts = [wgpu::TextureFormat::Rgba16Float, wgpu::TextureFormat::Rg16Float];
+        let depth = wgpu::TextureFormat::Depth32Float;
+        let key = |vs: &str, ps: &str, passthrough: bool, prez: bool| StandardPipelineKey {
+            vertex_sha256: vs.into(),
+            fragment_sha256: ps.into(),
+            vertex_entry: "main".into(),
+            fragment_entry: "main".into(),
+            vulkan_passthrough: passthrough,
+            prez,
+            prez_group0: true,
+            opaque_formats: fmts,
+            depth_format: depth,
+            shader_unchecked: false,
+        };
+        let a = key("vs1", "ps1", false, true);
+        assert_eq!(a, key("vs1", "ps1", false, true));
+        assert_ne!(a, key("vs2", "ps1", false, true));
+        assert_ne!(a, key("vs1", "ps2", false, true));
+        assert_ne!(a, key("vs1", "ps1", true, true));
+        assert_ne!(a, key("vs1", "ps1", false, false));
+        assert_eq!(release_pipeline_cache(), 0);
+        assert_eq!(release_pipeline_cache(), 0);
+        let _ = pipeline_cache_stats();
     }
 }

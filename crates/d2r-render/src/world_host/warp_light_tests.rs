@@ -543,3 +543,31 @@ fn den_hover_gpu_verify() {
     assert!(m_un_end.3 * 5 < m_sust.3, "unhover must clear the mouth glow cleanly ({m_un_end:?} vs {m_sust:?})");
     drop(device);
 }
+
+#[test]
+fn reset_session_clears_hover_and_preserves_immutable_definitions() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    reset_global_state();
+    hover_live([5.0, 5.0], None, "synthetic_warp", 120.0);
+    {
+        let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.get_or_insert_with(State::default);
+        st.defs.insert("synthetic/path.json".into(), None);
+        st.said.insert("lit synthetic".into());
+    }
+    // Clock wrap before reset: a new session at t = 0.5 ignores stale t = 120.0 hover.
+    let mut sources = MapLightSources::default();
+    let floor = |_: f32, _: f32| Some(0.0_f32);
+    assert_eq!(lights(&mut sources, [0.0; 3], &floor, 0.5), 0);
+
+    reset_session();
+    reset_session();
+    assert!(HOVER.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let st = g.as_ref().expect("state kept");
+    assert!(st.warps.is_empty());
+    assert!(st.said.is_empty());
+    assert!(st.defs.contains_key("synthetic/path.json"), "immutable definition cache preserved");
+    drop(g);
+    reset_global_state();
+}

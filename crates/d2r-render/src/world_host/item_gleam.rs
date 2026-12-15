@@ -89,6 +89,13 @@ struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// Resets active ground-item gleam schedules and particle serial references at a session boundary
+/// so reused ground-item keys in the next game start fresh on the new world clock. Idempotent.
+pub fn reset() {
+    let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *g = None;
+}
+
 /// A static owner (no path, identity rotation).
 pub(super) struct GleamOwner;
 
@@ -286,5 +293,18 @@ mod tests {
         let [fx, _, fz] = crate::unit_ray::feet([100., 200.], 0.);
         assert!((p1[0] - (fx + gold.settled_center_xz[0])).abs() < 1e-3 && (p1[2] - (fz + gold.settled_center_xz[1])).abs() < 1e-3,
             "gold gleam anchor {:?} vs expected [{}, 0, {}]", p1, fx + gold.settled_center_xz[0], fz + gold.settled_center_xz[1]);
+    }
+
+    #[test]
+    fn reset_clears_gleam_state_idempotently() {
+        {
+            let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let s = g.get_or_insert_with(|| State { loops: BTreeMap::new(), said: Default::default() });
+            s.loops.insert(42, Loop { next: 999.0, serial: Some(7) });
+            s.said.insert("on".into());
+        }
+        reset();
+        reset();
+        assert!(STATE.lock().unwrap_or_else(|e| e.into_inner()).is_none());
     }
 }
