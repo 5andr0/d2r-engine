@@ -99,19 +99,21 @@ impl Calibration {
     }
 }
 
-/// Display gamma of a GammaHD value: `f32(v) / 1000.0f` (the change callback's convert + divide).
+/// Display gamma of a GammaHD value: `f32(clamped) / 1000.0f` (the change callback's convert + divide).
 pub fn gamma(gamma_hd: i32) -> f32 {
-    gamma_hd as f32 / 1000f32
+    gamma_hd.clamp(GAMMA_HD_MIN, GAMMA_HD_MAX) as f32 / 1000f32
 }
 
 /// CB10[49].w: the SDR linear-segment slope at gamma `g` (the upload's double expression, then f32).
+/// Non-finite or non-positive inputs fall back to the default display gamma (`2.4`).
 pub fn sdr_slope(g: f32) -> f32 {
-    ((1.055f64 * 0.0031308f64.powf(1.0 / g as f64) - 0.055) / 0.0031308) as f32
+    let g = if g.is_finite() && g > 0.0 { g as f64 } else { gamma(GAMMA_HD_DEFAULT) as f64 };
+    ((1.055f64 * 0.0031308f64.powf(1.0 / g) - 0.055) / 0.0031308) as f32
 }
 
-/// CB10[47].y: `f32(v) / 100.0f`.
+/// CB10[47].y: `f32(clamped) / 100.0f`.
 pub fn strength(v: i32) -> f32 {
-    v as f32 / 100f32
+    v.clamp(0, STRENGTH_MAX) as f32 / 100f32
 }
 
 /// The four 16 B constant columns (a, b, c, d) of each mode's simulation matrix, as f32 bits
@@ -227,7 +229,7 @@ pub fn write_hdr_rows(words: &mut [f32; 320], h: HdrOutput) {
     words[50 * 4 + 3] = h.paper_white.clamp(PAPER_WHITE_MIN, PAPER_WHITE_MAX) as f32;
     words[51 * 4 + 3] = f32::from_bits(1);
     words[52 * 4] = h.max_luminance.clamp(MAX_LUMINANCE_MIN, MAX_LUMINANCE_MAX) as f32;
-    words[52 * 4 + 1] = h.display_min_luminance;
+    words[52 * 4 + 1] = if h.display_min_luminance.is_finite() { h.display_min_luminance.max(0.0) } else { 0.0 };
     let contrast = h.contrast.clamp(HDR_CONTRAST_MIN, HDR_CONTRAST_MAX) as f32;
     words[67 * 4] = f32::from_bits(CURVE_XY_BITS) * contrast;
     words[67 * 4 + 1] = f32::from_bits(CURVE_XY_BITS) * contrast;
@@ -560,5 +562,32 @@ mod tests {
         for c in [c, Calibration::default(), Calibration { gamma_hd: 1600, mode: 3, strength: 0 }] {
             assert_eq!(unpack(pack(c)), c);
         }
+    }
+
+    #[test]
+    fn gamma_strength_slope_and_hdr_min_luminance_clamp_cleanly() {
+        assert_eq!(gamma(0), 1.6);
+        assert_eq!(gamma(-500), 1.6);
+        assert_eq!(gamma(9999), 3.2);
+        assert_eq!(strength(-10), 0.0);
+        assert_eq!(strength(250), 1.0);
+        assert_eq!(sdr_slope(0.0).to_bits(), sdr_slope(gamma(GAMMA_HD_DEFAULT)).to_bits());
+        assert_eq!(sdr_slope(-2.0).to_bits(), sdr_slope(gamma(GAMMA_HD_DEFAULT)).to_bits());
+        assert_eq!(sdr_slope(f32::NAN).to_bits(), sdr_slope(gamma(GAMMA_HD_DEFAULT)).to_bits());
+        assert_eq!(sdr_slope(f32::INFINITY).to_bits(), sdr_slope(gamma(GAMMA_HD_DEFAULT)).to_bits());
+
+        let bad_hdr = HdrOutput {
+            paper_white: 200,
+            max_luminance: 1000,
+            contrast: 200,
+            display_min_luminance: f32::NAN,
+            anti_aliasing: 0,
+            upscaler: false,
+        };
+        let w = words(&lut_constants_with(Calibration::default(), Some(bad_hdr)).unwrap());
+        assert_eq!(w[209], 0.0);
+        let neg_hdr = HdrOutput { display_min_luminance: -0.25, ..bad_hdr };
+        let w_neg = words(&lut_constants_with(Calibration::default(), Some(neg_hdr)).unwrap());
+        assert_eq!(w_neg[209], 0.0);
     }
 }

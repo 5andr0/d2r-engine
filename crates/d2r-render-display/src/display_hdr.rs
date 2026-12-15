@@ -289,17 +289,37 @@ pub fn lut_encoding(h: &HdrOutput) -> Encoding {
 }
 
 /// ST.2084 encode as `ps_tonemap_p` / `cs_lut_combine_c` compute it (x in scRGB units).
+/// Guards non-finite and non-positive values against NaN/Inf propagation.
 pub fn pq_encode(x: f32) -> f32 {
+    if !x.is_finite() {
+        return if x.is_sign_positive() && x.is_infinite() { 1.0 } else { 0.0 };
+    }
+    if x <= 0.0 {
+        return 0.0;
+    }
     let p = ((x * PQ_IN_SCALE).abs().log2() * PQ_M1).exp2();
-    (((PQ_C2 * p + PQ_C1) / (PQ_C3 * p + 1.0)).log2() * PQ_M2).exp2()
+    let encoded = (((PQ_C2 * p + PQ_C1) / (PQ_C3 * p + 1.0)).log2() * PQ_M2).exp2();
+    if encoded.is_finite() { encoded.clamp(0.0, 1.0) } else { 0.0 }
 }
 
 /// ST.2084 decode as the end of `ps_fxaa_p` computes it (result in scRGB units).
+/// Guards non-finite and out-of-range `[0, 1]` values against division-by-zero / NaN.
 pub fn pq_decode(e: f32) -> f32 {
+    if !e.is_finite() || e <= 0.0 {
+        return 0.0;
+    }
+    let e = e.min(1.0);
     let p = (e.abs().log2() * f32::from_bits(PQ_INV_M2_BITS)).exp2();
     let den = (-p).mul_add(PQ_C3, PQ_C2);
+    if den <= 0.0 {
+        return PQ_OUT_SCALE;
+    }
     let num = (p - PQ_C1).max(0.0);
-    ((num / den).abs().log2() * f32::from_bits(PQ_INV_M1_BITS)).exp2() * PQ_OUT_SCALE
+    if num <= 0.0 {
+        return 0.0;
+    }
+    let decoded = ((num / den).abs().log2() * f32::from_bits(PQ_INV_M1_BITS)).exp2() * PQ_OUT_SCALE;
+    if decoded.is_finite() { decoded.max(0.0) } else { PQ_OUT_SCALE }
 }
 
 /// The value the swap chain receives for a LUT output (per channel): unchanged for linear, the FXAA
@@ -483,9 +503,13 @@ pub fn host_present(caps: &wgpu::SurfaceCapabilities, display: Option<DisplayQue
     PresentPlan { choice, extent: frame_extent, refusal, route: route.filter(|_| refusal.is_none()) }
 }
 
-/// Window side: the frame and the swap image have the same size (the copy takes the whole image).
+/// Window side: the frame and the swap image have the same non-zero size (the copy takes the whole image).
 pub fn present_extent_ok(frame: wgpu::Extent3d, swap: wgpu::Extent3d) -> bool {
-    (frame.width, frame.height, frame.depth_or_array_layers) == (swap.width, swap.height, swap.depth_or_array_layers)
+    frame.width > 0
+        && frame.height > 0
+        && frame.depth_or_array_layers > 0
+        && (frame.width, frame.height, frame.depth_or_array_layers)
+            == (swap.width, swap.height, swap.depth_or_array_layers)
 }
 
 /// Whether the SMAA host (map_smaa, owner aa925) runs on a float colour: colour copies and the
@@ -596,7 +620,7 @@ pub fn half_to_f32(h: u16) -> f32 {
 pub fn preview_srgb8(rgba16f: &[u8], paper_white: i32) -> Vec<u8> {
     let k = 80.0 / paper_white.max(1) as f32;
     let enc = |v: f32| {
-        let v = (v * k).clamp(0.0, 1.0);
+        let v = if v.is_nan() { 0.0 } else { (v * k).clamp(0.0, 1.0) };
         let e = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
         (e * 255.0 + 0.5) as u8
     };
@@ -831,5 +855,26 @@ mod tests {
         }
         assert!((pq_encode(125.0) - 1.0).abs() < 1e-5, "10000 nits = PQ 1");
         assert_eq!(presented([0.3, 1.0, 7.0], Encoding::LinearScRgb), [0.3, 1.0, 7.0]);
+    }
+
+    #[test]
+    fn zero_extent_and_non_finite_hdr_values_fail_closed_cleanly() {
+        let e = |w, h| wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        assert!(!present_extent_ok(e(0, 0), e(0, 0)));
+        assert!(!present_extent_ok(e(0, 1080), e(0, 1080)));
+        assert!(!present_extent_ok(e(1920, 0), e(1920, 0)));
+        assert!(present_extent_ok(e(1920, 1080), e(1920, 1080)));
+
+        for bad in [f32::NAN, f32::NEG_INFINITY, -1.0, 0.0] {
+            assert_eq!(pq_encode(bad), 0.0);
+            assert_eq!(pq_decode(bad), 0.0);
+        }
+        assert_eq!(pq_encode(f32::INFINITY), 1.0);
+        assert!(pq_decode(2.0).is_finite() && pq_decode(2.0) <= PQ_OUT_SCALE);
+        assert!(pq_decode(f32::INFINITY).is_finite());
+
+        // Half-float NaN (0x7e00), +Inf (0x7c00), -Inf (0xfc00) clamp safely in preview_srgb8.
+        let special: Vec<u8> = [0x7e00u16, 0x7c00, 0xfc00, 0x3c00].iter().flat_map(|h| h.to_le_bytes()).collect();
+        assert_eq!(preview_srgb8(&special, 200), vec![0, 255, 0, 255]);
     }
 }

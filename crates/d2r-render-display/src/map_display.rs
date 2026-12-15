@@ -128,9 +128,9 @@ static FINAL_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 pub fn set_final_hold(held: bool) {
     FINAL_HOLD.store(held, std::sync::atomic::Ordering::Relaxed);
 }
-/// CB4[1].z = setting / 100 (f32 convert then f32 divide, as the original callback).
+/// CB4[1].z = clamped setting / 100 (f32 convert then f32 divide, as the original callback).
 pub fn upsample_sharpen(setting: u32) -> f32 {
-    setting as f32 / 100.0f32
+    setting.min(SHARPENING_MAX) as f32 / 100.0f32
 }
 /// The original F360 target the tonemap writes and the final upsample reads.
 pub const TONEMAP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg11b10Ufloat;
@@ -497,6 +497,9 @@ pub fn final_constants(w: u32, h: u32) -> [Vec<u8>; 2] {
     final_constants_with(w, h, upsample_sharpen(sharpening_setting()))
 }
 pub fn final_constants_with(w: u32, h: u32, k: f32) -> [Vec<u8>; 2] {
+    let w = w.max(1);
+    let h = h.max(1);
+    let k = if k.is_finite() { k.clamp(0.0, 1.0) } else { 0.0 };
     let mut vignette = vec![0u8; 256];
     vignette[0..4].copy_from_slice(&(w as f32).to_le_bytes());
     vignette[4..8].copy_from_slice(&(h as f32).to_le_bytes());
@@ -672,6 +675,37 @@ impl MapDisplay {
         self.bloom_fields = bloom;
         self.plan = plan;
         Ok(true)
+    }
+    /// Current display output extent.
+    pub fn extent(&self) -> (u32, u32) {
+        self.plan.extent
+    }
+    /// Normalized path of the 65^3 grading volume currently bound in this display chain.
+    pub fn grading_path(&self) -> &str {
+        &self.grading_path
+    }
+    /// Active visual-profile bloom parameters currently uploaded in the 13 bloom constant buffers.
+    pub fn bloom_fields(&self) -> [f32; 4] {
+        self.bloom_fields
+    }
+    /// Active sharpening slider value (`0..=100`) currently written into the upsample constant buffer.
+    pub fn sharpening(&self) -> u32 {
+        self.sharpen.written
+    }
+    /// Active SDR brightness and color-blind calibration currently written into `LUT_COMBINE1`.
+    pub fn calibration(&self) -> crate::display_calibration::Calibration {
+        self.calibration_sync.written()
+    }
+    /// Captures the active grading LUT, bloom fields, sharpening, and calibration so a resize
+    /// or display-mode switch preserves them cleanly.
+    pub fn state_snapshot(&self, resolution_scale: u32) -> crate::display_scale::DisplayStateSnapshot {
+        crate::display_scale::DisplayStateSnapshot::sanitized(
+            &self.grading_path,
+            self.bloom_fields,
+            self.sharpen.written,
+            self.calibration_sync.written(),
+            resolution_scale,
+        )
     }
 }
 
@@ -1488,12 +1522,22 @@ mod tests {
         let fl = |b: &[u8]| -> Vec<f32> { b.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect() };
         assert_eq!(fl(&v[..12]), [3840., 2160., 2.1111112]);
         assert_eq!(fl(&u[..48]), [1., 1., 3840., 2160., 1. / 3840., 1. / 2160., 0., 0., 0., 0., 1., 1.]);
-        // The setting -> CB4[1].z conversion (default 6 -> 0.06; 0 = identity; 100 = 1).
+        // The setting -> CB4[1].z conversion (default 6 -> 0.06; 0 = identity; 100 = 1; clamped above 100).
         assert_eq!(upsample_sharpen(SHARPENING_DEFAULT), 0.06f32);
         assert_eq!(upsample_sharpen(0), 0.);
         assert_eq!(upsample_sharpen(SHARPENING_MAX), 1.);
+        assert_eq!(upsample_sharpen(250), 1.);
         let [_, u6] = final_constants_with(1920, 1080, upsample_sharpen(SHARPENING_DEFAULT));
         assert_eq!(fl(&u6[24..28]), [0.06f32]);
+        // Zero dimensions and non-finite or out-of-range sharpen values never produce Inf/NaN.
+        let [v0, u0] = final_constants_with(0, 0, f32::NAN);
+        assert!(fl(&v0[..12]).iter().all(|x| x.is_finite()));
+        assert!(fl(&u0[..48]).iter().all(|x| x.is_finite()));
+        assert_eq!(fl(&u0[24..28]), [0.0]);
+        let [_, u_hi] = final_constants_with(1920, 1080, 5.0);
+        assert_eq!(fl(&u_hi[24..28]), [1.0]);
+        let [_, u_lo] = final_constants_with(1920, 1080, -0.5);
+        assert_eq!(fl(&u_lo[24..28]), [0.0]);
         assert!(v[12..].iter().chain(&u[48..]).all(|b| *b == 0));
         for g in F::ALL {
             catalogue::validate_final_profile(&catalogue::final_profile(g)).unwrap();

@@ -166,7 +166,7 @@ impl ToRgba8 {
     /// the same size (usage COPY_SRC | TEXTURE_BINDING) that this call fills in `enc`. `src` needs
     /// TEXTURE_BINDING or COPY_SRC.
     pub fn rgba8<'a>(&'a mut self, device: &wgpu::Device, queue: &wgpu::Queue, enc: &mut wgpu::CommandEncoder, src: &'a wgpu::Texture) -> &'a wgpu::Texture {
-        if src.format() != wgpu::TextureFormat::Rgba16Float {
+        if src.format() != wgpu::TextureFormat::Rgba16Float || src.width() == 0 || src.height() == 0 {
             return src;
         }
         let gpu = self.gpu.get_or_insert_with(|| Gpu::new(device));

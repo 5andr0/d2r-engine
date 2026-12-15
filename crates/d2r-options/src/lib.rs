@@ -28,6 +28,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod audio;
+pub mod display;
 pub mod file;
 pub mod record;
 pub mod gameplay;
@@ -162,6 +163,7 @@ pub fn viewer_defs() -> Vec<Def> {
     .chain(audio::defs())
     .chain(record::defs())
     .chain(video::defs())
+    .chain(display::defs())
     .chain(gameplay::defs())
     .chain(viewer::defs())
     .chain(online::defs())

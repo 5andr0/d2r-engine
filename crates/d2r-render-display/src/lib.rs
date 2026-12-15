@@ -27,6 +27,9 @@ pub mod display_capture;
 /// perf OP4: the original HDR output stage (scRGB swap-chain negotiation, luminance inputs, encoding), gated
 #[cfg(feature = "gpu")]
 pub mod display_hdr;
+/// Resolution scaling, resize safety guards, and display state preservation across resizes.
+#[cfg(feature = "gpu")]
+pub mod display_scale;
 // 907: DLSS Neural Rendering (NGX feature 18) on streamed-map display frames; optional, Windows/DX12.
 #[cfg(feature = "dlss-nr")]
 pub mod map_nr;
