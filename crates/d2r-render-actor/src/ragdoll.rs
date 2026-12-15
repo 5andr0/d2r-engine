@@ -2773,12 +2773,15 @@ impl PhysicsWorld {
         self.time_s += dt;
         self.frame_index = self.frame_index.wrapping_add(1);
 
-        // Advance lingering impulses and apply them to bodies.
+        // Advance lingering impulses and apply them to bodies (do not let an older
+        // lingering blast wave cancel an authoritative server landing convergence).
         let scale = self.config.impulse_scale;
         let prop_scale = self.config.prop_reaction_scale;
         for imp in &mut self.impulses {
             for ragdoll in self.ragdolls.values_mut() {
-                ragdoll.apply_impulse(imp, scale * dt * 10.0, dt);
+                if ragdoll.landing_target.is_none() {
+                    ragdoll.apply_impulse(imp, scale * dt * 10.0, dt);
+                }
             }
             for prop in self.props.values_mut() {
                 prop.apply_impulse(imp, prop_scale * dt * 10.0);
