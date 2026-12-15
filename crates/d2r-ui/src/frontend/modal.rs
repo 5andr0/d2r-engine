@@ -2,8 +2,10 @@
 //! Confirm and Dismiss `Panel\Modals\ModalButton`) and `deletecharactermodalhd.json` based on it.
 //!
 //! SOURCE: `strdeletecharmessage` reads "Press and hold to permanently delete all versions of this character.", so
-//! the delete modal's Confirm is a hold button.
-//! HYPOTHESIS: the hold lasts 1 s; the original's hold time and its progress art are not in the layouts (UNRESOLVED).
+//! the delete modal's Confirm is a press-and-hold button.
+//! SOURCE (retail D2R capture): idle buttons read YES (`@strdeletecharok`) / NO (`@strdeletecharnot`); holding YES
+//! counts down 5 -> 4 -> 3 -> 2 -> 1 in place of the YES label over 5.0 seconds, resets to YES if released early,
+//! and deletes only after the full 5.0 seconds.
 //! HYPOTHESIS: messages (realm errors) and the Convert to Expansion question use the same modal; the original's
 //! convert modal layout was not read. With one button, Dismiss is hidden.
 
@@ -13,7 +15,7 @@ use crate::ui::Ui;
 
 pub const CONFIRM_FILE: &str = "confirmationmodalhd.json";
 pub const DELETE_FILE: &str = "deletecharactermodalhd.json";
-pub const HOLD_S: f32 = 1.0;
+pub const HOLD_S: f32 = 5.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Modal {
@@ -63,35 +65,35 @@ impl Modal {
                     super::wrapped_text(ui, &text, &style, r); // Long prompts wrap in the frame
                 }
                 "Confirm" => {
-                    let label = ui.assets.text(&self.confirm);
+                    let sheet = n.str("filename").unwrap_or("");
                     let at = tree::origin(ui, n, [0., 0.]);
                     let style = crate::style::button_text(&n.fields).align(crate::text::HAlign::Center, crate::text::VAlign::Center);
-                    let resp = ui.button("frontend/modal/confirm", n.str("filename").unwrap_or(""), n.frames(), at, &label, &style, true, false, None);
                     match self.hold_s {
                         Some(need) => {
+                            let resp = ui.button("frontend/modal/confirm", sheet, n.frames(), at, "", &style, true, false, None);
+                            let mut shown = ui.assets.text(&self.confirm);
                             if resp.held {
                                 self.held += ui.input.dt;
                                 if self.held >= need {
                                     self.held = 0.;
                                     out = Some(true);
+                                } else {
+                                    shown = format!("{}", hold_countdown_seconds(need, self.held));
                                 }
                             } else {
                                 self.held = 0.;
                             }
-                            if super::character_create::realm_polish_on() && self.held > 0. && need > 0. {
-                                let frac = (self.held / need).clamp(0., 1.);
-                                let size = n.str("filename").map(|s| ui.sheet_px(s)).unwrap_or([ui.px(n.size[0]), ui.px(n.size[1])]);
-                                if size[0] > 0. && size[1] > 0. {
-                                    let bar_h = ui.px(8.).max(3.);
-                                    let pad_x = ui.px(10.);
-                                    let bw = (size[0] - pad_x * 2.).max(1.);
-                                    ui.fill(Rect::new(at[0] + pad_x, at[1] + size[1] - bar_h - ui.px(6.), bw, bar_h), [0.1, 0.08, 0.05, 0.85]);
-                                    ui.fill(Rect::new(at[0] + pad_x, at[1] + size[1] - bar_h - ui.px(6.), bw * frac, bar_h), [0.92, 0.74, 0.28, 0.95]);
-                                }
+                            if let Some(s) = ui.sheet(sheet) {
+                                let r = Rect::new(at[0], at[1], ui.px(s.frame_w as f32), ui.px(s.h as f32));
+                                ui.text(&shown, &style, r);
                             }
                         }
-                        None if resp.clicked => out = Some(true),
-                        None => {}
+                        None => {
+                            let label = ui.assets.text(&self.confirm);
+                            if ui.button("frontend/modal/confirm", sheet, n.frames(), at, &label, &style, true, false, None).clicked {
+                                out = Some(true);
+                            }
+                        }
                     }
                 }
                 "Dismiss" => {
@@ -122,5 +124,28 @@ impl Modal {
     /// The frame rect (for tests and click routing).
     pub fn frame_rect(ui: &Ui<'_>, tree: &Tree) -> Option<Rect> {
         tree.get("Frame").map(|n| tree::rect(ui, n, [0., 0.]))
+    }
+}
+
+/// Displayed integer countdown seconds while holding a hold-to-confirm button (e.g. 5 -> 4 -> 3 -> 2 -> 1).
+pub fn hold_countdown_seconds(need: f32, held: f32) -> u32 {
+    let max_sec = (need.ceil() as u32).max(1);
+    ((need - held).ceil() as u32).clamp(1, max_sec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_hold_countdown_runs_five_to_one() {
+        assert_eq!(HOLD_S, 5.0);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 0.01), 5);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 0.99), 5);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 1.01), 4);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 2.01), 3);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 3.01), 2);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 4.01), 1);
+        assert_eq!(hold_countdown_seconds(HOLD_S, 4.99), 1);
     }
 }

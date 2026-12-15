@@ -31,6 +31,9 @@ pub const FILE: &str = "charactercreatepanelhd.json";
 const HIDDEN: &[&str] = &[
     "Camera", "UpsellDescription", "UpsellButton", "LoadingScreen",
 ];
+const HIDDEN_OFFLINE: &[&str] = &[
+    "Camera", "UpsellDescription", "UpsellButton", "LoadingScreen", "LadderToggle",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CreateEvent {
@@ -107,6 +110,8 @@ pub struct CharacterCreate {
     pub class_labels: bool,
     /// Inline validation feedback shown after a rejected Enter or invalid name entry.
     pub validation_error: Option<String>,
+    /// Offline TCP/IP creation: hides Ladder (offline characters are never Ladder).
+    pub offline: bool,
 }
 
 impl CharacterCreate {
@@ -134,6 +139,7 @@ impl Default for CharacterCreate {
             version: 1,
             class_labels: true,
             validation_error: None,
+            offline: false,
         }
     }
 }
@@ -157,13 +163,17 @@ impl CharacterCreate {
 
     fn request(&self) -> Option<CreateEvent> {
         let class = self.class?;
-        self.can_create().then(|| CreateEvent::Create(NewCharacter { name: self.name.text().to_string(), class, hardcore: self.hardcore, ladder: self.ladder, expansion: self.version == 1 }))
+        let ladder = if self.offline { false } else { self.ladder };
+        self.can_create().then(|| CreateEvent::Create(NewCharacter { name: self.name.text().to_string(), class, hardcore: self.hardcore, ladder, expansion: self.version == 1 }))
     }
 
     pub fn draw(&mut self, ui: &mut Ui<'_>, l: &Layouts, busy: bool, keys: &[TextKey]) -> Option<CreateEvent> {
         let t: &Tree = &l.create;
         let mut out = None;
         let polish = realm_polish_on();
+        if self.offline {
+            self.ladder = false;
+        }
         // keys: the name field always takes them (alwaysAcceptsKeyInput)
         for &k in keys {
             let before = self.name.text().to_string();
@@ -193,7 +203,8 @@ impl CharacterCreate {
         let versions: Vec<String> = ["@Classic", "@Expansion"].iter().map(|k| ui.assets.text(k)).collect();
         let class_title_style = t.get("ClassTitle").map(|n| n.style("style"));
         let can_create = self.can_create();
-        walk(ui, t, [0., 0.], HIDDEN, |ui, _, n| {
+        let hidden = if self.offline { HIDDEN_OFFLINE } else { HIDDEN };
+        walk(ui, t, [0., 0.], hidden, |ui, _, n| {
             if n.kind == "HDCharacterSelectorWidget" {
                 let Some(class) = CLASS_KEYS.iter().position(|k| *k == n.name) else { return true };
                 let r = tree::rect(ui, n, [0., 0.]);
@@ -264,7 +275,7 @@ impl CharacterCreate {
                     true
                 }
                 "LadderToggle" => {
-                    if tree::toggle(ui, "frontend/create", n, [0., 0.], self.ladder, !busy) {
+                    if !self.offline && tree::toggle(ui, "frontend/create", n, [0., 0.], self.ladder, !busy) {
                         self.ladder = !self.ladder;
                     }
                     true
@@ -413,5 +424,22 @@ mod tests {
         // the Sorceress's select cue, Hardcore on, Ladder on and off (its single `sound`), then Create (ToGame has no
         // sound)
         assert_eq!(sounds, vec!["cursor_sorceress_select_hd", "cursor_hardcore_flag_hd", "cursor_character_flag_hd", "cursor_character_flag_hd"]);
+    }
+
+    #[test]
+    fn offline_create_never_requests_ladder() {
+        let mut c = CharacterCreate { offline: true, ladder: true, hardcore: true, ..CharacterCreate::default() };
+        c.class = Some(3);
+        c.name.set_text("OfflinePal");
+        assert_eq!(
+            c.request(),
+            Some(CreateEvent::Create(NewCharacter {
+                name: "OfflinePal".into(),
+                class: 3,
+                hardcore: true,
+                ladder: false,
+                expansion: true,
+            }))
+        );
     }
 }

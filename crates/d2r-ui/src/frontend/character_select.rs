@@ -133,6 +133,10 @@ pub struct CharacterSelect {
     /// tcpip-ui: the offline TCP/IP mode (no Battle.net gateway): Offline roster only, Play / Host, Join, the party
     /// icon and the cog ([`super::tcpip`])
     pub tcpip: Option<super::tcpip::TcpipMode>,
+    /// TCP/IP mode: enable the stock Create New button directly (used by 1.14d TCP/IP and 3.4 refresh fallback).
+    pub tcpip_create: bool,
+    /// TCP/IP mode: per-row flag indicating whether Convert is available for that offline character (e.g. v105 edition 2).
+    pub tcpip_convertible: Vec<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +260,14 @@ impl CharacterSelect {
                 None
             }
             Some(SelectEvent::Convert(i)) => {
-                let prompt = format!("{} {}", ui.assets.text("@strexpansionconvert3"), ui.assets.text("@strexpansionconvert5"));
+                let prompt = if self.tcpip.is_some() {
+                    let who = rows.get(i).map_or("this character", |r| r.name.as_str());
+                    format!(
+                        "Convert {who} from Lord of Destruction (edition 2) to Reign of the Warlock (edition 3)?\nA .edition2.bak backup will be saved first."
+                    )
+                } else {
+                    format!("{} {}", ui.assets.text("@strexpansionconvert3"), ui.assets.text("@strexpansionconvert5"))
+                };
                 self.modal = Some((Modal::new(prompt, "@ok", Some("@UIBack")), ModalFor::Convert(i)));
                 None
             }
@@ -317,20 +328,25 @@ impl CharacterSelect {
                 true
             }
             "CreateCharacter" => {
-                if tree::button(ui, "frontend/select", n, [0., 0.], !busy && self.roster == RosterTab::Online) {
+                let enabled = !busy && (self.roster == RosterTab::Online || (self.tcpip.is_some() && self.tcpip_create));
+                if tree::button(ui, "frontend/select", n, [0., 0.], enabled) {
                     out = Some(SelectEvent::Create);
                 }
                 true
             }
             "DeleteCharacter" => {
-                if tree::button(ui, "frontend/select", n, [0., 0.], !busy && self.roster == RosterTab::Online && selected.is_some()) {
+                if tree::button(ui, "frontend/select", n, [0., 0.], !busy && (self.roster == RosterTab::Online || self.tcpip.is_some()) && selected.is_some()) {
                     out = selected.map(SelectEvent::Delete);
                 }
                 true
             }
             "ConvertCharacter" => {
-                let classic = selected.and_then(|s| rows.get(s)).is_some_and(|r| !r.expansion);
-                if tree::button(ui, "frontend/select", n, [0., 0.], !busy && self.roster == RosterTab::Online && classic) {
+                let convertible = if self.tcpip.is_some() {
+                    selected.and_then(|s| self.tcpip_convertible.get(s)).copied().unwrap_or(false)
+                } else {
+                    self.roster == RosterTab::Online && selected.and_then(|s| rows.get(s)).is_some_and(|r| !r.expansion)
+                };
+                if tree::button(ui, "frontend/select", n, [0., 0.], !busy && convertible) {
                     out = selected.map(SelectEvent::Convert);
                 }
                 true
@@ -670,12 +686,17 @@ pub(crate) mod tests {
         assert!(screen.modal_open(), "delete asks first");
         let list_out = run(&mut screen, &mut st, &[idle()], &[], &mut fonts);
         let delete_png = dump("select-delete.png", &list_out, &fonts, w, h);
-        // hold Confirm for 1.1 s
+        // Releasing Confirm before 5.0 s resets without deleting; holding Confirm for 5.0 s fires Delete.
         let confirm = l.delete.get("Confirm").unwrap();
         let csize = assets.sheet(confirm.str("filename").unwrap()).unwrap().size();
         let at = p(confirm, 0., csize);
+        let mut short_hold = vec![crate::ui::Input { cursor: at, down: true, pressed: true, dt: 0.1, ..Default::default() }];
+        short_hold.extend((0..15).map(|_| crate::ui::Input { cursor: at, down: true, dt: 0.1, ..Default::default() }));
+        short_hold.push(crate::ui::Input { cursor: at, released: true, dt: 0.1, ..Default::default() });
+        run(&mut screen, &mut st, &short_hold, &[], &mut fonts);
+        assert!(screen.modal_open(), "releasing before 5 s cancels the countdown and keeps the modal open");
         let mut hold = vec![crate::ui::Input { cursor: at, down: true, pressed: true, dt: 0.1, ..Default::default() }];
-        hold.extend((0..11).map(|_| crate::ui::Input { cursor: at, down: true, dt: 0.1, ..Default::default() }));
+        hold.extend((0..50).map(|_| crate::ui::Input { cursor: at, down: true, dt: 0.1, ..Default::default() }));
         run(&mut screen, &mut st, &hold, &[], &mut fonts);
         run(&mut screen, &mut st, &[crate::ui::Input { cursor: at, released: true, dt: 0.1, ..Default::default() }], &[], &mut fonts);
         // SOURCE onlinePlayButtonPosition: Play left of the divider and Lobby, the cog moved with it
