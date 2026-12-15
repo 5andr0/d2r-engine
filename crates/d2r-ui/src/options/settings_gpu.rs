@@ -292,3 +292,130 @@ fn installed_show_item_level_gpu() {
     }
     assert!(failures.is_empty(), "{failures:?}");
 }
+
+#[test]
+#[ignore = "installed game files and a hardware GPU under gpu_run, writes D2R_UI_DUMP_DIR"]
+fn installed_video_quality_rows_gpu() {
+    use super::VIDEO;
+    let dir = std::path::PathBuf::from(std::env::var_os("D2R_UI_DUMP_DIR").expect("set D2R_UI_DUMP_DIR"));
+    std::fs::create_dir_all(&dir).unwrap();
+    d2r_assets::gamefiles::require();
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let mut state = UiState::default();
+    let mut options = Options::in_memory();
+    options.set_host(Host {
+        name: "the client",
+        option: |id| match id {
+            "video.texture_anisotropy"
+            | "video.texture_quality"
+            | "video.character_detail"
+            | "video.environment_detail"
+            | "video.transparency_quality"
+            | "video.vfx_quality" => Support::NextStart,
+            _ => Support::Applies,
+        },
+        command: |_| Support::Applies,
+        keys: None,
+    });
+    options.begin_edit();
+    options.tab = (0..tab_count(&assets))
+        .find(|&i| page(&assets, i) == Page::Video)
+        .expect("Video tab");
+    let idle = Input {
+        cursor: [-1., -1.],
+        dt: 1. / 60.,
+        ..Default::default()
+    };
+    let mut locate_row = |state: &mut UiState, row_name: &str, option_id: &str| {
+        let ui = Ui::new(&assets, &mut fonts, &idle, state, W, H);
+        let rows = page_rows(&ui, &options, VIDEO);
+        let index = rows
+            .iter()
+            .position(|(name, _)| name == row_name)
+            .unwrap_or_else(|| panic!("missing {row_name} in Video page"));
+        let widgets = &rows[index].1;
+        let label = assets.text(widgets[0].2["text"].as_str().unwrap());
+        let carousel = &widgets[1].2;
+        assert_eq!(carousel["optionId"], option_id);
+        let panel = panel_rect(&ui);
+        let h = ui.px(num(Some(&assets.var("OptionsTableRowHeight"))).unwrap());
+        let column = |key: &str| ui.px(num(assets.var(key).get("width")).unwrap());
+        let width = ui.px(rect_of(carousel.get("rect")).w);
+        let arrow = ui.sheet_px(&carousel_parts(&ui, carousel).left)[0];
+        let x_left = panel.x + column("OptionsTableColumn1") + (column("OptionsTableColumn2") - width + arrow) * 0.5;
+        let center = (index as f32 + 0.5) * h;
+        let offset = (center - panel.h * 0.5).clamp(0., (rows.len() as f32 * h - panel.h).max(0.));
+        let y = panel.y + center - offset;
+        assert!(panel.contains([x_left, y]));
+        (label, [x_left, y], offset)
+    };
+    let (aniso_label, aniso_left, aniso_offset) =
+        locate_row(&mut state, "Row TextureAnisotropy", store::video::ids::TEXTURE_ANISOTROPY);
+    assert_eq!(aniso_label, "Anisotropic Filtering");
+    let (vfx_light_label, vfx_light_left, vfx_light_offset) =
+        locate_row(&mut state, "Row VfxLightingQuality", store::video::ids::VFX_LIGHTING_QUALITY);
+    assert_eq!(vfx_light_label, "VFX Lighting Quality");
+
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    }))
+    .expect("headless graphics adapter");
+    let info = adapter.get_info();
+    assert_ne!(info.device_type, wgpu::DeviceType::Cpu);
+    let (device, queue) = block_on(adapter.request_device(&Default::default())).unwrap();
+    let mut renderer = Renderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm);
+    let backdrop = [32u8, 30, 28, 255].repeat((W * H) as usize);
+
+    let mut capture = |name: &str, options: &mut Options, state: &mut UiState, click: Option<[f32; 2]>| {
+        if let Some(click) = click {
+            for down in [true, false] {
+                let input = Input {
+                    cursor: click,
+                    down,
+                    pressed: down,
+                    released: !down,
+                    ..idle.clone()
+                };
+                let mut ui = Ui::new(&assets, &mut fonts, &input, state, W, H);
+                assert_eq!(draw(&mut ui, options, &[]), Action::None);
+                let _ = ui.finish();
+            }
+        }
+        let mut ui = Ui::new(&assets, &mut fonts, &idle, state, W, H);
+        assert_eq!(draw(&mut ui, options, &[]), Action::None);
+        let (list, _, _) = ui.finish();
+        let pixels = renderer
+            .composite_rgba(&device, &queue, &backdrop, W, H, &list, &fonts.atlas)
+            .unwrap();
+        let path = dir.join(format!("video-{name}-gpu.png"));
+        let file = std::fs::File::create(&path).unwrap();
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), W, H);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&pixels).unwrap();
+        writer.finish().unwrap();
+        assert!(pixels != backdrop, "empty frame {name}");
+        eprintln!("{path:?} missing={:?}", assets.missing.borrow());
+        pixels
+    };
+
+    state.scroll.insert(id(&[&format!("options/{VIDEO}/scroll")]), aniso_offset);
+    let p_aniso_16 = capture("anisotropy-16x", &mut options, &mut state, None);
+    assert_eq!(options.store.read().unwrap().get(store::video::ids::TEXTURE_ANISOTROPY), "16x");
+    let p_aniso_8 = capture("anisotropy-8x", &mut options, &mut state, Some(aniso_left));
+    assert_eq!(options.store.read().unwrap().get(store::video::ids::TEXTURE_ANISOTROPY), "8x");
+    assert_ne!(p_aniso_16, p_aniso_8, "clicking Anisotropic Filtering must visibly update the rendered frame");
+
+    state.scroll.insert(id(&[&format!("options/{VIDEO}/scroll")]), vfx_light_offset);
+    let p_vfx_ultra = capture("vfx-lighting-ultra", &mut options, &mut state, None);
+    assert_eq!(options.store.read().unwrap().get(store::video::ids::VFX_LIGHTING_QUALITY), "ultra");
+    let p_vfx_high = capture("vfx-lighting-high", &mut options, &mut state, Some(vfx_light_left));
+    assert_eq!(options.store.read().unwrap().get(store::video::ids::VFX_LIGHTING_QUALITY), "high");
+    assert_ne!(p_vfx_ultra, p_vfx_high, "clicking VFX Lighting Quality must visibly update the rendered frame");
+}

@@ -10,6 +10,7 @@
 //! - [`terrain`]: the Environment Detail `terrainData*` block and the foliage alpha-threshold scale.
 //! - [`transparency`]: the Transparency Quality resolution levels of the transparent particle passes.
 //! - [`vfx`]: the Vfx Quality particle budget and the LOD bias it gives the authored effects.
+//! - [`vfx_lighting`]: the VFX Lighting Quality per-class particle light admission budgets.
 //!
 //! Nothing here reads a file by itself: callers pass bytes read from the installed game. With no setting given,
 //! every function returns the top-tier result, which is what the viewer loads today.
@@ -19,5 +20,6 @@ pub mod terrain;
 pub mod texture;
 pub mod transparency;
 pub mod vfx;
+pub mod vfx_lighting;
 
 pub use settings::{QualitySettings, Row};

@@ -548,18 +548,31 @@ pub fn set_texture_anisotropy(quality: u32) -> Result<()> {
     need(now == quality, "Texture Anisotropy is fixed for this run (applies at the next start)")
 }
 
-/// perf seam (ui): the "Texture Anisotropy" quality index of this run: [`set_texture_anisotropy`] if
-/// it was called first, else `D2R_TEXTURE_ANISOTROPY=<0..4>`, else [`ORIGINAL_TEXTURE_ANISOTROPY`] (4, the
-/// original VeryHigh value). A value outside 0..4 is ignored with one console line.
+/// Parses `D2R_TEXTURE_ANISOTROPY` (`0..=4` or `1x` / `2x` / `4x` / `8x` / `16x`, case-insensitive).
+pub fn parse_texture_anisotropy(raw: &str) -> Option<u32> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "1x" => Some(0),
+        "1" | "2x" => Some(1),
+        "2" | "4x" => Some(2),
+        "3" | "8x" => Some(3),
+        "4" | "16x" => Some(4),
+        _ => None,
+    }
+}
+
+/// The "Texture Anisotropy" quality index of this run: [`set_texture_anisotropy`] if
+/// it was called first, else `D2R_TEXTURE_ANISOTROPY` (`0..=4` or `1x`..`16x`), else
+/// [`ORIGINAL_TEXTURE_ANISOTROPY`] (4, the original VeryHigh value). Invalid values are
+/// ignored with one console line.
 pub fn texture_anisotropy() -> u32 {
     *TEXTURE_ANISOTROPY.get_or_init(|| match std::env::var("D2R_TEXTURE_ANISOTROPY") {
-        Ok(v) => match v.trim().parse::<u32>() {
-            Ok(q) if q <= MAX_SAMPLER_QUALITY => {
+        Ok(v) => match parse_texture_anisotropy(&v) {
+            Some(q) => {
                 println!("perf Texture Anisotropy quality {q} (D2R_TEXTURE_ANISOTROPY; MaxAnisotropy {})", 1u32 << q);
                 q
             }
-            _ => {
-                println!("perf D2R_TEXTURE_ANISOTROPY={v:?} ignored (0..4); quality {ORIGINAL_TEXTURE_ANISOTROPY}");
+            None => {
+                println!("perf D2R_TEXTURE_ANISOTROPY={v:?} ignored (0..4 or 1x..16x); quality {ORIGINAL_TEXTURE_ANISOTROPY}");
                 ORIGINAL_TEXTURE_ANISOTROPY
             }
         },

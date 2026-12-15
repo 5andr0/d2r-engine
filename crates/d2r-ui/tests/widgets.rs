@@ -271,14 +271,14 @@ fn video_page_ao_arrow_click_steps_the_store() {
 #[test]
 fn quality_rows_change_the_saved_tiers() {
     use d2r_ui::options::store::video::ids;
-    for (row, id, tiers) in [
-        ("Row TextureQuality", ids::TEXTURE_QUALITY, &["high", "medium", "low", "low"][..]),
-        ("Row CharacterDetail", ids::CHARACTER_DETAIL, &["high", "medium", "low", "low"][..]),
-        ("Row EnvironmentDetail", ids::ENVIRONMENT_DETAIL, &["high", "medium", "low", "low"][..]),
-        ("Row TransparencyQuality", ids::TRANSPARENCY_QUALITY,
-         &["very-high", "high", "high"][..]),
-        ("Row VfxQuality", ids::VFX_QUALITY,
-         &["very-high", "high", "medium", "low", "low"][..]),
+    for (row, id, next_start, tiers) in [
+        ("Row TextureQuality", ids::TEXTURE_QUALITY, true, &["high", "medium", "low", "low"][..]),
+        ("Row TextureAnisotropy", ids::TEXTURE_ANISOTROPY, true, &["8x", "4x", "2x", "1x", "1x"][..]),
+        ("Row CharacterDetail", ids::CHARACTER_DETAIL, true, &["high", "medium", "low", "low"][..]),
+        ("Row EnvironmentDetail", ids::ENVIRONMENT_DETAIL, true, &["high", "medium", "low", "low"][..]),
+        ("Row TransparencyQuality", ids::TRANSPARENCY_QUALITY, true, &["very-high", "high", "high"][..]),
+        ("Row VfxQuality", ids::VFX_QUALITY, true, &["very-high", "high", "medium", "low", "low"][..]),
+        ("Row VfxLightingQuality", ids::VFX_LIGHTING_QUALITY, false, &["high", "medium", "low", "low"][..]),
     ] {
         let assets = assets();
         let mut ov = Overlay::from_assets(assets, None).expect("overlay");
@@ -286,12 +286,16 @@ fn quality_rows_change_the_saved_tiers() {
         ov.open(Screen::Options);
         ov.options.tab = 1;
         let target = video_row_decrement(&mut ov, row);
-        assert!(ov.options.listed.iter().any(|(name, note)| name == row
-            && note.as_deref() == Some("applies at the next start")));
+        let expected_note = next_start.then_some("applies at the next start");
+        assert!(
+            ov.options.listed.iter().any(|(name, note)| name == row && note.as_deref() == expected_note),
+            "{row}: expected note {expected_note:?}, listed {:?}",
+            ov.options.listed
+        );
         for &tier in tiers {
             ov.frame(&frame(target, true, true, false), 1920, 1080);
             ov.frame(&frame(target, false, false, true), 1920, 1080);
-            assert_eq!(ov.options.store.read().unwrap().get(id).as_str(), Some(tier));
+            assert_eq!(ov.options.store.read().unwrap().get(id).as_str(), Some(tier), "{row}");
         }
     }
 }

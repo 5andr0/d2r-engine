@@ -40,12 +40,18 @@ pub mod ids {
     pub const CHARACTER_DETAIL: &str = "video.character_detail";
     pub const ENVIRONMENT_DETAIL: &str = "video.environment_detail";
     pub const TEXTURE_QUALITY: &str = "video.texture_quality";
+    /// Original "Anisotropic Filtering" (`Row TextureAnisotropy`, `SetTextureAnisotropy`; stored 0..4 = 1x..16x):
+    /// selects `map_environment::original_sampler_table` s0/s1 `MaxAnisotropy` (`D2R_TEXTURE_ANISOTROPY`, applies at next start).
+    pub const TEXTURE_ANISOTROPY: &str = "video.texture_anisotropy";
     /// Transparent particle draw resolution, selected on startup.
     pub const TRANSPARENCY_QUALITY: &str = "video.transparency_quality";
     /// The original "Vfx Quality" (SOURCE `Row VfxQuality`, `SetVfxQuality`; stored 0..4 = Low..Ultra): the particle
     /// budget of vfx `map_particles::vfx` (start value `D2R_VFX_QUALITY`, word or 0..4; live via
     /// `set_tier`). Viewer default Ultra = no budget (the original descriptor default is Very High).
     pub const VFX_QUALITY: &str = "video.vfx_quality";
+    /// Original "VFX Lighting Quality" (`Row VfxLightingQuality`, `SetVfxLightingQuality`; stored 0..3 = Low..Ultra):
+    /// particle light admission budgets in `map_lights` (`D2R_VFX_LIGHTING_QUALITY`, live via `set_vfx_lighting_quality`).
+    pub const VFX_LIGHTING_QUALITY: &str = "video.vfx_lighting_quality";
     /// The original "Shadow Quality" (perf `map_shadows::set_shadow_quality`, live; start value
     /// `D2R_SHADOW_QUALITY` 1..4).
     pub const SHADOW_QUALITY: &str = "video.shadow_quality";
@@ -84,7 +90,25 @@ pub const AMBIENT_OCCLUSION: &[&str] = &["off", "high", "very-high"];
 pub const TRANSPARENCY_QUALITY: &[&str] = &["high", "very-high", "ultra"];
 /// SOURCE `Row VfxQuality` states Low / Medium / High / VeryHigh / Ultra = stored values 0..4 (vfx `Tier`).
 pub const VFX_QUALITY: &[&str] = &["low", "medium", "high", "very-high", "ultra"];
+/// SOURCE `Row VfxLightingQuality` states Low / Medium / High / Ultra = stored values 0..3.
+pub const VFX_LIGHTING_QUALITY: &[&str] = &["low", "medium", "high", "ultra"];
+/// The VFX Lighting Quality stored level (0..=3) of a stored word and back.
+pub fn vfx_lighting_level(w: &str) -> Option<u8> {
+    VFX_LIGHTING_QUALITY.iter().position(|x| *x == w).map(|i| i as u8)
+}
+pub fn vfx_lighting_word(level: u8) -> Option<&'static str> {
+    VFX_LIGHTING_QUALITY.get(level as usize).copied()
+}
 pub const TEXTURE_QUALITY: &[&str] = &["low", "medium", "high", "veryhigh"];
+/// SOURCE `Row TextureAnisotropy` states Anisotropy1..Anisotropy16 = stored values 0..4 (MaxAnisotropy 1..16).
+pub const TEXTURE_ANISOTROPY: &[&str] = &["1x", "2x", "4x", "8x", "16x"];
+/// The Texture Anisotropy quality index (0..=4) of a stored word and back.
+pub fn anisotropy_quality(w: &str) -> Option<u32> {
+    TEXTURE_ANISOTROPY.iter().position(|x| *x == w).map(|i| i as u32)
+}
+pub fn anisotropy_word(quality: u32) -> Option<&'static str> {
+    TEXTURE_ANISOTROPY.get(quality as usize).copied()
+}
 /// SOURCE `Row ShadowQuality` states Low / Medium / High / VeryHigh = option values 1..4 (map_shadows filter modes).
 pub const SHADOW_QUALITY: &[&str] = &["low", "medium", "high", "very-high"];
 /// The Shadow Quality level (1..4) of a stored word and back.
@@ -111,11 +135,14 @@ pub fn defs() -> Vec<Def> {
         Def { id: ids::PERSPECTIVE, kind: Kind::Bool, default: json!(false), env: Some("D2R_PERSPECTIVE") },
         Def { id: ids::WINDOW_MODE, kind: Kind::Word(WINDOW_MODE), default: json!("windowed"), env: None },
         Def { id: ids::TEXTURE_QUALITY, kind: Kind::Word(TEXTURE_QUALITY), default: json!("veryhigh"), env: Some("D2R_TEXTURE_QUALITY") },
+        Def { id: ids::TEXTURE_ANISOTROPY, kind: Kind::Word(TEXTURE_ANISOTROPY), default: json!("16x"), env: Some("D2R_TEXTURE_ANISOTROPY") },
         Def { id: ids::CHARACTER_DETAIL, kind: Kind::Word(TEXTURE_QUALITY), default: json!("veryhigh"), env: Some("D2R_CHARACTER_DETAIL") },
         Def { id: ids::ENVIRONMENT_DETAIL, kind: Kind::Word(TEXTURE_QUALITY), default: json!("veryhigh"), env: Some("D2R_ENVIRONMENT_DETAIL") },
         Def { id: ids::TRANSPARENCY_QUALITY, kind: Kind::Word(TRANSPARENCY_QUALITY), default: json!("ultra"), env: Some("D2R_TRANSPARENCY_QUALITY") },
         // default Ultra = no particle budget, the viewer's behaviour before vfx (the game's is Very High)
         Def { id: ids::VFX_QUALITY, kind: Kind::Word(VFX_QUALITY), default: json!("ultra"), env: Some("D2R_VFX_QUALITY") },
+        // default Ultra = 1024-light admission tier (the original descriptor default is High = 2)
+        Def { id: ids::VFX_LIGHTING_QUALITY, kind: Kind::Word(VFX_LIGHTING_QUALITY), default: json!("ultra"), env: Some("D2R_VFX_LIGHTING_QUALITY") },
         // default High = 3: the game's registered default (map_shadows SHADOW_QUALITY_DEFAULT, STATIC) and the viewer's
         // mode today; this host's Settings.json has 4, which renders wrong in the viewer (perf, UNRESOLVED)
         Def { id: ids::SHADOW_QUALITY, kind: Kind::Word(SHADOW_QUALITY), default: json!("high"), env: Some("D2R_SHADOW_QUALITY") },
@@ -220,10 +247,19 @@ pub fn alias(id: &str, w: &str) -> Option<&'static str> {
             Ok(n) => TRANSPARENCY_QUALITY[(n.clamp(3, 5) - 3) as usize],
             Err(_) => "ultra",
         },
+        (ids::TEXTURE_ANISOTROPY, "0") => "1x",
+        (ids::TEXTURE_ANISOTROPY, "1") => "2x",
+        (ids::TEXTURE_ANISOTROPY, "2") => "4x",
+        (ids::TEXTURE_ANISOTROPY, "3") => "8x",
+        (ids::TEXTURE_ANISOTROPY, "4") => "16x",
         // vfx `Tier::parse`: the stored value 0..4 (clamped like the descriptor), anything else Ultra
         (ids::VFX_QUALITY, "veryhigh" | "very high") => "very-high",
         (ids::VFX_QUALITY, value) => match value.parse::<i64>() {
             Ok(n) => VFX_QUALITY[n.clamp(0, 4) as usize],
+            Err(_) => "ultra",
+        },
+        (ids::VFX_LIGHTING_QUALITY, value) => match value.parse::<i64>() {
+            Ok(n) => VFX_LIGHTING_QUALITY[n.clamp(0, 3) as usize],
             Err(_) => "ultra",
         },
         (ids::SHADOW_QUALITY, "1") => "low",
@@ -256,6 +292,7 @@ pub fn env_value(id: &str, v: &serde_json::Value) -> Option<String> {
         (ids::ANTI_ALIASING, Some("off")) => "0".into(),
         (ids::ANTI_ALIASING, Some("smaa-1x")) => "2".into(),
         (ids::ANTI_ALIASING, Some("smaa-t2x")) => "3".into(),
+        (ids::TEXTURE_ANISOTROPY, Some(w)) => anisotropy_quality(w)?.to_string(),
         (ids::SHADOW_QUALITY, Some(w)) => shadow_level(w)?.to_string(),
         // 0 (uncapped) is framecap's default; "0" in its env would turn the port off, so it is never exported
         (ids::FRAMERATE_CAP, _) => return v.as_i64().filter(|n| *n > 0).map(|n| n.to_string()),
@@ -638,5 +675,49 @@ mod tests {
         let s = store(Some(r#"{"format":"d2rvs-options","version":2,"options":{"video.gamma_hd":5000}}"#), &[]);
         assert_eq!(s.get(ids::GAMMA_HD), json!(2400), "out of range is refused");
         assert!(LIVE.contains(&ids::GAMMA_HD));
+    }
+
+    #[test]
+    fn texture_anisotropy_exports_sampler_quality_and_respects_startup_overrides() {
+        let id = ids::TEXTURE_ANISOTROPY;
+        let key = "D2R_TEXTURE_ANISOTROPY";
+        assert_eq!(store(None, &[]).get(id), json!("16x"));
+        assert!(exports(&store(None, &[])).iter().all(|(k, _)| *k != key));
+        for (i, &tier) in TEXTURE_ANISOTROPY.iter().enumerate() {
+            assert_eq!((anisotropy_quality(tier), anisotropy_word(i as u32)), (Some(i as u32), Some(tier)));
+            let doc = json!({"format": "d2rvs-options", "version": 2, "options": {(id): tier}}).to_string();
+            let saved = store(Some(&doc), &[]);
+            assert_eq!(saved.get(id), json!(tier));
+            assert!(exports(&saved).contains(&(key, i.to_string())), "{tier}");
+            for (raw, expected) in [("0", "1x"), ("1", "2x"), ("2", "4x"), ("3", "8x"), ("4", "16x"), ("2X", "2x"), ("8x", "8x")] {
+                let overridden = store(Some(&doc), &[(key, raw)]);
+                assert_eq!(overridden.get(id), json!(expected), "{tier} with {key}={raw}");
+                assert!(exports(&overridden).iter().all(|(k, _)| *k != key));
+            }
+        }
+        assert_eq!(anisotropy_word(5), None);
+        // Invalid env value is refused; the default stays.
+        assert_eq!(store(None, &[(key, "9")]).get(id), json!("16x"));
+        assert_eq!(store(None, &[(key, "32x")]).get(id), json!("16x"));
+    }
+
+    #[test]
+    fn vfx_lighting_quality_exports_saved_levels_and_respects_startup_overrides() {
+        let id = ids::VFX_LIGHTING_QUALITY;
+        let key = "D2R_VFX_LIGHTING_QUALITY";
+        assert_eq!(store(None, &[]).get(id), json!("ultra"));
+        for (i, &tier) in VFX_LIGHTING_QUALITY.iter().enumerate() {
+            assert_eq!((vfx_lighting_level(tier), vfx_lighting_word(i as u8)), (Some(i as u8), Some(tier)));
+            let doc = json!({"format": "d2rvs-options", "version": 2, "options": {(id): tier}}).to_string();
+            let saved = store(Some(&doc), &[]);
+            assert_eq!(saved.get(id), json!(tier));
+            assert!(exports(&saved).contains(&(key, tier.to_owned())), "{tier}");
+            for (raw, expected) in [("0", "low"), ("1", "medium"), ("2", "high"), ("3", "ultra"), ("-1", "low"), ("9", "ultra"), ("off", "ultra"), ("High", "high")] {
+                let overridden = store(Some(&doc), &[(key, raw)]);
+                assert_eq!(overridden.get(id), json!(expected), "{tier} with {key}={raw}");
+                assert!(exports(&overridden).is_empty());
+            }
+        }
+        assert_eq!(vfx_lighting_word(4), None);
     }
 }

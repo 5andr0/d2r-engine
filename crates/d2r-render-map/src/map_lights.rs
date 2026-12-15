@@ -78,6 +78,74 @@ pub enum LightOwner {
     Unit,
 }
 
+static VFX_LIGHTING_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+/// Current VFX Lighting Quality tier (`0..=3`: Low, Medium, High, Ultra).
+/// Reads `D2R_VFX_LIGHTING_QUALITY` on first access, defaulting to Ultra (3).
+pub fn vfx_lighting_quality() -> d2r_quality::vfx_lighting::Tier {
+    use d2r_quality::vfx_lighting::{ENV, Tier};
+    use std::sync::atomic::Ordering::Relaxed;
+    match VFX_LIGHTING_QUALITY.load(Relaxed) {
+        u8::MAX => {
+            let (tier, unknown) = Tier::from_env();
+            if let Some(v) = unknown {
+                println!("VFX Lighting Quality: {ENV}={v:?} ignored (low / medium / high / ultra / 0..3); Ultra");
+            }
+            match VFX_LIGHTING_QUALITY.compare_exchange(u8::MAX, tier.0, Relaxed, Relaxed) {
+                Ok(_) => {
+                    if tier != Tier::VIEWER_DEFAULT {
+                        println!(
+                            "VFX Lighting Quality {} ({ENV}): particle light admission budgets class0={} class2={} (host cap {})",
+                            tier.word(),
+                            tier.budget(d2r_quality::vfx_lighting::LightClass::Default),
+                            tier.budget(d2r_quality::vfx_lighting::LightClass::Environment),
+                            MAX_POINTS
+                        );
+                    }
+                    tier
+                }
+                Err(existing) => Tier::from_stored(existing as i64),
+            }
+        }
+        v => Tier::from_stored(v as i64),
+    }
+}
+
+/// Live VFX Lighting Quality stored level (`0..=3`).
+pub fn vfx_lighting_quality_level() -> u8 {
+    vfx_lighting_quality().0
+}
+
+/// Live seam for the VFX Lighting Quality option (`0..=3`: Low, Medium, High, Ultra).
+pub fn set_vfx_lighting_quality(tier: d2r_quality::vfx_lighting::Tier) {
+    let tier = d2r_quality::vfx_lighting::Tier::from_stored(tier.0 as i64);
+    let prev = VFX_LIGHTING_QUALITY.swap(tier.0, std::sync::atomic::Ordering::Relaxed);
+    if prev != tier.0 {
+        println!(
+            "VFX Lighting Quality {} (live): particle light admission budgets class0={} class2={} (host cap {})",
+            tier.word(),
+            tier.budget(d2r_quality::vfx_lighting::LightClass::Default),
+            tier.budget(d2r_quality::vfx_lighting::LightClass::Environment),
+            MAX_POINTS
+        );
+    }
+}
+
+/// Live seam taking the raw stored level (`0..=3`).
+pub fn set_vfx_lighting_quality_level(level: u8) {
+    set_vfx_lighting_quality(d2r_quality::vfx_lighting::Tier::from_stored(level as i64));
+}
+
+/// Maps a particle light label to the original gather light class (class 2 for environment/object
+/// lights such as camp fires and lanterns, class 0 for skill casts and other particle lights).
+pub fn particle_light_class(label: &str) -> d2r_quality::vfx_lighting::LightClass {
+    if label.starts_with("camp ") {
+        d2r_quality::vfx_lighting::LightClass::Environment
+    } else {
+        d2r_quality::vfx_lighting::LightClass::Default
+    }
+}
+
 /// One original world-space point record (48 bytes, position at 0..12).
 #[derive(Clone, Debug)]
 pub struct WorldPointLight {
@@ -320,15 +388,34 @@ impl MapLightSources {
         println!("906 light {label} WITHHELD ({reason})");
         self.withheld.push((label.to_string(), reason.to_string()));
     }
-    /// Adds a point light if the bound t8 (`t8_bytes`, the smallest light buffer of the
-    /// passes that read the grid) holds it, else withholds it. Returns whether it was added.
+    /// Adds a point light if the active VFX Lighting Quality budget (for `LightOwner::Particle`)
+    /// and the bound t8 (`t8_bytes`, the smallest light buffer of the passes that read the grid)
+    /// allow it. Returns whether it was added.
     pub fn admit_point(&mut self, light: WorldPointLight, t8_bytes: u64) -> bool {
+        self.admit_point_with_vfx_lighting(light, t8_bytes, vfx_lighting_quality())
+    }
+
+    /// [`Self::admit_point`] with an explicit VFX Lighting Quality tier (used by tests and callers
+    /// verifying per-tier admission rules without mutating process-wide state).
+    pub fn admit_point_with_vfx_lighting(
+        &mut self,
+        light: WorldPointLight,
+        t8_bytes: u64,
+        vfx_lighting: d2r_quality::vfx_lighting::Tier,
+    ) -> bool {
+        if light.owner == LightOwner::Particle {
+            let budget = vfx_lighting.budget(particle_light_class(&light.label));
+            let particle_count = self.points.iter().filter(|p| p.owner == LightOwner::Particle).count();
+            if particle_count >= budget {
+                return false;
+            }
+        }
         let cap = points_capacity(t8_bytes).min(GRID_BYTES / 4 - 1);
         if self.points.len() < cap {
             self.points.push(light);
             true
         } else {
-            let reason = format!("AUTHORED host limit: light buffers hold {cap} point records next to the unit light (t8 {t8_bytes} B); original admission budget UNRESOLVED");
+            let reason = format!("AUTHORED host limit: light buffers hold {cap} point records next to the unit light (t8 {t8_bytes} B)");
             self.withhold(&light.label, &reason);
             false
         }
@@ -1376,5 +1463,55 @@ mod tests {
             }
         }
         assert!(fast.sum_points > 0);
+    }
+
+    #[test]
+    fn vfx_lighting_quality_gates_particle_lights_by_class() {
+        use d2r_quality::vfx_lighting::Tier;
+
+        // Low (budget 0/0): rejects all particle lights while keeping object lights intact.
+        let mut low = MapLightSources::streamed_blood_moor();
+        let mut camp = light([1., 0., 0.], 1);
+        camp.label = "camp fire #1".into();
+        let mut cast = light([2., 0., 0.], 2);
+        cast.label = "cast firebolt #0".into();
+        let mut obj = light([3., 0., 0.], 3);
+        obj.owner = LightOwner::Object;
+        obj.label = "camp obj torch".into();
+        assert!(!low.admit_point_with_vfx_lighting(camp.clone(), T8_BYTES, Tier::LOW));
+        assert!(!low.admit_point_with_vfx_lighting(cast.clone(), T8_BYTES, Tier::LOW));
+        assert!(low.admit_point_with_vfx_lighting(obj.clone(), T8_BYTES, Tier::LOW));
+        assert_eq!(low.points.len(), 1);
+        assert!(low.withheld.is_empty(), "tier gating does not spam per-frame withhold log");
+
+        // Medium (class 0 = 24, class 2 = 48, shared particle counter):
+        let mut med = MapLightSources::streamed_blood_moor();
+        for i in 0..30 {
+            let mut l = cast.clone();
+            l.label = format!("cast firebolt #{i}");
+            assert_eq!(med.admit_point_with_vfx_lighting(l, T8_BYTES, Tier::MEDIUM), i < 24, "cast {i}");
+        }
+        assert_eq!(med.points.len(), 24);
+        // Shared counter is at 24: environment lights (class 2, budget 48) can still admit 24 more (up to 48).
+        for i in 0..30 {
+            let mut l = camp.clone();
+            l.label = format!("camp fire #{i}");
+            assert_eq!(med.admit_point_with_vfx_lighting(l, T8_BYTES, Tier::MEDIUM), i < 24, "camp {i}");
+        }
+        assert_eq!(med.points.len(), 48);
+        // Object lights are unaffected by the particle light budget and fit up to MAX_POINTS (64).
+        assert!(med.admit_point_with_vfx_lighting(obj, T8_BYTES, Tier::MEDIUM));
+        assert_eq!(med.points.len(), 49);
+
+        // High and Ultra admit particle lights up to the host grid cap (MAX_POINTS).
+        for tier in [Tier::HIGH, Tier::ULTRA] {
+            let mut s = MapLightSources::streamed_blood_moor();
+            for i in 0..MAX_POINTS {
+                let mut l = cast.clone();
+                l.label = format!("cast #{i}");
+                assert!(s.admit_point_with_vfx_lighting(l, T8_BYTES, tier), "{tier:?} #{i}");
+            }
+            assert_eq!(s.points.len(), MAX_POINTS);
+        }
     }
 }

@@ -315,6 +315,26 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row TextureAnisotropy",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "TextureAnisotropyText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "TextureAnisotropy",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Anisotropy1", "@Anisotropy2", "@Anisotropy4", "@Anisotropy8", "@Anisotropy16"],
+                                        "values": ["1x", "2x", "4x", "8x", "16x"],
+                                        "optionId": "video.texture_anisotropy",
+                                        "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row CharacterDetail",
                             "children": [
                                 {
@@ -390,6 +410,25 @@
                                         "values": ["low", "medium", "high", "very-high", "ultra"],
                                         "optionId": "video.vfx_quality",
                                         "applies": "next start"
+                                    }
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row VfxLightingQuality",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "VfxLightingQualityText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "CarouselWidget", "name": "VfxLightingQuality",
+                                    "importFields": ["rect", "focusIndicatorPadding", "focusIndicatorFilename", "wrapAround", "fontType", "style", "enabledColor", "disabledColor", "tooltipString", "tooltipStyle"],
+                                    "fields": {
+                                        "states": ["@Low", "@Medium", "@High", "@Ultra"],
+                                        "values": ["low", "medium", "high", "ultra"],
+                                        "optionId": "video.vfx_lighting_quality"
                                     }
                                 }
                             ]

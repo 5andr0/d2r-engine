@@ -230,3 +230,35 @@ fn texture_anisotropy_is_fixed_for_the_run() {
     assert!(set_texture_anisotropy(MAX_SAMPLER_QUALITY + 1).is_err());
     assert_eq!(texture_anisotropy(), q);
 }
+
+#[test]
+fn parse_texture_anisotropy_accepts_indices_and_words() {
+    for (raw, expected) in [
+        ("0", Some(0)),
+        ("1", Some(1)),
+        ("2", Some(2)),
+        ("3", Some(3)),
+        ("4", Some(4)),
+        ("1x", Some(0)),
+        ("2X", Some(1)),
+        (" 4x ", Some(2)),
+        ("8x", Some(3)),
+        ("16X", Some(4)),
+        ("5", None),
+        ("-1", None),
+        ("32x", None),
+        ("off", None),
+    ] {
+        assert_eq!(parse_texture_anisotropy(raw), expected, "{raw}");
+    }
+    let root = Path::new(".");
+    for q in 0..=MAX_SAMPLER_QUALITY {
+        let t = original_sampler_table_at(root, q).unwrap();
+        let expected_filter = if q == 0 { 0x15 } else { 0x55 };
+        for r in 0..2 {
+            assert_eq!(t[r].max_anisotropy, 1 << q, "q={q} s{r}");
+            assert_eq!(t[r].filter, expected_filter, "q={q} s{r}");
+            assert_eq!(wgpu_sampler(&t[r]).unwrap().anisotropy_clamp, 1 << q, "q={q} s{r}");
+        }
+    }
+}
