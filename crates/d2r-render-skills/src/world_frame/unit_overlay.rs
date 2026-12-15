@@ -81,7 +81,7 @@ pub const HORADRIC_LIGHT_ID: u16 = 182;
 pub const TELEPORT_OVERLAY_ID: u16 = 45;
 
 /// Retained live IDs with the installed HD definition and single authored particle program verified.
-pub const OVERLAY_ASSETS: [OverlayAsset; 49] = [
+pub const OVERLAY_ASSETS: [OverlayAsset; 50] = [
     OverlayAsset { id: 42, name: "frozenarmor_hit", definition: "data/hd/overlays/sorceress/frozenarmor_hit.json" },
     // Overlay.txt *ID 26 `healing` (S2C 0x11).
     OverlayAsset { id: 26, name: "healing", definition: "data/hd/overlays/common/healing.json" },
@@ -110,6 +110,8 @@ pub const OVERLAY_ASSETS: [OverlayAsset; 49] = [
     OverlayAsset { id: 98, name: "thunderstormcast", definition: "data/hd/overlays/sorceress/thunderstormcast.json" },
     // States.txt `bonearmor` castoverlay (overlay.txt *ID 140).
     OverlayAsset { id: 140, name: "bonearmor_cast", definition: "data/hd/overlays/necro/bonearmor_cast.json" },
+    // Skills.txt Leap Attack (143) `srvoverlay = bash` & Bash (126) hit overlay (overlay.txt *ID 147).
+    OverlayAsset { id: 147, name: "bash", definition: "data/hd/overlays/common/bash.json" },
     OverlayAsset { id: 151, name: "steallife", definition: "data/hd/overlays/common/steallife.json" },
     OverlayAsset { id: 152, name: "stealmana", definition: "data/hd/overlays/common/stealmana.json" },
     // States.txt `enchant` (16) castoverlay (*ID 153).

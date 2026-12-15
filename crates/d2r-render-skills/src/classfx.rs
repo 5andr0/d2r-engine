@@ -176,6 +176,7 @@ pub fn params() -> String {
             + if warlock_fire::on() { " warlock-fire-v1" } else { "" }
             + if warlock_blades::on() { " warlock-blades-v1" } else { "" }
             + if warlock_eldritch::on() { " warlock-eldritch-v1" } else { "" }
+            + if war_cry_presentation::leap_dust_on() { " leap-dust-pack" } else { "" }
             + if crate::host_kind::cast_catalogue() { " psychic-ward-state206 hex-confirmed-states consume-state208 engorge-caster379" } else { "" }
     } else {
         String::new()
@@ -1932,10 +1933,12 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             warcry_rings.push((0x1262_c000 + id, plan));
         }
         if class == "bar" && id == war_cry_presentation::LEAP && war_cry_presentation::leap_dust_on() {
-            lines.push((id, format!("{name} ({id}, {class}): barb landing overlay dust {}", match war_cry_presentation::load_leap_dust(r, &overlays, print) {
-                Ok((program, seconds)) => format!("-> {program} for {seconds:.3} s (classic overlay clock; HYPOTHESIS: BAJumpLandPuff01)"),
+            let plan = war_cry_presentation::load_leap_dust(r, &overlays, print);
+            lines.push((id, format!("{name} ({id}, {class}): barb landing overlay dust {}", match &plan {
+                Ok(plan) => format!("-> {} for {:.3} s (classic overlay clock; BAJumpLandPuff01)", plan.program, plan.range_s()),
                 Err(error) => format!("WITHHELD ({error})"),
             })));
+            warcry_rings.push((0x1262_c000 + id, plan));
         }
         if id == poison_nova::ID {
             let plan = poison_nova::load(r, row, print);

@@ -5319,6 +5319,8 @@ fn released_war_cry(casts: &mut Vec<CastFx>) {
     let Some(state) = guard.as_mut() else { return };
     let action = Release { time: 0., bone: String::new(), offset: [0.; 3] };
     for mut release in war_cry_presentation::take() {
+        let skill = release.skill;
+        let missile = release.missile;
         let born = release.born;
         let trace_cast = release.trace_cast;
         let units = std::mem::take(&mut release.units);
@@ -5330,8 +5332,8 @@ fn released_war_cry(casts: &mut Vec<CastFx>) {
                 Ok(mut fx) => {
                     fx.report.war_cry_trace_cast = trace_cast;
                     // The server ring already owns movement and contacts.
-                    fx.report.missile_row = "warcry".into();
-                    track_class_fx(std::slice::from_mut(&mut fx), 154);
+                    fx.report.missile_row = missile.into();
+                    track_class_fx(std::slice::from_mut(&mut fx), skill);
                     casts.push(fx);
                 }
                 Err(error) => {
