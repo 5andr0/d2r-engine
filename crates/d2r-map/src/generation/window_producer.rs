@@ -413,30 +413,56 @@ fn terrain_base_lazy_on() -> bool {
 pub struct LazyTerrainBase {
     inner: Arc<LazyTerrainBaseInner>,
 }
+struct LazyTerrainBaseState {
+    packet: Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>,
+    /// Preserves a fallback `unique-base:` identity across `release_idle()` reloads so
+    /// re-produced windows keep identical packet names even without a stable source key.
+    fallback_identity: Option<Arc<str>>,
+}
 struct LazyTerrainBaseInner {
     repo: std::path::PathBuf,
-    slot: Mutex<Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>>,
+    state: Mutex<LazyTerrainBaseState>,
 }
 impl LazyTerrainBase {
     fn new(repo: &Path) -> Self {
-        Self { inner: Arc::new(LazyTerrainBaseInner { repo: repo.to_path_buf(), slot: Mutex::new(None) }) }
+        Self {
+            inner: Arc::new(LazyTerrainBaseInner {
+                repo: repo.to_path_buf(),
+                state: Mutex::new(LazyTerrainBaseState { packet: None, fallback_identity: None }),
+            }),
+        }
     }
     pub(crate) fn get(&self) -> Result<Arc<terrain_cache::BasePacket>> {
-        if let Some(res) = self.inner.slot.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
-            return res.clone().map_err(ProducerError::Failed);
-        }
+        self.get_with(|| terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()))
+    }
+    fn get_with(&self, load: impl FnOnce() -> Result<(Arc<[u8]>, Arc<str>)>) -> Result<Arc<terrain_cache::BasePacket>> {
+        let fallback = {
+            let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(res) = state.packet.as_ref() {
+                return res.clone().map_err(ProducerError::Failed);
+            }
+            state.fallback_identity.clone()
+        };
         let built = (|| {
-            let (bytes, identity) = terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()).map_err(|e| e.to_string())?;
-            terrain_cache::BasePacket::parse_named(bytes, identity).map(Arc::new).map_err(|e| e.to_string())
+            let (bytes, identity) = load().map_err(|e| e.to_string())?;
+            let resolved = if identity.is_empty() { fallback.unwrap_or(identity) } else { identity };
+            terrain_cache::BasePacket::parse_named(bytes, resolved).map(Arc::new).map_err(|e| e.to_string())
         })();
-        let mut guard = self.inner.slot.lock().unwrap_or_else(|p| p.into_inner());
-        guard.get_or_insert(built).clone().map_err(ProducerError::Failed)
+        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+        let res = state.packet.get_or_insert(built).clone();
+        if let Ok(ref base) = res {
+            if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
+                state.fallback_identity = Some(Arc::from(base.identity()));
+            }
+        }
+        res.map_err(ProducerError::Failed)
     }
     pub(crate) fn release_idle(&self) -> usize {
         self.inner
-            .slot
+            .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .packet
             .take()
             .and_then(|r| r.ok())
             .map_or(0, |b| b.byte_len())
@@ -2186,6 +2212,31 @@ mod coincident_tests {
         assert!(super::terrain_base_lazy_for(Some("1")));
         assert!(!super::terrain_base_lazy_for(Some("0")));
         assert!(!super::terrain_base_lazy_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn lazy_terrain_base_preserves_fallback_identity_across_release_idle() {
+        use super::super::terrain_cache::{HEADER_BYTES, MAGIC, RING_DIMENSION, UNIQUE_BASE};
+        let minimal_base = || -> std::sync::Arc<[u8]> {
+            let mut raw = vec![0u8; HEADER_BYTES];
+            raw[..8].copy_from_slice(MAGIC);
+            raw[8..12].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw[12..16].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            for v in [10u32, 2, 2, 1, 1, 0] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            raw.extend_from_slice(&16u32.to_le_bytes());
+            raw.extend_from_slice(&[7u8; 16]);
+            raw.into()
+        };
+        let lazy = super::LazyTerrainBase::new(std::path::Path::new("."));
+        let first = lazy.get_with(|| Ok((minimal_base(), std::sync::Arc::from("")))).unwrap();
+        assert!(first.identity().starts_with(UNIQUE_BASE));
+        let freed = lazy.release_idle();
+        assert_eq!(freed, first.byte_len());
+        let second = lazy.get_with(|| Ok((minimal_base(), std::sync::Arc::from("")))).unwrap();
+        assert_eq!(second.identity(), first.identity(), "fallback base identity must stay identical across release_idle");
     }
 }
 

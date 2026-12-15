@@ -444,11 +444,13 @@ static NEXT_MASKS: AtomicU64 = AtomicU64::new(1);
 pub struct SourceMasks<S: AssetSource + Send> {
     source: Mutex<S>,
     cache: Mutex<HashMap<String, Arc<mips::Chain>>>,
-    /// deps 1209 lh-grass: the identity of each cached chain ([`MaskChains::chain_identity`]),
-    /// set with it and never replaced (the cache never evicts).
+    /// Identity of each decoded chain ([`MaskChains::chain_identity`]),
+    /// set on first decode and preserved across [`MaskChains::release_idle`].
     ids: Mutex<HashMap<String, Arc<str>>>,
     /// Process-unique number of this provider.
     instance: u64,
+    /// Monotonic counter for fallback chain identities when no CASC content key is available.
+    next_id: AtomicU64,
 }
 impl<S: AssetSource + Send> SourceMasks<S> {
     pub fn new(source: S) -> Self {
@@ -457,7 +459,20 @@ impl<S: AssetSource + Send> SourceMasks<S> {
             cache: Mutex::new(HashMap::new()),
             ids: Mutex::new(HashMap::new()),
             instance: NEXT_MASKS.fetch_add(1, Ordering::Relaxed),
+            next_id: AtomicU64::new(1),
         }
+    }
+    fn format_chain_id(&self, ckey: Option<[u8; 16]>) -> Arc<str> {
+        let id = match ckey {
+            Some(k) => format!("ckey:{}", hex(&k)),
+            None => format!(
+                "masks:{}:{}:{}",
+                std::process::id(),
+                self.instance,
+                self.next_id.fetch_add(1, Ordering::Relaxed)
+            ),
+        };
+        Arc::from(id)
     }
     /// Number of decoded chains held.
     pub fn len(&self) -> usize {
@@ -475,7 +490,7 @@ impl<S: AssetSource + Send> MaskChains for SourceMasks<S> {
         let (bytes, ckey) = {
             let mut source = self.source.lock().unwrap();
             let bytes = source.read(path).map_err(|e| tcerr(format!("{path}: {e}")))?;
-            // deps 1209 lh-grass: the CASC content key names the bytes only when the source states that
+            // The CASC content key names the bytes only when the source states that
             // this game session served them (`AssetSource::game_files_session`).
             (bytes, source.game_files_session().and_then(|g| g.content_key_bytes(path)))
         };
@@ -483,12 +498,10 @@ impl<S: AssetSource + Send> MaskChains for SourceMasks<S> {
         let mut cache = self.cache.lock().unwrap();
         let kept = cache.entry(path.to_owned()).or_insert_with(|| chain.clone()).clone();
         if Arc::ptr_eq(&kept, &chain) {
-            // This decode is the cached chain: name it (a lost race keeps the winner's identity).
-            let id = match ckey {
-                Some(k) => format!("ckey:{}", hex(&k)),
-                None => format!("masks:{}:{}:{}", std::process::id(), self.instance, cache.len()),
-            };
-            self.ids.lock().unwrap().insert(path.to_owned(), Arc::from(id));
+            // Preserve any existing identity across idle releases so re-decoded chains keep
+            // identical packet names even when the cache was cleared.
+            let mut ids = self.ids.lock().unwrap();
+            ids.entry(path.to_owned()).or_insert_with(|| self.format_chain_id(ckey));
         }
         Ok(kept)
     }
@@ -970,6 +983,140 @@ mod identity_name_tests {
         ] {
             assert_ne!(other, name);
         }
+    }
+
+    fn synthetic_rgba8_texture(fill: u8) -> Vec<u8> {
+        let mut raw = vec![0u8; 44 + 16];
+        raw[0..4].copy_from_slice(&0x2845443cu32.to_le_bytes());
+        raw[4..8].copy_from_slice(&31u32.to_le_bytes()); // Format::Rgba8
+        raw[8..12].copy_from_slice(&2u32.to_le_bytes()); // width = 2
+        raw[12..16].copy_from_slice(&2u32.to_le_bytes()); // height = 2
+        raw[28..32].copy_from_slice(&1u32.to_le_bytes()); // levels = 1
+        raw[36..40].copy_from_slice(&16u32.to_le_bytes()); // mip 0 size = 16 B
+        raw[40..44].copy_from_slice(&4u32.to_le_bytes()); // relative offset from byte 40 -> 44
+        raw[44..60].fill(fill);
+        raw
+    }
+
+    struct MemTextures(HashMap<String, Vec<u8>>);
+    impl AssetSource for MemTextures {
+        fn read(&mut self, path: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
+            let bytes = self
+                .0
+                .get(path)
+                .ok_or_else(|| d2r_assets::Error(format!("missing test texture {path}")))?;
+            Ok(d2r_assets::source::AssetBytes::new(path.to_owned(), bytes.clone()))
+        }
+    }
+
+    #[test]
+    fn source_masks_fallback_identities_persist_across_release_idle() {
+        let paths = [
+            "data/hd/env/texture/a$r.texture",
+            "data/hd/env/texture/b$r.texture",
+            "data/hd/env/texture/c$r.texture",
+            "data/hd/env/texture/d$r.texture",
+        ];
+        let files: HashMap<String, Vec<u8>> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| ((*p).to_owned(), synthetic_rgba8_texture((i as u8 + 1) * 17)))
+            .collect();
+        let masks = SourceMasks::new(MemTextures(files));
+
+        // Format check for both CASC content-key and fallback branches.
+        let ckey_id = masks.format_chain_id(Some([0xab; 16]));
+        assert_eq!(&*ckey_id, format!("ckey:{}", "ab".repeat(16)));
+
+        // Decode a, b, c before idle release.
+        for p in &paths[..3] {
+            masks.chain(p).unwrap();
+        }
+        let id_a = masks.chain_identity(paths[0]).unwrap();
+        let id_b = masks.chain_identity(paths[1]).unwrap();
+        let id_c = masks.chain_identity(paths[2]).unwrap();
+        assert!(id_a.starts_with("masks:"));
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_b, id_c);
+        assert_ne!(id_a, id_c);
+
+        let base = Arc::new(BasePacket::parse_named(base_bytes(1), Arc::from("base-a")).unwrap());
+        let window_paths = vec![paths[1].to_owned(), paths[2].to_owned()];
+        let pkt_before = packet(&base, mask_array(window_paths.clone(), &masks).unwrap(), [16, 32], 5);
+        let name_before = pkt_before.identity_name();
+
+        let freed = masks.release_idle();
+        assert!(freed > 0, "release_idle must free cached RGBA levels");
+        assert!(masks.is_empty(), "decoded cache must be empty after release_idle");
+
+        // Re-decode in reverse order (c then b) and decode a brand-new mask d.
+        masks.chain(paths[2]).unwrap();
+        masks.chain(paths[1]).unwrap();
+        masks.chain(paths[3]).unwrap();
+
+        assert_eq!(masks.chain_identity(paths[0]).unwrap(), id_a, "untouched entry keeps identity");
+        assert_eq!(masks.chain_identity(paths[1]).unwrap(), id_b, "re-decoded b keeps identity");
+        assert_eq!(masks.chain_identity(paths[2]).unwrap(), id_c, "re-decoded c keeps identity");
+        let id_d = masks.chain_identity(paths[3]).unwrap();
+        assert_ne!(id_d, id_a);
+        assert_ne!(id_d, id_b);
+        assert_ne!(id_d, id_c);
+
+        let pkt_after = packet(&base, mask_array(window_paths, &masks).unwrap(), [16, 32], 5);
+        assert_eq!(
+            pkt_after.identity_name(),
+            name_before,
+            "RingPacket::identity_name must stay identical across release_idle"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R CASC (D2R_GAME_FILES); CPU only"]
+    fn source_masks_ckey_identities_persist_across_release_idle() {
+        let gf = d2r_assets::gamefiles::require();
+        let folder = d2r_assets::source::ExtractedFolder::new(gf.mirror()).unwrap();
+        let roots = super::super::assembly::Roots(vec![folder]);
+        assert!(roots.game_files_session().is_some(), "Roots must expose active GameFiles session");
+
+        // Pick three real BC4 channel mask textures from the installed storage.
+        let mut mask_paths: Vec<String> = gf
+            .paths()
+            .filter(|p| p.contains("$r.texture") && p.starts_with("data/hd/env/"))
+            .map(str::to_owned)
+            .collect();
+        mask_paths.sort();
+        mask_paths.truncate(3);
+        assert!(mask_paths.len() >= 2, "expected installed mask textures");
+
+        let masks = SourceMasks::new(roots);
+        for p in &mask_paths {
+            masks.chain(p).unwrap();
+        }
+        let ids_before: Vec<Arc<str>> = mask_paths
+            .iter()
+            .map(|p| {
+                let id = masks.chain_identity(p).unwrap();
+                assert!(id.starts_with("ckey:"), "expected CASC ckey identity for {p}, got {id}");
+                id
+            })
+            .collect();
+
+        let base = Arc::new(BasePacket::parse_named(base_bytes(1), Arc::from("base-casc")).unwrap());
+        let pkt_before = packet(&base, mask_array(mask_paths.clone(), &masks).unwrap(), [32, 48], 3);
+        let name_before = pkt_before.identity_name();
+
+        let freed = masks.release_idle();
+        assert!(freed > 0);
+        assert!(masks.is_empty());
+
+        for p in mask_paths.iter().rev() {
+            masks.chain(p).unwrap();
+        }
+        let ids_after: Vec<Arc<str>> = mask_paths.iter().map(|p| masks.chain_identity(p).unwrap()).collect();
+        assert_eq!(ids_after, ids_before, "CASC ckey identities must stay identical across release_idle");
+
+        let pkt_after = packet(&base, mask_array(mask_paths, &masks).unwrap(), [32, 48], 3);
+        assert_eq!(pkt_after.identity_name(), name_before);
     }
 }
 

@@ -447,28 +447,36 @@ fn prepare_requested(stem: &str) -> Option<(Vec<u8>, Arc<str>)> {
     }
 }
 
+#[derive(Default)]
+struct BiomeBasesState {
+    cache: std::collections::HashMap<Arc<str>, Arc<crate::generation::terrain_cache::BasePacket>>,
+    /// Preserves fallback `unique-base:` identities across `release_idle()` reloads so
+    /// re-produced windows keep identical packet names even without a stable source key.
+    fallback_ids: std::collections::HashMap<Arc<str>, Arc<str>>,
+}
+
 /// Parsed base packets of the biomes a window producer asks for besides its start packet,
 /// each made once on first request: the prepared entry when installed, else built from the
 /// active GameFiles. Without GameFiles, or for a biome the game rules refuse (CB4 holds 10
 /// layers), the request fails with the reason; nothing is substituted.
 #[derive(Default)]
 pub struct BiomeBases {
-    cache: std::sync::Mutex<std::collections::HashMap<Arc<str>, Arc<crate::generation::terrain_cache::BasePacket>>>,
+    state: std::sync::Mutex<BiomeBasesState>,
 }
 impl BiomeBases {
     /// Biomes made so far (sorted).
     pub fn resident(&self) -> Vec<Arc<str>> {
-        let mut v: Vec<Arc<str>> = self.cache.lock().unwrap_or_else(|p| p.into_inner()).keys().cloned().collect();
+        let mut v: Vec<Arc<str>> = self.state.lock().unwrap_or_else(|p| p.into_inner()).cache.keys().cloned().collect();
         v.sort();
         v
     }
     /// Release cached biome base packets (~42 MiB each) when window production is idle.
     /// Rebuilds lazily on demand if another window of that biome is produced later.
     pub fn release_idle(&self) -> usize {
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let freed: usize = cache.values().map(|b| b.byte_len()).sum();
-        cache.clear();
-        cache.shrink_to_fit();
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let freed: usize = state.cache.values().map(|b| b.byte_len()).sum();
+        state.cache.clear();
+        state.cache.shrink_to_fit();
         freed
     }
     pub fn get(&self, stem: &str) -> Result<Arc<crate::generation::terrain_cache::BasePacket>> {
@@ -481,41 +489,59 @@ impl BiomeBases {
         self.load(stem, true)
     }
 
-    fn load(&self, stem: &str, on_demand: bool) -> Result<Arc<crate::generation::terrain_cache::BasePacket>> {
+    fn load_with(
+        &self,
+        stem: &str,
+        build: impl FnOnce() -> Result<(Arc<[u8]>, Arc<str>, &'static str)>,
+    ) -> Result<Arc<crate::generation::terrain_cache::BasePacket>> {
         // Held while building: one build per biome, concurrent windows of it wait.
-        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(b) = cache.get(stem) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(b) = state.cache.get(stem) {
             return Ok(b.clone());
         }
         let t = std::time::Instant::now();
-        // deps 1209 lh-grass: every source names its packet (prepared entry, CASC content keys), so the
-        // window packets of this biome are named without hashing the base.
-        let (packet, identity, from): (Arc<[u8]>, Arc<str>, &'static str) = if terrain_direct_on() {
-            let gf = d2r_assets::gamefiles::active()
-                .ok_or_else(|| Error(format!("terrain: base packet of biome {stem} needs the installed game files (set D2R_GAME_FILES)")))?;
-            let (packet, identity) = build_biome_direct_named(stem, gf)?;
-            (packet, identity, "direct parallel CASC")
+        let (packet, identity, from) = build()?;
+        let identity = if identity.is_empty() {
+            state.fallback_ids.get(stem).cloned().unwrap_or(identity)
         } else {
-            let requested = || if on_demand { prepare_requested(stem).map(Ok) } else { None };
-            match installed_named(stem).or_else(requested) {
-                Some(p) => {
-                    let (packet, identity) = p?;
-                    (packet.into(), identity, "the prepared cache")
-                }
-                None => {
-                    let gf = d2r_assets::gamefiles::active()
-                        .ok_or_else(|| Error(format!("terrain: base packet of biome {stem} needs the installed game files (set D2R_GAME_FILES)")))?;
-                    let (packet, identity) = build_biome_named(stem, gf)?;
-                    (packet.into(), identity, "installed files")
-                }
-            }
+            identity
         };
         eprintln!("terrain arrays: {stem}: {} B base packet from {from} in {:.2} s", packet.len(), t.elapsed().as_secs_f64());
         let base = crate::generation::terrain_cache::BasePacket::parse_named(packet, identity)
             .map_err(|e| Error(format!("terrain: {stem}: {e}")))?;
+        if base.identity().starts_with(crate::generation::terrain_cache::UNIQUE_BASE) {
+            state.fallback_ids.entry(Arc::from(stem)).or_insert_with(|| Arc::from(base.identity()));
+        }
         let base = Arc::new(base);
-        cache.insert(stem.into(), base.clone());
+        state.cache.insert(stem.into(), base.clone());
         Ok(base)
+    }
+
+    fn load(&self, stem: &str, on_demand: bool) -> Result<Arc<crate::generation::terrain_cache::BasePacket>> {
+        self.load_with(stem, || {
+            // Every source names its packet (prepared entry, CASC content keys), so the
+            // window packets of this biome are named without hashing the base.
+            if terrain_direct_on() {
+                let gf = d2r_assets::gamefiles::active()
+                    .ok_or_else(|| Error(format!("terrain: base packet of biome {stem} needs the installed game files (set D2R_GAME_FILES)")))?;
+                let (packet, identity) = build_biome_direct_named(stem, gf)?;
+                Ok((packet, identity, "direct parallel CASC"))
+            } else {
+                let requested = || if on_demand { prepare_requested(stem).map(Ok) } else { None };
+                match installed_named(stem).or_else(requested) {
+                    Some(p) => {
+                        let (packet, identity) = p?;
+                        Ok((packet.into(), identity, "the prepared cache"))
+                    }
+                    None => {
+                        let gf = d2r_assets::gamefiles::active()
+                            .ok_or_else(|| Error(format!("terrain: base packet of biome {stem} needs the installed game files (set D2R_GAME_FILES)")))?;
+                        let (packet, identity) = build_biome_named(stem, gf)?;
+                        Ok((packet.into(), identity, "installed files"))
+                    }
+                }
+            }
+        })
     }
 }
 
@@ -696,5 +722,36 @@ mod source_identity_tests {
         assert_ne!(prepared_identity(&entry("terrain-base-act1_outdoors", "ab")), prepared);
         assert_ne!(prepared_identity(&entry("terrain-base-act2_outdoors", "aa")), prepared);
         assert_ne!(prepared, id);
+    }
+
+    #[test]
+    fn biome_bases_preserves_fallback_identity_across_release_idle() {
+        use crate::generation::terrain_cache::{HEADER_BYTES, MAGIC, RING_DIMENSION, UNIQUE_BASE};
+        let minimal_base = || -> Arc<[u8]> {
+            let mut raw = vec![0u8; HEADER_BYTES];
+            raw[..8].copy_from_slice(MAGIC);
+            raw[8..12].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw[12..16].copy_from_slice(&RING_DIMENSION.to_le_bytes());
+            raw.extend_from_slice(&1u32.to_le_bytes());
+            for v in [10u32, 2, 2, 1, 1, 0] {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+            raw.extend_from_slice(&16u32.to_le_bytes());
+            raw.extend_from_slice(&[5u8; 16]);
+            raw.into()
+        };
+        let bases = BiomeBases::default();
+        let first = bases
+            .load_with("act2_desert", || Ok((minimal_base(), Arc::from(""), "test")))
+            .unwrap();
+        assert!(first.identity().starts_with(UNIQUE_BASE));
+        assert_eq!(bases.resident(), vec![Arc::from("act2_desert")]);
+        let freed = bases.release_idle();
+        assert_eq!(freed, first.byte_len());
+        assert!(bases.resident().is_empty());
+        let second = bases
+            .load_with("act2_desert", || Ok((minimal_base(), Arc::from(""), "test")))
+            .unwrap();
+        assert_eq!(second.identity(), first.identity(), "fallback biome base identity must stay identical across release_idle");
     }
 }

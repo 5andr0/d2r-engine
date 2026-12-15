@@ -292,12 +292,16 @@ pub fn release_idle_caches() -> usize {
     }
     if let Some(cache) = BIOME_GRASS.get() {
         let mut g = cache.lock().unwrap_or_else(|e| e.into_inner());
-        for v in g.values() {
-            if let Ok(t) = v {
+        g.retain(|_, v| match v {
+            // Keep templates whose parts had no stable source label (`unique:`) so a reload
+            // cannot mint a different tail identity for previously catalogued windows.
+            Ok(t) if t.parts.starts_with(UNIQUE_PARTS) => true,
+            Ok(t) => {
                 freed += t.codes.len() + t.release_idle() + t.wind.len();
+                false
             }
-        }
-        g.clear();
+            Err(_) => false,
+        });
         g.shrink_to_fit();
     }
     freed
@@ -1622,5 +1626,54 @@ mod input_identity_tests {
             let moved = g.segmented_runtime_named(&terrain(3.0), label, &MeshDigest::of(&terrain(3.0))).unwrap();
             assert_ne!(moved.sha256(), named.sha256(), "another mesh, another address");
         }
+    }
+
+    #[test]
+    fn grass_template_identity_and_cache_inputs_persist_across_release_idle() {
+        let g = GrassTemplate {
+            layer_tables: vec![1; CONSTANT_BYTES],
+            environment_detail: 5,
+            codes: vec![2; 64].into(),
+            tail: Mutex::new(Some(vec![42; 4096].into())),
+            tail_len: 4096,
+            tail_stem: Some(Arc::from("act1_outdoors")),
+            wind: vec![3; 32].into(),
+            identity: Arc::from("grass-template-v1;parts=direct:default;build=test;env=5;layers=[]"),
+            parts: Arc::from("direct:default;build=test"),
+        };
+        let id_before = g.identity().to_owned();
+        let tail_id_before = g.tail_identity();
+        let inputs_before = (g.cache_input_lengths().0.to_vec(), g.cache_input_lengths().1);
+        let t = terrain(1.0);
+        let mesh = MeshDigest::of(&t);
+        let input_before = g.input_form_with([0, 0], &t, &ring(), true, true).unwrap();
+        let input_id_before = input_identity(&input_before, [0, 0], &mesh).unwrap();
+
+        let freed = g.release_idle();
+        assert_eq!(freed, 4096);
+        assert_eq!(g.identity(), id_before);
+        assert_eq!(g.tail_identity(), tail_id_before);
+        assert_eq!((g.cache_input_lengths().0.to_vec(), g.cache_input_lengths().1), inputs_before);
+        let input_after = g.input_form_with([0, 0], &t, &ring(), true, true).unwrap();
+        assert_eq!(input_identity(&input_after, [0, 0], &mesh).unwrap(), input_id_before);
+
+        // Unidentified (`unique:`) biome entries must survive release_idle_caches so reload cannot change identity.
+        let unique_key = ("__test_unique_biome__".to_owned(), 5u8);
+        let unique_tpl = Arc::new(GrassTemplate {
+            layer_tables: vec![],
+            environment_detail: 5,
+            codes: Arc::default(),
+            tail: Mutex::new(Some(vec![9; 64].into())),
+            tail_len: 64,
+            tail_stem: None,
+            wind: Arc::default(),
+            identity: Arc::from("grass-template-v1;parts=unique:test;env=5;layers=[]"),
+            parts: Arc::from(format!("{UNIQUE_PARTS}test")),
+        });
+        let cache = BIOME_GRASS.get_or_init(Default::default);
+        cache.lock().unwrap().insert(unique_key.clone(), Ok(Arc::clone(&unique_tpl)));
+        let _ = release_idle_caches();
+        let kept = cache.lock().unwrap().remove(&unique_key);
+        assert!(kept.is_some(), "unique-parts biome grass template must be retained across release_idle_caches");
     }
 }

@@ -137,6 +137,9 @@ pub fn cluster_path(ds1_source: &str, group: i64) -> Option<String> {
 /// order (worker source tree, then region extraction).
 pub struct Roots(pub Vec<d2r_assets::source::ExtractedFolder>);
 impl AssetSource for Roots {
+    fn game_files_session(&self) -> Option<&'static d2r_assets::gamefiles::GameFiles> {
+        self.0.iter().find_map(AssetSource::game_files_session)
+    }
     fn read(&mut self, name: &str) -> d2r_assets::Result<d2r_assets::source::AssetBytes> {
         let mut last = d2r_assets::Error(format!("{name}: no roots"));
         for r in &mut self.0 {
@@ -1449,5 +1452,21 @@ mod source_identity_tests {
         let mut src = One(loose.clone());
         let (_, id) = DefinitionReader::new(&mut src).read(NAME).unwrap();
         assert_eq!(&*id, loose.sha256_hex());
+    }
+
+    #[test]
+    fn empty_roots_reports_no_game_files_session() {
+        let roots = Roots(Vec::new());
+        assert!(roots.game_files_session().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R CASC (D2R_GAME_FILES); CPU only"]
+    fn roots_forwards_active_game_files_session() {
+        let gf = d2r_assets::gamefiles::require();
+        let folder = d2r_assets::source::ExtractedFolder::new(gf.mirror()).unwrap();
+        let roots = Roots(vec![folder]);
+        let session = roots.game_files_session().expect("Roots must forward active GameFiles session");
+        assert!(std::ptr::eq(session, gf));
     }
 }
