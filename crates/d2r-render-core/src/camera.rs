@@ -170,6 +170,32 @@ pub fn foot_projection(w: f32, h: f32, distance: f32) -> M4 {
     let s = distance / ORIGINAL_MODE1_DISTANCE;
     orthographic([e[0] * s, e[1] * s], ORTHO_NEAR, ORTHO_FAR)
 }
+/// Reversed-infinite perspective projection for viewport `w` x `h` (`xScale = yScale / aspect`),
+/// matching the retail camera's `Perspective` ON branch. At 16:9 and `ORIGINAL_VFOV_DEG` this gives
+/// the exact `GAMEPLAY_P00` / `GAMEPLAY_P11` entries.
+pub fn foot_perspective(w: f32, h: f32, vfov_deg: f32, near: f32) -> M4 {
+    let p11 = if (vfov_deg - crate::map_viewer::ORIGINAL_VFOV_DEG).abs() < 1e-6 {
+        GAMEPLAY_P11
+    } else {
+        1. / (vfov_deg.to_radians() * 0.5).tan()
+    };
+    let aspect = if w > 0. && h > 0. { w / h } else { 16. / 9. };
+    let p00 = p11 / aspect;
+    [p00, 0., 0., 0., 0., p11, 0., 0., 0., 0., 0., 1., 0., 0., near, 0.]
+}
+/// On-foot gameplay projection for viewport `w` x `h`, `distance`, `perspective` (`false` = orthographic,
+/// `true` = reversed-infinite perspective), and `zoom` (`1.0` regular, `2.25` zoomed).
+pub fn foot_projection_mode(w: f32, h: f32, distance: f32, perspective: bool, zoom: f32) -> M4 {
+    let mut p = if perspective {
+        foot_perspective(w, h, crate::map_viewer::ORIGINAL_VFOV_DEG, GAMEPLAY_NEAR)
+    } else {
+        foot_projection(w, h, distance)
+    };
+    let k = if perspective { zoom::perspective_scale(zoom) } else { 1. / zoom::ortho_scale(zoom) };
+    p[0] *= k;
+    p[5] *= k;
+    p
+}
 /// Ground footprint (min x, min z, max x, max z) of an orthographic view: the boundary of the
 /// view volume cast along the (parallel) view direction to the plane y = `ground`.
 pub fn ortho_ground_footprint(cam: &FlyCamera, extent: [f32; 2], ground: f32) -> [f32; 4] {
@@ -1256,5 +1282,66 @@ mod tests {
             viewer::step(50. + k as f32 / 60.);
         }
         assert!(close(viewer::zoom(), 2.25, 1e-4));
+    }
+
+    #[test]
+    fn perspective_mode_and_zoom_matrix_match_retail_framing_and_foreshortening() {
+        use crate::map_viewer::{mul, transform};
+
+        let (w, h) = (1920., 1080.);
+        let cam = pose([0., 0., 0.], ORIGINAL_MODE1_DISTANCE);
+        let view = cam.view();
+
+        let p_ortho_reg = foot_projection_mode(w, h, ORIGINAL_MODE1_DISTANCE, false, 1.0);
+        let p_ortho_zoom = foot_projection_mode(w, h, ORIGINAL_MODE1_DISTANCE, false, zoom::ZOOM_TO);
+        let p_persp_reg = foot_projection_mode(w, h, ORIGINAL_MODE1_DISTANCE, true, 1.0);
+        let p_persp_zoom = foot_projection_mode(w, h, ORIGINAL_MODE1_DISTANCE, true, zoom::ZOOM_TO);
+
+        // Orthographic vs perspective depth-row flags and matrix entries.
+        assert!(is_reversed_orthographic(&p_ortho_reg) && is_reversed_orthographic(&p_ortho_zoom));
+        assert!(!is_orthographic(&p_persp_reg) && !is_orthographic(&p_persp_zoom));
+        assert_eq!(depth_row(&p_persp_reg), [GAMEPLAY_NEAR, 0., 0., 0.]);
+        assert_eq!(depth_row(&p_persp_zoom), [GAMEPLAY_NEAR, 0., 0., 0.]);
+        assert!((depth_row(&p_ortho_reg)[3] - 1.).abs() < 1e-6);
+        assert!((p_persp_reg[0] - GAMEPLAY_P00).abs() < 1e-4 && (p_persp_reg[5] - GAMEPLAY_P11).abs() < 1e-4);
+        assert!((p_persp_zoom[5] - GAMEPLAY_P11 * zoom::ZOOM_TO).abs() < 1e-3);
+        assert!((p_ortho_zoom[5] / p_ortho_reg[5] - 1. / zoom::ortho_scale(zoom::ZOOM_TO)).abs() < 1e-5);
+
+        // Non-16:9 aspect ratio preserves vertical scale and adapts horizontal scale.
+        let ultrawide = foot_projection_mode(2560., 1080., ORIGINAL_MODE1_DISTANCE, true, 1.0);
+        assert!((ultrawide[5] - GAMEPLAY_P11).abs() < 1e-5);
+        assert!((ultrawide[0] - GAMEPLAY_P11 / (2560. / 1080.)).abs() < 1e-4);
+
+        let project_px = |proj: &M4, world: [f32; 3]| -> [f32; 2] {
+            let vp = mul(&view, proj);
+            let c = transform([world[0], world[1], world[2], 1.], &vp);
+            let (nx, ny) = (c[0] / c[3], c[1] / c[3]);
+            [(nx + 1.) * 0.5 * w, (1. - ny) * 0.5 * h]
+        };
+
+        // Focus stays ~14.4 px above screen centre in both modes at 1080p zoom 1.
+        let focus_o = project_px(&p_ortho_reg, [0., 0., 0.]);
+        let focus_p = project_px(&p_persp_reg, [0., 0., 0.]);
+        assert!((focus_o[0] - 960.).abs() < 0.05 && (focus_p[0] - 960.).abs() < 0.05);
+        assert!((focus_o[1] - (540. - 14.4)).abs() < 0.05 && (focus_p[1] - (540. - 14.4)).abs() < 0.1);
+
+        // Retail Perspective ON foreshortening:
+        // Far-left ground (x < 960, negative x+z along view forward) shrinks toward center (+dx, +dy).
+        // Near-left ground (x < 960, positive x+z toward camera) expands outward from center (-dx, +dy).
+        let far_left = [-35., 0., -25.];
+        let near_left = [10., 0., 28.];
+        let fo = project_px(&p_ortho_reg, far_left);
+        let fp = project_px(&p_persp_reg, far_left);
+        assert!(fo[0] < 960. && fp[0] > fo[0] && fp[1] > fo[1], "far-left shifts inward/downward: ortho={fo:?} persp={fp:?}");
+
+        let no = project_px(&p_ortho_reg, near_left);
+        let np = project_px(&p_persp_reg, near_left);
+        assert!(no[0] < 960. && np[0] < no[0] && np[1] > no[1], "near-left shifts outward/downward: ortho={no:?} persp={np:?}");
+
+        // Zoomed mode preserves the same perspective sign at reduced magnitude (2.25x narrower span).
+        let far_zoom = [-14., 0., -10.];
+        let fzo = project_px(&p_ortho_zoom, far_zoom);
+        let fzp = project_px(&p_persp_zoom, far_zoom);
+        assert!(fzo[0] < 960. && fzp[0] > fzo[0] && fzp[1] > fzo[1], "zoomed far shifts inward/downward: ortho={fzo:?} persp={fzp:?}");
     }
 }

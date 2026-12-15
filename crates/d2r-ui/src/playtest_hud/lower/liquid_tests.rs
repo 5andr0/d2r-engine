@@ -99,6 +99,135 @@ fn liquid_rim_straight_rgba_filters_rgb_and_coverage_independently() {
     assert_eq!(tinted, [16, 16, 32, 64]);
 }
 
+#[test]
+fn potion_preview_draws_upper_band_before_solid_and_rim_with_retail_transparency_and_poison_hsv() {
+    use crate::{assets::{Files, FONT_EXOCET, FONT_FORMAL}, jsonc::Profile};
+    use serde_json::json;
+
+    let layout = json!({
+        "type": "HUDPanelHD", "name": "HUDPanel",
+        "fields": { "anchor": { "x": 0.5, "y": 1.0 }, "rect": { "x": -1454, "y": -412, "width": 2952, "height": 764 } },
+        "children": [
+            {
+                "type": "AttributeBallWidget", "name": "HealthBall",
+                "fields": {
+                    "rect": { "x": 294, "y": 65, "width": 348, "height": 350 },
+                    "minLiquidHeight": 2,
+                    "potionPreviewTransparency": 0.35,
+                    "poisonHsvTransform": [0.3, 0.0, 0.0, 0.0]
+                },
+                "children": [
+                    { "type": "AnimatedImageWidget", "name": "BallImage", "fields": { "filename": "ball", "fps": 24 } },
+                    { "type": "ImageWidget", "name": "EdgeImage", "fields": { "rect": { "y": 3, "scale": 2.0 }, "filename": "edge" } }
+                ]
+            },
+            {
+                "type": "AttributeBallWidget", "name": "ManaBall",
+                "fields": {
+                    "rect": { "x": 2268, "y": 65, "width": 348, "height": 350 },
+                    "potionPreviewTransparency": 0.5
+                },
+                "children": [
+                    { "type": "AnimatedImageWidget", "name": "BallImage", "fields": { "filename": "ball", "fps": 20, "hsvTransform": [-0.3333, -0.05, -0.05, 0.0] } },
+                    { "type": "ImageWidget", "name": "EdgeImage", "fields": { "rect": { "y": 3, "scale": 2.0 }, "filename": "edge", "hsvTransform": [-0.3333, -0.1, 0.0, 1.0] } }
+                ]
+            },
+            { "type": "ImageWidget", "name": "Overlay", "fields": { "filename": "front_panel", "rect": { "x": 34 } } }
+        ]
+    });
+    let reader = GameReader::new().expect("installed game files");
+    let font_bytes = [FONT_EXOCET, FONT_FORMAL].map(|path| reader.read(path).unwrap()).to_vec();
+    let assets = Assets::synthetic(Profile::default(), font_bytes, Default::default());
+    assets.insert_layout(HUD_PANEL, layout.clone());
+    assets.insert_sheet("ball", Sheet::solid("ball", 348, 350, 2, [220, 20, 20, 255]));
+    assets.insert_sheet("edge", Sheet::solid("edge", 174, 20, 51, [255, 60, 60, 255]));
+    assets.insert_sheet("front_panel", Sheet::solid("front_panel", 100, 100, 1, [0, 0, 0, 255]));
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let input = Input::default();
+
+    let mut render = |hud: &LowerHud<'_>| -> (DrawList, DrawList) {
+        let mut st_c = UiState::default();
+        let mut ui_c = Ui::new(&assets, &mut fonts, &input, &mut st_c, 1920, 1080);
+        draw_lower_cached(&mut ui_c, hud);
+        let (cached, _, _) = ui_c.finish();
+
+        let mut st_u = UiState::default();
+        let mut ui_u = Ui::new(&assets, &mut fonts, &input, &mut st_u, 1920, 1080);
+        let panel = Panel::from_layout(&layout).unwrap();
+        let o = panel.origin(ui_u.w, ui_u.h, ui_u.scale);
+        draw_globe_liquids(&mut ui_u, &layout, o, hud.life, hud.mana, [hud.life_preview, hud.mana_preview], hud.poisoned);
+        if let Some((s, r)) = front_panel(&ui_u, &layout, o) {
+            ui_u.image_in(&s, 0, r, [1.; 4]);
+        }
+        let (uncached, _, _) = ui_u.finish();
+        (cached, uncached)
+    };
+
+    // 1. Active healing + mana potions: preview draws before solid, rim, and front panel overlay.
+    let hud_one = LowerHud {
+        life: resource(40),
+        mana: resource(25),
+        life_preview: Some(0.80),
+        mana_preview: Some(0.75),
+        ..Default::default()
+    };
+    let (cached, uncached) = render(&hud_one);
+    assert_eq!(cached.quads.len(), uncached.quads.len(), "cached and uncached emit identical quad counts");
+    for (c, u) in cached.quads.iter().zip(&uncached.quads) {
+        assert_eq!((c.src, c.dst, c.tint, c.hsv), (u.src, u.dst, u.tint, u.hsv));
+    }
+    // Health: [0]=preview (alpha 0.35), [1]=solid (alpha 1.0), [2]=rim; Mana: [3]=preview (0.5), [4]=solid, [5]=rim; [6]=overlay.
+    assert_eq!(cached.quads.len(), 7);
+    let hp_prev = &cached.quads[0];
+    let hp_solid = &cached.quads[1];
+    let hp_rim = &cached.quads[2];
+    let mp_prev = &cached.quads[3];
+    let mp_solid = &cached.quads[4];
+    assert!((hp_prev.tint[3] - 0.35).abs() < 1e-6);
+    assert_eq!(hp_solid.tint[3], 1.0);
+    assert!((mp_prev.tint[3] - 0.5).abs() < 1e-6);
+    assert_eq!(mp_solid.tint[3], 1.0);
+    assert!(named(hp_prev, "ball") && named(hp_solid, "ball") && named(hp_rim, "edge"));
+    // Preview sits directly above solid liquid with no gap or overlap.
+    assert!(((hp_prev.dst[1] + hp_prev.dst[3]) - hp_solid.dst[1]).abs() < 1e-3);
+    assert!((hp_prev.src[3] - 140.).abs() < 1e-3, "80% - 40% = 140 of 350 rows");
+    assert!(((mp_prev.dst[1] + mp_prev.dst[3]) - mp_solid.dst[1]).abs() < 1e-3);
+    assert!((mp_prev.src[3] - 175.).abs() < 1e-3, "75% - 25% = 175 of 350 rows");
+
+    // 2. Second potion stacks and raises preview cap higher (e.g. 100%).
+    let hud_two = LowerHud { life_preview: Some(1.0), ..hud_one };
+    let (stacked, _) = render(&hud_two);
+    assert!(stacked.quads[0].dst[1] < hp_prev.dst[1], "second potion raises top of pending band");
+    assert!((stacked.quads[0].src[3] - 210.).abs() < 1e-3, "100% - 40% = 210 of 350 rows");
+
+    // 3. Poisoned health orb applies poison HSV [0.3, 0, 0] to preview band, solid liquid, and rim.
+    let hud_poison = LowerHud { poisoned: true, ..hud_one };
+    let (poisoned, _) = render(&hud_poison);
+    assert_eq!(poisoned.quads[0].hsv, Some([0.3, 0., 0.]));
+    assert_eq!(poisoned.quads[1].hsv, Some([0.3, 0., 0.]));
+    assert_eq!(poisoned.quads[2].hsv, Some([0.3, 0., 0.]));
+    // Mana keeps its own blue HSV untouched.
+    assert_eq!(poisoned.quads[3].hsv, Some([-0.3333, -0.05, -0.05]));
+    assert_eq!(poisoned.quads[4].hsv, Some([-0.3333, -0.05, -0.05]));
+    // Verify poisoned green liquid renders bright green (G >> R and G >> B).
+    let sample_green = draw::hsv_sample([220. / 255., 20. / 255., 20. / 255., 1.0], [0.3, 0., 0.]);
+    assert!(sample_green[1] > 0.8 && sample_green[1] > sample_green[0] * 2. && sample_green[2] < 0.15);
+
+    // 4. Reconciliation: caught-up / lower preview emits no preview quad.
+    let hud_caught_up = LowerHud { life: resource(80), mana: resource(100), life_preview: Some(0.80), mana_preview: Some(0.90), ..Default::default() };
+    let (reconciled, _) = render(&hud_caught_up);
+    assert_eq!(reconciled.quads.len(), 5, "only solid + rim per orb + overlay");
+
+    // 5. Dead life orb (0%) suppresses health preview, while empty mana orb (0%) still shows mana potion preview.
+    let hud_zero = LowerHud { life: resource(0), mana: resource(0), life_preview: Some(0.50), mana_preview: Some(0.60), ..Default::default() };
+    let (zero, _) = render(&hud_zero);
+    // Health emits rim only (frame 0 transparent); Mana emits preview (0..60%) + rim; plus overlay = 4 quads.
+    assert_eq!(zero.quads.len(), 4);
+    assert!(named(&zero.quads[0], "edge"));
+    assert!(named(&zero.quads[1], "ball") && (zero.quads[1].tint[3] - 0.5).abs() < 1e-6);
+    assert!((zero.quads[1].src[3] - 210.).abs() < 1e-3, "60% of 350 rows from bottom");
+}
+
 fn resource(current: u32) -> Resource {
     Resource { current: Some(current), maximum: NonZeroU32::new(100) }
 }

@@ -20,6 +20,10 @@
 //!   is UNRESOLVED (HYPOTHESIS: low stamina) and it is not drawn.
 //! - The retail globe painter uses the source sheets directly for ordinary life. Poison applies its HSV vector
 //!   to both life draws. Mana uses each child's own HSV vector. HSV follows sampling and ignores the fourth component.
+//! - Potion preview (`potionPreviewTransparency`, 0.35 on `HealthBall` and 0.5 on `ManaBall`): when a pending target
+//!   fill exceeds the current liquid level, `BallImage` is first drawn cropped to the upper band above the liquid
+//!   surface using the globe's `potionPreviewTransparency` opacity and the same HSV transform, before the solid liquid
+//!   and `EdgeImage` rim.
 //!
 //! HYPOTHESIS (each needs a retail capture):
 //! - Globe fill: the `BallImage` frame is cut from the top so that `fraction x height` rows stay, with at least
@@ -33,7 +37,7 @@
 //!   `itemOffsetInCell`, its hotkey label at the `HotkeyLabelTemplate` rect inside the cell.
 //!
 //! UNRESOLVED (left out, never approximated): value smoothing (`maxSmoothingSeconds`, `jumpSmoothingSeconds`),
-//! the potion preview (`potionPreviewTransparency`), the hot point animation, the experience flashes on level up,
+//! the hot point animation, the experience flashes on level up,
 //! the popped belt rows (`belt_popped_row` / `belt_popped_cap`), mini-menu and skill tooltips, the controller
 //! layout (`controller/hudpanelhd.json` inherits this file; the merge is not implemented) and the bind row (see
 //! [`crate::skill_binds`]).
@@ -130,6 +134,7 @@ impl TextSpec {
 struct GlobeSpec {
     rect: jsonc::LRect,
     min_liquid_height: f32,
+    potion_preview_transparency: f32,
     poison_hsv: Option<[f32; 3]>,
     ball_hsv: Option<[f32; 3]>,
     ball_sheet: Option<SheetRef>,
@@ -264,6 +269,7 @@ impl LowerHudCache {
             Some(GlobeSpec {
                 rect: jsonc::rect_of(ball.get("rect")),
                 min_liquid_height: jsonc::num(ball.get("minLiquidHeight")).unwrap_or(0.),
+                potion_preview_transparency: jsonc::num(ball.get("potionPreviewTransparency")).unwrap_or(0.).clamp(0., 1.),
                 poison_hsv: hsv_of(&ball, "poisonHsvTransform"),
                 ball_hsv: hsv_of(&img, "hsvTransform"),
                 ball_sheet: img.get("filename").and_then(Value::as_str).and_then(|f| assets.sheet(f)),
@@ -499,6 +505,10 @@ pub struct MenuStatus {
 pub struct LowerHud<'a> {
     pub life: Resource,
     pub mana: Resource,
+    /// Pending target fill fraction (`0..=1`) above current life while a healing potion is active.
+    pub life_preview: Option<f32>,
+    /// Pending target fill fraction (`0..=1`) above current mana while a mana potion is active.
+    pub mana_preview: Option<f32>,
     pub stamina: Resource,
     /// The live stamina ratio at wire precision, when available. The integer resource supplies the tooltip.
     pub stamina_fill: Option<f32>,
@@ -928,15 +938,61 @@ fn globe_rect(ui: &Ui<'_>, o: [f32; 2], r: jsonc::LRect) -> Rect {
     Rect::new(x, y, ui.px(r.w), ui.px(r.h))
 }
 
+#[allow(clippy::too_many_arguments)]
+fn orb_image_tinted(
+    ui: &mut Ui<'_>, sheet: SheetRef, frame: u32, top_rows: f32, band_rows: f32, dst: Rect, alpha: f32, hsv: Option<[f32; 3]>,
+) {
+    let [x, y, w, h] = sheet.frame_rect(frame).map(|n| n as f32);
+    ui.list.quad_with_hsv(Tex::Sheet(sheet), [x, y + h - top_rows, w, band_rows], dst.arr(), [1., 1., 1., alpha], hsv);
+}
+
 fn orb_image(
     ui: &mut Ui<'_>, sheet: SheetRef, frame: u32, rows: f32, dst: Rect, hsv: Option<[f32; 3]>,
 ) {
-    let [x, y, w, h] = sheet.frame_rect(frame).map(|n| n as f32);
-    ui.list.quad_with_hsv(Tex::Sheet(sheet), [x, y + h - rows, w, rows], dst.arr(), [1.; 4], hsv);
+    orb_image_tinted(ui, sheet, frame, rows, rows, dst, 1., hsv);
 }
 
-fn draw_globe_liquids(ui: &mut Ui<'_>, hud: &Value, o: [f32; 2], life: Resource, mana: Resource, poisoned: bool) {
-    for ((name, _), res) in GLOBES.into_iter().zip([life, mana]) {
+/// Draw the translucent upper pending-fill band for an active healing or mana potion using `BallImage`
+/// with the widget's `potionPreviewTransparency`, before the solid liquid and rim.
+#[allow(clippy::too_many_arguments)]
+fn draw_orb_preview(
+    ui: &mut Ui<'_>,
+    sheet: &SheetRef,
+    frame: u32,
+    br: Rect,
+    fraction: f32,
+    preview: Option<f32>,
+    min_liquid_height: f32,
+    preview_alpha: f32,
+    allow_empty_base: bool,
+    transform: Option<[f32; 3]>,
+) {
+    if preview_alpha <= 0. || (!allow_empty_base && fraction <= 0.) {
+        return;
+    }
+    let Some(target) = preview.filter(|p| p.is_finite()).map(|p| p.clamp(0., 1.)) else { return };
+    if target <= fraction {
+        return;
+    }
+    let fh = sheet.h as f32;
+    if fh <= 0. {
+        return;
+    }
+    let cur_rows = liquid_rows(fraction, fh, min_liquid_height);
+    let prev_rows = liquid_rows(target, fh, min_liquid_height);
+    let band_rows = prev_rows - cur_rows;
+    if band_rows <= 0. {
+        return;
+    }
+    let top = br.bottom() - br.h * (prev_rows / fh);
+    let bottom = br.bottom() - br.h * (cur_rows / fh);
+    orb_image_tinted(ui, sheet.clone(), frame, prev_rows, band_rows, Rect::new(br.x, top, br.w, bottom - top), preview_alpha, transform);
+}
+
+fn draw_globe_liquids(
+    ui: &mut Ui<'_>, hud: &Value, o: [f32; 2], life: Resource, mana: Resource, previews: [Option<f32>; 2], poisoned: bool,
+) {
+    for (idx, ((name, _), res)) in GLOBES.into_iter().zip([life, mana]).enumerate() {
         let Some(fraction) = res.fraction() else { continue };
         let ball = fields(ui, widget(hud, &[name]));
         if ball.is_null() {
@@ -952,15 +1008,19 @@ fn draw_globe_liquids(ui: &mut Ui<'_>, hud: &Value, o: [f32; 2], life: Resource,
             hsv_of(&img, "hsvTransform")
         };
 
-        if fraction > 0.
-            && let Some(file) = img.get("filename").and_then(Value::as_str)
+        if let Some(file) = img.get("filename").and_then(Value::as_str)
             && let Some(s) = ui.sheet(file)
         {
             let fps = jsonc::num(img.get("fps")).unwrap_or(0.) as f64;
             let frame = if fps > 0. { ((ui.st.time * fps) as u64 % u64::from(s.frames.max(1))) as u32 } else { 0 };
-            let rows = liquid_rows(fraction, s.h as f32, jsonc::num(ball.get("minLiquidHeight")).unwrap_or(0.));
-            let h = br.h * (rows / s.h as f32);
-            orb_image(ui, s, frame, rows, Rect::new(br.x, br.bottom() - h, br.w, h), transform);
+            let min_height = jsonc::num(ball.get("minLiquidHeight")).unwrap_or(0.);
+            let preview_alpha = jsonc::num(ball.get("potionPreviewTransparency")).unwrap_or(0.).clamp(0., 1.);
+            draw_orb_preview(ui, &s, frame, br, fraction, previews[idx], min_height, preview_alpha, !health, transform);
+            if fraction > 0. {
+                let rows = liquid_rows(fraction, s.h as f32, min_height);
+                let h = br.h * (rows / s.h as f32);
+                orb_image(ui, s, frame, rows, Rect::new(br.x, br.bottom() - h, br.w, h), transform);
+            }
         }
 
         let edge = fields(ui, widget(hud, &[name, "EdgeImage"]));
@@ -997,7 +1057,7 @@ pub fn draw_orbs_with_poison(ui: &mut Ui<'_>, life: Resource, mana: Resource, li
     let hud = ui.assets.layout(HUD_PANEL);
     let Some(panel) = Panel::from_layout(&hud) else { return };
     let o = panel.origin(ui.w, ui.h, ui.scale);
-    draw_globe_liquids(ui, &hud, o, life, mana, life_poisoned == Some(true));
+    draw_globe_liquids(ui, &hud, o, life, mana, [None, None], life_poisoned == Some(true));
 
     let Some((s, r)) = front_panel(ui, &hud, o) else { return };
     let exp = fields(ui, widget(&hud, &["ExpBar"]));
@@ -1076,18 +1136,20 @@ fn draw_lower_cached(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
         }
         if let Some(fraction) = res.fraction() {
             let health = idx == 0;
+            let preview = if health { hud_state.life_preview } else { hud_state.mana_preview };
             let transform = if health {
                 hud_state.poisoned.then_some(g.poison_hsv).flatten()
             } else {
                 g.ball_hsv
             };
-            if fraction > 0.
-                && let Some(s) = g.ball_sheet.as_ref()
-            {
+            if let Some(s) = g.ball_sheet.as_ref() {
                 let frame = if g.ball_fps > 0. { ((ui.st.time * g.ball_fps) as u64 % u64::from(s.frames.max(1))) as u32 } else { 0 };
-                let rows = liquid_rows(fraction, s.h as f32, g.min_liquid_height);
-                let h = br.h * (rows / s.h as f32);
-                orb_image(ui, s.clone(), frame, rows, Rect::new(br.x, br.bottom() - h, br.w, h), transform);
+                draw_orb_preview(ui, s, frame, br, fraction, preview, g.min_liquid_height, g.potion_preview_transparency, !health, transform);
+                if fraction > 0. {
+                    let rows = liquid_rows(fraction, s.h as f32, g.min_liquid_height);
+                    let h = br.h * (rows / s.h as f32);
+                    orb_image(ui, s.clone(), frame, rows, Rect::new(br.x, br.bottom() - h, br.w, h), transform);
+                }
             }
             let edge_t = if health { transform } else { g.edge_hsv };
             if let Some(es) = g.edge_sheet.as_ref() {
@@ -1231,7 +1293,7 @@ pub fn draw_lower(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
     let o = panel.origin(ui.w, ui.h, ui.scale);
     let mut late_texts: Vec<(String, Value, Rect)> = Vec::new();
 
-    draw_globe_liquids(ui, &hud, o, hud_state.life, hud_state.mana, hud_state.poisoned);
+    draw_globe_liquids(ui, &hud, o, hud_state.life, hud_state.mana, [hud_state.life_preview, hud_state.mana_preview], hud_state.poisoned);
     for (idx, ((name, string_key), res)) in GLOBES.into_iter().zip([hud_state.life, hud_state.mana]).enumerate() {
         let ball = fields(ui, widget(&hud, &[name]));
         if ball.is_null() {

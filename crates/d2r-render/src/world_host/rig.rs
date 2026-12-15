@@ -239,30 +239,27 @@ impl Rig {
         if self.mode == Mode::Fly { self.fly_near } else { v::ORIGINAL_NEAR }
     }
     pub fn frame(&self, seconds: f32) -> AuthoredFrame {
-        let mut projection = v::perspective(self.vfov(), DepthConvention::ReversedInfinite);
-        // Reversed infinite far: (P22, P32) = (0, near), so the near plane is P[14] alone.
-        debug_assert!(projection[10] == 0. && projection[14] == v::ORIGINAL_NEAR);
-        projection[14] = self.near();
-        if self.orthographic() {
-            let ext = super::sr::scene_ext(); // Original "Perspective" off = orthographic on foot
-            projection = crate::camera::foot_projection(ext[0] as f32, ext[1] as f32, self.foot_distance);
-        }
-        // The game's Zoom command changes only the FOV: P00 / P11 x zoom (perspective) or the
-        // orthographic volume x fov(zoom) / fov(1) (frame(0.) = queries: no step).
-        if matches!(self.mode, Mode::Gameplay(_)) && self.chase.is_none() {
+        let ext = super::sr::scene_ext();
+        // On foot: original "Perspective" off = orthographic, on = reversed-infinite perspective;
+        // the game's Zoom command scales P00/P11 by 1/ortho_scale(z) or perspective_scale(z) (frame(0.) = queries: no step).
+        let projection = if matches!(self.mode, Mode::Gameplay(_)) && self.chase.is_none() {
             use crate::camera::zoom;
             let z = if seconds > 0. { zoom::viewer::step(seconds) } else { zoom::viewer::zoom() };
-            let k = if self.orthographic() { 1. / zoom::ortho_scale(z) } else { zoom::perspective_scale(z) };
-            projection[0] *= k;
-            projection[5] *= k;
-        }
+            crate::camera::foot_projection_mode(ext[0] as f32, ext[1] as f32, self.foot_distance, !self.orthographic(), z)
+        } else {
+            let mut p = v::perspective(self.vfov(), DepthConvention::ReversedInfinite);
+            // Reversed infinite far: (P22, P32) = (0, near), so the near plane is P[14] alone.
+            debug_assert!(p[10] == 0. && p[14] == v::ORIGINAL_NEAR);
+            p[14] = self.near();
+            p
+        };
         // The original screen shake moves the on-foot eye only (frame(0.) = projection / footprint queries)
         let mut cam = self.cam;
         if seconds > 0. && matches!(self.mode, Mode::Gameplay(_)) && self.chase.is_none() {
             let d = crate::camera::shake::viewer::step(seconds).0;
             cam.eye = [0, 1, 2].map(|i| cam.eye[i] + d[i]);
         }
-        AuthoredFrame { width: super::sr::scene_ext()[0], height: super::sr::scene_ext()[1], seconds, view: cam.view(), projection } // Scene (render) size
+        AuthoredFrame { width: ext[0], height: ext[1], seconds, view: cam.view(), projection } // Scene (render) size
     }
     /// camera: the on-foot original framing draws orthographic (original "Perspective" off).
     pub fn orthographic(&self) -> bool {
