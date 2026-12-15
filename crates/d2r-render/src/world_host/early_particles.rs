@@ -36,6 +36,9 @@ pub fn on(epoch: u64) -> bool {
 
 /// The Blessed Hammer Standard bodies of the completed select step (`CastFx::hammer_body112`).
 pub type Hammer = Vec<(&'static str, [f32; 16])>;
+/// Pre-terrain particle payloads collected at the end of `particles_select`:
+/// Standard model bodies and live `Diablo_Stencil_Mesh` mask instances.
+pub type EarlyBodies = (Hammer, Vec<mp::stencil_mesh::StencilSample>);
 
 /// The frame-thread inputs of `particles_cpu`, final at the end of the terrain stage.
 pub struct Go<'s> {
@@ -48,7 +51,7 @@ pub struct Go<'s> {
 
 pub type Out = Result<(Vec<mp::ParticleDraw>, mp::ParticleFrameStats, mp::particle_gpu::ParticleGpuStats), String>;
 
-/// The chained worker: select, hand over the Hammer casts, wait for the frame inputs, particle CPU work.
+/// The chained worker: select, hand over the Hammer and stencil-mask casts, wait for the frame inputs, particle CPU work.
 #[allow(clippy::too_many_arguments)]
 pub fn chain<'s>(
     ps: &'s mut mp::ParticleStreamer,
@@ -62,13 +65,14 @@ pub fn chain<'s>(
     now: f64,
     atmosphere_exposure: f32,
     unit_at: Option<[f32; 3]>,
-    hammer_tx: mpsc::Sender<Hammer>,
+    hammer_tx: mpsc::Sender<EarlyBodies>,
     go_rx: mpsc::Receiver<Go<'s>>,
 ) -> Out {
     let selected = particles_select(ps, sync_stats.clone(), env, root, f, now, unit_at);
     crate::timeline::ev("early_select_end", 0); // timing only
     let hammer: Hammer = ps.casts.iter().flat_map(mp::cast::CastFx::standard_bodies).collect();
-    let _ = hammer_tx.send(hammer);
+    let stencil = mp::stencil_mesh::collect_samples(ps, root);
+    let _ = hammer_tx.send((hammer, stencil));
     let Ok(go) = go_rx.recv() else {
         return Err("906 early: the frame thread left the frame before the particle inputs".into());
     };

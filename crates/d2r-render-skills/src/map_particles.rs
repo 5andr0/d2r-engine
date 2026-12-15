@@ -1790,6 +1790,8 @@ pub mod particle_gpu;
 pub mod liquid_billboard;
 pub mod liquid; // The cast path's original liquid receiver
 #[cfg(feature = "map-particles")]
+pub mod stencil_mesh; // Original Diablo_Stencil_Mesh receiver and PopcornStencil terrain-cutout pass
+#[cfg(feature = "map-particles")]
 pub use d2r_render_scene::map_particles::*;
 pub mod live_particles;
 pub mod diablo;

@@ -1147,6 +1147,8 @@ pub struct Scene {
     /// per installed model (loaded on its first cast).
     pub standard_bodies: Vec<(&'static str, Result<crate::map_actor::ModelInstances, String>)>,
     vine_death_ahead: mp::standard_body::VineDeathAhead,
+    /// Dedicated PopcornStencil mask pass and terrain cutout state (lazily initialized).
+    stencil_mesh: mp::stencil_mesh::StencilMeshGpu,
     /// Static object models of the plan's DS1 objects (torches, stash, waypoint, flagpoles).
     pub camp_models: Option<super::camp::fx::CampModels>,
     /// Explicit visibility at open. The model set can also be absent because loading or staging failed.
@@ -2365,6 +2367,7 @@ impl Scene {
             hammer_body112: None,
             standard_bodies: Vec::new(),
             vine_death_ahead: Default::default(),
+            stencil_mesh: Default::default(),
             skull_cores: if args.live_orbs && std::env::var("D2R_SKULL_CORE").map_or(true, |v| v != "off") {
                 let load = || -> Result<_, Any> {
                     let mut src = d2r_assets::source::ExtractedFolder::new(args.root.join(".local/extracted"))?;
@@ -4014,7 +4017,10 @@ impl Scene {
         static HAMMER_SKIP_WAIT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let hammer_skip_wait = *HAMMER_SKIP_WAIT.get_or_init(|| std::env::var("D2R_HAMMER_SKIP_WAIT").map_or(true, |v| v.trim() != "0"));
         let need_hammer_recv = !hammer_skip_wait
-            || ps.as_deref().is_some_and(|ps| ps.casts.iter().any(mp::cast::CastFx::has_hammer_body112));
+            || ps.as_deref().is_some_and(|ps| {
+                ps.casts.iter().any(mp::cast::CastFx::has_hammer_body112)
+                    || mp::stencil_mesh::has_live(ps, &self.args.root)
+            });
         let (mut chain_job, mut pending_hammer_rx, mut pending_go_tx) = (None, None, None);
         let selection_job = if chain {
             let (hammer_tx, hammer_rx) = std::sync::mpsc::channel();
@@ -4735,18 +4741,24 @@ impl Scene {
         let _ = (&drawn_models, t_units, trace_start); // Former scope results, now locals
         // With the chained worker, its Hammer casts of the completed select step
         // (received where this thread joined the select before; an ended worker reports at the particle join).
-        let hammer_bodies: early_particles::Hammer = if let Some(rx) = pending_hammer_rx.take() {
+        let (hammer_bodies, stencil_samples): early_particles::EarlyBodies = if let Some(rx) = pending_hammer_rx.take() {
             rx.recv().unwrap_or_default()
         } else if chain {
-            Vec::new()
+            (Vec::new(), Vec::new())
         } else {
             let ps = ps.as_deref_mut().expect("particle streamer slot");
-            if ps.casts.iter().any(mp::cast::CastFx::has_hammer_body112) && selected_particles.is_none() {
-                // The body and shell must use the same completed simulation step even without the select worker.
+            if (ps.casts.iter().any(mp::cast::CastFx::has_hammer_body112)
+                || mp::stencil_mesh::has_live(ps, &self.args.root))
+                && selected_particles.is_none()
+            {
+                // The body, stencil mask and shell must use the same completed simulation step even without the select worker.
                 selected_particles = Some(particles_select(ps, sync_stats.clone(), &self.env,
                     &self.args.root, f, now, self.unit_at));
             }
-            ps.casts.iter().flat_map(mp::cast::CastFx::standard_bodies).collect()
+            (
+                ps.casts.iter().flat_map(mp::cast::CastFx::standard_bodies).collect(),
+                mp::stencil_mesh::collect_samples(ps, &self.args.root),
+            )
         };
         // The hammer body keeps its own model set; the other Standard bodies stage below.
         let (hammer_bodies, standard_body_instances): (Vec<_>, Vec<_>) = hammer_bodies.into_iter()
@@ -5210,16 +5222,44 @@ impl Scene {
             && crate::map_grunge_mask::floor_depth::on()
             && drawn_models.iter().any(|(k, _)| self.bound_models[k].has_floor_models());
         let mut floor_d0_saved = false;
+        // Original PopcornStencil mask pass before the terrain depth prepass (no-op when no stencil mesh is live).
+        let stencil_active = self.stencil_mesh.encode_mask(
+            &device,
+            &queue,
+            &mut encoder,
+            &self.args.root,
+            &self.depth_v,
+            &stencil_samples,
+            &f.view,
+            &f.projection,
+            0.0,
+        );
         {
             let color_load_op = |c| if at_first { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(c) };
             let color = |v| Some(wgpu::RenderPassColorAttachment { view: v, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: color_load_op(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } });
             let attachments = [color(&self.hdr_v), color(&self.normal_v)];
             let attachments: &[Option<wgpu::RenderPassColorAttachment>] = if terrain_last { &[] } else { &attachments };
             let depth_load = if at_first { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()) };
+            if stencil_active && !terrain_last {
+                // Capture pre-terrain depth before single-pass terrain when D2R_TERRAIN_LAST=0.
+                if !at_first {
+                    let _ = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("PopcornStencil initial depth clear"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &self.depth_v,
+                            depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()), store: wgpu::StoreOp::Store }),
+                            stencil_ops: None,
+                        }),
+                        ..Default::default()
+                    });
+                }
+                self.stencil_mesh.capture_pre_terrain_depth(&mut encoder);
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some(if terrain_last { "906 streamed original terrain depth (terrainlast prepass)" } else { "906 streamed original terrain" }),
                 color_attachments: attachments,
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: depth_load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: if stencil_active && !terrain_last { wgpu::LoadOp::Load } else { depth_load }, store: wgpu::StoreOp::Store }), stencil_ops: None }),
                 timestamp_writes: match (&self.ts, ts_slot) {
                     (Some(ts), Some(s)) => Some(wgpu::RenderPassTimestampWrites { query_set: &ts.set, beginning_of_pass_write_index: Some(2 * s as u32), end_of_pass_write_index: None }),
                     _ => None,
@@ -5259,6 +5299,16 @@ impl Scene {
                         let _ = self.bound_models[k].record_depth_culled(&mut pass, offs, &view_clip);
                     }
                 }
+                if stencil_active {
+                    drop(pass);
+                    self.stencil_mesh.capture_pre_terrain_depth(&mut encoder);
+                    pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("906 streamed original terrain depth (after PopcornStencil capture)"),
+                        color_attachments: &[],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                        ..Default::default()
+                    }).forget_lifetime();
+                }
                 pass.set_pipeline(&self.pipeline.depth_only);
             } else if let Some(dp) = self.decals.as_ref().and_then(|d| d.pipeline()) {
                 pass.set_pipeline(&dp.pipeline);
@@ -5278,6 +5328,9 @@ impl Scene {
                 }
                 coverage.recorded(w);
             }
+        }
+        if stencil_active {
+            self.stencil_mesh.apply_terrain_hole(&mut encoder, &self.depth_v);
         }
         // List-0 depth that was written only inside the
         // Standard colour pass, i.e. after the Batch 16A D0 capture, so the units (tested against D0) drew over it:
@@ -7518,7 +7571,7 @@ impl Scene {
             ahead_views, health, args, env, light_sources, camp, sanctuary, emitter_anchor,
             env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail, warlock_outline: _, warlock_outline_withheld: _,
             others, player_actor, hide_avatar_dead, unit_at, cast_clock, skull_cores, model_missiles, hammer_body112, standard_bodies,
-            vine_death_ahead,
+            vine_death_ahead, stencil_mesh,
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,
             weapons, water_materials, water_deferred, water_job, lava, world_extra, pipeline, ring, standard_pipeline,
             ring_m, grass_dom, uploads, limits, display, atmosphere, smaa, assao,
@@ -7589,7 +7642,7 @@ impl Scene {
                     p_gpu, p_streamer, p_slots, p_lit_images, cows, camp, camp_models,
                     player_actor, connected_hero, others, frontend, frontend_detail, weapons,
                     lava, water_materials, water_deferred, pipeline, ring, standard_pipeline, ring_m, uploads,
-                    skull_cores, model_missiles, hammer_body112, standard_bodies, hydra_heads,
+                    skull_cores, model_missiles, hammer_body112, standard_bodies, stencil_mesh, hydra_heads,
                     diab_prisons, objects, ground_items, ground_item_actors, env_objects,
                 ));
                 let md = td.elapsed().as_secs_f64() * 1e3;
@@ -7625,7 +7678,7 @@ impl Scene {
             support_lease support_request support_submitted body_request body_frame_owner body_submitted render_workers dev ahead_views health
             args env light_sources camp sanctuary emitter_anchor env_objects light_bytes light_tiles light_tile_scratch light_tiles_next light_points
             light_tile_writes connected_hero frontend frontend_detail others player_actor hide_avatar_dead unit_at cast_clock skull_cores model_missiles
-            hammer_body112 standard_bodies camp_models camp_models_enabled hydra_heads diab_prisons cows objects ground_items ground_item_actors
+            hammer_body112 standard_bodies stencil_mesh camp_models camp_models_enabled hydra_heads diab_prisons cows objects ground_items ground_item_actors
             weapons water_materials water_deferred water_job lava world_extra pipeline ring standard_pipeline ring_m grass_dom
             uploads limits display atmosphere smaa assao atmo_env caster_pipe preview_alpha caster_warm
             caster_warm_sent caster_warm_checked caster_warm_rx shadow_targets decals terrain_shadow depth_policy bestiary_key_off bound_casters bound_alpha caster_bounds

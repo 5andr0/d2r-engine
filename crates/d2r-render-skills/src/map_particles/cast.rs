@@ -3760,6 +3760,11 @@ impl CastFx {
             .then(|| (self.key.as_str(), &self.inst, if self.curse_area.is_some() { translate([0.; 3]) } else { translate(self.anchor) }))
     }
 
+    /// The live instance for the stencil mask mesh receiver while this cast is shown.
+    pub fn stencil_input(&self) -> Option<(&str, &EffectInstance, M4)> {
+        self.liquid_input()
+    }
+
     /// The live instance for the terrain decal receiver while this cast is shown:
     /// (program key, bound effect, instance, draw world as `liquid_input`, cast serial).
     pub fn decal_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4, u64)> {
