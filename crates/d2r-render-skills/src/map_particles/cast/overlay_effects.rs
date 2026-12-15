@@ -151,7 +151,41 @@ impl CastFx {
         // Keep this attachment on its explicit owner and use the visual-only overlay clock.
         fx.overlay = true;
         fx.equipment = true;
+        // Bind Paladin aura overlay rows to their aura skill so `paladin_aura::particle_view`
+        // (optical-forward ground placement) and `owner_attached_layers` (smooth render-frame rebasing)
+        // apply on other players, summons, and Conviction-debuffed monsters just as on `confirmed_aura`.
+        if let Some(aura_skill) = paladin_aura_skill_of_overlay(id) {
+            fx.report.class_skill = Some(aura_skill);
+            fx.report.aura = Some(aura_skill);
+        }
         Ok(fx)
+    }
+}
+
+/// Paladin aura skill ID for an installed `overlay.txt` Paladin aura row in `HOLDS`.
+fn paladin_aura_skill_of_overlay(id: u16) -> Option<u32> {
+    match id {
+        3 => Some(100),   // Resist Fire
+        5 => Some(105),   // Resist Cold
+        7 => Some(110),   // Resist Lightning
+        9 => Some(125),   // Salvation
+        12 => Some(98),   // Might
+        14 => Some(99),   // Prayer
+        15 => Some(102),  // Holy Fire
+        19 => Some(103),  // Thorns
+        23 => Some(104),  // Defiance
+        100 => Some(108), // Blessed Aim
+        101 => Some(115), // Vigor
+        104 => Some(113), // Concentration
+        105 => Some(114), // Holy Freeze
+        107 => Some(109), // Cleansing
+        108 => Some(118), // Holy Shock
+        112 => Some(119), // Sanctuary
+        114 => Some(120), // Meditation
+        116 => Some(122), // Fanaticism
+        119 => Some(124), // Redemption
+        120 => Some(123), // Conviction
+        _ => None,
     }
 }
 

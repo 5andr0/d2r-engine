@@ -9,12 +9,27 @@ use crate::map_particles::castapi::diabskills::{
 use crate::map_particles::diablo::CLASSIC_HZ;
 use crate::map_player_hit::{can_afford_cast_mana, player_life, spend_player_mana};
 use crate::map_units::level_bonus;
+use std::collections::BTreeSet;
 use std::sync::Mutex;
 
 pub const ID: u32 = 117;
+/// `states.txt` `*ID` of `holyshield`.
+pub const STATE_ID: u8 = 101;
 #[cfg(feature = "map-viewer")]
 pub mod visual;
 const CLIP: &str = "1hs_cast";
+
+/// Server-confirmed player unit IDs currently holding the `holyshield` state (101) in the connected client.
+static CONFIRMED_PLAYERS: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// Publish the complete latest set of server-confirmed player unit IDs holding `holyshield` (state 101).
+pub fn set_confirmed_players(ids: impl IntoIterator<Item = u32>) {
+    *CONFIRMED_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()) = ids.into_iter().collect();
+}
+
+pub(crate) fn is_confirmed(id: u32) -> bool {
+    CONFIRMED_PLAYERS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
 
 struct Source {
     release_s: f32,

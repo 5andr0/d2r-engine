@@ -466,6 +466,9 @@ pub struct Others {
     /// Device owner handed in at the first stage so the loader thread
     /// starts `caster_shared` and `fur_shared` as soon as a look finishes loading.
     warm: Arc<std::sync::OnceLock<(Arc<crate::precise_stage::PreciseOwner>, PathBuf)>>,
+    root: PathBuf,
+    #[cfg(feature = "map-viewer")]
+    holy_shields: BTreeMap<u32, crate::classfx::holy_shield::visual::ShieldPart>,
 }
 
 impl Others {
@@ -473,6 +476,7 @@ impl Others {
     pub fn new(root: PathBuf) -> Self {
         let (tx, requests) = mpsc::channel::<(String, u8, Vec<(String, String)>)>();
         let (done, rx) = mpsc::channel::<Loaded>();
+        let root_path = root.clone();
         let tint = crate::equip::tint::Tint::new(root.clone());
         let warm: Arc<std::sync::OnceLock<(Arc<crate::precise_stage::PreciseOwner>, PathBuf)>> = Arc::new(std::sync::OnceLock::new());
         let warm_bg = warm.clone();
@@ -551,7 +555,9 @@ impl Others {
             }
         };
         Self { tx, rx, looks: BTreeMap::new(), units: BTreeMap::new(), items: BTreeMap::new(), item_rigs: BTreeMap::new(), held_inputs: BTreeMap::new(), held_draws: BTreeMap::new(), held_shadow_inputs: Default::default(), first_stage: BTreeMap::new(), pick_half: BTreeMap::new(), ring: None, ring_frame: 0, next_spin_owner: None, fitted_sample: None, fitted_stage: None, staged_units: vec![], peer_overheads: Default::default(), staged_items: vec![], given: 0, drawn: [0; 2],
-            tint, copies: BTreeMap::new(), body: BTreeMap::new(), avatar: None, avatar_body: Default::default(), warm }
+            tint, copies: BTreeMap::new(), body: BTreeMap::new(), avatar: None, avatar_body: Default::default(), warm, root: root_path,
+            #[cfg(feature = "map-viewer")]
+            holy_shields: BTreeMap::new() }
     }
 
     /// Hands the scene's device owner to the look loader so newly loaded looks start shared caster,
@@ -909,7 +915,9 @@ impl Others {
         let mut errors = vec![];
         let mut worlds: BTreeMap<String, Vec<(usize, [f32; 16])>> = BTreeMap::new();
         let frame = self.ring_frame;
-        let Self { units, items, staged_units, staged_items, item_rigs, tint, copies, body, peer_overheads, pick_half, held_draws, .. } = self; // Tint
+        let Self { units, items, staged_units, staged_items, item_rigs, tint, copies, body, peer_overheads, pick_half, held_draws,
+            #[cfg(feature = "map-viewer")]
+            holy_shields, .. } = self; // Tint
         let mut skin_rows: BTreeMap<String, Vec<(String, Vec<(String, Vec<u8>)>)>> = BTreeMap::new();
         let mut held_units: BTreeMap<String, String> = BTreeMap::new(); // Draw key -> unit key
         held_draws.clear();
@@ -964,7 +972,16 @@ impl Others {
                     }
                 };
                 let world = actor_world(actor.set().root_rotation, actor.yaw(), actor.at()).map_err(|e| e.to_string())?;
+                let hide_shield = {
+                    #[cfg(feature = "map-viewer")]
+                    { holy_shields.get(id).is_some_and(|hs| hs.is_attached()) }
+                    #[cfg(not(feature = "map-viewer"))]
+                    { false }
+                };
                 for item in &look.items {
+                    if hide_shield && (item.slot == 7 || item.socket == "shield_attach") {
+                        continue;
+                    }
                     // A skinned held item is its look's own unit, posed by the body state.
                     let skin = crate::equip::skin_key(&item.unit, &look.key);
                     let unit_key = if items.contains_key(&skin) { skin } else { item.unit.clone() };
@@ -1049,6 +1066,18 @@ impl Others {
                 Err(e) => errors.push(format!("{unit}: {e}")),
             }
         }
+        #[cfg(feature = "map-viewer")]
+        for (&id, hs) in holy_shields.iter_mut() {
+            if !staged_units.contains(&id) {
+                continue;
+            }
+            if let Some((core, world)) = hs.core_models()
+                && let Err(e) = core.stage_terrain(device, queue, pipeline, &mut ring, &unit_bank, windows, terrain, &[(0, world)])
+            {
+                hs.core_world = None;
+                errors.push(format!("player {id} Holy Shield core: {e}"));
+            }
+        }
         // Copies no unit drew for 600 frames are dropped (their GPU buffers with them).
         copies.retain(|_, c| frame.saturating_sub(c.2) < 600);
         ring.flush(queue);
@@ -1093,7 +1122,49 @@ impl Others {
                 models.record(pass);
             }
         }
+        #[cfg(feature = "map-viewer")]
+        for id in &self.staged_units {
+            if let Some(hs) = self.holy_shields.get(id) {
+                hs.record_core(pass);
+            }
+        }
         recorded
+    }
+
+    /// Update server-confirmed Holy Shield (`hsh`) shield replacements for every drawn Paladin unit.
+    #[cfg(feature = "map-viewer")]
+    pub fn update_holy_shields(&mut self, stream: &mut crate::map_particles::ParticleStreamer) {
+        let mut active_ids = BTreeSet::new();
+        for (&id, unit) in &self.units {
+            if !unit.ready || unit.corpse_of.is_some() {
+                continue;
+            }
+            let Some((look, actor)) = unit.actor.as_ref() else { continue };
+            let is_paladin = actor.set().entity == crate::classfx::holy_shield::visual::ENTITY;
+            let has_shield = look.items.iter().any(|item| item.slot == 7 || item.socket == "shield_attach");
+            let confirmed = is_paladin && has_shield && crate::classfx::holy_shield::is_confirmed(id);
+            if confirmed {
+                active_ids.insert(id);
+                let part = self.holy_shields.entry(id).or_default();
+                part.update_for(true, Some(actor), stream, &self.root);
+            } else if let Some(part) = self.holy_shields.get_mut(&id) {
+                part.update_for(false, None, stream, &self.root);
+            }
+        }
+        let stale: Vec<u32> = self.holy_shields.keys().copied().filter(|id| !active_ids.contains(id)).collect();
+        for id in stale {
+            if let Some(mut part) = self.holy_shields.remove(&id) {
+                part.update_for(false, None, stream, &self.root);
+            }
+        }
+    }
+
+    /// Step the luminous Holy Shield Standard core model pose for every attached Paladin unit.
+    #[cfg(feature = "map-viewer")]
+    pub fn holy_shield_cores(&mut self, stream: &mut crate::map_particles::ParticleStreamer, view: &[f32; 16], now: f64) {
+        for hs in self.holy_shields.values_mut() {
+            hs.core_pose(stream, &self.root, view, now);
+        }
     }
 
     /// The staged other players' slice-1 casters into the open slice-1 pass,

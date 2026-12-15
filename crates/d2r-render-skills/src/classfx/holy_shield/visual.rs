@@ -11,7 +11,10 @@ use glam::Mat4;
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub(crate) const PACK_KEY: u32 = 0x1262_0000 + super::ID;
@@ -21,6 +24,28 @@ struct Binding {
     program: String,
 }
 static BINDING: Mutex<Option<Arc<Binding>>> = Mutex::new(None);
+static BINDING_PROBED: AtomicBool = AtomicBool::new(false);
+
+fn resolve_binding(root: &Path) -> Option<Arc<Binding>> {
+    if let Some(binding) = BINDING.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        return Some(binding);
+    }
+    if BINDING_PROBED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let src = std::cell::RefCell::new(
+        d2r_assets::source::ExtractedFolder::new(root.join(".local/extracted")).ok()?,
+    );
+    let read = |path: &str| {
+        use d2r_assets::source::AssetSource;
+        src.borrow_mut()
+            .read(path)
+            .map(|b| b.bytes().to_vec())
+            .map_err(|e| e.to_string())
+    };
+    let _ = plan(&read, true);
+    BINDING.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 pub(crate) fn plan(read: Read, install: bool) -> Result<MissilePlan, String> {
     let def: Value = serde_json::from_slice(&read(ENTITY)?).map_err(|e| e.to_string())?;
@@ -209,6 +234,9 @@ impl ShieldPart {
         let pose = *self.attached.as_ref()?.follow.pose.lock().unwrap();
         Some((pose.position, pose.rotation))
     }
+    pub(crate) fn is_attached(&self) -> bool {
+        self.attached.is_some()
+    }
     pub(crate) fn replaces(&self, code: &str) -> bool {
         self.attached.is_some() && code == "buc"
     }
@@ -219,9 +247,22 @@ impl ShieldPart {
         stream: &mut ParticleStreamer,
         root: &Path,
     ) {
+        let active = super::current().is_some();
+        self.update_for(active, actor, stream, root);
+    }
+
+    /// Update the `hsh` Holy Shield VFX and luminous replacement core for either the local viewer
+    /// avatar (`super::current().is_some()`) or any connected Paladin with confirmed state 101.
+    pub(crate) fn update_for(
+        &mut self,
+        active: bool,
+        actor: Option<&PlayerActor>,
+        stream: &mut ParticleStreamer,
+        root: &Path,
+    ) {
         let binding = actor
-            .and_then(|_| super::current())
-            .and_then(|_| BINDING.lock().unwrap().clone());
+            .filter(|_| active)
+            .and_then(|_| resolve_binding(root));
         let pose = actor
             .zip(binding.as_deref())
             .and_then(|(actor, b)| socket_pose(actor, &b.socket));
@@ -243,13 +284,10 @@ impl ShieldPart {
                 .iter()
                 .any(|fx| fx.serial() == old.serial && !fx.report.finished)
         {
-            *old.follow.pose.lock().unwrap() = pose;
+            *old.follow.pose.lock().unwrap_or_else(|e| e.into_inner()) = pose;
             return;
         }
         self.attached = None;
-        if !stream.catalogue.effects.contains_key(&binding.program) {
-            return;
-        }
         let follow = Arc::new(Follow {
             anchor: pose.position,
             pose: Mutex::new(pose),

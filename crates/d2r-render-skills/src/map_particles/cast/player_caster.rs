@@ -180,8 +180,9 @@ pub(super) fn other_root_pos(id: u32) -> Option<[f32; 3]> {
     OTHER_ROOTS.lock().ok()?.get(&id).map(|(at, _)| *at)
 }
 
-/// Drops the waiting casts and the noted roots of other players (world change, harness reset).
+/// Drops the waiting casts, noted roots, and active caster-overlay retention of other players (world change, harness reset).
 pub fn clear_other() {
+    super::holy_bolt_overlay::clear();
     if let Ok(mut g) = OTHER_WAITS.lock() {
         g.clear();
     }

@@ -18,17 +18,22 @@ use crate::map_particles::cast::{self, Creation, MissilePlan, Release, MISSILES_
 use crate::map_particles::castapi::castoverlay::overlay_program;
 use crate::map_particles::castapi::diabclip::clip_plan;
 use crate::map_particles::castapi::overlay_clock::overlay_clock;
-use crate::map_particles::castapi::{unit_sub, CastInput, CastSkill, Fixed, EffectUnit};
+use crate::map_particles::castapi::{unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Fixed};
 use crate::map_particles::diablo::CLASSIC_HZ;
 use crate::map_units::UnitMode;
 use std::sync::{Arc, OnceLock};
 
 pub const SACRIFICE: u32 = 96;
+pub const CHARGE: u32 = 107;
 pub const VENGEANCE: u32 = 111;
 pub const FIST_OF_THE_HEAVENS: u32 = 121;
 const OFF_ENV: &str = "D2R_PALADIN";
 const HAND_OF_GOD_JSON: &str = "data/hd/overlays/common/handofgod.json";
 const BLOOD_SMALL_JSON: &str = "data/hd/missiles/blood_small_01.json";
+const PALADIN_TIMELINES: &str = "data/hd/character/player/paladin/animation/combined.timelines";
+const CHARGE_OVERLAY_JSON: &str = "data/hd/overlays/paladin/charge.json";
+const CHARGE_SPEED_HD_PER_S: f32 = 45.0;
+const CHARGE_MELEE_THRESHOLD_HD: f32 = 4.0;
 const FOH_BOLT_MISSILE: &str = "fistoftheheavensbolt";
 const FOH_DELAY_MISSILE: &str = "fistoftheheavensdelay";
 /// Installed `skills.txt` row 121 `aurarangecalc` = 20 subtiles = 40 HD units.
@@ -39,6 +44,7 @@ const FOH_PRIMARY_EXCLUSION_HD: f32 = 2.5;
 const BLOOD_LIFE_FRAMES: f32 = 18.0;
 
 static SACRIFICE_FX: SacrificeFx = SacrificeFx;
+static CHARGE_FX: ChargeFx = ChargeFx;
 static VENGEANCE_FX: VengeanceFx = VengeanceFx;
 static FOH_FX: FistOfTheHeavensFx = FistOfTheHeavensFx;
 
@@ -62,6 +68,7 @@ pub(crate) fn skill(id: u32) -> Option<&'static dyn CastSkill> {
     }
     match id {
         SACRIFICE => Some(&SACRIFICE_FX),
+        CHARGE => Some(&CHARGE_FX),
         VENGEANCE => Some(&VENGEANCE_FX),
         FIST_OF_THE_HEAVENS => Some(&FOH_FX),
         _ => None,
@@ -69,6 +76,7 @@ pub(crate) fn skill(id: u32) -> Option<&'static dyn CastSkill> {
 }
 
 /// - Sacrifice (96) / Vengeance (111): Paladin A1 melee attack action frame (`PAA1<STANCE>`).
+/// - Charge (107): immediate onset (`Charge_Run` `<wclass>_skill2` `SpawnVFX @ 0.0s`).
 /// - Fist of the Heavens (121): Paladin SC cast action frame (`PASC<STANCE>`).
 pub(crate) fn release(skill: u32, clip: &str, clip_s: f32) -> Option<(Release, String)> {
     if !on() {
@@ -76,6 +84,10 @@ pub(crate) fn release(skill: u32, clip: &str, clip_s: f32) -> Option<(Release, S
     }
     match skill {
         SACRIFICE | VENGEANCE => super::timing::mode_action("pal", "A1", "_attack1", clip, clip_s),
+        CHARGE => Some((
+            Release { time: 0.0, bone: String::new(), offset: [0.0; 3] },
+            format!("installed paladin combined.timelines {clip} Charge SpawnVFX @ 0.0s"),
+        )),
         FIST_OF_THE_HEAVENS => super::timing::sc_action("pal", clip, clip_s),
         _ => None,
     }
@@ -129,6 +141,160 @@ impl CastSkill for SacrificeFx {
     }
 }
 
+struct ChargeMotion {
+    dir: [f32; 3],
+    speed: f32,
+    max_dist: f32,
+}
+
+impl EffectMotion for ChargeMotion {
+    fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
+        let d = (self.speed * t.max(0.0)).min(self.max_dist);
+        ([self.dir[0] * d, 0.0, self.dir[2] * d], self.dir)
+    }
+
+    fn speed_at(&self, t: f32) -> f32 {
+        if self.speed * t.max(0.0) < self.max_dist { self.speed } else { 0.0 }
+    }
+}
+
+/// Read the authored `SpawnVFX` particle program and root offset from `Charge_Run` (`*_skill2`) in
+/// installed `data/hd/character/player/paladin/animation/combined.timelines`.
+fn paladin_charge_timeline_vfx(read: Read) -> Result<(String, [f32; 3], bool), String> {
+    let timelines = json_of(read, PALADIN_TIMELINES)?;
+    let map = timelines["timelines"]
+        .as_object()
+        .ok_or("paladin combined.timelines has no timelines object")?;
+    for preferred in [true, false] {
+        for (name, clip) in map {
+            if preferred && !name.eq_ignore_ascii_case("1hs_skill2") {
+                continue;
+            }
+            if !preferred && !name.to_ascii_lowercase().ends_with("_skill2") {
+                continue;
+            }
+            for ev in clip["animationEvents"].as_array().into_iter().flatten() {
+                if !ev["type"].as_str().is_some_and(|t| t.eq_ignore_ascii_case("SpawnVFX")) {
+                    continue;
+                }
+                let param = |key: &str| {
+                    ev["eventParams"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .find(|p| p["parameterName"].as_str().is_some_and(|n| n.eq_ignore_ascii_case(key)))
+                        .map(|p| &p["value"])
+                };
+                let Some(filename) = param("filename").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                let offset = param("translationOffset")
+                    .map_or([0.0; 3], |v| ["x", "y", "z"].map(|c| v[c].as_f64().unwrap_or(0.0) as f32));
+                let hard_kill = param("hardKillOnTimeout").and_then(|v| v.as_bool()).unwrap_or(false);
+                return Ok((filename.to_ascii_lowercase(), offset, hard_kill));
+            }
+        }
+    }
+    Err("paladin combined.timelines has no Charge_Run (*_skill2) SpawnVFX".into())
+}
+
+struct ChargeFx;
+
+impl CastSkill for ChargeFx {
+    fn id(&self) -> u32 {
+        CHARGE
+    }
+
+    fn sources(&self) -> &'static [&'static str] {
+        &[
+            "installed paladin/animation/combined.timelines <wclass>_skill2 SpawnVFX -> vfx_paladin_charge_skill2.particles",
+            "installed data/hd/overlays/paladin/charge.json -> vfx_charge_overlay.particles",
+        ]
+    }
+
+    fn plan(&self, read: Read) -> Result<MissilePlan, String> {
+        let (program, offset, _hard_kill) = paladin_charge_timeline_vfx(read)?;
+        let _ = read(&program)?;
+        let rush_s = 16.0 / CLASSIC_HZ;
+        let mut plan = clip_plan(CHARGE, "Charge", &program, rush_s);
+        plan.missile = "paladin_charge_skill2".into();
+        plan.entity = PALADIN_TIMELINES.into();
+        plan.offset = offset;
+        plan.range_frames = 16.0;
+        if let Ok(def) = json_of(read, CHARGE_OVERLAY_JSON)
+            && let Ok((ov_prog, ov_offset, _)) = overlay_program(&def, CHARGE_OVERLAY_JSON)
+        {
+            let ov_s = overlay_clock(read, "charge").map(|c| c.owner_seconds()).unwrap_or(14.0 / CLASSIC_HZ);
+            let mut sub = clip_plan(CHARGE, "Charge", &ov_prog, ov_s);
+            sub.missile = "charge".into();
+            sub.entity = CHARGE_OVERLAY_JSON.into();
+            sub.offset = ov_offset;
+            sub.range_frames = (ov_s * CLASSIC_HZ).round().max(1.0);
+            plan.subs.push(unit_sub(sub));
+        }
+        Ok(plan)
+    }
+
+    fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        if !cast.origin.into_iter().all(f32::is_finite) || !cast.target.into_iter().all(f32::is_finite) {
+            return Some(Err("invalid Charge origin/target".into()));
+        }
+        let dx = cast.target[0] - cast.origin[0];
+        let dz = cast.target[2] - cast.origin[2];
+        let dist = dx.hypot(dz);
+        let dir = if dist > 1e-4 { [dx / dist, 0.0, dz / dist] } else { cast.facing };
+        let travel_s = if dist > CHARGE_MELEE_THRESHOLD_HD {
+            (dist / CHARGE_SPEED_HD_PER_S).clamp(0.16, 1.2)
+        } else {
+            0.20
+        };
+        let motion: Arc<dyn EffectMotion> = if dist > CHARGE_MELEE_THRESHOLD_HD {
+            Arc::new(ChargeMotion { dir, speed: CHARGE_SPEED_HD_PER_S, max_dist: dist })
+        } else {
+            Arc::new(Fixed { dir })
+        };
+        let mut units = vec![EffectUnit {
+            program: plan.program.clone(),
+            anchor: cast.origin,
+            delay_s: 0.0,
+            life_s: travel_s,
+            offset: plan.offset,
+            track: None,
+            missile_frames: None,
+            motion,
+            running_for_life: true,
+            hide_at_end: false,
+            light: false,
+            label: "Charge rush".into(),
+            host_ints: Vec::new(),
+            seed: None,
+            policies: vec!["paladin combined.timelines Charge_Run (*_skill2) SpawnVFX (presentation only)".into()],
+        }];
+        if let Some(sub) = plan.subs.first() {
+            let impact_anchor = if dist > CHARGE_MELEE_THRESHOLD_HD { cast.target } else { cast.origin };
+            let impact_delay = if dist > CHARGE_MELEE_THRESHOLD_HD { travel_s } else { 0.0 };
+            units.push(EffectUnit {
+                program: sub.plan.program.clone(),
+                anchor: impact_anchor,
+                delay_s: impact_delay,
+                life_s: sub.plan.range_s(),
+                offset: sub.plan.offset,
+                track: None,
+                missile_frames: Some((sub.plan.range_frames, CLASSIC_HZ)),
+                motion: Arc::new(Fixed { dir }),
+                running_for_life: true,
+                hide_at_end: false,
+                light: false,
+                label: "Charge overlay".into(),
+                host_ints: Vec::new(),
+                seed: Some(2),
+                policies: Vec::new(),
+            });
+        }
+        Some(Ok(units))
+    }
+}
+
 struct VengeanceFx;
 
 impl CastSkill for VengeanceFx {
@@ -139,7 +305,7 @@ impl CastSkill for VengeanceFx {
     fn sources(&self) -> &'static [&'static str] {
         &[
             "installed skills.txt 111 Vengeance (srvdofunc 2 tri-elemental melee strike)",
-            "installed overlay.txt fire_hit & lightning -> data/hd/overlays/common/{fire_hit,lightning}.json",
+            "installed overlay.txt fire_hit, ice_explode & lightning -> data/hd/overlays/common/{fire_hit,ice_explode,lightning}.json",
         ]
     }
 
@@ -152,14 +318,16 @@ impl CastSkill for VengeanceFx {
         plan.entity = fire.definition.clone();
         plan.offset = fire.offset;
         plan.range_frames = (fire_s * CLASSIC_HZ).round().max(1.0);
-        if let Ok(ltng) = super::named_overlay(read, "lightning", &overlays) {
-            let ltng_s = overlay_clock(read, "lightning").map(|c| c.owner_seconds()).unwrap_or(14.0 / CLASSIC_HZ);
-            let mut sub = clip_plan(VENGEANCE, "Vengeance", &ltng.program, ltng_s);
-            sub.missile = "lightning".into();
-            sub.entity = ltng.definition.clone();
-            sub.offset = ltng.offset;
-            sub.range_frames = (ltng_s * CLASSIC_HZ).round().max(1.0);
-            plan.subs.push(unit_sub(sub));
+        for extra in ["ice_explode", "lightning"] {
+            if let Ok(ov) = super::named_overlay(read, extra, &overlays) {
+                let ov_s = overlay_clock(read, extra).map(|c| c.owner_seconds()).unwrap_or(14.0 / CLASSIC_HZ);
+                let mut sub = clip_plan(VENGEANCE, "Vengeance", &ov.program, ov_s);
+                sub.missile = extra.into();
+                sub.entity = ov.definition.clone();
+                sub.offset = ov.offset;
+                sub.range_frames = (ov_s * CLASSIC_HZ).round().max(1.0);
+                plan.subs.push(unit_sub(sub));
+            }
         }
         Ok(plan)
     }
@@ -186,7 +354,7 @@ impl CastSkill for VengeanceFx {
             seed: None,
             policies: vec!["skills.txt 111 Vengeance elemental hit overlay (presentation only; server owns hits)".into()],
         }];
-        if let Some(sub) = plan.subs.first() {
+        for (idx, sub) in plan.subs.iter().enumerate() {
             units.push(EffectUnit {
                 program: sub.plan.program.clone(),
                 anchor: cast.target,
@@ -199,9 +367,9 @@ impl CastSkill for VengeanceFx {
                 running_for_life: true,
                 hide_at_end: false,
                 light: false,
-                label: "Vengeance lightning".into(),
+                label: format!("Vengeance {}", sub.plan.missile),
                 host_ints: Vec::new(),
-                seed: Some(2),
+                seed: Some(2 + idx as u32),
                 policies: Vec::new(),
             });
         }
@@ -377,9 +545,9 @@ mod tests {
             );
         }
 
-        // Paladin combat skills: Sacrifice (96), Vengeance (111), Holy Bolt (101), Blessed Hammer (112),
-        // Holy Shield (117), Fist of the Heavens (121).
-        for id in [96u32, 101, 111, 112, 117, 121] {
+        // Paladin combat skills: Sacrifice (96), Holy Bolt (101), Charge (107), Vengeance (111),
+        // Blessed Hammer (112), Holy Shield (117), Fist of the Heavens (121).
+        for id in [96u32, 101, 107, 111, 112, 117, 121] {
             assert!(
                 plan_map.get(&id).is_some_and(|r| r.is_ok()),
                 "Paladin skill {id} plan failed: {:?}",
@@ -387,7 +555,10 @@ mod tests {
             );
         }
         let veng = plan_map[&VENGEANCE].as_ref().unwrap();
-        assert!(!veng.program.is_empty() && !veng.subs.is_empty(), "Vengeance (111) must resolve fire_hit + lightning");
+        assert!(
+            !veng.program.is_empty() && veng.subs.len() == 2,
+            "Vengeance (111) must resolve fire_hit + ice_explode + lightning"
+        );
         let foh = plan_map[&FIST_OF_THE_HEAVENS].as_ref().unwrap();
         assert!(foh.subs.iter().any(|s| s.plan.missile == FOH_BOLT_MISSILE), "FotH (121) must include fistoftheheavensbolt");
 
