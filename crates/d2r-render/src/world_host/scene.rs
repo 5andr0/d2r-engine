@@ -1720,6 +1720,9 @@ impl Scene {
         // The prop receiver pipeline builds beside the scene build; joined at
         // the binder start below.
         let receiver_start = crate::prop_receiver::PropReceiver::start(device, args.shadows);
+        if args.shadows {
+            crate::map_actor_shadow::unit_casters::prewarm(&dev.owner, &args.root);
+        }
         let depth_policy = sh::depth_policy();
         let shadow_targets = sh::ShadowTargets::new(device, sh::RECEIVER_COMPARE);
         // The AlphaThreshold pipelines are built beside the caster pipeline
@@ -4606,8 +4609,10 @@ impl Scene {
             if crate::map_actor_shadow::secondary_shadow::reinit_gen_on() {
                 if !staged_actor {
                     secondary_shadow_frame = None;
-                } else if let Some(prev) = &secondary_shadow_frame {
-                    if a.active_actor().fresh_secondary_generation() != Some(prev.generation) {
+                } else {
+                    let live_gen = a.active_actor().fresh_secondary_generation();
+                    let prev_gen = secondary_shadow_frame.as_ref().map(|p| p.generation);
+                    if live_gen.is_some() && live_gen != prev_gen {
                         secondary_shadow_frame = a.active_actor_mut().fresh_secondary_resync_after_stage(
                             &device,
                             &self.shadow_targets,
@@ -5141,7 +5146,7 @@ impl Scene {
             self.caster_pipe.write_view(&queue, slot, &l.slice0.clip);
             for (i, view) in self.shadow_targets.slice_views.iter().enumerate() {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some(if i == 0 { "906 shadow slice0 key light" } else { "906 shadow slice1 (clear only)" }),
+                    label: Some(if i == 0 { "906 shadow slice0 key light" } else { "shadow slice1 (character shadow)" }),
                     color_attachments: &[],
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(self.depth_policy.clear), store: wgpu::StoreOp::Store }), stencil_ops: None }),
                     ..Default::default()

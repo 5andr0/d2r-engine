@@ -496,6 +496,156 @@ fn find_timeline<'a>(timelines: &'a serde_json::Map<String, Value>, stem: &str, 
         .map(|(_, tv)| tv)
 }
 
+/// Apply `AnimateMaterialProperty` timeline tracks on world objects (such as Arreat Summit
+/// Ancients statues' `stoneShape` and `goldShape` secondary alpha-threshold fades).
+/// Off: `D2R_OBJECT_MATERIAL_FADE=0`.
+pub fn object_material_fade_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("D2R_OBJECT_MATERIAL_FADE").map_or(true, |v| v != "0"))
+}
+
+/// One `AnimateMaterialProperty` keyframe read from an object's `combined.timelines`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialPropertyKey {
+    pub sub_mesh: String,
+    pub group_index: u32,
+    pub property: u32,
+    pub at: f32,
+    pub duration: f32,
+    pub start: f32,
+    pub end: f32,
+    pub easing: u32,
+}
+
+/// Per-mode `AnimateMaterialProperty` tracks of an object definition (modes 0..8:
+/// Neutral, Operating, Opened, Special0..Special4).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ObjectMaterialTracks {
+    modes: [Vec<MaterialPropertyKey>; 8],
+}
+
+impl ObjectMaterialTracks {
+    /// Parses supported `AnimateMaterialProperty` tracks (property 0 = SecondaryAlphaThreshold,
+    /// property 2 = EmissiveIntensity) from an object's `timelines` map.
+    pub fn from_timelines(stem: &str, timelines: &serde_json::Map<String, Value>) -> Option<Self> {
+        let suffixes = ["neutral", "operating", "opened", "special0", "special1", "special2", "special3", "special4"];
+        let mut out = Self::default();
+        let mut any = false;
+        for (mode_idx, suffix) in suffixes.iter().enumerate() {
+            let Some(tv) = find_timeline(timelines, stem, suffix) else { continue };
+            let mut keys = timeline_material_events(tv);
+            if !keys.is_empty() {
+                keys.sort_by(|a, b| a.at.total_cmp(&b.at));
+                out.modes[mode_idx] = keys;
+                any = true;
+            }
+        }
+        any.then_some(out)
+    }
+
+    /// Evaluates every animated material property for `mode` at `seconds` since the mode started.
+    pub fn sample(&self, mode: u8, seconds: f32) -> Vec<highlight::MaterialOverride> {
+        let Some(keys) = self.modes.get(usize::from(mode)) else { return Vec::new() };
+        if keys.is_empty() || !seconds.is_finite() {
+            return Vec::new();
+        }
+        let t = seconds.max(0.0);
+        let mut targets: Vec<(&str, u32, u32)> = Vec::new();
+        for k in keys {
+            let id = (k.sub_mesh.as_str(), k.group_index, k.property);
+            if !targets.contains(&id) {
+                targets.push(id);
+            }
+        }
+        let mut out = Vec::with_capacity(targets.len());
+        for (sub_mesh, group_index, property) in targets {
+            let mut first: Option<&MaterialPropertyKey> = None;
+            let mut active: Option<&MaterialPropertyKey> = None;
+            for k in keys {
+                if k.sub_mesh == sub_mesh && k.group_index == group_index && k.property == property {
+                    if first.is_none() {
+                        first = Some(k);
+                    }
+                    if k.at <= t {
+                        active = Some(k);
+                    }
+                }
+            }
+            let value = match active {
+                Some(k) if k.duration <= 0.0 => k.end,
+                Some(k) => d2r_assets::warlock_effects::eval_animation(k.start, k.end, k.easing, t - k.at, k.duration),
+                None => match first {
+                    Some(k) => k.start,
+                    None => continue,
+                },
+            };
+            if value.is_finite() {
+                out.push(highlight::MaterialOverride {
+                    sub_mesh: sub_mesh.to_owned(),
+                    group_index,
+                    property,
+                    value,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn timeline_material_events(timeline: &Value) -> Vec<MaterialPropertyKey> {
+    let mut out = Vec::new();
+    for ev in timeline.get("animationEvents").and_then(Value::as_array).into_iter().flatten() {
+        if ev.get("type").and_then(Value::as_str) != Some("AnimateMaterialProperty") {
+            continue;
+        }
+        let Some(params) = ev.get("eventParams").and_then(Value::as_array) else { continue };
+        let param = |name: &str| params.iter().find(|p| p.get("parameterName").and_then(Value::as_str) == Some(name)).and_then(|p| p.get("value"));
+        let f = |v: Option<&Value>| v.and_then(Value::as_f64).map(|x| x as f32).filter(|x| x.is_finite());
+        let u = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|x| u32::try_from(x).ok());
+        let (Some(sub_mesh), Some(group_index), Some(property), Some(start), Some(end), Some(at), Some(duration)) = (
+            param("subMeshName").and_then(Value::as_str),
+            u(param("materialGroupIndex")),
+            u(param("materialProperty")),
+            f(param("startValue")),
+            f(param("endValue")),
+            f(ev.get("eventTimestamp")),
+            f(ev.get("duration")),
+        ) else {
+            continue;
+        };
+        // Property 0 = SecondaryAlphaThreshold (CB4.y), property 2 = EmissiveIntensity (CB4.w).
+        if !matches!(property, 0 | 2) {
+            continue;
+        }
+        let easing = u(param("easingFunction")).unwrap_or(0);
+        out.push(MaterialPropertyKey {
+            sub_mesh: sub_mesh.to_owned(),
+            group_index,
+            property,
+            at,
+            duration,
+            start,
+            end,
+            easing,
+        });
+    }
+    out
+}
+
+/// Reads an object definition's `AnimateMaterialProperty` tracks from `animation/combined.timelines`,
+/// or `None` when disabled or when the timelines declare no supported material property events.
+pub fn object_material_tracks(
+    def_path: &str,
+    state_machine: Option<&str>,
+    read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Option<ObjectMaterialTracks> {
+    if !object_material_fade_on() {
+        return None;
+    }
+    let (stem, timelines) = object_timelines(def_path, state_machine, read)?;
+    ObjectMaterialTracks::from_timelines(&stem, &timelines)
+}
+
 /// Applies `t = 0` `SetSingleMeshLayerVisibility` (`applyToSelf != false`) events from the object's
 /// Neutral timeline in `animation/combined.timelines` onto `base_mask`.
 pub fn neutral_timeline_layer_mask(
@@ -1555,5 +1705,75 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn statue_material_tracks_evaluate_stone_and_gold_fades() {
+        let json = r#"{
+            "timelines": {
+                "curly_neutral": {
+                    "animationEvents": [
+                        {"type":"AnimateMaterialProperty","eventTimestamp":0.0,"duration":-1.0,"eventParams":[
+                            {"parameterName":"subMeshName","value":"statue_stoneShape"},
+                            {"parameterName":"materialGroupIndex","value":0},
+                            {"parameterName":"materialProperty","value":0},
+                            {"parameterName":"startValue","value":0.0},
+                            {"parameterName":"endValue","value":0.0},
+                            {"parameterName":"easingFunction","value":0}
+                        ]}
+                    ]
+                },
+                "curly_special0": {
+                    "animationEvents": [
+                        {"type":"AnimateMaterialProperty","eventTimestamp":0.1,"duration":0.5,"eventParams":[
+                            {"parameterName":"subMeshName","value":"statue_stoneShape"},
+                            {"parameterName":"materialGroupIndex","value":0},
+                            {"parameterName":"materialProperty","value":0},
+                            {"parameterName":"startValue","value":0.0},
+                            {"parameterName":"endValue","value":1.0},
+                            {"parameterName":"easingFunction","value":3}
+                        ]}
+                    ]
+                },
+                "curly_operating": {
+                    "animationEvents": [
+                        {"type":"AnimateMaterialProperty","eventTimestamp":0.2,"duration":1.2,"eventParams":[
+                            {"parameterName":"subMeshName","value":"statue_goldShape"},
+                            {"parameterName":"materialGroupIndex","value":0},
+                            {"parameterName":"materialProperty","value":0},
+                            {"parameterName":"startValue","value":1.0},
+                            {"parameterName":"endValue","value":0.0},
+                            {"parameterName":"easingFunction","value":2}
+                        ]},
+                        {"type":"AnimateMaterialProperty","eventTimestamp":0.0,"duration":0.1,"eventParams":[
+                            {"parameterName":"subMeshName","value":"statue_goldShape"},
+                            {"parameterName":"materialGroupIndex","value":0},
+                            {"parameterName":"materialProperty","value":0},
+                            {"parameterName":"startValue","value":1.0},
+                            {"parameterName":"endValue","value":1.0},
+                            {"parameterName":"easingFunction","value":0}
+                        ]}
+                    ]
+                }
+            }
+        }"#;
+        let mut read = |_: &str| Ok(json.as_bytes().to_vec());
+        let tracks = object_material_tracks("data/hd/objects/characters/curly.json", None, &mut read).expect("tracks");
+        // Neutral holds stone at 0.0
+        let n = tracks.sample(0, 5.0);
+        assert_eq!(n.len(), 1);
+        assert_eq!(n[0].sub_mesh, "statue_stoneShape");
+        assert_eq!(n[0].value, 0.0);
+        // Mode 3 awakening: before start (0.05) = 0.0, midpoint (0.35) = 0.5 (cubic ease-in-out), after end (0.8) = 1.0
+        assert_eq!(tracks.sample(3, 0.05)[0].value, 0.0);
+        assert!((tracks.sample(3, 0.35)[0].value - 0.5).abs() < 1e-5);
+        assert_eq!(tracks.sample(3, 0.8)[0].value, 1.0);
+        // Mode 1 operating: holds gold dissolved at 1.0 until 0.2, then fades to 0.0 over 1.2s with cubic ease-out (2)
+        assert_eq!(tracks.sample(1, 0.05)[0].value, 1.0);
+        assert_eq!(tracks.sample(1, 0.15)[0].value, 1.0);
+        assert!((tracks.sample(1, 0.8)[0].value - 0.125).abs() < 1e-5);
+        assert_eq!(tracks.sample(1, 2.0)[0].value, 0.0);
+        // Mode 2 opened has no overrides
+        assert!(tracks.sample(2, 0.0).is_empty());
     }
 }

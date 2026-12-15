@@ -284,6 +284,16 @@ pub(crate) fn check_bindings(vertex: &StandardStage, fragment: &StandardStage, s
 /// receives_decals: `decals` = the decal receiver (`standard_translate::decal_receiver_program`), a shadow
 /// receiver that also reads t30 / t31 / t32 as float 2D arrays at 62 / 63 / 64.
 pub(crate) fn check_bindings_variant(vertex: &StandardStage, fragment: &StandardStage, shadows: bool, decals: bool) -> Result<()> {
+    check_bindings_variant_ext(vertex, fragment, shadows, decals, false)
+}
+
+pub(crate) fn check_bindings_variant_ext(
+    vertex: &StandardStage,
+    fragment: &StandardStage,
+    shadows: bool,
+    decals: bool,
+    allow_t14: bool,
+) -> Result<()> {
     need(shadows || !decals, "the decal receiver is a shadow receiver variant")?;
     let vs: Vec<(u32, u32)> = vertex.bindings.iter().map(|r| (r.group, r.binding)).collect();
     need(vs.iter().all(|(g, b)| *g == 0 && [0, 3, 127].contains(b)) && vs.contains(&(0, 0)) && vs.contains(&(0, 3)), "VS CB0/CB3 (+draw word) only")?;
@@ -302,6 +312,7 @@ pub(crate) fn check_bindings_variant(vertex: &StandardStage, fragment: &Standard
                 (36, BindingKind::Storage { min }) => *min <= 4,
                 (37, BindingKind::Storage { min }) => *min <= 1024,
                 (40, BindingKind::Storage { min }) => *min <= 304,
+                (46, BindingKind::Texture { cube: false }) => allow_t14,
                 (b, BindingKind::Texture { cube }) if (32..96).contains(&b) => PS_IMAGES.contains(&(b - 32)) && *cube == (b == 66),
                 (96 | 97, BindingKind::Sampler) => true,
                 (71 | 72, BindingKind::DepthArray) | (99, BindingKind::Sampler) | (102, BindingKind::ComparisonSampler) => shadows,
@@ -309,6 +320,12 @@ pub(crate) fn check_bindings_variant(vertex: &StandardStage, fragment: &Standard
                 _ => false,
             };
         need(ok, &format!("PS binding outside the qualified physical set: {r:?}"))?;
+    }
+    if allow_t14 {
+        need(
+            fragment.bindings.iter().any(|r| r.binding == 46 && matches!(r.kind, BindingKind::Texture { cube: false })),
+            "threshold variant reads ThresholdTexture at t14",
+        )?;
     }
     if decals {
         need((62..=64).all(|b| fragment.bindings.iter().any(|r| r.binding == b)), "decal receiver reads the three decal arrays t30..t32")?;
@@ -835,10 +852,202 @@ fn entry(r: &Reflected, vis: wgpu::ShaderStages) -> wgpu::BindGroupLayoutEntry {
 }
 /// Dynamic uniform roots per draw: VS (root0 buffer, CB3) and PS CB0/1/3/10.
 pub const DYNAMIC_PER_DRAW: usize = 6;
+/// Dynamic uniform roots for an opaque alpha-threshold draw: the standard 6 plus dynamic PS CB4.
+pub const DYNAMIC_THRESHOLD_PER_DRAW: usize = 7;
+
+fn entry_with_dynamic_cb4(r: &Reflected, vis: wgpu::ShaderStages, dynamic_cb4: bool) -> wgpu::BindGroupLayoutEntry {
+    let dynamic = (r.group == 0 && matches!(r.binding, 0 | 3))
+        || (r.group == 1 && (matches!(r.binding, 0 | 1 | 3 | 10) || (dynamic_cb4 && r.binding == 4)));
+    let ty = match &r.kind {
+        BindingKind::Uniform { size } => wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: wgpu::BufferSize::new(*size),
+        },
+        BindingKind::Storage { min } => wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: wgpu::BufferSize::new(*min),
+        },
+        BindingKind::Texture { cube } => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: if *cube { wgpu::TextureViewDimension::Cube } else { wgpu::TextureViewDimension::D2 },
+            multisampled: false,
+        },
+        BindingKind::Sampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        BindingKind::ComparisonSampler => wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+        BindingKind::TextureArray => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+        BindingKind::DepthArray => wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Depth,
+            view_dimension: wgpu::TextureViewDimension::D2Array,
+            multisampled: false,
+        },
+    };
+    wgpu::BindGroupLayoutEntry { binding: r.binding, visibility: vis, ty, count: None }
+}
+
+/// Opaque `ps_models_p` threshold pipeline (`ALPHA_THRESHOLD` 2 or 3) with dynamic PS `CB4` (binding 4)
+/// and `ThresholdTexture` at `t14` (binding 46) for per-instance material property fades.
+#[cfg(feature = "iridia-adapter")]
+pub struct StandardThresholdPipeline {
+    pub pipeline: wgpu::RenderPipeline,
+    pub layouts: [wgpu::BindGroupLayout; 2],
+    pub vertex_bindings: Vec<Reflected>,
+    pub fragment_bindings: Vec<Reflected>,
+    pub cb4_dynamic_slot: usize,
+    pub fragment_dynamic_count: usize,
+}
+
+#[cfg(feature = "iridia-adapter")]
+impl StandardThresholdPipeline {
+    pub fn new(device: &wgpu::Device, program: &StandardProgram) -> Result<Self> {
+        need(
+            device.limits().max_dynamic_uniform_buffers_per_pipeline_layout as usize >= DYNAMIC_THRESHOLD_PER_DRAW,
+            "7 dynamic uniform buffers for threshold pipeline",
+        )?;
+        let e0: Vec<_> = program.vertex.bindings.iter().map(|r| entry_with_dynamic_cb4(r, wgpu::ShaderStages::VERTEX, true)).collect();
+        let e1: Vec<_> = program.fragment.bindings.iter().map(|r| entry_with_dynamic_cb4(r, wgpu::ShaderStages::FRAGMENT, true)).collect();
+        let mut cb4_dynamic_slot = None;
+        let mut fragment_dynamic_count = 0usize;
+        for (r, e) in program.fragment.bindings.iter().zip(&e1) {
+            if matches!(e.ty, wgpu::BindingType::Buffer { has_dynamic_offset: true, .. }) {
+                if r.binding == 4 {
+                    cb4_dynamic_slot = Some(fragment_dynamic_count);
+                }
+                fragment_dynamic_count += 1;
+            }
+        }
+        let cb4_dynamic_slot = cb4_dynamic_slot.ok_or_else(|| bad("threshold PS missing dynamic CB4 binding"))?;
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let vs = crate::shader_checks::module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("Standard threshold VS (vs_models_v)"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(program.vertex.module.clone())),
+            },
+        );
+        let ps = crate::shader_checks::module(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("Standard threshold PS (ps_models_p)"),
+                source: wgpu::ShaderSource::Naga(std::borrow::Cow::Owned(program.fragment.module.clone())),
+            },
+        );
+        let layouts = [e0, e1].map(|e| {
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Standard threshold bind group"),
+                entries: &e,
+            })
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("Standard threshold pipeline layout"),
+            bind_group_layouts: &[Some(&layouts[0]), Some(&layouts[1])],
+            immediate_size: 0,
+        });
+        let attrs: Vec<wgpu::VertexAttribute> = RAW20
+            .iter()
+            .enumerate()
+            .map(|(i, (f, o))| wgpu::VertexAttribute {
+                format: match f {
+                    src::VertexFormat::Snorm16x4 => wgpu::VertexFormat::Snorm16x4,
+                    src::VertexFormat::Snorm8x4 => wgpu::VertexFormat::Snorm8x4,
+                    _ => wgpu::VertexFormat::Float16x2,
+                },
+                offset: *o as u64,
+                shader_location: i as u32,
+            })
+            .collect();
+        let targets = crate::formats::opaque_formats()
+            .map(|format| Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL }));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Standard opaque alpha-threshold props"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &vs,
+                entry_point: Some(&program.vertex.entry),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout { array_stride: 20, step_mode: wgpu::VertexStepMode::Vertex, attributes: &attrs })],
+            },
+            primitive: standard_primitive(false),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::map_terrain::scene_depth_format(),
+                depth_write_enabled: Some(true),
+                depth_compare: Some(crate::map_terrain::HOST_DEPTH.compare()),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &ps,
+                entry_point: Some(&program.fragment.entry),
+                compilation_options: Default::default(),
+                targets: &targets,
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        if let Some(e) = crate::map_terrain::pollster_block(scope.pop()) {
+            return Err(bad(format!("Standard threshold pipeline validation: {e}")));
+        }
+        Ok(Self {
+            pipeline,
+            layouts,
+            vertex_bindings: program.vertex.bindings.clone(),
+            fragment_bindings: program.fragment.bindings.clone(),
+            cb4_dynamic_slot,
+            fragment_dynamic_count,
+        })
+    }
+}
+
+/// Device-cached opaque threshold pipeline (`ALPHA_THRESHOLD` 2 or 3) matching `pipeline`'s shadow/decal variant.
+#[cfg(feature = "iridia-adapter")]
+pub fn threshold_pipeline(
+    device: &wgpu::Device,
+    pipeline: &StandardPipeline,
+    alpha_threshold: u8,
+) -> Result<Arc<StandardThresholdPipeline>> {
+    use std::sync::{Mutex, OnceLock};
+    type Entry = (wgpu::Device, crate::standard_translate::StandardVariant, u8, std::result::Result<Arc<StandardThresholdPipeline>, String>);
+    static CACHE: OnceLock<Mutex<Vec<Entry>>> = OnceLock::new();
+    let variant = pipeline.variant();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    if let Some((_, _, _, res)) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|(d, v, a, _)| d == device && *v == variant && *a == alpha_threshold)
+    {
+        return res.clone().map_err(bad);
+    }
+    let built = crate::standard_translate::threshold_program(alpha_threshold, variant)
+        .and_then(|(prog, _)| StandardThresholdPipeline::new(device, &prog).map(Arc::new).map_err(|e| e.to_string()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, _, res)) = guard.iter().find(|(d, v, a, _)| d == device && *v == variant && *a == alpha_threshold) {
+        return res.clone().map_err(bad);
+    }
+    guard.push((device.clone(), variant, alpha_threshold, built.clone()));
+    built.map_err(bad)
+}
 impl StandardPipeline {
     /// Layouts and reflected bindings for an actor draw in this pipeline.
     pub fn actor_layouts(&self) -> (&[wgpu::BindGroupLayout; 2], &[Reflected], &[Reflected]) {
         (&self.layouts, &self.vertex_bindings, &self.fragment_bindings)
+    }
+    /// Receiver variant matching this pipeline's fragment bindings.
+    #[cfg(feature = "iridia-adapter")]
+    pub fn variant(&self) -> crate::standard_translate::StandardVariant {
+        let shadows = self.fragment_bindings.iter().any(|r| r.binding == 71);
+        let decals = self.fragment_bindings.iter().any(|r| r.binding == 62);
+        match (shadows, decals) {
+            (true, true) => crate::standard_translate::StandardVariant::Decal,
+            (true, false) => crate::standard_translate::StandardVariant::Shadow,
+            _ => crate::standard_translate::StandardVariant::Typed,
+        }
     }
     pub fn sampler(&self, i: usize) -> &wgpu::Sampler {
         &self.samplers[i]

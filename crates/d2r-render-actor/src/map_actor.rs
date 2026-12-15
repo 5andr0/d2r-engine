@@ -49,6 +49,8 @@ pub fn cast_face_fix_on() -> bool {
 mod zombie_neck;
 #[path = "map_actor_emissive.rs"]
 pub mod emissive;
+#[path = "map_actor_threshold.rs"]
+pub mod threshold;
 
 fn bad(s: impl ToString) -> Error {
     Error::Invalid(format!("map actor: {}", s.to_string()))
@@ -116,6 +118,8 @@ pub struct ActorGroup {
     /// when nonzero. Zero = the donor bank's root 18 (zeroed by the window producer), as before.
     /// Filled from the installed material by the preview or model instance loader.
     pub block: [u32; 4],
+    /// Secondary alpha-threshold pass metadata (`SecondaryAlphaThresholdEnabled != 0`), if any.
+    pub threshold: Option<threshold::ThresholdSpec>,
 }
 /// One posed, re-encoded mesh (whole original vertex/index arrays).
 pub struct ActorMesh {
@@ -1462,7 +1466,7 @@ impl ActorSet {
                         }
                     }
                     let block = if preview { block } else { [0; 4] };
-                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block });
+                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block, threshold: None });
                     if preview {
                         material_groups.push((m.name.clone(), source_group));
                     }
@@ -1831,7 +1835,7 @@ impl ActorSet {
                 name: m.name.clone(),
                 raw20,
                 indices: m.indices.clone(),
-                groups: m.groups.iter().map(|g| ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.maps.clone(), block: g.block }).collect(),
+                groups: m.groups.iter().map(|g| ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.maps.clone(), block: g.block, threshold: g.threshold.clone() }).collect(),
             })
             .collect();
         Ok(ActorPose { meshes, textures: self.textures.clone(), root_rotation: self.root_rotation, receipt: self.receipt(clip, duration, seconds, receipts) })
@@ -2117,6 +2121,8 @@ pub struct ActorGpu {
     palettes: Vec<(wgpu::Buffer, wgpu::BindGroup)>,
     /// The bytes last written to `root16` (empty = unknown).
     root16_written: std::sync::Mutex<Vec<u8>>,
+    /// Per-instance dynamic `CB4` ring and `t14` threshold pipelines for secondary-threshold groups.
+    threshold: Option<threshold::ThresholdGpu>,
 }
 /// The original key-4 GPU skin of the monster bodies (child module: it builds
 /// [`ActorGpu`] with the same per-draw groups as [`ActorGpu::bind_views`]).
@@ -2323,6 +2329,18 @@ impl ActorGpu {
         let group0 = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("1121 actor"), layout: &layouts[0], entries: &e0 });
         let mirrored = crate::map_standard::mirror_selector(&crate::map_standard::root0_world(&source_bank[..1536]));
         need(!mirrored, "actor world is not mirrored")?;
+        let threshold = threshold::ThresholdGpu::bind(
+            device,
+            pipeline,
+            ring,
+            &pose.meshes,
+            &source_buffer,
+            &root16,
+            donor_images,
+            views,
+            lights,
+            shadows,
+        );
         Ok(Self {
             source_bank,
             _source_buffer: source_buffer,
@@ -2334,6 +2352,7 @@ impl ActorGpu {
             highlight_pipeline: Some(pipeline.highlight[0].clone()),
             palettes: vec![],
             root16_written: Default::default(),
+            threshold,
             receipt: json!({"draws": bound, "root0_from": "canonical setter over the donor bank with actor world rows", "lighting": "MapEnvironment::bank_unit (SH/day/exposure rows, view direction, character darkness), unit-light flag on"}),
         })
     }
@@ -2403,6 +2422,62 @@ impl ActorGpu {
             pass.set_vertex_buffer(0, vb.slice(..));
             pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
+        }
+    }
+    pub(crate) fn has_threshold(&self) -> bool {
+        self.threshold.is_some()
+    }
+    pub(crate) fn begin_threshold_frame(&mut self) {
+        if let Some(t) = self.threshold.as_mut() {
+            t.begin_frame();
+        }
+    }
+    pub(crate) fn stage_threshold_instance(
+        &mut self,
+        queue: &wgpu::Queue,
+        overrides: &[crate::object_pick::highlight::MaterialOverride],
+    ) -> Vec<u32> {
+        match self.threshold.as_mut() {
+            Some(t) => t.stage_instance(queue, overrides),
+            None => Vec::new(),
+        }
+    }
+    pub(crate) fn record_split_masked_threshold(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        root0: u32,
+        offset: u32,
+        mesh_layers: &[u32],
+        layer_mask: u32,
+        cb4_offsets: &[u32],
+    ) {
+        if layer_mask == 0 {
+            return;
+        }
+        let mut std_active = false;
+        for (di, d) in self.draws.iter().enumerate() {
+            if layer_mask != u32::MAX && mesh_layers.get(d.mesh).copied().unwrap_or(u32::MAX) & layer_mask == 0 {
+                continue;
+            }
+            let (vb, ib) = &self.vbs[d.mesh];
+            if let Some(tg) = &self.threshold
+                && tg.record_draw(pass, di, root0, offset, cb4_offsets, vb, ib, d.first, d.count)
+            {
+                std_active = false;
+                continue;
+            }
+            if !std_active {
+                pass.set_pipeline(&self.pipeline);
+                std_active = true;
+            }
+            pass.set_bind_group(0, self.palettes.get(d.mesh).map_or(&self.group0, |p| &p.1), &[root0, offset]);
+            pass.set_bind_group(1, &d.group1, &[offset; 4]);
+            pass.set_vertex_buffer(0, vb.slice(..));
+            pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(d.first..d.first + d.count, 0, 0..1);
+        }
+        if !std_active {
+            pass.set_pipeline(&self.pipeline);
         }
     }
     /// Additive depth-EQUAL brighten pass (`Constant * src + dst`, `Constant = scalar`,
@@ -2622,6 +2697,8 @@ pub struct InstancedModel {
     donor: Option<String>,
     tail_id: Option<u64>,
     staged: Vec<(u32, Option<u32>, u32, f32)>, // hitch HOOK + Batch 24 layer mask + Batch 26 highlight scalar
+    /// Per-staged-instance dynamic `CB4` offsets (empty when the model has no threshold draws).
+    staged_cb4: Vec<Vec<u32>>,
     /// (vertex, index) buffers per mesh shared with the other copies of this set (`copy`); None:
     /// the bind makes its own.
     shared: Option<Vec<(wgpu::Buffer, wgpu::Buffer)>>,
@@ -2690,6 +2767,7 @@ impl ModelInstances {
             donor: None,
             tail_id: None,
             staged: Vec::new(),
+            staged_cb4: Vec::new(),
             shared: None,
             raw20_gen: 0,
             glass: original.glass.clone(),
@@ -2745,6 +2823,7 @@ impl ModelInstances {
             donor: None,
             tail_id: None,
             staged: Vec::new(),
+            staged_cb4: Vec::new(),
             shared: None,
             raw20_gen: 0,
             glass,
@@ -2788,7 +2867,8 @@ impl ModelInstances {
         let mut models = vec![];
         for path in paths {
             let asset = source.read(path)?;
-            let model = read_model(&mut Reader::new(asset.bytes())?)?;
+            let mut reader = Reader::new(asset.bytes())?;
+            let model = read_model(&mut reader)?;
             let mut meshes = vec![];
             let mut mesh_layers = vec![];
             let mut textures: Vec<LoadedTexture> = vec![];
@@ -2841,7 +2921,39 @@ impl ModelInstances {
                         any_mask_loaded |= ok;
                         all_declared_masks_ready &= ok;
                     }
-                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block: [0; 4] });
+                    let source_group = m.groups.iter().position(|orig| std::ptr::eq(orig, g)).unwrap_or(0) as u32;
+                    let (block, threshold_spec) = if crate::object_pick::object_material_fade_on() {
+                        match threshold::read_group_threshold(&mut reader, index, g.material, source_group, &g.texture_maps) {
+                            Ok((block, Some(spec))) => {
+                                if !textures.iter().any(|entry| entry.path() == spec.threshold_map.as_str()) {
+                                    match source
+                                        .read(&spec.threshold_map)
+                                        .map_err(|e| format!("{e}"))
+                                        .and_then(|b| LoadedTexture::decode(spec.threshold_map.clone(), &b).map_err(|e| format!("{e:?}")))
+                                    {
+                                        Ok(tex) => {
+                                            textures.push(tex);
+                                            (block, Some(spec))
+                                        }
+                                        Err(e) => {
+                                            println!("object threshold map {} WITHHELD ({e})", spec.threshold_map);
+                                            ([0; 4], None)
+                                        }
+                                    }
+                                } else {
+                                    (block, Some(spec))
+                                }
+                            }
+                            Ok((block, None)) => (block, None),
+                            Err(e) => {
+                                println!("object threshold metadata {path} {} group {source_group} WITHHELD ({e})", m.name);
+                                ([0; 4], None)
+                            }
+                        }
+                    } else {
+                        ([0; 4], None)
+                    };
+                    groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block, threshold: threshold_spec });
                 }
                 meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone(), groups });
                 mesh_layers.push(m.render_layer);
@@ -2850,7 +2962,7 @@ impl ModelInstances {
             let receipt = json!({"model": path, "meshes": meshes.iter().map(|m| json!({"mesh": m.name, "vertices": m.raw20.len() / 20, "indices": m.indices.len(), "groups": m.groups.len()})).collect::<Vec<_>>(),
                 "withheld_groups": refused, "glass": glass.receipt()}); // clientportal HOOK; glass HOOK
             let pose = ActorPose { meshes, textures: std::sync::Arc::new(ActorTexturePayload::from_source(textures, source)), root_rotation: [0., 0., 0., 1.], receipt };
-            models.push(InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], shared: None, raw20_gen: 0, glass }); // Shared; glass HOOK
+            models.push(InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: None, raw20_gen: 0, glass }); // Shared; glass HOOK
         }
         Ok(Self { device: None, models, tails: Default::default(), instance_id: next_model_instance_id(), bind_epoch: 0, worn_masks_ready: any_mask_loaded && all_declared_masks_ready, skipped_ring_full: 0, skipped_no_donor: 0, terrain_donor_binds: 0, drawn_last_frame: 0, entry_states: Vec::new() })
     }
@@ -2902,7 +3014,7 @@ impl ModelInstances {
                         textures.push(LoadedTexture::decode(t.clone(), &source.read(t)?)?);
                     }
                 }
-                groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block: [0; 4] });
+                groups.push(ActorGroup { first_index: g.first_index, index_count: g.index_count, material_name: g.material_name.clone(), maps: g.texture_maps.clone(), block: [0; 4], threshold: None });
             }
             meshes.push(ActorMesh { name: m.name.clone(), raw20, indices: m.indices.clone(), groups });
             mesh_layers.push(m.render_layer);
@@ -2911,7 +3023,7 @@ impl ModelInstances {
         let receipt = json!({"model": path, "meshes": meshes.iter().map(|m| json!({"mesh": m.name, "vertices": m.raw20.len() / 20, "indices": m.indices.len(), "groups": m.groups.len()})).collect::<Vec<_>>(),
             "withheld_groups": refused, "glass": glass.receipt()});
         let pose = ActorPose { meshes, textures: std::sync::Arc::new(ActorTexturePayload::from_source(textures, source)), root_rotation: [0., 0., 0., 1.], receipt };
-        let mut inst = InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], shared: None, raw20_gen: 0, glass };
+        let mut inst = InstancedModel { path: path.to_string(), pose, mesh_layers, views: None, gpu: None, donor: None, tail_id: None, staged: vec![], staged_cb4: vec![], shared: None, raw20_gen: 0, glass };
         let mut lines = vec![];
         if apply_emissive {
             match d2r_map::generation::model_import::import_model(path, asset.bytes()) {
@@ -3112,6 +3224,10 @@ impl ModelInstances {
         }
         for m in &mut self.models {
             m.staged.clear();
+            m.staged_cb4.clear();
+            if let Some(g) = m.gpu.as_mut() {
+                g.begin_threshold_frame();
+            }
         }
         let mut ring_full = false;
         let fast_stage = actor_fast_stage_on();
@@ -3272,6 +3388,14 @@ impl ModelInstances {
             match staging_result {
                 Ok((off, root0)) => {
                     m.staged.push((off, root0, mask, pass_hl_scalar));
+                    if let Some(g) = m.gpu.as_mut()
+                        && g.has_threshold()
+                    {
+                        let slots = crate::object_pick::highlight::with_entry_material_overrides(entry_index, |ovs| {
+                            g.stage_threshold_instance(queue, ovs)
+                        });
+                        m.staged_cb4.push(slots);
+                    }
                     self.drawn_last_frame += 1;
                     self.entry_states[entry_index] = ENTRY_STAGED;
                 }
@@ -3294,15 +3418,23 @@ impl ModelInstances {
     pub fn record(&self, pass: &mut wgpu::RenderPass<'_>) {
         for m in &self.models {
             if let Some(g) = &m.gpu {
-                for &(off, root0, mask, _) in &m.staged {
-                    m.glass.queue(root0.unwrap_or(off), off, mask); // Drawn later by the glass pass
-                    if mask == u32::MAX {
-                        match root0 {
-                            Some(r0) => g.record_split(pass, r0, off),
-                            None => g.record(pass, off),
+                if g.has_threshold() {
+                    for (si, &(off, root0, mask, _)) in m.staged.iter().enumerate() {
+                        m.glass.queue(root0.unwrap_or(off), off, mask);
+                        let cb4 = m.staged_cb4.get(si).map_or(&[][..], Vec::as_slice);
+                        g.record_split_masked_threshold(pass, root0.unwrap_or(off), off, &m.mesh_layers, mask, cb4);
+                    }
+                } else {
+                    for &(off, root0, mask, _) in &m.staged {
+                        m.glass.queue(root0.unwrap_or(off), off, mask); // Drawn later by the glass pass
+                        if mask == u32::MAX {
+                            match root0 {
+                                Some(r0) => g.record_split(pass, r0, off),
+                                None => g.record(pass, off),
+                            }
+                        } else {
+                            g.record_split_masked(pass, root0.unwrap_or(off), off, &m.mesh_layers, mask);
                         }
-                    } else {
-                        g.record_split_masked(pass, root0.unwrap_or(off), off, &m.mesh_layers, mask);
                     }
                 }
             }
@@ -3406,6 +3538,7 @@ impl ModelInstances {
             donor: None,
             tail_id: None,
             staged: Vec::new(),
+            staged_cb4: Vec::new(),
             shared: None,
             raw20_gen: 0,
             glass: b.glass.clone(),

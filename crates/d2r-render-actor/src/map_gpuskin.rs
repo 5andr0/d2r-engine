@@ -675,6 +675,7 @@ pub fn bind_unit(
         receipt: json!({"draws": bound, "skinning": "GPU, original vs_models_v key 4 (perf item 3c)", "root0_from": "canonical setter over the donor bank with actor world rows"}),
         palettes: palettes,
         root16_written: Default::default(),
+        threshold: None,
     })
 }
 

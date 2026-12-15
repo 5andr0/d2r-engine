@@ -183,6 +183,14 @@ enum State {
 #[derive(Default)]
 struct Store(Mutex<State>);
 
+/// Starts building the shared slice-1 unit-caster pipelines on a worker thread ahead of the first
+/// staged NPC or monster so units cast shadows without a cold-start delay.
+pub fn prewarm(owner: &ps::PreciseOwner, root: &Path) {
+    if on() {
+        let _ = shared(owner, root);
+    }
+}
+
 /// The device part, made on a worker thread at the first call. `Ok(None)` while it is being made.
 fn shared(owner: &ps::PreciseOwner, root: &Path) -> std::result::Result<Option<Arc<Shared>>, String> {
     let store = owner.caches().get::<Store>();
@@ -618,7 +626,7 @@ pub fn admit_on() -> bool {
 }
 
 /// The corpse rule on (default) unless `D2R_UNIT_ADMIT_CORPSE=0`.
-fn corpse_rule_on() -> bool {
+pub fn corpse_rule_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var("D2R_UNIT_ADMIT_CORPSE").map_or(true, |v| v.trim() != "0"))
 }
