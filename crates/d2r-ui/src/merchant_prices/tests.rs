@@ -383,3 +383,29 @@ fn missing_tables_and_columns_leave_the_feed_without_prices() {
     assert!(PriceTables::load(reader(f)).is_err_and(|e| e.contains("max buy (H)")));
     assert_eq!(PriceFeed::load(reader(files())).price(&item("wpn"), &ctx(), Transaction::Buy), Ok(ComputedPrice { gold: 1000, transaction: Transaction::Buy }));
 }
+
+#[test]
+fn repair_all_matches_single_item_sum_including_charges_and_guards_overmax_durability() {
+    let t = tables();
+    let worn = PriceItem { durability: Some((10, 30)), ..item("wpn") };
+    let used = [stat(204, (54 << 6) | 3, (20 << 8) | 17)];
+    let charged_wand = PriceItem { stats: Some(&used), ..item("wpn") };
+    let overmax = PriceItem { durability: Some((35, 30)), ..item("wpn") };
+    let zero_max_charge = [stat(204, (54 << 6) | 3, 0)];
+    let zero_charge_item = PriceItem { stats: Some(&zero_max_charge), ..item("wpn") };
+
+    let single_sum: u32 = [&worn, &charged_wand, &overmax, &zero_charge_item]
+        .into_iter()
+        .map(|i| match t.repair_tip(i, &ctx()).unwrap() {
+            RepairTip::Cost(p) => p.gold,
+            RepairTip::NoLine | RepairTip::Unidentified => 0,
+        })
+        .sum();
+    let repair_all = t
+        .repair_all(&[worn, charged_wand, overmax.clone(), zero_charge_item.clone()], &ctx())
+        .unwrap()
+        .gold;
+    assert_eq!(repair_all, single_sum, "Repair All quote must match the sum of single-item repair tips");
+    assert_eq!(t.repair_all(&[overmax], &ctx()).map(|p| p.gold), Ok(0), "durability >= max adds no repair cost");
+    assert_eq!(t.repair_all(&[zero_charge_item], &ctx()).map(|p| p.gold), Ok(0), "zero max charges never divide by zero");
+}

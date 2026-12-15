@@ -436,6 +436,8 @@ pub struct VendorPanel {
     fills: Option<inventory::CellFills>,
     red_items: Vec<u32>,
     item_visuals: inventory::ItemVisuals,
+    /// a Gamble refresh is in flight; disables the Refresh button until the reopened stock arrives or cooldown clears
+    refresh_pending: bool,
 }
 
 impl VendorPanel {
@@ -451,6 +453,16 @@ impl VendorPanel {
         self.hovered = None;
         self.hovered_anchor = None;
         self.pending = None;
+        self.refresh_pending = false;
+    }
+
+    /// Marks an in-flight Gamble refresh so the Refresh button stays disabled against double-clicks.
+    pub fn set_refresh_pending(&mut self, pending: bool) {
+        self.refresh_pending = pending;
+    }
+
+    pub fn refresh_pending(&self) -> bool {
+        self.refresh_pending
     }
 
     /// The product marks the item of a sent buy / sell request; None clears it (0x2A answer, item update, timeout).
@@ -641,6 +653,9 @@ impl VendorPanel {
                 if repair_polish && frame.repair_all_cost == Some(0) {
                     enabled = false;
                 }
+            }
+            if kind == VendorAction::Refresh && self.refresh_pending {
+                enabled = false;
             }
             let p = transform.point(b.at);
             let wid = match kind {

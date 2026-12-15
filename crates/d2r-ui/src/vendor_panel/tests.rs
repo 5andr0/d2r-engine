@@ -211,3 +211,20 @@ fn socket_pictures_sit_on_the_selected_tabs_store_items() {
     );
     assert_eq!(p.socket_area(&l, &STORE, [3, 3], 20), None, "outside the usable grid");
 }
+
+#[test]
+fn gamble_refresh_pending_state_resets_on_reopen_or_close() {
+    let mut p = VendorPanel::default();
+    assert!(!p.refresh_pending());
+    p.set_open(true);
+    p.set_refresh_pending(true);
+    assert!(p.refresh_pending());
+    p.set_refresh_pending(false);
+    assert!(!p.refresh_pending());
+    p.set_refresh_pending(true);
+    p.set_open(true);
+    assert!(!p.refresh_pending(), "reopening clears refresh pending");
+    p.set_refresh_pending(true);
+    p.dismiss();
+    assert!(!p.refresh_pending(), "dismissing clears refresh pending");
+}

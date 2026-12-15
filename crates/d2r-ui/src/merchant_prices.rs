@@ -570,7 +570,7 @@ impl PriceTables {
             let mut damaged = self.used_charges(item)?;
             if !damaged && self.repairable(item, row)? && self.durable(item, row)? {
                 let (current, max) = need(item.durability, "durability")?;
-                damaged = current != max;
+                damaged = current < max;
             }
             if !damaged && self.first_type(row).is_some_and(|t| t.repair && t.throwable) && row.stackable && !item.ethereal {
                 damaged = need(item.quantity, "quantity")? < self.stack_size(item, row)?.min(511);
@@ -960,7 +960,7 @@ impl PriceTables {
         let mut cost = 0;
         for ((id, param), value) in merged(self.attached(item)?) {
             let (max, cur) = (value >> 8, value & 0xFF);
-            if id != self.ids.charged_skill || cur >= max {
+            if id != self.ids.charged_skill || max <= 0 || cur >= max {
                 continue;
             }
             let Some(s) = u16::try_from(param >> 6).ok().and_then(|p| self.skills.get(&p)) else { continue };
