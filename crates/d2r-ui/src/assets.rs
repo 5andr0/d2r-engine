@@ -13,7 +13,7 @@
 //! - strings: `data/local/lng/strings/*.json`, `Key` -> `enUS` (SOURCE; `@Key` in a layout).
 use crate::jsonc::{self, Profile};
 use ab_glyph::FontArc;
-use d2r_mod::{HookPoint, HookRegistry, LocalizationResolve, LocalizationResolvePayload};
+use d2_mod::{HookPoint, HookRegistry, LocalizationResolve, LocalizationResolvePayload};
 use serde_json::Value;
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -585,12 +585,12 @@ impl Assets {
     /// is resolved (SOURCE `soundoptionspanelhd.json` indents the Sound Effects sub-rows: `"        @AdvancedUI"`).
     ///
     /// When mod hooks are active, key lookups pass through `localization.resolve` with zero
-    /// overhead when unmodded (`d2r_mod::has_global_hooks()`).
+    /// overhead when unmodded (`d2_mod::has_global_hooks()`).
     pub fn text(&self, s: &str) -> String {
-        if !d2r_mod::has_global_hooks() {
+        if !d2_mod::has_global_hooks() {
             return self.text_unhooked(s);
         }
-        self.text_with_hooks(d2r_mod::global_hooks(), s)
+        self.text_with_hooks(d2_mod::global_hooks(), s)
     }
 
     fn text_unhooked(&self, s: &str) -> String {
@@ -720,13 +720,13 @@ impl Assets {
 
 /// Resolves a localization key through the process-wide `localization.resolve` hook.
 ///
-/// Fast-paths immediately when no global hooks are registered (`d2r_mod::has_global_hooks()`).
+/// Fast-paths immediately when no global hooks are registered (`d2_mod::has_global_hooks()`).
 #[inline]
 pub fn resolve_localized(key: &str, locale: &str, default_text: Option<&str>) -> Option<String> {
-    if !d2r_mod::has_global_hooks() {
+    if !d2_mod::has_global_hooks() {
         return default_text.map(str::to_owned);
     }
-    resolve_localized_with(d2r_mod::global_hooks(), key, locale, default_text)
+    resolve_localized_with(d2_mod::global_hooks(), key, locale, default_text)
 }
 
 /// Resolves a localization key through an explicit [`HookRegistry`]'s `localization.resolve` hooks.
@@ -935,7 +935,7 @@ mod tests {
 
     #[test]
     fn localization_resolve_hook_overrides_and_restores_ui_strings() {
-        use d2r_mod::{HookFlow, ModManager, ModManifest, Phase};
+        use d2_mod::{HookFlow, ModManager, ModManifest, Phase};
 
         let strings = HashMap::from([
             ("AdvancedUI".to_string(), "User Interface".to_string()),

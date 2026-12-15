@@ -35,6 +35,7 @@ unused-allowed-license = "allow"
 
 exceptions = [
     # The repositories' own licence until the move to MIT (user goal). Our crates only; never a third-party crate.
+    { allow = ["AGPL-3.0-or-later"], crate = "d2-mod" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-animation" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-assets" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-audio" },
@@ -43,7 +44,6 @@ exceptions = [
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-classes" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-game" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-map" },
-    { allow = ["AGPL-3.0-or-later"], crate = "d2r-mod" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-modules" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-motion" },
     { allow = ["AGPL-3.0-or-later"], crate = "d2r-ngx-nr" },

@@ -374,6 +374,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2-mod"
+version = "0.1.0"
+source = "git+https://github.com/5andr0/d2-proto?rev=d77a43bd9fea134439381f796da2eb91be091c14#d77a43bd9fea134439381f796da2eb91be091c14"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toml",
+ "wasmi",
+]
+
+[[package]]
 name = "d2r-animation"
 version = "0.1.0"
 dependencies = [
@@ -390,7 +402,7 @@ version = "0.1.0"
 dependencies = [
  "byteorder",
  "casc-reader",
- "d2r-mod",
+ "d2-mod",
  "flate2",
  "md-5 0.10.6",
  "serde",
@@ -496,17 +508,6 @@ dependencies = [
  "structured-zstd",
  "thiserror 2.0.21",
  "twox-hash",
-]
-
-[[package]]
-name = "d2r-mod"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "toml",
- "wasmi",
 ]
 
 [[package]]
@@ -661,13 +662,13 @@ version = "0.1.0"
 dependencies = [
  "ash",
  "bytemuck",
+ "d2-mod",
  "d2r-animation",
  "d2r-assets",
  "d2r-audio",
  "d2r-bestiary",
  "d2r-game",
  "d2r-map",
- "d2r-mod",
  "d2r-motion",
  "d2r-ngx-nr",
  "d2r-ngx-sr",
@@ -887,10 +888,10 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
+ "d2-mod",
  "d2r-assets",
  "d2r-audio",
  "d2r-bestiary",
- "d2r-mod",
  "d2r-options",
  "png",
  "serde",

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use d2r_assets::mod_hooks::{
     apply_asset_hooks_with, parse_json_with_hooks, parse_tsv_with_hooks,
 };
-use d2r_mod::{
+use d2_mod::{
     AssetParseJson, AssetReadRaw, HookFlow, HookRegistry, Phase, TableParseTsv,
 };
 

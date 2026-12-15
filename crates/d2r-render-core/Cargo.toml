@@ -33,7 +33,7 @@ glam.workspace = true
 bytemuck.workspace = true
 png.workspace = true
 d2r-assets = { path = "../d2r-assets" }
-d2r-mod = { path = "../d2r-mod" }
+d2-mod.workspace = true
 d2r-audio = { path = "../d2r-audio", optional = true }
 # In-game overlay UI framework (pause menu, options window) in map-viewer.
 d2r-ui = { path = "../d2r-ui", features = ["gpu"], optional = true }
@@ -58,6 +58,9 @@ wgpu = { workspace = true, optional = true, features = ["metal", "vulkan"] }
 
 [target.'cfg(windows)'.dependencies]
 ash = { workspace = true, optional = true }
+
+[dev-dependencies]
+d2-mod = { workspace = true, features = ["wasm"] }
 
 [features]
 # Allows the crossing fixture to retain the authored start piece's render frame.

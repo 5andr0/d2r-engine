@@ -1,13 +1,13 @@
-//! Named WGSL shader slot resolution through `d2r-mod`'s `shader.resolve_wgsl` hook.
+//! Named WGSL shader slot resolution through `d2-mod`'s `shader.resolve_wgsl` hook.
 //!
 //! When no hooks are registered, [`resolve_wgsl`] short-circuits via a single relaxed atomic load
-//! (`d2r_mod::has_global_hooks()`) and returns [`Cow::Borrowed`] with zero allocations.
+//! (`d2_mod::has_global_hooks()`) and returns [`Cow::Borrowed`] with zero allocations.
 //! Original translated SPIR-V/IR shaders are never intercepted here; only named WGSL shader slots
 //! pass through this seam.
 
 use std::borrow::Cow;
 
-use d2r_mod::{HookPoint, HookRegistry, ShaderResolveWgsl, ShaderResolveWgslPayload};
+use d2_mod::{HookPoint, HookRegistry, ShaderResolveWgsl, ShaderResolveWgslPayload};
 
 /// Resolves WGSL source for named `slot` through the process-wide `shader.resolve_wgsl` hook.
 ///
@@ -15,10 +15,10 @@ use d2r_mod::{HookPoint, HookRegistry, ShaderResolveWgsl, ShaderResolveWgslPaylo
 /// the shader source.
 #[inline]
 pub fn resolve_wgsl<'a>(slot: &str, default_wgsl: &'a str) -> Cow<'a, str> {
-    if slot.is_empty() || !d2r_mod::has_global_hooks() {
+    if slot.is_empty() || !d2_mod::has_global_hooks() {
         return Cow::Borrowed(default_wgsl);
     }
-    resolve_wgsl_with(d2r_mod::global_hooks(), slot, default_wgsl)
+    resolve_wgsl_with(d2_mod::global_hooks(), slot, default_wgsl)
 }
 
 /// Resolves WGSL source for named `slot` against an explicit [`HookRegistry`].
@@ -47,7 +47,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use d2r_mod::{HookFlow, ModManager, ModManifest, Phase};
+    use d2_mod::{HookFlow, ModManager, ModManifest, Phase};
 
     #[test]
     fn unmodded_slot_returns_borrowed_without_allocation() {
@@ -112,7 +112,7 @@ wgsl = "// modded terrain shader"
 
     #[test]
     fn wasm_plugin_rewrites_named_wgsl_slot_and_tears_down_cleanly() {
-        use d2r_mod::{PluginMetadata, WasmLimits, WasmPlugin};
+        use d2_mod::{PluginMetadata, WasmLimits, WasmPlugin};
 
         fn push_uleb(out: &mut Vec<u8>, mut val: u32) {
             loop {

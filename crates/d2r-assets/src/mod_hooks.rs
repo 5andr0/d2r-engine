@@ -1,4 +1,4 @@
-//! Integration seam between [`crate::gamefiles`] / [`crate::source`] and [`d2r_mod::HookRegistry`].
+//! Integration seam between [`crate::gamefiles`] / [`crate::source`] and [`d2_mod::HookRegistry`].
 //!
 //! When no hooks are registered, [`apply_global_asset_hooks`] short-circuits via a single relaxed
 //! atomic check with zero allocations. When mods hook `asset.read_raw`, `table.parse_tsv`, or
@@ -8,7 +8,7 @@
 
 use std::cell::Cell;
 
-use d2r_mod::{
+use d2_mod::{
     AssetParseJson, AssetParseJsonPayload, AssetReadRaw, AssetReadRawPayload, AssetReader,
     HookPoint, HookRegistry, TableParseTsv, TableParseTsvPayload, TsvTable,
 };
@@ -46,10 +46,10 @@ impl Drop for ReentrancyGuard {
 /// Fast-paths immediately without locking or allocating when no global hooks are registered.
 #[inline]
 pub fn apply_global_asset_hooks(path: &str, bytes: Vec<u8>) -> (Vec<u8>, bool) {
-    if !d2r_mod::has_global_hooks() {
+    if !d2_mod::has_global_hooks() {
         return (bytes, false);
     }
-    apply_asset_hooks_with(d2r_mod::global_hooks(), path, bytes)
+    apply_asset_hooks_with(d2_mod::global_hooks(), path, bytes)
 }
 
 /// Applies hooks from a specific [`HookRegistry`] to raw bytes loaded for `path`.

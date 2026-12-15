@@ -14,7 +14,7 @@ png.workspace = true
 wgpu = { workspace = true, optional = true }
 ab_glyph = "=0.2.32"
 d2r-assets = { path = "../d2r-assets" }
-d2r-mod = { path = "../d2r-mod" }
+d2-mod.workspace = true
 d2r-options = { path = "../d2r-options" }
 # The Bestiary page's monster catalogue (pure CPU)
 d2r-bestiary = { path = "../d2r-bestiary" }
