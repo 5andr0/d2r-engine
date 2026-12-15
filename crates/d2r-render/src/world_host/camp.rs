@@ -486,6 +486,42 @@ impl Camp {
             println!("{line}");
         }
     }
+    /// Collects all visible authored static piece and object point-light candidates into `out` without
+    /// pre-truncating at `MAX_POINTS`, so the frame light scheduler can prioritize them fairly against
+    /// dynamic fires, shrines, warps, and skill casts.
+    pub fn collect_visible_candidates(
+        &self,
+        view: &[f32; 16],
+        projection: &[f32; 16],
+        out: &mut Vec<WorldPointLight>,
+    ) {
+        let clip = d2r_animation::multiply(view, projection);
+        let cull = river_lights::visible_cull_enabled();
+        for (piece, lights) in &self.pieces {
+            for light in lights {
+                let radius = f32::from_le_bytes(light.record[28..32].try_into().unwrap());
+                if cull && !river_lights::affects_view(light.position, radius, &clip) {
+                    continue;
+                }
+                out.push(WorldPointLight {
+                    owner: LightOwner::Object,
+                    label: format!("camp piece {piece} {}", light.label),
+                    record: light.record,
+                });
+            }
+        }
+        for light in &self.object_lights {
+            let radius = f32::from_le_bytes(light.record[28..32].try_into().unwrap());
+            if cull && !river_lights::affects_view(light.position, radius, &clip) {
+                continue;
+            }
+            out.push(WorldPointLight {
+                owner: LightOwner::Object,
+                label: format!("camp obj {}", light.label),
+                record: light.record,
+            });
+        }
+    }
     /// RF6 + drharro: retain source point lights across ALL Acts I–V whose finite influence can
     /// reach this view, sorted by proximity to the camera look axis so dense rooms (Nihlathak's Temple, Worldstone
     /// Keep, Kurast Dungeons, River of Flame) never lose on-screen lights to off-screen rooms past `MAX_POINTS = 64`.

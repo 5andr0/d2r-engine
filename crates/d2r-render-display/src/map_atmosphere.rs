@@ -352,12 +352,43 @@ pub struct FogRecord {
     pub height_fog_density: f32,
     pub height_fog_plane: f32,
 }
+fn finite_non_neg(v: f32) -> f32 {
+    if v.is_finite() { v.max(0.0) } else { 0.0 }
+}
+
 impl FogRecord {
+    /// Returns a sanitized copy with all fields finite, densities/colors/extents non-negative,
+    /// and anisotropy clamped to `[-1.0, 1.0]`.
+    pub fn sanitize(self) -> Self {
+        Self {
+            fog_scale: self.fog_scale.map(finite_non_neg),
+            fog_extent: self.fog_extent.map(finite_non_neg),
+            fog_diffuse: self.fog_diffuse.map(finite_non_neg),
+            fog_emissive: self.fog_emissive.map(finite_non_neg),
+            fog_density: finite_non_neg(self.fog_density),
+            fog_density_grain: finite_non_neg(self.fog_density_grain),
+            fog_wispiness: finite_non_neg(self.fog_wispiness),
+            fog_height_fade: finite_non_neg(self.fog_height_fade),
+            fog_player_radius: finite_non_neg(self.fog_player_radius),
+            fog_player_fade: finite_non_neg(self.fog_player_fade),
+            fog_anisotropy: if self.fog_anisotropy.is_finite() { self.fog_anisotropy.clamp(-1.0, 1.0) } else { 0.0 },
+            fog_churn_strength: finite_non_neg(self.fog_churn_strength),
+            fog_churn_rate: finite_non_neg(self.fog_churn_rate),
+            fog_churn_grain: finite_non_neg(self.fog_churn_grain),
+            depth_fog_color: self.depth_fog_color.map(finite_non_neg),
+            depth_fog_density: finite_non_neg(self.depth_fog_density),
+            depth_fog_plane: finite_non_neg(self.depth_fog_plane),
+            height_fog_color: self.height_fog_color.map(finite_non_neg),
+            height_fog_density: finite_non_neg(self.height_fog_density),
+            height_fog_plane: finite_non_neg(self.height_fog_plane),
+        }
+    }
     /// Parses the fog keys 886's `VisualProfile::fog` retains verbatim.
     pub fn from_profile_fog(fog: &serde_json::Value) -> Result<Self> {
         let f = |k: &str| {
             fog[k]
                 .as_f64()
+                .filter(|v| v.is_finite())
                 .map(|v| v as f32)
                 .ok_or_else(|| bad(format!("profile fog field {k}")))
         };
@@ -394,7 +425,8 @@ impl FogRecord {
             height_fog_color: v("heightFogColor")?,
             height_fog_density: f("heightFogDensity")?,
             height_fog_plane: f("heightFogPlane")?,
-        })
+        }
+        .sanitize())
     }
     fn fields(&self) -> Vec<f32> {
         let mut o = vec![];
@@ -449,15 +481,68 @@ impl FogRecord {
             height_fog_plane: v[31],
         }
     }
-    /// Weighted sum of the contexts' records (plain weighted sums; fog follows visual boxes, i.e. the wA weights). f64 accumulation as 886.
+    /// Weighted sum of the contexts' records (fog follows visual boxes, i.e. the wA weights, f64 accumulation).
+    /// Non-finite or non-positive weights are skipped. When blending active depth/height fog against a profile
+    /// whose fog plane is zero or density is zero, plane and color stay weighted over active records so fading
+    /// into an un-fogged interior box never collapses the fog plane toward zero or darkens fog mid-transition.
     pub fn blend(records: &[(f64, FogRecord)]) -> Self {
-        let mut acc = vec![0f64; 32];
-        for (w, r) in records {
+        let mut acc = [0f64; 32];
+        let mut depth_plane_w = 0f64;
+        let mut depth_plane_acc = 0f64;
+        let mut depth_color_w = 0f64;
+        let mut depth_color_acc = [0f64; 3];
+        let mut height_plane_w = 0f64;
+        let mut height_plane_acc = 0f64;
+        let mut height_color_w = 0f64;
+        let mut height_color_acc = [0f64; 3];
+        for (w, raw) in records {
+            if !w.is_finite() || *w <= 0.0 {
+                continue;
+            }
+            let r = raw.sanitize();
             for (a, v) in acc.iter_mut().zip(r.fields()) {
-                *a += w * v as f64;
+                *a += *w * v as f64;
+            }
+            if r.depth_fog_plane > 0.0 {
+                depth_plane_w += *w;
+                depth_plane_acc += *w * r.depth_fog_plane as f64;
+            }
+            if r.depth_fog_density > 0.0 {
+                depth_color_w += *w;
+                for i in 0..3 {
+                    depth_color_acc[i] += *w * r.depth_fog_color[i] as f64;
+                }
+            }
+            if r.height_fog_plane > 0.0 {
+                height_plane_w += *w;
+                height_plane_acc += *w * r.height_fog_plane as f64;
+            }
+            if r.height_fog_density > 0.0 {
+                height_color_w += *w;
+                for i in 0..3 {
+                    height_color_acc[i] += *w * r.height_fog_color[i] as f64;
+                }
             }
         }
-        Self::from_fields(&acc.iter().map(|v| *v as f32).collect::<Vec<_>>())
+        if acc[25] > 0.0 {
+            if depth_plane_w > 0.0 {
+                acc[26] = depth_plane_acc / depth_plane_w;
+            }
+            if depth_color_w > 0.0 {
+                for i in 0..3 {
+                    acc[22 + i] = depth_color_acc[i] / depth_color_w;
+                }
+            }
+        }
+        if height_plane_w > 0.0 {
+            acc[31] = height_plane_acc / height_plane_w;
+        }
+        if acc[30] > 0.0 && height_color_w > 0.0 {
+            for i in 0..3 {
+                acc[27 + i] = height_color_acc[i] / height_color_w;
+            }
+        }
+        Self::from_fields(&acc.map(|v| v as f32)).sanitize()
     }
     /// B10b site 10: the permutation the host draws. A volumetric record (fogDensity > 0) is drawn
     /// WITHOUT the volumetric term (APPLY_VOLUMETRIC 0): the volumetric generate/sample/reduce/blur
@@ -483,13 +568,23 @@ impl FogRecord {
             (self.depth_fog_density > 0.) as u32,
         ))
     }
-    /// Clamped height-fog density (lower bound 0.001).
+    /// Clamped height-fog density (finite lower bound 0.001).
     pub fn height_density_clamped(&self) -> f32 {
-        self.height_fog_density.max(0.001)
+        if self.height_fog_density.is_finite() {
+            self.height_fog_density.max(0.001)
+        } else {
+            0.001
+        }
     }
-    /// CB13[28].z: density'*0.005/max(plane, 0.1).
+    /// CB13[28].z: density'*0.005/max(plane, 0.1), guaranteed finite and non-negative.
     pub fn height_extinction(&self) -> f32 {
-        self.height_density_clamped() * 0.005 / self.height_fog_plane.max(0.1)
+        let plane = if self.height_fog_plane.is_finite() {
+            self.height_fog_plane.max(0.1)
+        } else {
+            0.1
+        };
+        let ext = self.height_density_clamped() * 0.005 / plane;
+        if ext.is_finite() { ext.max(0.0) } else { 0.0 }
     }
 }
 
@@ -513,6 +608,7 @@ pub fn cb13(f: &FogRecord, frame_counter: u64, size: (u32, u32)) -> Vec<u8> {
     cb13_for(f, frame_counter, size, HeightFogMode::Gameplay)
 }
 fn cb13_for(f: &FogRecord, frame_counter: u64, size: (u32, u32), mode: HeightFogMode) -> Vec<u8> {
+    let f = f.sanitize();
     let mut b = vec![0u8; CB13_BYTES];
     put_u(&mut b, 0, QUALITY_ROW0);
     put(
@@ -560,9 +656,15 @@ fn cb13_for(f: &FogRecord, frame_counter: u64, size: (u32, u32), mode: HeightFog
         8,
         [f.fog_extent[0], f.fog_extent[1], f.fog_extent[2], 0.],
     );
-    let (plane, density) = match mode {
+    let (raw_plane, raw_density) = match mode {
         HeightFogMode::Gameplay => crate::zoom_depth::depth_fog(f.depth_fog_plane, f.depth_fog_density),
         HeightFogMode::Frontend => (f.depth_fog_plane, f.depth_fog_density),
+    };
+    let density = finite_non_neg(raw_density);
+    let plane = if density > 0.0 {
+        if raw_plane.is_finite() { raw_plane.max(1.0) } else { 1.0 }
+    } else {
+        finite_non_neg(raw_plane)
     };
     put(&mut b, 9, [plane, density, 0., 0.]);
     put(
@@ -590,7 +692,7 @@ fn cb13_for(f: &FogRecord, frame_counter: u64, size: (u32, u32), mode: HeightFog
             0., // Original atmosphere constructor sets the mode-2 base height to zero.
         ],
     );
-    let (w, h) = (size.0 as f32, size.1 as f32);
+    let (w, h) = (size.0.max(1) as f32, size.1.max(1) as f32);
     put(&mut b, 25, [w, h, 1. / w, 1. / h]);
     // 28.x = 0.6*passIndex (apply is the only recorded pass here: index 0);
     // 28.y = int frame counter (+1 & 15).
@@ -1372,10 +1474,23 @@ pub fn report_volumetric(records: &std::collections::BTreeMap<String, FogRecord>
     }
     v
 }
+/// Smooth fog crossfade duration (seconds) across hard biome transitions (e.g. River of Flame to
+/// Chaos Sanctuary, Jungle to Travincal, Act V caves to Arreat Summit) to prevent 1-frame color pops.
+pub const BIOME_FOG_FADE_SECONDS: f64 = 0.35;
+
+/// Off switch (`D2R_FOG_BIOME_FADE=0`): snap fog immediately on hard biome changes.
+pub fn fog_biome_fade_on() -> bool {
+    std::env::var_os("D2R_FOG_BIOME_FADE").is_none_or(|v| v != "0")
+}
+
 #[cfg(feature = "map-traversal")]
 pub struct AtmosphereEnvironment {
     fades: Vec<d2r_map::environment::BoxFade>,
     records: std::collections::BTreeMap<String, FogRecord>,
+    last_biome: Option<String>,
+    last_fog: Option<FogRecord>,
+    biome_blend_from: Option<FogRecord>,
+    biome_blend_elapsed: f64,
 }
 #[cfg(feature = "map-traversal")]
 impl AtmosphereEnvironment {
@@ -1394,7 +1509,18 @@ impl AtmosphereEnvironment {
                 env.index.visual_boxes.len()
             ],
             records,
+            last_biome: None,
+            last_fog: None,
+            biome_blend_from: None,
+            biome_blend_elapsed: 0.0,
         })
+    }
+    /// Clears biome-transition fog smoothing state (e.g. on act reload).
+    pub fn reset_biome_fade(&mut self) {
+        self.last_biome = None;
+        self.last_fog = None;
+        self.biome_blend_from = None;
+        self.biome_blend_elapsed = 0.0;
     }
     /// 908 generated windows: follow a re-join of the per-piece environment
     /// (`MapEnvironment::set_generated`): fades follow the stable box keys
@@ -1428,7 +1554,8 @@ impl AtmosphereEnvironment {
         dt: f64,
     ) -> Result<(FogRecord, f32, Vec<(String, f64)>)> {
         use d2r_map::environment as e;
-        let ctx = self.fog_contexts(env, focus_xz, dt)?;
+        let dt_safe = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+        let ctx = self.fog_contexts(env, focus_xz, dt_safe)?;
         let mut list = vec![];
         let mut weights_out = vec![];
         for c in &ctx {
@@ -1444,7 +1571,32 @@ impl AtmosphereEnvironment {
                 .ok_or_else(|| bad("environment update() first"))?
                 .exposure_value,
         );
-        Ok((FogRecord::blend(&list), exposure, weights_out))
+        let target = FogRecord::blend(&list);
+        let area = env.index.resolve(focus_xz[0], focus_xz[1]);
+        let mut fog = target;
+        if fog_biome_fade_on() {
+            if let Some(prev_biome) = &self.last_biome {
+                if *prev_biome != area.biome {
+                    if let Some(prev_fog) = self.last_fog {
+                        self.biome_blend_from = Some(prev_fog);
+                        self.biome_blend_elapsed = 0.0;
+                    }
+                }
+            }
+            self.last_biome = Some(area.biome);
+            if let Some(from) = self.biome_blend_from {
+                self.biome_blend_elapsed += dt_safe;
+                let alpha = (self.biome_blend_elapsed / BIOME_FOG_FADE_SECONDS).clamp(0.0, 1.0);
+                if alpha >= 1.0 {
+                    self.biome_blend_from = None;
+                    fog = target;
+                } else {
+                    fog = FogRecord::blend(&[(1.0 - alpha, from), (alpha, target)]);
+                }
+            }
+            self.last_fog = Some(fog);
+        }
+        Ok((fog, exposure, weights_out))
     }
     /// Steps the box fades and returns the visual contexts of the fog blend, built by the environment's own box
     /// rules (`map_environment::box_order`, `map_environment::push_box_contexts`).
@@ -1455,6 +1607,7 @@ impl AtmosphereEnvironment {
         dt: f64,
     ) -> Result<Vec<d2r_map::environment::Context>> {
         use d2r_map::environment as e;
+        let dt_safe = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         let area = env.index.resolve(focus_xz[0], focus_xz[1]);
         let biome = env
             .data
@@ -1468,7 +1621,7 @@ impl AtmosphereEnvironment {
         let y = if fog_box_focus_on() { env.box_focus_y() } else { crate::map_environment::FOCUS_Y };
         let p = [focus_xz[0], y, focus_xz[1]];
         for (i, b) in env.index.visual_boxes.iter().enumerate() {
-            self.fades[i].step(b.contains(p), dt);
+            self.fades[i].step(b.contains(p), dt_safe);
         }
         let order = crate::map_environment::box_order(&env.index.visual_boxes, &self.fades);
         crate::map_environment::push_box_contexts(&mut ctx, &env.index.visual_boxes, &self.fades, &order);
@@ -1546,6 +1699,59 @@ mod tests {
         let blended = FogRecord::blend(&[(0.5, f), (0.5, dawn1)]);
         assert_eq!(blended.depth_fog_density, 0.25);
         assert_eq!(blended.permutation().unwrap(), 20);
+    }
+
+    #[test]
+    fn fog_record_guards_nan_negatives_and_zero_plane_collapse() {
+        // NaN, Inf, and negative inputs are sanitized to finite non-negative bounds in both FogRecord and CB13.
+        let bad = FogRecord {
+            fog_density: -0.5,
+            fog_anisotropy: 5.0,
+            depth_fog_color: [-1.0, f32::NAN, f32::INFINITY],
+            depth_fog_density: -2.0,
+            depth_fog_plane: f32::NAN,
+            height_fog_color: [f32::NEG_INFINITY, -0.1, 0.4],
+            height_fog_density: f32::NAN,
+            height_fog_plane: -10.0,
+            ..Default::default()
+        };
+        let clean = bad.sanitize();
+        assert_eq!(clean.fog_density, 0.0);
+        assert_eq!(clean.fog_anisotropy, 1.0);
+        assert_eq!(clean.depth_fog_color, [0.0, 0.0, 0.0]);
+        assert_eq!(clean.depth_fog_density, 0.0);
+        assert_eq!(clean.depth_fog_plane, 0.0);
+        assert_eq!(clean.height_fog_color, [0.0, 0.0, 0.4]);
+        assert_eq!(clean.height_density_clamped(), 0.001);
+        assert!(clean.height_extinction().is_finite() && clean.height_extinction() > 0.0);
+
+        // CB13 enforces plane >= 1.0 when depth_fog_density > 0 and guards zero viewport size.
+        let zero_plane_active = FogRecord { depth_fog_density: 0.4, depth_fog_plane: 0.0, ..day() };
+        let b = cb13(&zero_plane_active, 3, (0, 0));
+        let r = |row: usize, c: usize| {
+            f32::from_le_bytes(b[row * 16 + c * 4..row * 16 + c * 4 + 4].try_into().unwrap())
+        };
+        assert!(r(9, 0) >= 1.0 && r(9, 0).is_finite());
+        assert!(r(25, 2).is_finite() && r(25, 3).is_finite());
+
+        // Blending outdoor depth fog with a disabled interior box (density 0, plane 0, color black)
+        // must keep the active depth fog plane & color instead of collapsing plane -> 0 mid-fade!
+        let outdoor = FogRecord {
+            depth_fog_color: [0.2, 0.4, 0.6],
+            depth_fog_density: 0.5,
+            depth_fog_plane: 880.0,
+            ..day()
+        };
+        let interior_zero = FogRecord {
+            depth_fog_color: [0.0, 0.0, 0.0],
+            depth_fog_density: 0.0,
+            depth_fog_plane: 0.0,
+            ..Default::default()
+        };
+        let mid = FogRecord::blend(&[(0.05, outdoor), (0.95, interior_zero), (f64::NAN, bad), (-1.0, outdoor)]);
+        assert!((mid.depth_fog_density - 0.025).abs() < 1e-5, "density fades smoothly: {}", mid.depth_fog_density);
+        assert!((mid.depth_fog_plane - 880.0).abs() < 1e-4, "plane must NOT collapse to 44: {}", mid.depth_fog_plane);
+        assert!((mid.depth_fog_color[0] - 0.2).abs() < 1e-5 && (mid.depth_fog_color[2] - 0.6).abs() < 1e-5);
     }
     #[test]
     fn camera_block_and_depth_rows_match_the_original_formulas() {

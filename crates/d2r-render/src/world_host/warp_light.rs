@@ -266,6 +266,17 @@ pub fn clear_hover() {
     }
 }
 
+/// Clears active hover and running warp light simulations on act/level teardown so no stale
+/// previous-act warp lights persist into the newly loaded world.
+pub fn clear_state() {
+    clear_hover();
+    if let Ok(mut g) = STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            st.warps.clear();
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct WarpKey {
     name: String,

@@ -333,6 +333,141 @@ pub fn diagnostic_ring(v: &str) -> Result<Vec<WorldPointLight>> {
         .collect()
 }
 
+/// Priority tier for dynamic point-light scheduling when visible lights compete for `MAX_POINTS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LightPriorityClass {
+    /// Static world/preset accent lights (`camp piece`, `camp obj`).
+    StaticWorld,
+    /// Environmental fires, torches, braziers, campfires, waypoints, and lanterns.
+    FireAndTorch,
+    /// Interactive objects: shrines, portals, Cairn Stones, hovered exit warps.
+    Interactive,
+    /// Active gameplay skill casts (Fireball, Meteor, Frozen Orb, Lightning, Blessed Hammer, auras, Warlock spells).
+    SpellCast,
+}
+
+impl LightPriorityClass {
+    /// Classifies a point light from its owner and label.
+    pub fn classify(owner: LightOwner, label: &str) -> Self {
+        if label.starts_with("cast ") {
+            Self::SpellCast
+        } else if label.starts_with("warplight")
+            || label.starts_with("objfx light ")
+            || label.starts_with("serverobj ")
+        {
+            Self::Interactive
+        } else if label.starts_with("camp fire ") || label.starts_with("camp lightonly ") {
+            Self::FireAndTorch
+        } else if owner == LightOwner::Particle {
+            Self::FireAndTorch
+        } else {
+            Self::StaticWorld
+        }
+    }
+
+    /// Priority weight multiplier favoring near-hero transient gameplay lights over distant static accents.
+    pub fn weight(self) -> f32 {
+        match self {
+            Self::StaticWorld => 1.0,
+            Self::FireAndTorch => 1.25,
+            Self::Interactive => 1.8,
+            Self::SpellCast => 2.5,
+        }
+    }
+}
+
+/// Hysteresis multiplier granted to lights that held a slot on the previous frame to suppress slot thrashing.
+pub const LIGHT_RETAIN_HYSTERESIS: f32 = 1.12;
+/// Outer fraction of the active eviction horizon over which lights smoothly attenuate toward zero.
+pub const LIGHT_EDGE_FADE_START: f32 = 0.85;
+
+/// Reads world-space XYZ position from a packed 48-byte point record.
+pub fn light_record_position(record: &[u8; POINT_RECORD]) -> [f32; 3] {
+    [
+        f32::from_le_bytes(record[0..4].try_into().unwrap()),
+        f32::from_le_bytes(record[4..8].try_into().unwrap()),
+        f32::from_le_bytes(record[8..12].try_into().unwrap()),
+    ]
+}
+
+/// Reads scaled power (`power / (4 * pi)`) from a packed 48-byte point record.
+pub fn light_record_scaled_power(record: &[u8; POINT_RECORD]) -> f32 {
+    f32::from_le_bytes(record[12..16].try_into().unwrap())
+}
+
+/// Reads attenuation range (radius) from a packed 48-byte point record.
+pub fn light_record_range(record: &[u8; POINT_RECORD]) -> f32 {
+    f32::from_le_bytes(record[28..32].try_into().unwrap())
+}
+
+/// Scales a packed 48-byte point record's power and RGB intensity in-place by `factor` (clamped to `[0.0, 1.0]`).
+pub fn scale_point_record_intensity(record: &mut [u8; POINT_RECORD], factor: f32) {
+    let f = if factor.is_finite() { factor.clamp(0.0, 1.0) } else { 0.0 };
+    if (f - 1.0).abs() <= f32::EPSILON {
+        return;
+    }
+    for word in 3..7 {
+        let v = f32::from_le_bytes(record[word * 4..word * 4 + 4].try_into().unwrap());
+        let scaled = if v.is_finite() { v * f } else { 0.0 };
+        record[word * 4..word * 4 + 4].copy_from_slice(&scaled.to_bits().to_le_bytes());
+    }
+}
+
+/// Distance from `anchor` to `pos`, or `f32::INFINITY` if non-finite.
+fn anchor_distance(pos: [f32; 3], anchor: [f32; 3]) -> f32 {
+    let dx = pos[0] - anchor[0];
+    let dy = pos[1] - anchor[1];
+    let dz = pos[2] - anchor[2];
+    let d2 = dx * dx + dy * dy + dz * dz;
+    if d2.is_finite() { d2.sqrt() } else { f32::INFINITY }
+}
+
+/// Deterministic distance + intensity priority score anchored to `anchor` (hero / camera focus).
+/// Returns `0.0` for non-finite or non-positive lights.
+pub fn point_light_priority_score(light: &WorldPointLight, anchor: [f32; 3], retained: bool) -> f32 {
+    let pos = light_record_position(&light.record);
+    let power = light_record_scaled_power(&light.record);
+    let range = light_record_range(&light.record);
+    if !pos.iter().all(|v| v.is_finite())
+        || !anchor.iter().all(|v| v.is_finite())
+        || !power.is_finite()
+        || !range.is_finite()
+        || !(power > 0.0 && range > 0.0)
+    {
+        return 0.0;
+    }
+    let dist = anchor_distance(pos, anchor);
+    if !dist.is_finite() {
+        return 0.0;
+    }
+    let effective_dist = (dist - range * 0.5).max(0.0);
+    let atten = 1.0 / (1.0 + 0.01 * effective_dist * effective_dist);
+    let intensity = (power * (1.0 + range * 0.05)).sqrt();
+    let class_w = LightPriorityClass::classify(light.owner, &light.label).weight();
+    let hyst = if retained { LIGHT_RETAIN_HYSTERESIS } else { 1.0 };
+    let score = intensity * atten * class_w * hyst;
+    if score.is_finite() { score } else { 0.0 }
+}
+
+/// Smooth fade-out factor in `[0.0, 1.0]` as a light's effective distance approaches an eviction `horizon`.
+/// Lights overlapping the anchor (`dist <= range`) or inside `horizon * LIGHT_EDGE_FADE_START` stay at `1.0`.
+pub fn smooth_edge_fade_factor(dist: f32, range: f32, horizon: f32) -> f32 {
+    if !dist.is_finite() || !range.is_finite() || !horizon.is_finite() || horizon <= 0.0 {
+        return 1.0;
+    }
+    if dist <= range {
+        return 1.0;
+    }
+    let effective = (dist - range * 0.5).max(0.0);
+    let start = horizon * LIGHT_EDGE_FADE_START;
+    if effective <= start || horizon <= start {
+        return 1.0;
+    }
+    let t = ((effective - start) / (horizon - start)).clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    (1.0 - smooth).clamp(0.0, 1.0)
+}
+
 /// Light sources of the drawn streamed windows, gathered from their owners.
 #[derive(Default)]
 pub struct MapLightSources {
@@ -349,6 +484,8 @@ pub struct MapLightSources {
     /// The casting spots of the world spot shadow pass this frame (slot = CB6 slot = t72
     /// layer), set by the scene's world spot pass; packed after the non-casting world spots.
     pub world_casters: Vec<crate::spot_lights::WorldSpotLight>,
+    /// Labels of point lights active on the previous scheduled frame (hysteresis anti-thrashing).
+    prev_active_labels: std::collections::BTreeSet<String>,
 }
 impl MapLightSources {
     /// Census of the 8 streamed Blood Moor windows (CPU evidence, 887 + assembly).
@@ -375,6 +512,7 @@ impl MapLightSources {
             spots: Default::default(),
             active_spot_piece: None,
             world_casters: vec![],
+            prev_active_labels: Default::default(),
             census: vec![
                 ("particles 887".into(), "25 placed VFX (fog_20x20 x11, mist_30x30 x11, FogBase x3): probe layers Root/EventMultiplier only, no Light layer".into()),
                 ("map presets".into(), "region-5 assembly: no PointLight/SpotLight definition components".into()),
@@ -419,6 +557,96 @@ impl MapLightSources {
             self.withhold(&light.label, &reason);
             false
         }
+    }
+    /// Clears every transient and world light slot (used on act transition / scene teardown so no stale
+    /// lights survive across level loads or spell expiry).
+    pub fn clear_all(&mut self) {
+        self.points.clear();
+        self.unit = None;
+        self.spots.clear();
+        self.active_spot_piece = None;
+        self.world_casters.clear();
+        self.prev_active_labels.clear();
+    }
+    /// Clears all non-diagnostic point lights and hysteresis memory.
+    pub fn clear_dynamic(&mut self) {
+        self.points.retain(|l| l.label.starts_with("DIAGNOSTIC-"));
+        self.prev_active_labels.clear();
+    }
+    /// Priority-sorted, hysteresis-stabilized point-light selection anchored to `anchor` (hero / camera focus).
+    ///
+    /// Replaces non-diagnostic point lights with the highest-priority visible candidates up to `points_capacity(t8_bytes)`,
+    /// honoring `vfx_lighting` per-class budgets and smoothly fading lights near the eviction horizon when candidates
+    /// exceed capacity. Returns the count of evicted overflow candidates.
+    pub fn schedule_frame_lights(
+        &mut self,
+        candidates: Vec<WorldPointLight>,
+        anchor: [f32; 3],
+        t8_bytes: u64,
+        vfx_lighting: d2r_quality::vfx_lighting::Tier,
+    ) -> usize {
+        let cap = points_capacity(t8_bytes).min(GRID_BYTES / 4 - 1);
+        let mut selected: Vec<WorldPointLight> = self
+            .points
+            .drain(..)
+            .filter(|l| l.label.starts_with("DIAGNOSTIC-"))
+            .take(cap)
+            .collect();
+        let mut scored: Vec<(f32, f32, f32, WorldPointLight)> = candidates
+            .into_iter()
+            .filter_map(|light| {
+                let retained = self.prev_active_labels.contains(&light.label);
+                let score = point_light_priority_score(&light, anchor, retained);
+                if !(score > 0.0) {
+                    return None;
+                }
+                let pos = light_record_position(&light.record);
+                let dist = anchor_distance(pos, anchor);
+                let range = light_record_range(&light.record);
+                Some((score, dist, range, light))
+            })
+            .collect();
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.3.label.cmp(&b.3.label)));
+
+        let mut particle_count = selected.iter().filter(|p| p.owner == LightOwner::Particle).count();
+        let mut eligible: Vec<(f32, f32, WorldPointLight)> = Vec::with_capacity(scored.len());
+        for (_, dist, range, light) in scored {
+            if light.owner == LightOwner::Particle {
+                let budget = vfx_lighting.budget(particle_light_class(&light.label));
+                if particle_count >= budget {
+                    continue;
+                }
+                particle_count += 1;
+            }
+            eligible.push((dist, range, light));
+        }
+
+        let room = cap.saturating_sub(selected.len());
+        let evicted = eligible.len().saturating_sub(room);
+        let horizon = if evicted > 0 && room > 0 {
+            eligible[..room]
+                .iter()
+                .map(|(dist, range, _)| (dist - range * 0.5).max(0.0))
+                .fold(0.0f32, f32::max)
+                .max(1.0)
+        } else {
+            0.0
+        };
+
+        let mut next_active = std::collections::BTreeSet::new();
+        for (dist, range, mut light) in eligible.into_iter().take(room) {
+            if evicted > 0 && horizon > 0.0 {
+                let fade = smooth_edge_fade_factor(dist, range, horizon);
+                if fade < 1.0 {
+                    scale_point_record_intensity(&mut light.record, fade);
+                }
+            }
+            next_active.insert(light.label.clone());
+            selected.push(light);
+        }
+        self.points = selected;
+        self.prev_active_labels = next_active;
+        evicted
     }
     /// Each front-end piece numbers its own shadow slots from zero.
     pub fn active_spots(&self) -> &[crate::spot_lights::WorldSpotLight] {
@@ -1513,5 +1741,90 @@ mod tests {
             }
             assert_eq!(s.points.len(), MAX_POINTS);
         }
+    }
+
+    fn make_real_light(owner: LightOwner, label: &str, pos: [f32; 3], power: f32, range: f32) -> WorldPointLight {
+        let def = PointLightDefinition {
+            color: [1.0, 0.6, 0.2],
+            power,
+            radius: range,
+            attenuation: 4.0,
+            diffuse_contribution: 1.0,
+            specular_contribution: 1.0,
+        };
+        WorldPointLight {
+            owner,
+            label: label.to_owned(),
+            record: point_light_record(pos, &def).unwrap(),
+        }
+    }
+
+    #[test]
+    fn priority_scheduler_prevents_static_lights_from_starving_spells_and_torches() {
+        use d2r_quality::vfx_lighting::Tier;
+        let anchor = [0.0, 0.0, 0.0];
+        let mut sources = MapLightSources::default();
+        let mut candidates = Vec::new();
+        // 80 static world lights spread from 15..175 units away (more than MAX_POINTS = 64).
+        for i in 0..80 {
+            let d = 15.0 + i as f32 * 2.0;
+            candidates.push(make_real_light(
+                LightOwner::Object,
+                &format!("camp piece 0 static_{i:02}"),
+                [d, 2.0, 0.0],
+                200.0,
+                20.0,
+            ));
+        }
+        // Near-hero spells (Fireball, Meteor, Warlock eldritch) + torch + shrine.
+        candidates.push(make_real_light(LightOwner::Particle, "cast fireball #0", [6.0, 2.0, 0.0], 5000.0, 20.0));
+        candidates.push(make_real_light(LightOwner::Particle, "cast meteor #1", [10.0, 2.0, 0.0], 8000.0, 30.0));
+        candidates.push(make_real_light(LightOwner::Particle, "camp fire #10", [8.0, 2.0, 0.0], 1000.0, 25.0));
+        candidates.push(make_real_light(LightOwner::Particle, "objfx light #20", [12.0, 2.0, 0.0], 1500.0, 22.0));
+
+        let evicted = sources.schedule_frame_lights(candidates, anchor, T8_BYTES, Tier::ULTRA);
+        assert_eq!(sources.points.len(), MAX_POINTS);
+        assert_eq!(evicted, 20);
+        // Spells, campfire, and shrine MUST win slots ahead of far static lights.
+        assert!(sources.points.iter().any(|l| l.label == "cast fireball #0"));
+        assert!(sources.points.iter().any(|l| l.label == "cast meteor #1"));
+        assert!(sources.points.iter().any(|l| l.label == "camp fire #10"));
+        assert!(sources.points.iter().any(|l| l.label == "objfx light #20"));
+        // Farthest static light evicted cleanly.
+        assert!(sources.points.iter().all(|l| l.label != "camp piece 0 static_79"));
+        // Near-hero spell keeps exact un-attenuated photometry.
+        let fb = sources.points.iter().find(|l| l.label == "cast fireball #0").unwrap();
+        let expected_power = 5000.0f32 * f32::from_bits(0x3da2_f983);
+        assert!((light_record_scaled_power(&fb.record) - expected_power).abs() < 1e-3);
+    }
+
+    #[test]
+    fn priority_scheduler_hysteresis_stabilizes_boundary_lights_and_clears_on_teardown() {
+        use d2r_quality::vfx_lighting::Tier;
+        let anchor = [0.0, 0.0, 0.0];
+        let mut sources = MapLightSources::default();
+        // Small t8 budget holding 2 point lights (t8 = 160 bytes -> cap = 2).
+        let a = make_real_light(LightOwner::Object, "camp piece 0 a", [30.0, 0.0, 0.0], 500.0, 15.0);
+        let b = make_real_light(LightOwner::Object, "camp piece 0 b", [31.0, 0.0, 0.0], 500.0, 15.0);
+        let c = make_real_light(LightOwner::Object, "camp piece 0 c", [31.5, 0.0, 0.0], 500.0, 15.0);
+        let evicted = sources.schedule_frame_lights(vec![a.clone(), b.clone(), c.clone()], anchor, 160, Tier::ULTRA);
+        assert_eq!(evicted, 1);
+        assert_eq!(sources.points.len(), 2);
+        assert!(sources.points.iter().any(|l| l.label == "camp piece 0 b"));
+
+        // On frame 2, `c` moves slightly closer than `b` (within hysteresis band): `b` keeps its slot without thrashing!
+        let c_nudge = make_real_light(LightOwner::Object, "camp piece 0 c", [30.5, 0.0, 0.0], 500.0, 15.0);
+        sources.schedule_frame_lights(vec![a, b, c_nudge], anchor, 160, Tier::ULTRA);
+        assert!(sources.points.iter().any(|l| l.label == "camp piece 0 b"), "retained light must hold slot across minor jitter");
+
+        // Degenerate zero-power/NaN lights are filtered out and teardown clear leaves zero stale lights.
+        let mut bad = make_real_light(LightOwner::Particle, "cast broken", [1.0, 0.0, 0.0], 0.0, 10.0);
+        bad.record[0..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        sources.schedule_frame_lights(vec![bad], anchor, T8_BYTES, Tier::ULTRA);
+        assert!(sources.points.is_empty(), "non-finite/zero-power light must be rejected");
+
+        sources.unit = Some(player_unit_light([0.0; 3]));
+        sources.clear_all();
+        assert!(sources.points.is_empty() && sources.unit.is_none() && sources.spots.is_empty() && sources.world_casters.is_empty());
     }
 }

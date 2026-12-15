@@ -314,6 +314,7 @@ impl MapEnvironment {
     /// Advance the clock by `dt` seconds, resolve the focus room/box state and
     /// rebuild the environment rows. Returns true when the applied rows changed.
     pub fn update(&mut self, focus_xz: [f32; 2], frame: u64, dt: f64) -> Result<bool> {
+        let dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
         self.clock.advance(dt);
         self.vis_event.step(dt);
         let area = self.index.resolve(focus_xz[0], focus_xz[1]);
@@ -443,6 +444,21 @@ impl MapEnvironment {
     /// 910 item 5: enableInsideLighting of the active box (selects the set-3 secondary values).
     pub fn inside_lighting(&self) -> bool {
         self.active_box().is_some_and(|b| *b.flags.get("enableInsideLighting").unwrap_or(&false))
+    }
+    /// Smooth 0..=1 exterior-weather suppression weight from enclosed roof / interior visual boxes.
+    /// Ramps 0 -> 1 over the visual box fade interval as the hero enters a roofed building and 1 -> 0 on exit.
+    pub fn indoor_roof_fade(&self) -> f32 {
+        self.index
+            .visual_boxes
+            .iter()
+            .zip(&self.fades)
+            .filter(|(b, _)| b.is_indoor_roof())
+            .map(|(_, f)| if f.weight.is_finite() { f.weight.clamp(0.0, 1.0) as f32 } else { 0.0 })
+            .fold(0.0f32, f32::max)
+    }
+    /// True while any enclosed roof or interior visual box has non-zero fade weight.
+    pub fn is_under_enclosed_roof(&self) -> bool {
+        self.indoor_roof_fade() > 0.0
     }
     /// 910 item 5: unit-light shadow-caster tag (inside lighting && hope light shadows).
     pub fn unit_light_shadow_tag(&self) -> bool {
@@ -1120,5 +1136,69 @@ mod generated_tests {
         assert!(!CLOAK_OF_SHADOWS.load(std::sync::atomic::Ordering::Relaxed));
         #[cfg(feature = "map-shadow")]
         assert_eq!(*ORIENTATION.lock().unwrap_or_else(|e| e.into_inner()), None);
+    }
+
+    #[test]
+    fn indoor_roof_fade_ramps_smoothly_and_guards_non_finite_dt() {
+        let mut index = piece(0, 2).area.clone();
+        // Box 0: enclosed cottage roof (enableInsideLighting + targetId).
+        index.visual_boxes[0].min = [0.0, -10.0, 0.0];
+        index.visual_boxes[0].max = [40.0, 10.0, 40.0];
+        index.visual_boxes[0].filename.clear();
+        index.visual_boxes[0].flags.insert("enableInsideLighting".into(), true);
+        index.visual_boxes[0].target_id = Some("cottage_roof".into());
+        // Box 1: open-air mood box (no inside lighting, no roof targetId) must NOT suppress weather.
+        index.visual_boxes[1].min = [100.0, -10.0, 0.0];
+        index.visual_boxes[1].max = [140.0, 10.0, 40.0];
+        index.visual_boxes[1].filename.clear();
+        index.visual_boxes[1].target_id = None;
+
+        let vis = "data/hd/env/vis/act1_outdoors_day.json";
+        let biome = Biome {
+            path: index.level_biome.clone(),
+            sha256: String::new(),
+            name: "act1_outdoors".into(),
+            visual_profiles: vec![vis.into(); 6],
+            cubemap: String::new(),
+            sh3: String::new(),
+            sh3_sha256: String::new(),
+            sh: [[0.5; 3]; 9],
+        };
+        let data = EnvironmentData {
+            biomes: [(biome.path.clone(), biome)].into(),
+            profiles: [(vis.into(), profile_fixture(vis, "", [1.0, 1.0, 0.0, 1.0], [1.0, 0.0, 0.0], 0.5))].into(),
+        };
+        let mut env = MapEnvironment::from_parts(data, index, ClockStart::At(TimeOfDay::Day, 0.5));
+
+        // Outdoors: zero roof suppression.
+        env.update([60.0, 20.0], 0, 0.1).unwrap();
+        assert_eq!(env.indoor_roof_fade(), 0.0);
+        assert!(!env.is_under_enclosed_roof());
+
+        // Inside open-air visual box: still zero roof suppression.
+        env.update([120.0, 20.0], 1, 1.0).unwrap();
+        assert_eq!(env.indoor_roof_fade(), 0.0);
+
+        // Enter enclosed roof: ramps smoothly over 0.5 s.
+        env.update([20.0, 20.0], 2, 0.25).unwrap();
+        assert!((env.indoor_roof_fade() - 0.5).abs() < 1e-5, "halfway fade: {}", env.indoor_roof_fade());
+        assert!(env.is_under_enclosed_roof());
+
+        // Non-finite / negative dt must NOT corrupt or snap fade weight.
+        env.update([20.0, 20.0], 3, f64::NAN).unwrap();
+        assert!((env.indoor_roof_fade() - 0.5).abs() < 1e-5);
+        env.update([20.0, 20.0], 4, -2.0).unwrap();
+        assert!((env.indoor_roof_fade() - 0.5).abs() < 1e-5);
+
+        // Complete fade in.
+        env.update([20.0, 20.0], 5, 0.5).unwrap();
+        assert_eq!(env.indoor_roof_fade(), 1.0);
+
+        // Exit roof: fades cleanly back to 0.
+        env.update([60.0, 20.0], 6, 0.25).unwrap();
+        assert!((env.indoor_roof_fade() - 0.5).abs() < 1e-5);
+        env.update([60.0, 20.0], 7, 0.5).unwrap();
+        assert_eq!(env.indoor_roof_fade(), 0.0);
+        assert!(!env.is_under_enclosed_roof());
     }
 }

@@ -320,13 +320,13 @@ impl Biome {
     }
     /// The authored profile file of `time` (by its `_<suffix>.json` name).
     pub fn profile_path(&self, time: TimeOfDay) -> Result<&str> {
-        let want = format!("_{}.json", time.suffix());
-        let hits: Vec<&String> = self.visual_profiles.iter().filter(|p| p.to_ascii_lowercase().ends_with(&want)).collect();
-        // A biome that lists one file in every slot (the front-end `ui_characterselectscreen` and
-        // `ui_lobby`: no time-of-day names) has that profile at every time; any slot rule gives the same file.
-        if hits.is_empty() && !self.visual_profiles.is_empty() && self.visual_profiles.iter().all(|p| *p == self.visual_profiles[0]) {
+        // A biome that lists the same file in every slot (front-end stages or single-profile biomes,
+        // even if that shared filename carries a `_day.json` suffix) has that profile at every time.
+        if !self.visual_profiles.is_empty() && self.visual_profiles.iter().all(|p| *p == self.visual_profiles[0]) {
             return Ok(&self.visual_profiles[0]);
         }
+        let want = format!("_{}.json", time.suffix());
+        let hits: Vec<&String> = self.visual_profiles.iter().filter(|p| p.to_ascii_lowercase().ends_with(&want)).collect();
         need(hits.len() == 1, "biome lists exactly one profile for the time of day")?;
         Ok(hits[0])
     }
@@ -1295,7 +1295,12 @@ pub struct Context {
     pub w_b: f64,
 }
 /// Push one context: earlier wA scale by (1-w); wB only for non-box pushes.
+/// Non-finite weights are ignored and finite weights are clamped to `[0.0, 1.0]`.
 pub fn push_context(ctx: &mut Vec<Context>, profile: &str, w: f64, is_box: bool) {
+    if !w.is_finite() {
+        return;
+    }
+    let w = w.clamp(0.0, 1.0);
     for c in ctx.iter_mut() {
         c.w_a *= 1. - w;
         if !is_box {
@@ -1455,8 +1460,13 @@ pub struct BoxFade {
 impl BoxFade {
     pub fn step(&mut self, inside: bool, seconds: f64) {
         self.inside = inside;
+        let current = if self.weight.is_finite() { self.weight.clamp(0.0, 1.0) } else { 0.0 };
+        if !seconds.is_finite() || seconds <= 0.0 {
+            self.weight = current;
+            return;
+        }
         let d = seconds / VISUAL_BOX_FADE_SECONDS;
-        self.weight = if inside { (self.weight + d).min(1.) } else { (self.weight - d).max(0.) };
+        self.weight = if inside { (current + d).min(1.) } else { (current - d).max(0.) };
     }
 }
 impl VisualBox {
@@ -1466,6 +1476,11 @@ impl VisualBox {
     }
     pub fn flags_for_blend(&self) -> BoxFlags {
         BoxFlags { global_lights: *self.flags.get("enableGlobalLights").unwrap_or(&false), ibl: *self.flags.get("enableIBL").unwrap_or(&false) }
+    }
+    /// True when this visual box marks an enclosed roof or indoor shelter
+    /// (`enableInsideLighting` enabled or a roof `targetId` fade target attached).
+    pub fn is_indoor_roof(&self) -> bool {
+        *self.flags.get("enableInsideLighting").unwrap_or(&false) || self.target_id.is_some()
     }
 }
 

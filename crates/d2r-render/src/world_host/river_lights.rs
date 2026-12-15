@@ -36,7 +36,7 @@ pub fn view_axis_dist_sq(position: [f32; 3], view: &[f32; 16]) -> f32 {
 }
 
 pub fn affects_view(position: [f32; 3], radius: f32, clip: &[f32; 16]) -> bool {
-    if radius <= 0.0 {
+    if !radius.is_finite() || radius <= 0.0 || !position.iter().all(|v| v.is_finite()) {
         return false;
     }
     let corners: [[f32; 4]; 8] = std::array::from_fn(|i| {
@@ -77,6 +77,9 @@ mod tests {
         assert!(!affects_view([0.0, 0.0, 1.5], 0.1, &identity));
         assert!(affects_view([0.0, 0.0, 0.0], 2.0, &identity));
         assert!(!affects_view([0.0, 0.0, 0.5], 0.0, &identity));
+        assert!(!affects_view([f32::NAN, 0.0, 0.5], 1.0, &identity));
+        assert!(!affects_view([0.0, 0.0, 0.5], f32::NAN, &identity));
+        assert!(!affects_view([0.0, 0.0, 0.5], f32::INFINITY, &identity));
     }
 
     #[test]

@@ -646,6 +646,13 @@ impl EffectInstance {
     pub fn set_host_float(&mut self, name: &str, v: f32) -> Result<(), RuntimeError> {
         self.host_attribute(name, v.to_bits(), 31)
     }
+    /// Reads the current float override value of host attribute `name`, if set.
+    pub fn host_float(&self, name: &str) -> Option<f32> {
+        self.overrides
+            .iter()
+            .find(|o| o.0 == name)
+            .map(|o| f32::from_bits(o.1[0]))
+    }
     /// A bool host attribute (native type 1, e.g. `__a_HighlightState`): true is all bits set, as the declaration
     /// defaults (`DefaultValueB*`) are read.
     pub fn set_host_bool(&mut self, name: &str, v: bool) -> Result<(), RuntimeError> {

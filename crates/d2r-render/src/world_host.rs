@@ -26,6 +26,9 @@ pub mod standard_facts;
 /// vis_event: host side of the visual event layer (map_vis_event).
 #[cfg(feature = "map-traversal")]
 pub mod vis_event;
+/// Smooth indoor/outdoor exterior weather masking for enclosed roofs and level transitions.
+#[cfg(feature = "map-viewer")]
+pub mod weather_mask;
 /// particles: particle GPU core on the prewarm thread (hand-over).
 pub mod particles;
 /// startgate: grass and foliage in the start gate.

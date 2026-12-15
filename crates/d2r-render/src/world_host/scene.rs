@@ -950,7 +950,9 @@ pub fn particles_select(p_streamer: &mut mp::ParticleStreamer, mut st: mp::Parti
     mp::cast::absorb_lazy_catalogue(p_streamer);
     mp::vis::frame_hook(p_streamer, env, &f.view, now, root);
     mp::rain::frame_hook_at(p_streamer, unit_at, super::generated::plan_levels(), &f.view, now, root);
+    let suppress_weather = super::weather_mask::before_select(p_streamer, env, now);
     let mut draws = p_streamer.select(now, &f.view, &f.projection, &mut st);
+    super::weather_mask::filter_draws(p_streamer, &mut draws, suppress_weather);
     if let Some(n) = p_streamer.native.as_ref() { mp::native_decals::publish(n); }
     mp::cast_decals::publish(p_streamer.casts.iter().filter_map(|c| c.decal_input()));
     crate::world_host::scene_hooks::filter_particle_draws(p_streamer, &mut draws); // world step 5c HOOK (viewer: bestiary_stage::flames_off); bestiary HOOK (slice 6b): flames off in the stage child only
@@ -2284,6 +2286,9 @@ impl Scene {
             bg
         });
         let device_limits = device.limits(); // diablo startup: player program prewarm (B12)
+        // Clear any transient previous-act warp lights and indoor weather mask state on scene open.
+        super::warp_light::clear_state();
+        super::weather_mask::reset();
         let mut scene = Self {
             bench_trace: bench_scene_trace::Trace::open(),
             bench_pass: None,
@@ -4061,37 +4066,94 @@ impl Scene {
         crate::frame_trace::add_since(crate::frame_trace::Slot::ParticleSyncNs, trace_start);
         envlap!("particle sync");
         let view_clip = d2r_animation::multiply(&f.view, &f.projection);
-        self.camp.river_visible_lights(&mut self.light_sources, &f.view, &f.projection, frame); // RF6 scoped adapter
-        if self.camp.fire_lights_enabled() {
-            // Particle Light layers of the camp fires (torches, bonfire, waypoint).
-            if let (Some(n), Ok(iv)) = (&mut self.p_streamer.native, mp::inverse(&f.view)) {
-                n.set_eye([iv[12], iv[13], iv[14]]);
-                n.set_view(f.view);
+        static PRIORITY_LIGHT_SCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let use_priority_sched = self.frontend.is_none()
+            && *PRIORITY_LIGHT_SCHED.get_or_init(|| {
+                std::env::var("D2R_LIGHT_PRIORITY_SCHED").map_or(true, |v| v.trim() != "0")
+            });
+        if use_priority_sched {
+            let mut candidates: Vec<crate::map_lights::WorldPointLight> = Vec::with_capacity(96);
+            self.camp.collect_visible_candidates(&f.view, &f.projection, &mut candidates);
+            let mut scratch = crate::map_lights::MapLightSources::default();
+            if self.camp.fire_lights_enabled() {
+                // Particle Light layers of the camp fires (torches, bonfire, waypoint).
+                if let (Some(n), Ok(iv)) = (&mut self.p_streamer.native, mp::inverse(&f.view)) {
+                    n.set_eye([iv[12], iv[13], iv[14]]);
+                    n.set_view(f.view);
+                }
+                self.camp.fire_lights_culled(&mut self.p_streamer, &mut scratch, now, Some(&view_clip));
+                candidates.append(&mut scratch.points);
             }
-            self.camp.fire_lights_culled(&mut self.p_streamer, &mut self.light_sources, now, Some(&view_clip));
-        }
-        // The GeometryLight layers of the server-object effects (shrines, object fires)
-        // and authored PointLightDefinitionComponents on live unbound server objects (e.g. Horadric Malus).
-        let camp_on = self.camp.fire_lights_enabled();
-        super::object_fx::object_lights_culled(&mut self.p_streamer, &mut self.light_sources, now, camp_on, Some(&view_clip));
-        if let Some(o) = self.objects.as_ref() {
-            o.collect_object_lights(&mut self.light_sources);
-        }
-        // The hovered warp's room-tile light (`warp_light`).
-        let warp_focus = self.unit_at.unwrap_or(focus);
-        super::warp_light::lights(&mut self.light_sources, warp_focus, &|x, z| src.floor.unit_height(x, z), crate::object_pick::actors::door_anim::now());
-        if let Some(w) = self.weapons.as_mut() {
-            w.holy_shield_core(&mut self.p_streamer, &f.view, mp::cast::clock(now));
-        }
-        if let Some(o) = self.others.as_mut() {
-            o.update_holy_shields(&mut self.p_streamer);
-            o.holy_shield_cores(&mut self.p_streamer, &f.view, mp::cast::clock(now));
-        }
-        if crate::map_particle_lights::cast_lights_enabled() {
-            // Particle Light layers of the shown skill casts (cast), as of the
-            // last cast select.
-            crate::map_particle_lights::cast_lights(self.p_streamer.casts.iter().filter_map(|c| c.light_input()), &mut self.light_sources, frame);
-            crate::classfx::cast_light_receipt(&self.light_sources, frame); // Sweep receipt only
+            let camp_on = self.camp.fire_lights_enabled();
+            super::object_fx::object_lights_culled(&mut self.p_streamer, &mut scratch, now, camp_on, Some(&view_clip));
+            candidates.append(&mut scratch.points);
+            if let Some(o) = self.objects.as_ref() {
+                o.collect_object_lights(&mut scratch);
+                candidates.append(&mut scratch.points);
+            }
+            let warp_focus = self.unit_at.unwrap_or(focus);
+            super::warp_light::lights(&mut scratch, warp_focus, &|x, z| src.floor.unit_height(x, z), crate::object_pick::actors::door_anim::now());
+            candidates.append(&mut scratch.points);
+            if let Some(w) = self.weapons.as_mut() {
+                w.holy_shield_core(&mut self.p_streamer, &f.view, mp::cast::clock(now));
+            }
+            if let Some(o) = self.others.as_mut() {
+                o.update_holy_shields(&mut self.p_streamer);
+                o.holy_shield_cores(&mut self.p_streamer, &f.view, mp::cast::clock(now));
+            }
+            if crate::map_particle_lights::cast_lights_enabled() {
+                crate::map_particle_lights::cast_lights(self.p_streamer.casts.iter().filter_map(|c| c.light_input()), &mut scratch, frame);
+                candidates.append(&mut scratch.points);
+            }
+            let evicted = self.light_sources.schedule_frame_lights(
+                candidates,
+                unit_at,
+                crate::map_lights::T8_BYTES,
+                crate::map_lights::vfx_lighting_quality(),
+            );
+            if (frame == 1 || frame % 120 == 0) && evicted > 0 {
+                println!(
+                    "906 dynamic light pool: {} active point lights (evicted {} lower-priority overflow lights)",
+                    self.light_sources.points.len(),
+                    evicted
+                );
+            }
+            if crate::map_particle_lights::cast_lights_enabled() {
+                crate::classfx::cast_light_receipt(&self.light_sources, frame); // Sweep receipt only
+            }
+        } else {
+            self.camp.river_visible_lights(&mut self.light_sources, &f.view, &f.projection, frame); // RF6 scoped adapter
+            if self.camp.fire_lights_enabled() {
+                // Particle Light layers of the camp fires (torches, bonfire, waypoint).
+                if let (Some(n), Ok(iv)) = (&mut self.p_streamer.native, mp::inverse(&f.view)) {
+                    n.set_eye([iv[12], iv[13], iv[14]]);
+                    n.set_view(f.view);
+                }
+                self.camp.fire_lights_culled(&mut self.p_streamer, &mut self.light_sources, now, Some(&view_clip));
+            }
+            // The GeometryLight layers of the server-object effects (shrines, object fires)
+            // and authored PointLightDefinitionComponents on live unbound server objects (e.g. Horadric Malus).
+            let camp_on = self.camp.fire_lights_enabled();
+            super::object_fx::object_lights_culled(&mut self.p_streamer, &mut self.light_sources, now, camp_on, Some(&view_clip));
+            if let Some(o) = self.objects.as_ref() {
+                o.collect_object_lights(&mut self.light_sources);
+            }
+            // The hovered warp's room-tile light (`warp_light`).
+            let warp_focus = self.unit_at.unwrap_or(focus);
+            super::warp_light::lights(&mut self.light_sources, warp_focus, &|x, z| src.floor.unit_height(x, z), crate::object_pick::actors::door_anim::now());
+            if let Some(w) = self.weapons.as_mut() {
+                w.holy_shield_core(&mut self.p_streamer, &f.view, mp::cast::clock(now));
+            }
+            if let Some(o) = self.others.as_mut() {
+                o.update_holy_shields(&mut self.p_streamer);
+                o.holy_shield_cores(&mut self.p_streamer, &f.view, mp::cast::clock(now));
+            }
+            if crate::map_particle_lights::cast_lights_enabled() {
+                // Particle Light layers of the shown skill casts (cast), as of the
+                // last cast select.
+                crate::map_particle_lights::cast_lights(self.p_streamer.casts.iter().filter_map(|c| c.light_input()), &mut self.light_sources, frame);
+                crate::classfx::cast_light_receipt(&self.light_sources, frame); // Sweep receipt only
+            }
         }
         envlap!("fire and cast lights");
         let mut drawn: Vec<(String, u32)> = vec![];
