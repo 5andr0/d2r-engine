@@ -81,7 +81,7 @@ pub const HORADRIC_LIGHT_ID: u16 = 182;
 pub const TELEPORT_OVERLAY_ID: u16 = 45;
 
 /// Retained live IDs with the installed HD definition and single authored particle program verified.
-pub const OVERLAY_ASSETS: [OverlayAsset; 48] = [
+pub const OVERLAY_ASSETS: [OverlayAsset; 49] = [
     OverlayAsset { id: 42, name: "frozenarmor_hit", definition: "data/hd/overlays/sorceress/frozenarmor_hit.json" },
     // Overlay.txt *ID 26 `healing` (S2C 0x11).
     OverlayAsset { id: 26, name: "healing", definition: "data/hd/overlays/common/healing.json" },
@@ -89,8 +89,9 @@ pub const OVERLAY_ASSETS: [OverlayAsset; 48] = [
     OverlayAsset { id: TELEPORT_OVERLAY_ID, name: "teleport", definition: "data/hd/overlays/sorceress/teleport.json" },
     // States.txt `holywindcold` (44) castoverlay (*ID 36).
     OverlayAsset { id: 36, name: "ice_explode", definition: "data/hd/overlays/common/ice_explode.json" },
-    // States.txt `innersight` castoverlay (*ID 47).
+    // States.txt `innersight` castoverlay (*ID 47) and Slow Missiles `cast_slowmissiles` (*ID 49).
     OverlayAsset { id: 47, name: "cast_innersight", definition: "data/hd/overlays/amazon/cast_innersight.json" },
+    OverlayAsset { id: 49, name: "cast_slowmissiles", definition: "data/hd/overlays/amazon/cast_slowmissiles.json" },
     // move (Combat proc hit bursts: Critical Strike / Deadly Strike / Crushing Blow, S2C 0x11 *ID 54..56).
     OverlayAsset { id: 54, name: "doubledamage1", definition: "data/hd/overlays/common/doubledamage_1.json" },
     OverlayAsset { id: 55, name: "doubledamage2", definition: "data/hd/overlays/common/doubledamage_2.json" },
