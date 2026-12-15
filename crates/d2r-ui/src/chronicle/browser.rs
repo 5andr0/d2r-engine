@@ -998,9 +998,10 @@ mod tests {
             (
                 !ui.top.quads.is_empty(),
                 ui.st.scroll.get(&id(&["chronicle/items"])).copied().unwrap_or_default(),
+                ui.st.open_dropdown,
             )
         };
-        let (hovered, scroll) = frame(&mut p, 1000., 285., -1);
+        let (hovered, scroll, _) = frame(&mut p, 1000., 285., -1);
         assert!(hovered && scroll > 0.);
         frame(&mut p, 545., 215., 0);
         assert!(p.controls.filter.tiers[0]);
@@ -1021,8 +1022,7 @@ mod tests {
         frame(&mut p, 640., 800., 0);
         assert!(p.controls.rewards);
         // Opening FilterRules then toggling Rewards must dismiss the dropdown cleanly.
-        frame(&mut p, 1525., 215., 0);
-        assert_eq!(state.open_dropdown, Some(id(&[SCOPE, "FilterRules"])));
+        assert_eq!(frame(&mut p, 1525., 215., 0).2, Some(id(&[SCOPE, "FilterRules"])));
         frame(&mut p, 865., 800., 0);
         assert!(!p.controls.rewards);
         assert_eq!(state.open_dropdown, None);

@@ -1766,7 +1766,7 @@ mod tests {
         let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
         let location = Location::Bag { column: 0, row: 0 };
         let item = Item { id: 1, label: "Ring", size: [1, 1], location, icon: Some(ring) };
-        draw_item(&mut ui, &item, Rect::new(50., 50., 49., 49.), false);
+        draw_item_styled(&mut ui, &item, Rect::new(50., 50., 49., 49.), false, ItemVisual::default());
         let spot = SocketArea { sheet: socket, area: LRect { x: 100., y: 100., w: 98., h: 98. }, size: [1, 1] };
         assert_eq!(draw_socket_area(&mut ui, [0., 0.], spot, &[SocketPicture::Filled(Some(jewel))]), 2);
         assert_eq!(draw_socket_area(&mut ui, [0., 0.], spot, &[SocketPicture::Filled(Some("missing-filler"))]), 0);

@@ -368,7 +368,7 @@ fn installed_tal_rasha_symbol_hides_during_quest_speech_replay_and_classic_hides
             ..QuestLogView::default()
         };
         let _ = panel.draw(&mut ui, &expansion, &names, &view);
-        ui.main
+        ui.list
             .quads
             .iter()
             .filter(|q| matches!(&q.tex, Tex::Sheet(s) if std::sync::Arc::ptr_eq(s, &sym_sheet)))

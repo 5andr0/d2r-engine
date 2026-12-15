@@ -245,7 +245,7 @@ mod tests {
         // Scale 0.5 (1080p): 2x3 cells = 98x147 px, centered on pointer (600, 400).
         let drawn = area_at([600., 400.], [2, 3], cell, 0.5);
         assert_eq!(drawn, Rect::new(600. - 49., 400. - 73.5, 98., 147.));
-        let tint = super::item_icon_tint(&assets, ItemVisual { ethereal: true, quantity: Some(10) });
+        let tint = super::super::item_icon_tint(&assets, ItemVisual { ethereal: true, quantity: Some(10) });
         assert!((tint[3] - 0.5).abs() < 1e-4, "ethereal cursor item uses 0.5 alpha");
     }
 }

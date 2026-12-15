@@ -2357,11 +2357,11 @@ mod tests {
 
         // Iron Wolf (act3hire) Inferno 41: SC cast action frame (IWSC1HS = 7), calc2 = 20 ticks, calc1 = ln12/2.
         assert_eq!(tables.action_ticks("act3hire", "SC"), Some(7));
-        let inferno = tables.skills.get(&super::inferno::INFERNO).expect("skill 41 Inferno");
+        let inferno = tables.skills.get(&super::super::inferno::INFERNO).expect("skill 41 Inferno");
         assert_eq!(inferno.srvdofunc, 19);
         assert_eq!(inferno.calc2, Some(20));
-        assert_eq!(super::inferno::inferno_range(1, inferno.param1, inferno.param2), 17);
-        assert_eq!(super::inferno::inferno_range(6, inferno.param1, inferno.param2), 25);
+        assert_eq!(super::super::inferno::inferno_range(1, inferno.param1, inferno.param2), 17);
+        assert_eq!(super::super::inferno::inferno_range(6, inferno.param1, inferno.param2), 25);
         assert!(matches!(
             resolve_monster_missile(&read, &tables, "infernoflame1", "Inferno", 1.0),
             Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_flamethrower.particles")

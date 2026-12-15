@@ -2182,8 +2182,8 @@ mod normal_bend_tests {
         let mut sample = [0u8; SAMPLE];
         sample[304..308].copy_from_slice(&1u32.to_le_bytes());
         let mut side = BTreeMap::new();
-        side.insert(enchant::NODES.to_owned(), vec![0u8; 512 + 4 * 20 + 16]);
-        let fr = ParticleFrame { sample: Arc::from(sample.as_slice()), side };
+        side.insert(enchant::NODES, vec![0u8; 512 + 4 * 20 + 16]);
+        let fr = ParticleFrame { sample, side };
         let id: M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         let (cb, _) = export_frame_at(&rec, &fr, &id, &id, &id, [1920, 1080]).unwrap();
         let inv_soft = floats::<1>(&cb[..], 1280 + 84).unwrap()[0];
