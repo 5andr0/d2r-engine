@@ -69,6 +69,8 @@ pub struct LiquidSources {
     pub registers: Vec<u32>,
     /// The request of a `Diablo_Liquid_Ribbon.pkma` renderer (None: a liquid billboard).
     pub ribbon: Option<super::ribbon::RibbonRequest>,
+    /// True when `AlphaRemap.Sample` low byte is 1 (WRAP); false selects CLAMP (default 0).
+    pub alpha_remap_wrap: bool,
 }
 
 /// Source material constants after the current graphics settings are applied.
@@ -145,9 +147,20 @@ fn sha256_hex(b: &[u8]) -> String {
     sha2::Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect()
 }
 
+/// Sampler table index for particle register `s9` from `AlphaRemap.Sample`:
+/// low byte 1 selects WRAP (`table[0]`), any other value (including default 0) selects CLAMP (`table[1]`).
+pub(super) fn alpha_remap_sampler_index(sample_word: u32) -> usize {
+    if sample_word & 0xff == 1 { 0 } else { 1 }
+}
+
 impl LiquidSources {
     pub(in crate::map_particles) fn dissolve_plane(&self) -> bool {
         self.ribbon.is_none() && self.material[24] != 0
+    }
+
+    /// Original particle sampler table index for `s9` (`0` = linear/aniso WRAP, `1` = linear/aniso CLAMP).
+    pub fn alpha_remap_sampler_index(&self) -> usize {
+        if self.alpha_remap_wrap { 0 } else { 1 }
     }
 
     /// Apply live effective AA and Transparency Quality without reloading a single asset.
@@ -481,6 +494,7 @@ impl LiquidSources {
             textures,
             registers,
             ribbon: ribbon_request,
+            alpha_remap_wrap: alpha_remap_sampler_index(word("AlphaRemap.Sample")) == 0,
         })
     }
 }

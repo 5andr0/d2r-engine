@@ -307,3 +307,21 @@ fn plane5_packet_corners_normal_and_tangent() {
     p.plane5 = None;
     assert!(LiquidPacket::pack_mode(&[p], &ident(), &translate([0., 0., -10.]), &ident(), [0; 74], 5, false).is_err());
 }
+
+/// Particle `s9` (`AlphaRemap.Sample`) selects linear WRAP (`table[0]`) only when its low byte is 1,
+/// and linear CLAMP (`table[1]`) otherwise, never scene `table[9]` (point wrap).
+#[test]
+fn alpha_remap_sampler_follows_particle_sample_policy() {
+    assert_eq!(source::alpha_remap_sampler_index(0), 1);
+    assert_eq!(source::alpha_remap_sampler_index(1), 0);
+    assert_eq!(source::alpha_remap_sampler_index(0x0101), 0);
+    assert_eq!(source::alpha_remap_sampler_index(0x0100), 1);
+    assert_eq!(source::alpha_remap_sampler_index(2), 1);
+    assert_eq!(source::alpha_remap_sampler_index(u32::MAX), 1);
+    let table = crate::map_environment::original_quality0_sampler_table(std::path::Path::new(".")).unwrap();
+    let wrap = table[source::alpha_remap_sampler_index(1)];
+    let clamp = table[source::alpha_remap_sampler_index(0)];
+    assert_eq!((wrap.filter, wrap.address), (0x15, [1, 1, 1]));
+    assert_eq!((clamp.filter, clamp.address), (0x15, [3, 3, 3]));
+    assert_ne!(clamp, table[9]);
+}

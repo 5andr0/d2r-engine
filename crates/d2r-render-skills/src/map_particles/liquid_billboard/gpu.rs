@@ -14,7 +14,7 @@ pub struct LiquidPipeline {
     textures: Vec<wgpu::TextureView>,
     /// The PS register of each texture.
     registers: Vec<u32>,
-    /// s0, s1, s4 and (vfx-ribbons, ALPHA_REMAP) s9 of the original sampler table.
+    /// s0, s1, s4 and s9 (`AlphaRemap.Sample`: WRAP table[0] when low byte == 1, else CLAMP table[1]).
     samplers: [wgpu::Sampler; 4],
     /// A liquid ribbon pipeline (80-byte vertices, node quad order).
     ribbon: bool,
@@ -265,7 +265,7 @@ impl LiquidPipeline {
         let table = crate::map_environment::original_sampler_table(root)?;
         let sampler =
             |i: usize| -> Result<_> { Ok(device.create_sampler(&crate::map_environment::wgpu_sampler(&table[i])?)) };
-        let samplers = [sampler(0)?, sampler(1)?, sampler(4)?, sampler(9)?];
+        let samplers = [sampler(0)?, sampler(1)?, sampler(4)?, sampler(source.alpha_remap_sampler_index())?];
         let unused_volume = device
             .create_texture(&wgpu::TextureDescriptor {
                 label: Some("liquid unreferenced volume descriptor"),

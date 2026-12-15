@@ -1267,6 +1267,9 @@ mod tests {
                 .map(|&layer| {
                     let s = LiquidSources::load_renderer(&mut assets, rel, layer, 0, LightAbi::Scene).unwrap();
                     let request = s.ribbon.expect("ribbon request");
+                    if request.alpha_remap {
+                        assert_eq!(s.alpha_remap_sampler_index(), 1, "{rel} L{layer} AlphaRemap.Sample clamp");
+                    }
                     (Renderer::bind_with_ribbon(&plans, layer, 0, s.uv, None, Some(&request)).unwrap(), request, s.full_resolution_material(3).unwrap())
                 })
                 .collect();
