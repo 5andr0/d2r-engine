@@ -1016,3 +1016,55 @@ fn screen_reveal_updates_immediately_on_level_crossing_under_80_px() {
     assert!(r.is_revealed(1));
     assert_eq!(r.cell_order().len(), 3);
 }
+
+#[test]
+fn full_reveal_overlay_is_non_destructive_and_fade_parses_yes_alias() {
+    assert_eq!(Fade::parse("yes"), Some(Fade::Everything));
+    assert_eq!(Fade::parse("YES"), Some(Fade::Everything));
+
+    let cell = |tile: [f32; 2], cel: u16, kind: u8| Cell { tile, cands: [cel, 0, 0, 0], n: 1, kind, lower: false };
+    let cells = vec![
+        cell([1., 1.], 100, KIND_FLOOR),
+        cell([9., 1.], 101, KIND_WALL),
+        cell([17., 1.], 102, KIND_OBJECT),
+        cell([25., 1.], 103, KIND_FLOOR),
+    ];
+    let rooms = vec![
+        Room { rect: [0, 0, 8, 8], level: 2, cells: 0..1, at_init: true, warp: 0 },
+        Room { rect: [8, 0, 8, 8], level: 2, cells: 1..2, at_init: false, warp: 0 },
+        Room { rect: [16, 0, 8, 8], level: 2, cells: 2..3, at_init: false, warp: 0 },
+        Room { rect: [24, 0, 8, 8], level: 3, cells: 3..4, at_init: false, warp: 0 },
+    ];
+    let map = AutomapGrid {
+        cells,
+        rooms,
+        near: vec![vec![0], vec![1], vec![2], vec![3]],
+        level_rooms: vec![(2, vec![0, 1, 2]), (3, vec![3])],
+        ..Default::default()
+    };
+    let r = Reveal::with_rule(&map, RevealRule::Screen);
+    // Normally only room 0 (at_init) is revealed.
+    assert_eq!(r.drawn_cells(&map).len(), 1);
+    assert_eq!(r.drawn_cells_with_full_reveal(&map, None, false).len(), 1);
+
+    // Level-scoped full reveal shows all 3 cells of level 2 in classic floor->wall->object order.
+    let lvl2: Vec<u16> = r
+        .drawn_cells_with_full_reveal(&map, Some(2), false)
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    assert_eq!(lvl2, vec![100, 101, 102]);
+
+    // Full-plan reveal shows all 4 cells across both levels.
+    let all: Vec<u16> = r
+        .drawn_cells_with_full_reveal(&map, None, true)
+        .into_iter()
+        .map(|(_, c)| c)
+        .collect();
+    assert_eq!(all.len(), 4);
+    assert!(all.contains(&103));
+
+    // Underlying player reveal state was never mutated, so turning full reveal off restores 1 cell.
+    assert_eq!(r.cell_order().len(), 1);
+    assert_eq!(r.drawn_cells(&map).len(), 1);
+}

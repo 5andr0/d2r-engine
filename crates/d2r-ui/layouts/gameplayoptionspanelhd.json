@@ -432,6 +432,36 @@
                                     "fields": {"optionId": "gameplay.automap_center_when_cleared"}
                                 }
                             ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ShowParty",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShowPartyText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ShowParty",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.automap_show_party"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ShowNames",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShowNamesText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ShowNames",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.automap_show_names"}
+                                }
+                            ]
                         }
                     ]
                 }

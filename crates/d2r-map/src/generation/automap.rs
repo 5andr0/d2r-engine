@@ -1158,6 +1158,75 @@ impl Reveal {
         }
         trees.into_values().flatten().map(|(cel, tile)| (tile, cel)).collect()
     }
+
+    /// Returns revealed cells, optionally augmented non-destructively with every unrevealed cell
+    /// of `full_reveal_level` (or every room in `map` when `full_reveal_all` is true).
+    ///
+    /// Does not mutate `self.revealed` or `self.cell_order`, so turning full reveal off cleanly
+    /// restores the player's genuinely explored automap state.
+    pub fn drawn_cells_with_full_reveal(
+        &self,
+        map: &AutomapGrid,
+        full_reveal_level: Option<i32>,
+        full_reveal_all: bool,
+    ) -> Vec<([f32; 2], u16)> {
+        if !full_reveal_all && full_reveal_level.is_none() {
+            return self.drawn_cells(map);
+        }
+        let mut extra: Vec<(u32, u16)> = Vec::new();
+        let mut preview_rng = Seed::init_low(0);
+        for (room_idx, room) in map.rooms.iter().enumerate() {
+            let include = full_reveal_all || full_reveal_level == Some(room.level);
+            if !include {
+                continue;
+            }
+            let _ = room_idx;
+            for c in room.cells.clone() {
+                if self.chosen[c as usize] != UNCHOSEN {
+                    continue;
+                }
+                let cell = &map.cells[c as usize];
+                if cell.n == 0 {
+                    continue;
+                }
+                let k = preview_rng.limited(cell.n as i32) as usize;
+                let cel = cell.cands[k.min(cell.n as usize - 1)];
+                extra.push((c, cel));
+            }
+        }
+        if extra.is_empty() {
+            return self.drawn_cells(map);
+        }
+        if !classic_order_on() {
+            let mut out: Vec<([f32; 2], u16)> = self.visible_cells(map).collect();
+            out.extend(extra.into_iter().map(|(c, cel)| (map.cells[c as usize].tile, cel)));
+            return out;
+        }
+        let mut trees: BTreeMap<(u8, i32, i32), Vec<(u16, [f32; 2])>> = BTreeMap::new();
+        let mut insert_cell = |c: u32, cel: u16| {
+            let cell = &map.cells[c as usize];
+            let layer = match cell.kind {
+                KIND_FLOOR => 0,
+                KIND_WALL => 1,
+                _ => 2,
+            };
+            let [x, y] = cell.pixel();
+            let at = trees.entry((layer, y, x)).or_default();
+            let p = cell_priority(cel);
+            if !at.is_empty() && (p == -1 || at.iter().any(|&(o, _)| cell_priority(o) == p)) {
+                return;
+            }
+            let i = at.partition_point(|&(o, _)| o < cel);
+            at.insert(i, (cel, cell.tile));
+        };
+        for &c in &self.cell_order {
+            insert_cell(c, self.chosen[c as usize]);
+        }
+        for (c, cel) in extra {
+            insert_cell(c, cel);
+        }
+        trees.into_values().flatten().map(|(cel, tile)| (tile, cel)).collect()
+    }
 }
 
 /// The gameplay option "Automap Opacity" (settings key `AutoMapFade`, carousel states
@@ -1187,12 +1256,12 @@ impl Fade {
             _ => Self::No,
         }
     }
-    /// `no | center | everything | auto` or the settings value `0..3`.
+    /// `no | center | everything | yes | auto` or the settings value `0..3`.
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "no" | "0" => Some(Self::No),
             "center" | "centre" | "1" => Some(Self::Center),
-            "everything" | "custom" | "2" => Some(Self::Everything),
+            "everything" | "custom" | "yes" | "2" => Some(Self::Everything),
             "auto" | "3" => Some(Self::Auto),
             _ => None,
         }

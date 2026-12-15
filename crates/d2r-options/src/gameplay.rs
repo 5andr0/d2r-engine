@@ -73,6 +73,10 @@ pub mod ids {
     pub const AUTOMAP_CENTER_WHEN_CLEARED: &str = "gameplay.automap_center_when_cleared";
     /// automap visible at the start (`D2R_AUTOMAP=show`); next start.
     pub const AUTOMAP_AUTO_OPEN: &str = "gameplay.automap_auto_open";
+    /// automap Show Party (`Row ShowParty`, `AutoMap Party`, `D2R_AUTOMAP_PARTY=0` = off); live.
+    pub const AUTOMAP_SHOW_PARTY: &str = "gameplay.automap_show_party";
+    /// automap Show Names (`Row ShowNames`, `AutoMapPartyNames`, `D2R_AUTOMAP_NAMES=0` = off); live.
+    pub const AUTOMAP_SHOW_NAMES: &str = "gameplay.automap_show_names";
     /// "Camera Shake" (camera `shake::set_option`); live.
     pub const CAMERA_SHAKE: &str = "gameplay.camera_shake";
     /// Attack Miss Indicator (retail Settings.json `Combat Feedback`, 0 = off, 1 = on).
@@ -301,10 +305,10 @@ pub fn alias(id: &str, w: &str) -> Option<&'static str> {
     match (id, w) {
         (ids::AUTOMAP_AUTO_OPEN, "show") => Some("open"),
         (ids::AUTOMAP_AUTO_OPEN, "1" | "on" | "hide") => Some("closed"),
-        // automap `Fade::parse` also takes the setting values 0..3
+        // automap `Fade::parse` also takes the setting values 0..3 and classic "yes"
         (ids::AUTOMAP_FADE, "0") => Some("no"),
         (ids::AUTOMAP_FADE, "1") => Some("center"),
-        (ids::AUTOMAP_FADE, "2") => Some("everything"),
+        (ids::AUTOMAP_FADE, "2" | "yes") => Some("everything"),
         (ids::AUTOMAP_FADE, "3") => Some("auto"),
         // display_calibration takes the client's values 0..3
         (ids::COLOR_BLIND_MODE, n) => n.parse::<usize>().ok().and_then(|i| COLOR_BLIND_MODE.get(i).copied()),
@@ -346,6 +350,8 @@ pub fn defs() -> Vec<Def> {
         Def { id: ids::AUTOMAP_OPACITY, kind: Kind::Int { min: 0, max: 100 }, default: json!(AUTOMAP_OPACITY_DEFAULT), env: Some("D2R_AUTOMAP_OPACITY") },
         Def { id: ids::AUTOMAP_CENTER_WHEN_CLEARED, kind: Kind::Bool, default: json!(true), env: Some("D2R_AUTOMAP_CENTER") },
         Def { id: ids::AUTOMAP_AUTO_OPEN, kind: Kind::Word(AUTOMAP_AUTO_OPEN), default: json!("closed"), env: Some("D2R_AUTOMAP") },
+        Def { id: ids::AUTOMAP_SHOW_PARTY, kind: Kind::Bool, default: json!(true), env: Some("D2R_AUTOMAP_PARTY") },
+        Def { id: ids::AUTOMAP_SHOW_NAMES, kind: Kind::Bool, default: json!(true), env: Some("D2R_AUTOMAP_NAMES") },
         Def { id: ids::CAMERA_SHAKE, kind: Kind::Bool, default: json!(true), env: None },
         Def { id: ids::ATTACK_MISS_INDICATOR, kind: Kind::Bool, default: json!(false), env: None },
         Def { id: ids::SHOW_CLOCK, kind: Kind::Bool, default: json!(false), env: None },
@@ -531,6 +537,26 @@ mod tests {
         assert_eq!(store(None, &[("D2R_AUTOMAP", "show")]).get(ids::AUTOMAP_AUTO_OPEN), json!("open"));
         let size = r#"{"format":"d2rvs-options","version":2,"options":{"gameplay.automap_size":"left"}}"#;
         assert!(exports(&store(Some(size), &[])).is_empty(), "live rows export nothing");
+    }
+
+    #[test]
+    fn automap_show_party_names_and_yes_fade_alias_persist() {
+        use ids::{AUTOMAP_FADE as F, AUTOMAP_SHOW_NAMES as N, AUTOMAP_SHOW_PARTY as P};
+        let mut s = store(None, &[]);
+        assert!(s.get_bool(P), "Show Party defaults ON");
+        assert!(s.get_bool(N), "Show Names defaults ON");
+        assert_eq!(alias(F, "yes"), Some("everything"));
+        let env_yes = store(None, &[("D2R_AUTOMAP_FADE", "yes")]);
+        assert_eq!((env_yes.get(F), env_yes.source(F)), (json!("everything"), Source::Env));
+        assert!(s.set(P, json!(false)));
+        assert!(s.set(N, json!(false)));
+        assert!(exports(&s).is_empty(), "Show Party / Show Names are live rows");
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert!(!s.get_bool(P) && !s.get_bool(N), "Show Party / Show Names persist");
+        s.set_default(P);
+        s.set_default(N);
+        assert!(s.get_bool(P) && s.get_bool(N));
     }
 
     #[test]

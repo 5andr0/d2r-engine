@@ -157,6 +157,7 @@ pub fn close_plan() -> Result<(), String> {
     *ENGINE.write().unwrap_or_else(|p| p.into_inner()) = None;
     *PLAY_START.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *PLAN_LEVELS.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    *CACHED_COLLISION.lock().unwrap_or_else(|p| p.into_inner()) = None;
     NEAR_SET_DONE.store(false, std::sync::atomic::Ordering::Release);
     SEED_PARTS.lock().unwrap_or_else(|p| p.into_inner()).clear();
     if let Some(s) = STAGES.get() {
@@ -270,6 +271,13 @@ pub fn plan_collision() -> Result<(d2r_game::walkability::CollisionGrid, [f32; 2
     Ok((grid, start))
 }
 
+static CACHED_COLLISION: Mutex<Option<Arc<d2r_game::walkability::CollisionGrid>>> = Mutex::new(None);
+
+/// Returns the most recently built static+object collision grid for the active placement plan, if ready.
+pub fn cached_plan_collision() -> Option<Arc<d2r_game::walkability::CollisionGrid>> {
+    CACHED_COLLISION.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
 type CollisionLoad = (d2r_game::walkability::CollisionGrid, [f32; 2], Option<super::walk_grid_observation::GridEvidence>);
 
 fn plan_collision_with_evidence() -> Result<CollisionLoad, Any> {
@@ -317,6 +325,7 @@ fn plan_collision_with_evidence() -> Result<CollisionLoad, Any> {
     let evidence = super::walk_grid_observation::enabled().then(|| {
         super::walk_grid_observation::GridEvidence::new(bytes, &grid, stamp, d2r_map::generation::collision::agreed_cells_on())
     });
+    *CACHED_COLLISION.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(grid.clone()));
     Ok((grid, play_start_get().unwrap_or([p.tiles[0] as f32 * 5., p.tiles[1] as f32 * 5.]), evidence))
 }
 /// gate1177 (pretrans, ranked list row 4): `plan_collision` on its own thread, started once the engine exists
