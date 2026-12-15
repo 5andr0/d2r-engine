@@ -471,6 +471,9 @@ pub struct GroupedRoots {
     /// The environment's world key direction for this frame's CB1[3]
     /// (None: the setter's fixed vector). Group roots and audits use it alike.
     key: Option<[f32; 3]>,
+    /// The environment's blended weather wind row for this frame's CB10[55]
+    /// (None: keep the bank template's wind row). Group roots and audits use it alike.
+    wind: Option<[f32; 4]>,
     /// Reusable output buffer for `grouped_frame_audited` (zero per-frame alloc).
     out_scratch: Vec<u8>,
     /// Reusable 43 KiB bank buffer for per-frame audit reconstruction.
@@ -494,15 +497,18 @@ const GROUP_ROOTS: [usize; 6] = [3, 10, 14, 15, 17, 24];
 /// CB3; the foliage PS lights with dp3(N, -CB1[3]) and -v5 - CB1[3], so CB1[3]
 /// is a view.reflect direction, the space of `view_direction`. With `key` None
 /// the setter's own fixed world vector stays (878 host behaviour).
-fn setter_keyed(bank: &[u8], frame: &AuthoredFrame, rows: &SetterRows, key: Option<[f32; 3]>) -> Result<Vec<u8>> {
+fn setter_keyed(bank: &[u8], frame: &AuthoredFrame, rows: &SetterRows, key: Option<[f32; 3]>, wind: Option<[f32; 4]>) -> Result<Vec<u8>> {
     let mut b = crate::standard_rock_component::patch_map_bank45(bank, frame, &rows.sh, &rows.day, &rows.exposure, false).map_err(bad)?;
     if let Some(k) = key {
         crate::map_environment::patch_direction(&mut b, crate::map_environment::view_direction(k, frame)).map_err(bad)?;
     }
+    if let Some(w) = wind {
+        crate::map_environment::patch_wind(&mut b, w).map_err(bad)?;
+    }
     Ok(b)
 }
 fn setter(bank: &[u8], frame: &AuthoredFrame, rows: &SetterRows) -> Result<Vec<u8>> {
-    setter_keyed(bank, frame, rows, None)
+    setter_keyed(bank, frame, rows, None, None)
 }
 fn root(b: &[u8], r: usize) -> &[u8] {
     &b[r * 1536..(r + 1) * 1536]
@@ -555,6 +561,7 @@ impl GroupedRoots {
             rotation: crate::map_standard::view_rotation_key(&frames[0].view),
             free: false,
             key: None,
+            wind: None,
             out_scratch: Vec::new(),
             audit_bank: Vec::new(),
         })
@@ -617,7 +624,7 @@ impl GroupedRoots {
             self.out_scratch.resize(need, 0);
         }
         for (g, dst) in self.groups.iter().zip(self.out_scratch.chunks_mut(k * 1536)) {
-            let b = setter_keyed(g, frame, rows, self.key)?;
+            let b = setter_keyed(g, frame, rows, self.key, self.wind)?;
             for (j, r) in f::SETTER_ROOTS[1..].iter().enumerate() {
                 dst[j * 1536..(j + 1) * 1536].copy_from_slice(root(&b, *r));
             }
@@ -627,7 +634,7 @@ impl GroupedRoots {
             let i = self.audit % n;
             self.audit += 1;
             self.fill_audit_bank(i);
-            let full = setter_keyed(&self.audit_bank, frame, rows, self.key)?;
+            let full = setter_keyed(&self.audit_bank, frame, rows, self.key, self.wind)?;
             if self.root0[i].as_slice() != root(&full, 0) {
                 return Err(bad(format!("foliage root audit: draw {i} root 0 differs from the full canonical setter")));
             }
@@ -645,7 +652,7 @@ impl GroupedRoots {
     }
     fn frame_frozen(&mut self, ordinal: u64, frame: &AuthoredFrame, rows: &SetterRows) -> Result<f::FrameBanks> {
         let t0 = std::time::Instant::now();
-        let per_group: Vec<Vec<u8>> = self.groups.iter().map(|b| setter_keyed(b, frame, rows, self.key)).collect::<Result<_>>()?;
+        let per_group: Vec<Vec<u8>> = self.groups.iter().map(|b| setter_keyed(b, frame, rows, self.key, self.wind)).collect::<Result<_>>()?;
         let n = self.of_draw.len();
         let mut roots = vec![0u8; n * f::FRAME_ROOT_BYTES];
         for (i, dst) in roots.chunks_mut(f::FRAME_ROOT_BYTES).enumerate() {
@@ -659,7 +666,7 @@ impl GroupedRoots {
             let i = self.audit % n;
             self.audit += 1;
             self.fill_audit_bank(i);
-            let full = setter_keyed(&self.audit_bank, frame, rows, self.key)?;
+            let full = setter_keyed(&self.audit_bank, frame, rows, self.key, self.wind)?;
             for (k, r) in f::SETTER_ROOTS.iter().enumerate() {
                 let at = i * f::FRAME_ROOT_BYTES + k * 1536;
                 if roots[at..at + 1536] != *root(&full, *r) {
@@ -738,6 +745,10 @@ impl FoliageWindow {
     /// the PS shadow branches stay skipped).
     pub fn set_receiver(&mut self, rows: Option<&[(usize, [f32; 4])]>) {
         self.receiver = rows.filter(|_| self.gpu.receives_shadow).map(<[_]>::to_vec);
+    }
+    /// Sets the blended weather wind row (`CB10[55]`) applied by the next [`Self::stage`].
+    pub fn set_wind(&mut self, wind: Option<[f32; 4]>) {
+        self.roots.wind = wind;
     }
     /// This frame's roots with the direction set by the last `stage_keyed` (None: the setter's fixed vector).
     pub fn stage(&mut self, queue: &wgpu::Queue, rows: &SetterRows, ordinal: u64, current: &AuthoredFrame) -> Result<(std::time::Duration, usize)> {
@@ -852,6 +863,7 @@ mod unit_light_grid_tests {
             rotation: [0; 9],
             free: false,
             key: None,
+            wind: None,
             out_scratch: Vec::new(),
             audit_bank: Vec::new(),
         };

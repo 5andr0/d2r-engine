@@ -1942,9 +1942,10 @@ impl Scene {
             Some(p) => p,
             None => md::DisplayPrograms::prepare(&args.root, &device.limits())?,
         };
-        // Bloom base constants from the profile bloom fields (no captured file).
+        // Bloom and grading LUT base constants from the active visual profile.
         let display_bloom = env.bloom_fields()?;
-        let di = md::DisplayInputs::load_at_with_bloom(&args.root, (super::extent::ext()[0], super::extent::ext()[1]), display_bloom)?;
+        let display_lut = env.grading_lut()?;
+        let di = md::DisplayInputs::load_at_with_profile(&args.root, (super::extent::ext()[0], super::extent::ext()[1]), display_bloom, &display_lut)?;
         let display = md::MapDisplay::new(device, queue, &dp, &di, display_in)?;
         mark("display", &mut split);
         super::stop::check("Scene::new after display")?; // start
@@ -3953,6 +3954,16 @@ impl Scene {
         super::vis_event::before_update(&mut self.env, self.clock_base.map(|_| clock)); // --vis-event start and test plan (scene clock)
         self.env.set_focus_y(self.unit_at.map(|u| u[1])); // VisualDataBox test at the hero's height
         self.env.update(focus_xz, frame, self.world_dt)?;
+        if let Ok(lut) = self.env.grading_lut() {
+            if let Err(e) = self.display.sync_grading_lut(&queue, &self.args.root, &lut) {
+                self.refusals.refuse("display_grading_lut", &lut, frame, &e);
+            }
+        }
+        if let Ok(bloom) = self.env.bloom_fields() {
+            if let Err(e) = self.display.sync_bloom(&queue, bloom) {
+                self.refusals.refuse("display_bloom", "bloom", frame, &e);
+            }
+        }
         envlap!("env update");
         // house-roof-hide HOOK + Batch 16A systemic wall transparency, floor models, model bounds & data events:
         for l in self.roof.frame(&src.rows, &self.env.inside_target_ids(), self.unit_at.unwrap_or(focus), eye, self.world_dt as f32, &mut self.bound_models, &mut self.bound_casters, &mut self.bound_alpha) {
@@ -5107,6 +5118,7 @@ impl Scene {
             let e = self.env.rows()?; // Clock-blended rows
             let rows = Arc::new(crate::map_foliage::SetterRows { sh: e.sh, day: e.day, exposure: e.exposure });
             let key = self.env.key_world()?; // CB1[3] from the blended key direction, as terrain
+            let wind = self.env.wind_row().ok(); // CB10[55] from the blended biome/box wind
             // B10b site 33: a window whose foliage stage fails is left out of this frame (one line per episode).
             let mut refused_keys: Vec<String> = vec![];
             let mut caster_keys: Vec<String> = if light.is_some() && self.args.foliage_windows == 0 && crate::map_foliage_shadow::casters_all_windows() {
@@ -5124,6 +5136,7 @@ impl Scene {
             for (fi, k) in keys.iter().chain(&undrawn).enumerate() {
                 let w = self.bound_foliage.get_mut(k).unwrap();
                 w.set_receiver(receiver);
+                w.set_wind(wind);
                 let audit_draws = if !fol_rotate { 4 } else if fi == fol_audit_pick { 1 } else { 0 };
                 if let Err(e) = w.stage_keyed_audited(&queue, &rows, key, frame, f, audit_draws) {
                     self.refusals.refuse("foliage_stage", k, frame, &e);

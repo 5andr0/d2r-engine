@@ -49,7 +49,12 @@ fn environment_banks_from_original_data() {
     let day = env.bank(&original, &f).unwrap();
     let d = differing(&day, &canonical);
     let darkness = CHARACTER_DARKNESS_AT..CHARACTER_DARKNESS_AT + 4;
-    assert!(d.iter().all(|i| (DIRECTION_AT..DIRECTION_AT + 16).contains(i) || darkness.contains(i)), "mid-day differs only in the direction row and CB10[49].x: {d:?}");
+    let wind_vs = WIND_VS_AT..WIND_VS_AT + 16;
+    let wind_ps = WIND_PS_AT..WIND_PS_AT + 16;
+    assert!(
+        d.iter().all(|i| (DIRECTION_AT..DIRECTION_AT + 16).contains(i) || darkness.contains(i) || wind_vs.contains(i) || wind_ps.contains(i)),
+        "mid-day differs only in the direction row, CB10[49].x, and CB10[55] wind: {d:?}"
+    );
     // 910 item 5: CB10[49].x = day characterShadowDarkness 0.9 (canonical/native bank: 0).
     assert_eq!(f32::from_le_bytes(day[darkness.clone()].try_into().unwrap()), 0.9);
     assert_eq!(canonical[darkness.clone()], [0; 4]);

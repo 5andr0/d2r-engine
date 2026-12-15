@@ -194,6 +194,9 @@ pub struct VisualProfile {
     pub character_shadow_orientation: Option<[f64; 4]>,
     pub grading_lut: String,
     pub bloom: [f32; 4],
+    /// Authored windDirection (unnormalised XYZ) and windScale from VisualDataComponent.
+    pub wind_direction: [f32; 3],
+    pub wind_scale: f32,
     /// Fog/depth-fog/height-fog values: consumed by no terrain PS register
     /// (ps_terrain 6bf62d4e has no fog input); reported for the fog/post owner.
     pub fog: serde_json::Value,
@@ -251,6 +254,10 @@ impl VisualProfile {
             character_shadow_orientation: serde_json::from_value::<Q4>(c["characterShadowOrientation"].clone()).ok().map(|q| [q.x, q.y, q.z, q.w]),
             grading_lut: c["gradingLutFile"].as_str().unwrap_or_default().into(),
             bloom: [f("bloomCutoff")?, f("bloomIntensity")?, f("bloomSoftness")?, f("bloomSoftnessMultiplier")?],
+            wind_direction: serde_json::from_value::<V3>(c["windDirection"].clone())
+                .map(|w| [w.x as f32, w.y as f32, w.z as f32])
+                .unwrap_or([1.0, 0.0, 0.0]),
+            wind_scale: c["windScale"].as_f64().map(|x| x as f32).unwrap_or(0.5),
             fog: serde_json::Value::Object(fog),
             lights,
         })
@@ -1330,11 +1337,25 @@ pub struct Blended {
     /// KeyLightShadowPitchDeg, never box-weighted (outdoor weights wB; 910 item 5 "never box-weighted: key
     /// shadow pitch"), the frame value = this value * pi/180 (910 item 5, STATIC). Weighted sum of the scalar.
     pub key_light_shadow_pitch_deg: f32,
+    /// Blended windDirection and windScale (always box-weighted, wA -> CB10[55]).
+    pub wind_direction: [f32; 3],
+    pub wind_scale: f32,
 }
 impl Blended {
     pub fn key_world_direction(&self) -> [f64; 3] {
         DirectionalLight { entity: String::new(), color: [0.; 3], power: 0., diffuse: 0., specular: 0., light_mask: 0, shadow_caster: false, orientation: self.key_orientation }
             .world_direction()
+    }
+    /// CB10[55] weather wind row (normalised windDirection.xyz, windScale), matching the frame writer.
+    pub fn wind_row(&self) -> [f32; 4] {
+        let [x, y, z] = self.wind_direction;
+        let len2 = x * x + y * y + z * z;
+        if len2 > f32::EPSILON && len2.is_finite() {
+            let inv = 1.0f32 / len2.sqrt();
+            [x * inv, y * inv, z * inv, self.wind_scale]
+        } else {
+            [1.0, 0.0, 0.0, 0.0]
+        }
     }
 }
 /// Visual-box flags that select per field between wA (box included) and wB
@@ -1360,6 +1381,7 @@ pub fn blend(profiles: &BTreeMap<String, VisualProfile>, ctx: &[Context], flags:
     let (mut bright, mut points) = (0f64, [0f64; 4]);
     let mut cso = Some([0f64; 4]);
     let mut pitch = 0f64;
+    let (mut wind_dir, mut wind_scale) = ([0f64; 3], 0f64);
     for c in ctx {
         let p = get(&c.profile)?;
         let k = p.key_light()?;
@@ -1385,6 +1407,10 @@ pub fn blend(profiles: &BTreeMap<String, VisualProfile>, ctx: &[Context], flags:
             q[i] += c.w_b * k.orientation[i];
         }
         pitch += c.w_b * p.key_light_shadow_pitch_deg as f64;
+        for i in 0..3 {
+            wind_dir[i] += c.w_a * p.wind_direction[i] as f64;
+        }
+        wind_scale += c.w_a * p.wind_scale as f64;
         if c.w_b != 0. {
             cso = match (cso, p.character_shadow_orientation) {
                 (Some(a), Some(o)) => Some(std::array::from_fn(|i| a[i] + c.w_b * o[i])),
@@ -1411,6 +1437,8 @@ pub fn blend(profiles: &BTreeMap<String, VisualProfile>, ctx: &[Context], flags:
         character_contrast_points: points.map(|v| v as f32),
         character_shadow_orientation: cso,
         key_light_shadow_pitch_deg: pitch as f32,
+        wind_direction: wind_dir.map(|v| v as f32),
+        wind_scale: wind_scale as f32,
     })
 }
 /// Frame exposure scalar .18/((2^EV*10)/65), copied to frame-block float 0 = CB10[0].x. f32 order.

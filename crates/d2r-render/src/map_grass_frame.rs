@@ -249,6 +249,8 @@ pub struct FrameWindow {
     /// Its grass atlas and lighting base views (the draw set when it holds the player's cell).
     pub atlas: wgpu::Texture,
     pub base: Vec<(u32, wgpu::TextureView)>,
+    /// Authored CB11 grass layer table for this window's biome (replaces the initial window template on biome switch).
+    pub grass_cb11: Arc<[u8]>,
     #[cfg(feature = "map-scene")]
     pub biome: String,
     #[cfg(feature = "map-scene")]
@@ -436,7 +438,7 @@ impl FrameGrass {
         let mut clutter_sources = std::collections::BTreeMap::new();
         #[cfg(feature = "map-scene")]
         let mut host_clutter = None;
-        let (copied, missing, host_key, town_density) = {
+        let (copied, missing, host_key, host_cb11, town_density) = {
             let mut all_town = true;
             let windows = self.windows.lock().map_err(|_| bad("windows poisoned"))?;
             let [copied, missing] = self.ring.update(encoder, origin, |c| {
@@ -472,13 +474,17 @@ impl FrameGrass {
             if let Ok(mut hk) = self.host_key.lock() {
                 hk.clone_from(&host_key);
             }
+            let host_cb11 = host_key.as_ref().map(|k| windows[k].grass_cb11.clone());
             let host_rows = host_key.as_ref().and_then(|k| windows[k].town_density.as_ref());
             let rows = super::town_grass_density::frame_rows(all_town, host_rows);
-            (copied, missing, host_key, rows)
+            (copied, missing, host_key, host_cb11, rows)
         };
         let fw = |at: usize| f32::from_le_bytes(bank[at..at + 4].try_into().unwrap());
         let r3 = 3 * ROOT;
         let mut cbs = frame_constants(&self.template, origin, term)?;
+        if let Some(cb11) = host_cb11.as_deref() {
+            apply_host_cb11(&mut cbs[2], cb11);
+        }
         if let Some(rows) = town_density {
             rows.write(&mut cbs[2])?;
         }
@@ -515,9 +521,10 @@ impl FrameGrass {
                 None => *clutter = None,
             }
         }
+        let live_wind = live_wind_from_bank(bank, self.wind);
         pl::apply_reference_setters(
             &mut cbs,
-            &pl::ReferenceSetters { world_view_projection: std::array::from_fn(|i| fw(r3 + 336 + 4 * i)), eye_object: [fw(r3 + 144 + 48), fw(r3 + 144 + 52), fw(r3 + 144 + 56)], wind: Some((self.wind, seconds)) },
+            &pl::ReferenceSetters { world_view_projection: std::array::from_fn(|i| fw(r3 + 336 + 4 * i)), eye_object: [fw(r3 + 144 + 48), fw(r3 + 144 + 52), fw(r3 + 144 + 56)], wind: Some((live_wind, seconds)) },
         )
         .map_err(bad)?;
         // grassref hook: placement in the game's world frame (grass_frame.rs).
@@ -597,6 +604,34 @@ impl FrameGrass {
         }
         Ok(())
     }
+}
+
+/// Replace the frame's grass layer table (CB11) with the active host window's authored biome table.
+pub(super) fn apply_host_cb11(dst: &mut [u8], host_cb11: &[u8]) {
+    if dst.len() == host_cb11.len() {
+        dst.copy_from_slice(host_cb11);
+    }
+}
+
+/// Combine the live blended `CB10[55]` wind row from `bank` with `fallback[4..8]` (`CB10[57]`),
+/// keeping `fallback` when `bank` carries no valid wind vector.
+pub(super) fn live_wind_from_bank(bank: &[u8], fallback: [f32; 8]) -> [f32; 8] {
+    let at = 10 * ROOT + 55 * 16;
+    if bank.len() < at + 16 {
+        return fallback;
+    }
+    let mut out = fallback;
+    for i in 0..4 {
+        let v = f32::from_le_bytes(bank[at + i * 4..at + i * 4 + 4].try_into().unwrap());
+        if !v.is_finite() {
+            return fallback;
+        }
+        out[i] = v;
+    }
+    if out[0] == 0.0 && out[1] == 0.0 && out[2] == 0.0 {
+        return fallback;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1012,5 +1047,28 @@ mod ab_tests {
         std::fs::write(out.join(format!("b2ab-{key}.json")), serde_json::to_vec_pretty(&report).unwrap()).unwrap();
         assert_eq!(cb_diff_rows.into_iter().collect::<Vec<_>>(), vec!["cb0[3]".to_string()], "frame CBs differ from the packet only in CB10[3] (ring origin)");
         assert_eq!((ring_bad_aligned, ring_bad_nonaligned), (0, 0), "frame ring blocks");
+    }
+
+    #[test]
+    fn host_cb11_and_live_bank_wind_override_initial_template() {
+        let mut dst = vec![1u8; 256];
+        let host = vec![7u8; 256];
+        apply_host_cb11(&mut dst, &host);
+        assert_eq!(dst, host);
+
+        let fallback = [1.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.3, 1.3];
+        let mut bank = vec![0u8; 28 * ROOT];
+        // Zeroed bank falls back cleanly.
+        assert_eq!(live_wind_from_bank(&bank, fallback), fallback);
+        // Live wind row in CB10[55] overrides wind[0..4] while preserving CB10[57].
+        let live = [0.0f32, 0.0, -1.0, 1.5];
+        let at = 10 * ROOT + 55 * 16;
+        for (i, v) in live.iter().enumerate() {
+            bank[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(live_wind_from_bank(&bank, fallback), [0.0, 0.0, -1.0, 1.5, 1.0, 1.0, 1.3, 1.3]);
+        // Calm indoor wind (scale 0.0 with valid unit direction) is preserved rather than replaced.
+        bank[at + 12..at + 16].copy_from_slice(&0.0f32.to_le_bytes());
+        assert_eq!(live_wind_from_bank(&bank, fallback), [0.0, 0.0, -1.0, 0.0, 1.0, 1.0, 1.3, 1.3]);
     }
 }

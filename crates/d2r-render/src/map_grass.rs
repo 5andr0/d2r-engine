@@ -579,6 +579,7 @@ impl GrassWindow {
             };
             let cells = cb10_47_origin(&consts[0]).map(|v| (v / frame_grass::CELL).round() as i32);
             f.register(source.key(), frame_grass::FrameWindow { cells, ring, town_density: facts.town_density.clone(), atlas: atlas.clone(), base: gd::uploaded_base_views(uploaded, source).map_err(bad)?,
+                grass_cb11: facts.inputs.constants[2].clone(),
                 #[cfg(feature = "map-scene")]
                 biome: facts.biome.clone(),
                 #[cfg(feature = "map-scene")]
@@ -653,9 +654,10 @@ impl GrassWindow {
         let fw = |at: usize| f32::from_le_bytes(bank[at..at + 4].try_into().unwrap());
         let r3 = 3 * 1536;
         let mut cbs = self.consts.clone();
+        let live_wind = frame_grass::live_wind_from_bank(bank, self.wind);
         pl::apply_reference_setters(
             &mut cbs,
-            &pl::ReferenceSetters { world_view_projection: std::array::from_fn(|i| fw(r3 + 336 + 4 * i)), eye_object: [fw(r3 + 144 + 48), fw(r3 + 144 + 52), fw(r3 + 144 + 56)], wind: Some((self.wind, seconds)) },
+            &pl::ReferenceSetters { world_view_projection: std::array::from_fn(|i| fw(r3 + 336 + 4 * i)), eye_object: [fw(r3 + 144 + 48), fw(r3 + 144 + 52), fw(r3 + 144 + 56)], wind: Some((live_wind, seconds)) },
         )
         .map_err(bad)?;
         self.placement.write_constants(queue, &cbs).map_err(bad)?;

@@ -41,13 +41,18 @@ pub const DIRECTION_AT: usize = CB1_PS + 48;
 pub const FLAGS_AT: usize = 16 * 1536 + 320;
 /// PS CB10[49].x = characterShadowDarkness (910 item 5; read by the shadow receiver).
 pub const CHARACTER_DARKNESS_AT: usize = 24 * 1536 + 49 * 16;
-/// Byte ranges this module may change relative to the 878 canonical setter.
-pub const ENVIRONMENT_RANGES: [std::ops::Range<usize>; 5] = [
+/// VS/PS CB10[55] = weather wind (normalised windDirection.xyz, windScale).
+pub const WIND_VS_AT: usize = 10 * 1536 + 55 * 16;
+pub const WIND_PS_AT: usize = 24 * 1536 + 55 * 16;
+/// Byte ranges this module may change relative to the canonical setter.
+pub const ENVIRONMENT_RANGES: [std::ops::Range<usize>; 7] = [
     CB0_PS..CB0_PS + 160,
     CB1_PS..CB1_PS + 64,
     10 * 1536..10 * 1536 + 4,
     24 * 1536..24 * 1536 + 4,
     CHARACTER_DARKNESS_AT..CHARACTER_DARKNESS_AT + 4,
+    WIND_VS_AT..WIND_VS_AT + 16,
+    WIND_PS_AT..WIND_PS_AT + 16,
 ];
 pub const STREAMED_ASSEMBLY: &str = "artifacts/blood-moor-endless151/pipeline17/region-5/assembly.json";
 pub const EXTRACTED_DATA: &str = ".local/extracted";
@@ -155,6 +160,16 @@ pub fn view_direction(world: [f32; 3], frame: &AuthoredFrame) -> [f32; 4] {
 pub fn patch_character_darkness(bank: &mut [u8], darkness: f32) -> Result<()> {
     need(bank.len() == BANK_BYTES && darkness.is_finite(), "whole bank and finite character shadow darkness")?;
     bank[CHARACTER_DARKNESS_AT..CHARACTER_DARKNESS_AT + 4].copy_from_slice(&darkness.to_le_bytes());
+    Ok(())
+}
+/// VS/PS CB10[55] = the blended weather wind row (normalised windDirection.xyz, windScale).
+pub fn patch_wind(bank: &mut [u8], wind: [f32; 4]) -> Result<()> {
+    need(bank.len() == BANK_BYTES && wind.iter().all(|v| v.is_finite()), "whole bank and finite wind row")?;
+    for at in [WIND_VS_AT, WIND_PS_AT] {
+        for (k, v) in wind.iter().enumerate() {
+            bank[at + k * 4..at + k * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
     Ok(())
 }
 /// PS CB1 rows of one directional set (10 rows): row 0 =
@@ -293,7 +308,8 @@ impl MapEnvironment {
         self.clock.advance(dt);
         self.vis_event.step(dt);
         let area = self.index.resolve(focus_xz[0], focus_xz[1]);
-        // Room biome switch: hard swap of all six profiles.
+        // Room biome switch: hard swap of all six profiles and the biome SH3 ambient table.
+        let biome_changed = self.biome.as_deref() != Some(area.biome.as_str());
         self.biome = Some(area.biome.clone());
         let biome = self.data.biomes.get(&area.biome).ok_or_else(|| bad("active biome not loaded"))?;
         let (cycle, _) = self.clock.cycle();
@@ -319,7 +335,7 @@ impl MapEnvironment {
             blended.key_diffuse *= key_scale;
             blended.key_specular *= key_scale;
         }
-        let changed = self.blended.as_ref() != Some(&blended) || NOIBL_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed); // Noibl
+        let changed = biome_changed || self.blended.as_ref() != Some(&blended) || NOIBL_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed); // Noibl
         if changed {
             self.rows = Some(setter_rows(&blended, biome)?);
             self.key_world = blended.key_world_direction().map(|v| v as f32);
@@ -452,6 +468,10 @@ impl MapEnvironment {
     fn darkness(&self) -> Result<f32> {
         Ok(self.blended.as_ref().ok_or_else(|| bad("update() before staging"))?.character_shadow_darkness)
     }
+    /// Blended weather wind row (`CB10[55]`: normalised `windDirection.xyz`, `windScale`) of the last `update()`.
+    pub fn wind_row(&self) -> Result<[f32; 4]> {
+        Ok(self.blended.as_ref().ok_or_else(|| bad("update() before staging"))?.wind_row())
+    }
     /// Clock-blended setter rows (SH, day profile, exposure). Hosts that run the
     /// canonical setter themselves (foliage) take these; the setter writes the key
     /// direction CB1[3] from its own fixed world vector, not from day row 4.
@@ -486,44 +506,47 @@ impl MapEnvironment {
         need(flags & 0x10000 == 0 && (flags & 2 != 0) == unit, "bank flags: bit16 off, unit light as requested (terrain ON 878d)")?;
         patch_direction(&mut b, view_direction(self.key_world, frame))?;
         patch_character_darkness(&mut b, self.darkness()?)?;
+        patch_wind(&mut b, self.wind_row()?)?;
         Ok(b)
     }
     pub fn stage(&self, w: &TerrainWindow, frame: &AuthoredFrame, ring: &mut BankRing) -> Result<u32> {
         let mut b = w.current_bank(frame, self.rows()?)?;
         patch_direction(&mut b, view_direction(self.key_world, frame))?;
         patch_character_darkness(&mut b, self.darkness()?)?;
+        patch_wind(&mut b, self.wind_row()?)?;
         ring.stage(&b)
     }
+    fn active_biome(&self) -> Result<&Biome> {
+        let path = self.biome.as_deref().unwrap_or(&self.index.level_biome);
+        self.data.biomes.get(path).ok_or_else(|| bad("active biome not loaded"))
+    }
     /// The visual-profile bloom fields (bloomCutoff, bloomIntensity, bloomSoftness,
-    /// bloomSoftnessMultiplier) of the level biome at the current clock. The blend rule for bloom
-    /// is UNRESOLVED; the dominant time-of-day profile is used, and a warning is printed when the
-    /// blended profiles disagree (all six Act I outdoor profiles carry 1, 1, 0, 1).
+    /// bloomSoftnessMultiplier) of the active biome, visual boxes, and visual event.
+    /// Bloom is box-weighted (`w_a`); the dominant context selects the fields when profiles disagree.
     pub fn bloom_fields(&self) -> Result<[f32; 4]> {
-        let biome = self.data.biomes.get(&self.index.level_biome).ok_or_else(|| bad("level biome not loaded"))?;
-        let (cycle, frac) = self.clock.cycle();
-        let ctx = env::time_of_day_contexts(biome, &env::time_of_day_weights(cycle, frac)).map_err(envr)?;
+        let biome = self.active_biome()?;
+        let (_, ctx, _, _) = self.contexts(biome)?;
         let mut fields = Vec::new();
         for c in &ctx {
             let p = self.data.profiles.get(&c.profile).ok_or_else(|| bad(format!("profile {} not loaded", c.profile)))?;
-            fields.push((c.w_b, p.bloom));
+            fields.push((c.w_a, p.bloom));
         }
-        let dominant = fields.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1).ok_or_else(|| bad("no time-of-day profile"))?;
-        if fields.iter().any(|f| f.1 != dominant) {
-            eprintln!("consts: bloom fields differ across the blended profiles {fields:?}; using the dominant {dominant:?} (bloom blend rule unresolved)");
-        }
+        let dominant = fields.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1).ok_or_else(|| bad("no visual context"))?;
         Ok(dominant)
     }
-    /// The dominant time-of-day visual profile's `gradingLutFile` path (or `default.dds` when unset).
+    /// The dominant active visual profile's `gradingLutFile` path (or `default.dds` when unset).
+    /// Respects the active biome, visual events, and `enableGradingLutFile` on the active visual box.
     pub fn grading_lut(&self) -> Result<String> {
-        let biome = self.data.biomes.get(&self.index.level_biome).ok_or_else(|| bad("level biome not loaded"))?;
-        let (cycle, frac) = self.clock.cycle();
-        let ctx = env::time_of_day_contexts(biome, &env::time_of_day_weights(cycle, frac)).map_err(envr)?;
+        let biome = self.active_biome()?;
+        let (_, ctx, _, _) = self.contexts(biome)?;
+        let use_box_lut = self.active_box().map_or(true, |b| *b.flags.get("enableGradingLutFile").unwrap_or(&false));
         let mut luts = Vec::new();
         for c in &ctx {
             let p = self.data.profiles.get(&c.profile).ok_or_else(|| bad(format!("profile {} not loaded", c.profile)))?;
-            luts.push((c.w_b, p.grading_lut.as_str()));
+            let w = if use_box_lut { c.w_a } else { c.w_b };
+            luts.push((w, p.grading_lut.as_str()));
         }
-        let dominant = luts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1).ok_or_else(|| bad("no time-of-day profile"))?;
+        let dominant = luts.iter().max_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1).ok_or_else(|| bad("no visual context"))?;
         if dominant.trim().is_empty() {
             Ok("data/hd/env/lut/default.dds".into())
         } else {
@@ -886,6 +909,8 @@ mod generated_tests {
             character_shadow_orientation: None,
             grading_lut: lut.into(),
             bloom,
+            wind_direction: [1.0, 0.0, 0.0],
+            wind_scale: 0.5,
             fog: serde_json::Value::Null,
             lights: vec![],
         };
@@ -923,5 +948,150 @@ mod generated_tests {
             b.visual_profiles = vec![empty_lut.to_owned(); 6];
         }
         assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/default.dds");
+    }
+
+    fn key_light_fixture() -> env::DirectionalLight {
+        env::DirectionalLight {
+            entity: "global_key_light".into(),
+            color: [1.0, 0.9, 0.8],
+            power: 10.0,
+            diffuse: 1.0,
+            specular: 1.0,
+            light_mask: 1,
+            shadow_caster: true,
+            orientation: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    fn profile_fixture(path: &str, lut: &str, bloom: [f32; 4], wind_direction: [f32; 3], wind_scale: f32) -> env::VisualProfile {
+        env::VisualProfile {
+            path: path.into(),
+            sha256: String::new(),
+            exposure_value: 4.0,
+            ibl_intensity: 0.5,
+            key_light_shadow_pitch_deg: 45.0,
+            character_shadow_darkness: 0.5,
+            character_brightness_factor: 0.0,
+            character_contrast_points: [0.25, 0.25, 0.75, 0.99],
+            character_shadow_orientation: None,
+            grading_lut: lut.into(),
+            bloom,
+            wind_direction,
+            wind_scale,
+            fog: serde_json::Value::Null,
+            lights: vec![key_light_fixture()],
+        }
+    }
+
+    #[test]
+    fn biome_switch_with_shared_vis_profiles_rebuilds_sh_rows() {
+        let mut index = piece(0, 0).area.clone();
+        index.level_biome = "data/hd/env/biome/act3_jungle.json".into();
+        index.preset_biome.insert("p_kurast".into(), "data/hd/env/biome/act3_kurast.json".into());
+        index.cells.insert((1, 0), "p_kurast".into());
+        let shared = "data/hd/env/vis/act3_docktown_day.json";
+        let jungle = Biome {
+            path: "data/hd/env/biome/act3_jungle.json".into(),
+            sha256: String::new(),
+            name: "jungle".into(),
+            visual_profiles: vec![shared.into(); 6],
+            cubemap: String::new(),
+            sh3: String::new(),
+            sh3_sha256: String::new(),
+            sh: [[0.25, 0.5, 0.75]; 9],
+        };
+        let kurast = Biome {
+            path: "data/hd/env/biome/act3_kurast.json".into(),
+            sha256: String::new(),
+            name: "kurast".into(),
+            visual_profiles: vec![shared.into(); 6],
+            cubemap: String::new(),
+            sh3: String::new(),
+            sh3_sha256: String::new(),
+            sh: [[1.25, 1.5, 1.75]; 9],
+        };
+        let data = EnvironmentData {
+            biomes: [(jungle.path.clone(), jungle), (kurast.path.clone(), kurast)].into(),
+            profiles: [(shared.into(), profile_fixture(shared, "data/hd/env/lut/act3_kurast_day_1.act3_day.dds", [1.0, 1.0, 0.0, 1.0], [0.5, 0.0, 1.0], 0.5))].into(),
+        };
+        let mut environment = MapEnvironment::from_parts(data, index, ClockStart::At(TimeOfDay::Day, 0.5));
+        assert!(environment.update([10.0, 10.0], 0, 0.0).unwrap());
+        let sh_jungle = environment.rows().unwrap().sh;
+        // Crossing into a biome with identical vis profiles must still rebuild SH3 rows.
+        assert!(environment.update([90.0, 10.0], 1, 0.0).unwrap());
+        let sh_kurast = environment.rows().unwrap().sh;
+        assert_ne!(sh_jungle, sh_kurast);
+        assert_eq!(f32::from_le_bytes(sh_kurast[0..4].try_into().unwrap()), 1.25);
+    }
+
+    #[test]
+    fn grading_lut_bloom_and_wind_follow_active_biome_and_boxes() {
+        let mut index = piece(0, 2).area.clone();
+        index.level_biome = "data/hd/env/biome/act2_town.json".into();
+        index.preset_biome.insert("p_summit".into(), "data/hd/env/biome/expansion_mountaintop.json".into());
+        index.cells.insert((3, 0), "p_summit".into());
+        // Box 0: interior with enableGradingLutFile = true and calm wind.
+        index.visual_boxes[0].min = [0.0, -10.0, 0.0];
+        index.visual_boxes[0].max = [40.0, 10.0, 40.0];
+        index.visual_boxes[0].filename = "data/hd/env/vis/act2_town_interior_vis.json".into();
+        index.visual_boxes[0].flags.insert("enableGradingLutFile".into(), true);
+        // Box 1: interior with enableGradingLutFile = false and opposite wind.
+        index.visual_boxes[1].min = [100.0, -10.0, 0.0];
+        index.visual_boxes[1].max = [140.0, 10.0, 40.0];
+        index.visual_boxes[1].filename = "data/hd/env/vis/box_no_lut.json".into();
+        index.visual_boxes[1].flags.insert("enableGradingLutFile".into(), false);
+
+        let town_vis = "data/hd/env/vis/act2_town_day.json";
+        let summit_vis = "data/hd/env/vis/expansion_mountaintop_day.json";
+        let box_lut_vis = "data/hd/env/vis/act2_town_interior_vis.json";
+        let box_no_lut_vis = "data/hd/env/vis/box_no_lut.json";
+        let make_biome = |path: &str, vis: &str| Biome {
+            path: path.into(),
+            sha256: String::new(),
+            name: path.into(),
+            visual_profiles: vec![vis.into(); 6],
+            cubemap: String::new(),
+            sh3: String::new(),
+            sh3_sha256: String::new(),
+            sh: [[0.5; 3]; 9],
+        };
+        let data = EnvironmentData {
+            biomes: [
+                ("data/hd/env/biome/act2_town.json".into(), make_biome("data/hd/env/biome/act2_town.json", town_vis)),
+                ("data/hd/env/biome/expansion_mountaintop.json".into(), make_biome("data/hd/env/biome/expansion_mountaintop.json", summit_vis)),
+            ]
+            .into(),
+            profiles: [
+                (town_vis.into(), profile_fixture(town_vis, "data/hd/env/lut/default.dds", [1.0, 1.0, 0.0, 1.0], [0.0, 0.0, -1.0], 0.5)),
+                (summit_vis.into(), profile_fixture(summit_vis, "data/hd/env/lut/act3_kurast_day_1.act3_day.dds", [0.7, 1.5, 0.5, 1.0], [1.0, 0.0, 0.0], 1.5)),
+                (box_lut_vis.into(), profile_fixture(box_lut_vis, "data/hd/env/lut/act2/lut_act2_town01.dds", [0.9, 1.2, 0.2, 1.0], [1.0, 0.0, 0.0], 0.0)),
+                (box_no_lut_vis.into(), profile_fixture(box_no_lut_vis, "data/hd/env/lut/ignored.dds", [0.8, 0.8, 0.0, 1.0], [0.0, 0.0, 1.0], 0.5)),
+            ]
+            .into(),
+        };
+        let mut environment = MapEnvironment::from_parts(data, index, ClockStart::At(TimeOfDay::Day, 0.5));
+        // Outside boxes in town biome.
+        environment.update([60.0, 10.0], 0, 0.0).unwrap();
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/default.dds");
+        assert_eq!(environment.wind_row().unwrap(), [0.0, 0.0, -1.0, 0.5]);
+
+        // Inside box 0 (enableGradingLutFile = true): LUT switches, bloom switches, calm wind scale 0.0.
+        environment.update([20.0, 20.0], 1, 1.0).unwrap();
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/act2/lut_act2_town01.dds");
+        assert_eq!(environment.bloom_fields().unwrap(), [0.9, 1.2, 0.2, 1.0]);
+        assert_eq!(environment.wind_row().unwrap(), [1.0, 0.0, 0.0, 0.0]);
+
+        // Inside box 1 halfway through fade: opposite wind vectors cancel safely to finite fallback;
+        // enableGradingLutFile = false keeps the outdoor LUT.
+        environment.update([60.0, 10.0], 2, 1.0).unwrap(); // fade box 0 back out
+        environment.update([120.0, 20.0], 3, 0.25).unwrap(); // w_a = 0.5 for box 1, 0.5 for town
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/default.dds");
+        assert_eq!(environment.wind_row().unwrap(), [1.0, 0.0, 0.0, 0.0]);
+
+        // Crossing into summit biome (cell 3,0 = x 240..320) updates LUT, bloom, and 1.5x wind.
+        environment.update([260.0, 20.0], 4, 1.0).unwrap();
+        assert_eq!(environment.grading_lut().unwrap(), "data/hd/env/lut/act3_kurast_day_1.act3_day.dds");
+        assert_eq!(environment.bloom_fields().unwrap(), [0.7, 1.5, 0.5, 1.0]);
+        assert_eq!(environment.wind_row().unwrap(), [1.0, 0.0, 0.0, 1.5]);
     }
 }

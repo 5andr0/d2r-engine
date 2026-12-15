@@ -186,10 +186,11 @@ impl Scene {
         };
         sr::check_output_extent(render)?;
         let root = self.args.root.clone();
-        let bloom = self.display_bloom;
+        let bloom = self.env.bloom_fields().unwrap_or(self.display_bloom);
+        let lut = self.env.grading_lut().unwrap_or_else(|_| "data/hd/env/lut/default.dds".into());
         let job = thread::Builder::new().name("906 extent inputs (live resize)".into()).spawn(move || {
             let [w, h] = request.output;
-            let display = md::DisplayInputs::load_at_with_bloom(&root, (w, h), bloom).map_err(|e| e.to_string())?;
+            let display = md::DisplayInputs::load_at_with_profile(&root, (w, h), bloom, &lut).map_err(|e| e.to_string())?;
             let reflections = refl::ReflectionPrograms::prepare_at(&root, render).map_err(|e| e.to_string())?;
             let smaa = if request.aa == AaMode::Off {
                 None

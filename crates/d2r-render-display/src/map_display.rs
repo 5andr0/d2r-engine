@@ -421,6 +421,8 @@ impl DisplayPrograms {
 /// Original CPU inputs: grading volume, bloom plan and every constant view.
 pub struct DisplayInputs {
     pub grading: Vec<u8>,
+    /// Normalized path of the 65^3 grading volume loaded into `grading`.
+    pub grading_path: String,
     pub plan: display::SourceDisplayPlan,
     /// fullscreen 256 B, LUT 1280 B, then thirteen 256 B bloom views
     /// (same cohort order as `CpuDisplayAssets::constants`).
@@ -456,8 +458,11 @@ impl DisplayInputs {
         Self::load_with_base_and_grading(repo, extent, base, "data/hd/env/lut/default.dds")
     }
     fn load_with_base_and_grading(repo: &Path, extent: (u32, u32), base: &[u8], grading_lut: &str) -> Result<Self> {
-        let bytes = d2r_assets::gamefiles::read_under(&repo.join("artifacts/synchronous-chain/display03/source"), grading_lut)?;
-        let grading = if norm_lut_path(grading_lut) == DEFAULT_GRADING_LUT {
+        let norm = norm_lut_path(grading_lut);
+        let requested = if grading_lut.trim().is_empty() { DEFAULT_GRADING_LUT } else { grading_lut };
+        let bytes = d2r_assets::gamefiles::read_under(&repo.join(".local/extracted"), requested)
+            .or_else(|_| d2r_assets::gamefiles::read_under(&repo.join("artifacts/synchronous-chain/display03/source"), requested))?;
+        let grading = if norm == DEFAULT_GRADING_LUT {
             display::grading_image(&bytes)?
         } else {
             display::grading_volume_image(&bytes)?
@@ -469,7 +474,7 @@ impl DisplayInputs {
             vignette.source_view_format()? == d2r_assets::texture::SourceViewFormat::Rgba8Unorm && vignette.mips.len() == 1,
             "original vignette.texture: RGBA8_UNORM, one level",
         )?;
-        Ok(Self { grading, constants: constants(&plan)?, plan, quad: quad_bytes(), vignette })
+        Ok(Self { grading, grading_path: norm, constants: constants(&plan)?, plan, quad: quad_bytes(), vignette })
     }
 }
 /// Exact constant cohort the scene host binds (`CpuDisplayAssets::allocate`).
@@ -1087,7 +1092,7 @@ impl MapDisplay {
             f32::from_le_bytes(inputs.plan.bloom[0].source_cb32[i * 4..i * 4 + 4].try_into().unwrap())
         });
         let mut grading_cache = std::collections::HashMap::new();
-        grading_cache.insert(DEFAULT_GRADING_LUT.to_owned(), inputs.grading.clone());
+        grading_cache.insert(inputs.grading_path.clone(), inputs.grading.clone());
         Ok(Self {
             compute,
             compute_groups,
@@ -1113,7 +1118,7 @@ impl MapDisplay {
             calibration_sync,
             frame_presentation,
             _grading: grading,
-            grading_path: DEFAULT_GRADING_LUT.to_owned(),
+            grading_path: inputs.grading_path.clone(),
             grading_cache,
             bloom_fields,
             plan: inputs.plan.clone(),
