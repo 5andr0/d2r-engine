@@ -186,6 +186,8 @@ struct Kind {
     part_timed: Vec<Option<crate::object_pick::SpecialTimedLayers>>,
     /// ancients-fx 1211: the part that carries the skeleton (`entity_torso`, else part 0).
     torso_idx: usize,
+    /// Per-mode `AnimateMaterialProperty` tracks from `animation/combined.timelines` (e.g. statue dissolves).
+    material_tracks: Option<crate::object_pick::ObjectMaterialTracks>,
 }
 
 /// Bank windows of each kind's ring for the client host (HOST POLICY sizing: one window per staged instance part; a
@@ -696,6 +698,10 @@ fn load_kind(definition: &str, source: &mut dyn AssetSource) -> Result<Kind, Str
             }
         }
     }
+    let material_tracks = {
+        let mut read = |p: &str| source.read(p).map(|a| a.bytes().to_vec()).map_err(|e| e.to_string());
+        crate::object_pick::object_material_tracks(definition, def.state_machine.as_deref(), &mut read)
+    };
     let models = match ModelInstances::load_layers(source, &unique, &cloth, &posed, &layers) {
         Ok(m) => m,
         Err(first_err)
@@ -755,6 +761,7 @@ fn load_kind(definition: &str, source: &mut dyn AssetSource) -> Result<Kind, Str
                 doors: door_anim::Doors::default(),
                 part_timed: new_timed,
                 torso_idx,
+                material_tracks,
             });
         }
         Err(e) => return Err(format!("{definition}: {e}")),
@@ -776,6 +783,7 @@ fn load_kind(definition: &str, source: &mut dyn AssetSource) -> Result<Kind, Str
         doors: door_anim::Doors::default(),
         part_timed,
         torso_idx: original_torso_idx,
+        material_tracks,
     })
 }
 
@@ -883,9 +891,27 @@ impl WorldActors for ServerObjects {
                 Vec::new()
             };
             mask_log(&k.def.path, &masks);
+            let material_overrides: Vec<Vec<crate::object_pick::highlight::MaterialOverride>> = match &k.material_tracks {
+                Some(tracks) => k
+                    .owners
+                    .iter()
+                    .map(|&key| {
+                        let live_mode = door_anim::door_mode(key).unwrap_or(0);
+                        let elapsed = k
+                            .doors
+                            .clock(key, now)
+                            .filter(|&(mode, _, _)| mode == u64::from(live_mode))
+                            .map_or(0.0, |(_, since, _)| since);
+                        tracks.sample(live_mode, elapsed)
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
             ring.begin_frame(frame);
-            let staged = door_anim::with_layer_masks(masks, || {
-                door_anim::with_highlight(entry_highlights, || k.models.stage_terrain(s.device, s.queue, s.pipeline, ring, s.bank, s.windows, s.terrain, &k.worlds))
+            let staged = crate::object_pick::highlight::with_material_overrides(material_overrides, || {
+                door_anim::with_layer_masks(masks, || {
+                    door_anim::with_highlight(entry_highlights, || k.models.stage_terrain(s.device, s.queue, s.pipeline, ring, s.bank, s.windows, s.terrain, &k.worlds))
+                })
             });
             ring.flush(s.queue);
             match staged {

@@ -348,15 +348,59 @@ pub fn dither_pair() -> Result<(crate::map_standard::StandardStage, crate::map_s
     Ok((vertex, fragment, receipt))
 }
 
+/// The `ps_models_p` request for an opaque `ALPHA_THRESHOLD` permutation (`2` = secondary
+/// cloud threshold in `cb4[0].y` via `t14`, `3` = primary `cb4[0].x` via `t10.a` plus secondary
+/// `cb4[0].y` via `t14`), resolved from the installed container's symbol table.
+pub fn threshold_key(ps_container: &[u8], alpha_threshold: u8) -> Result<u32> {
+    let val = match alpha_threshold {
+        2 => "2",
+        3 => "3",
+        other => return Err(format!("unsupported opaque alpha threshold mode {other}")),
+    };
+    let meta = d2r_assets::shader_container::ShaderResource::parse(ps_container).map_err(|e| e.0)?;
+    meta.key(&[("ALPHA_THRESHOLD", val)]).map_err(|e| e.0)
+}
+
+/// Translates the opaque threshold pair `vs_models_v#0 + ps_models_p#<key>` for `alpha_threshold`
+/// (`2` or `3`) under the host `variant`'s typed-NULL set, keeping `t14` live.
+#[cfg(feature = "map-traversal")]
+pub fn threshold_program(alpha_threshold: u8, variant: StandardVariant) -> Result<(std::sync::Arc<crate::map_standard::StandardProgram>, u32)> {
+    let game = d2r_assets::gamefiles::active().ok_or("Standard threshold program needs the installed game")?;
+    let raw = |rel: &'static str| game.read(rel).map_err(|e| format!("{rel}: {}", e.0));
+    let ps_container = raw(PS_BIN)?;
+    let key = threshold_key(&ps_container, alpha_threshold)?;
+    let (v, f) = weighted_words(&raw(VS_BIN)?, &ps_container, key, variant)
+        .map_err(|e| format!("ps_models_p#{key} ({variant:?}): {e}"))?;
+    let p = reflected_program_with_threshold(
+        &v,
+        &f,
+        &format!("installed Standard threshold ps_models_p#{key} ({variant:?})"),
+        variant,
+        true,
+    )?;
+    Ok((p, key))
+}
+
 #[cfg(feature = "map-traversal")]
 fn reflected_program(v: &[u8], f: &[u8], source: &str, variant: StandardVariant) -> Result<std::sync::Arc<crate::map_standard::StandardProgram>> {
+    reflected_program_with_threshold(v, f, source, variant, false)
+}
+
+#[cfg(feature = "map-traversal")]
+fn reflected_program_with_threshold(
+    v: &[u8],
+    f: &[u8],
+    source: &str,
+    variant: StandardVariant,
+    allow_t14: bool,
+) -> Result<std::sync::Arc<crate::map_standard::StandardProgram>> {
     use crate::map_standard as sm;
 
     let started = std::time::Instant::now();
     let (vs_sha, ps_sha) = (compiler::sha256(&v), compiler::sha256(&f));
     let vertex = sm::reflect_stage(&v, &vs_sha, v.len() as u64, naga::ShaderStage::Vertex).map_err(|e| format!("Standard VS: {e}"))?;
     let fragment = sm::reflect_stage(&f, &ps_sha, f.len() as u64, naga::ShaderStage::Fragment).map_err(|e| format!("Standard PS: {e}"))?;
-    sm::check_bindings_variant(&vertex, &fragment, variant.shadows(), variant.decals()).map_err(|e| e.to_string())?;
+    sm::check_bindings_variant_ext(&vertex, &fragment, variant.shadows(), variant.decals(), allow_t14).map_err(|e| e.to_string())?;
     let receipt = serde_json::json!({
         "profile": variant.profile(),
         "source": source,

@@ -1179,8 +1179,13 @@ impl Others {
             return 0;
         }
         let mut n = 0;
+        let refuse_corpse = crate::map_actor_shadow::unit_casters::admit_on()
+            && crate::map_actor_shadow::unit_casters::corpse_rule_on();
         for id in &self.staged_units {
             let Some(unit) = self.units.get_mut(id) else { continue };
+            if refuse_corpse && unit.corpse_of.is_some() {
+                continue;
+            }
             let Some((_, a)) = unit.actor.as_mut() else { continue };
             let secondary = match a.fresh_secondary_resync_after_stage(device, targets, frame, focus, view, projection, enabled) {
                 Ok(Some(f)) => f,

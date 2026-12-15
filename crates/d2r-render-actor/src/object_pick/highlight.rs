@@ -74,9 +74,41 @@ pub fn highlight_bank(bank: &mut [u8], scalar: f32) {
     cb[324..328].copy_from_slice(&0_f32.to_le_bytes());
 }
 
+/// One sampled `AnimateMaterialProperty` override for a single staged object entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MaterialOverride {
+    pub sub_mesh: String,
+    pub group_index: u32,
+    pub property: u32,
+    pub value: f32,
+}
+
 thread_local! {
     static HIGHLIGHT: RefCell<Vec<bool>> = const { RefCell::new(Vec::new()) };
     static LAYER_MASKS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+    static MATERIAL_OVERRIDES: RefCell<Vec<Vec<MaterialOverride>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs a host's stage call with per-entry `AnimateMaterialProperty` overrides sampled from each
+/// instance's mode clock.
+pub fn with_material_overrides<R>(overrides: Vec<Vec<MaterialOverride>>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Vec<Vec<MaterialOverride>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MATERIAL_OVERRIDES.with(|slot| { slot.replace(std::mem::take(&mut self.0)); });
+        }
+    }
+    let _restore = Restore(MATERIAL_OVERRIDES.with(|slot| slot.replace(overrides)));
+    f()
+}
+
+/// Runs `f` with the sampled material overrides for world entry `j` of the running stage call.
+pub fn with_entry_material_overrides<R>(j: usize, f: impl FnOnce(&[MaterialOverride]) -> R) -> R {
+    MATERIAL_OVERRIDES.with(|slot| {
+        let borrow = slot.borrow();
+        let slice = borrow.get(j).map_or(&[][..], Vec::as_slice);
+        f(slice)
+    })
 }
 
 /// Runs a host's stage call with per-entry mesh render-layer visibility masks
