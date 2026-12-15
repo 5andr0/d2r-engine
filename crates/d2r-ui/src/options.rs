@@ -249,7 +249,7 @@ impl Options {
             self.panel = panel;
             self.tab = self.first_tab();
             self.selected = None;
-            self.capture = false;
+            self.cancel_capture();
         }
     }
 
@@ -379,7 +379,7 @@ impl Options {
             return;
         }
         self.saved = self.edit.clone();
-        self.capture = false;
+        self.cancel_capture();
         let r = match self.store.write() {
             Ok(mut s) => {
                 self.applied = s.snapshot();
@@ -421,7 +421,7 @@ impl Options {
         };
         self.edit = self.saved.clone();
         self.selected = None;
-        self.capture = false;
+        self.cancel_capture();
         match r {
             Ok(d) => {
                 println!("906 ui options reloaded from {d}");
@@ -484,11 +484,18 @@ impl Options {
             }
             _ => {}
         }
-        self.capture = false;
+        self.cancel_capture();
     }
 
     pub fn capturing(&self) -> bool {
         self.capture
+    }
+
+    /// Cancels an active key capture without modifying bindings or queueing a sound
+    /// (used on focus loss, tab switches, Apply/Reload/Default).
+    pub fn cancel_capture(&mut self) {
+        self.capture = false;
+        self.capture_shift = false;
     }
 
     /// Next input while waiting: Esc cancels (HYPOTHESIS), anything else binds (conflict rule in
@@ -730,7 +737,7 @@ fn frame(ui: &mut Ui, o: &mut Options) -> Action {
         if resp.clicked && !active {
             o.tab = i;
             o.selected = None;
-            o.capture = false;
+            o.cancel_capture();
             // no sound: the TabBarWidget has no sound key in the game's layouts
         }
         if let Some(s) = ui.sheet(&sheet) {
@@ -1890,7 +1897,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 }
             }
             o.selected = Some((ci, 0));
-            o.capture = false;
+            o.cancel_capture();
         }
         let nr = Rect::new(wr.x + ui.px(name_r.x), y, ui.px(name_r.w), item_hh);
         let name = command_name(ui, ci);
@@ -2813,6 +2820,33 @@ mod tests {
         assert_eq!(gameplay::difficulty_scaling(&shared.read().unwrap()), DifficultyScaling::Auto);
         options.discard();
         assert_eq!(gameplay::difficulty_scaling(&shared.read().unwrap()), DifficultyScaling::Custom(6));
+    }
+
+    #[test]
+    fn cancel_capture_clears_pending_shift_chord_without_mutating_or_queueing_sound() {
+        let (mut options, _shared) = mem_options();
+        let skill1 = COMMANDS.iter().position(|c| c.id == "skill1").unwrap();
+        let before = options.edit.get(skill1, 0);
+
+        options.start_capture(skill1, 0);
+        options.capture_key(Input::Key(0x10)); // Shift held while awaiting second key
+        assert!(options.capturing());
+        options.cancel_capture();
+        assert!(!options.capturing());
+        assert!(options.sound_keys.is_empty(), "focus-loss cancel must not queue cancel sound");
+
+        // Releasing Shift after focus-loss cancel must never bind Shift or dirty edits.
+        options.capture_shift_held(false);
+        assert_eq!(options.edit.get(skill1, 0), before);
+        assert!(!options.dirty());
+
+        // Default while a Shift chord is pending also resets capture_shift cleanly.
+        options.start_capture(skill1, 0);
+        options.capture_key(Input::Key(0x10));
+        options.defaults(Page::KeyBindings);
+        assert!(!options.capturing());
+        options.capture_shift_held(false);
+        assert_eq!(options.edit.get(skill1, 0), Bindings::default().get(skill1, 0));
     }
 }
 

@@ -56,7 +56,7 @@
 //! - Show Items (Unfiltered) and the loot filter; the mouse button binding.
 //! - Gold and quantity text in a label; the label hover sound.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde_json::Value;
@@ -139,12 +139,15 @@ pub fn unfiltered_mode() -> LabelMode {
     crate::options::store::global().map(unfiltered_mode_from).unwrap_or_default()
 }
 
-/// The keyboard state of the Show Items key between frames: the virtual keys held and the presses since the last
-/// frame. The host feeds every key event (press, repeat and release) and clears it on focus loss.
+/// The keyboard and side-mouse state of the Show Items binding between frames: the inputs held and press counts
+/// since the last frame. The host feeds every key and mouse 3/4/5 event (press, repeat and release) and clears it
+/// on focus loss.
 #[derive(Clone, Debug, Default)]
 pub struct ShowItemsKeys {
     down: BTreeSet<u16>,
-    pressed: BTreeSet<u16>,
+    press_counts: BTreeMap<u16, u32>,
+    mouse_down: BTreeSet<u8>,
+    mouse_press_counts: BTreeMap<u8, u32>,
 }
 
 impl ShowItemsKeys {
@@ -153,22 +156,80 @@ impl ShowItemsKeys {
         if !down {
             self.down.remove(&vk);
         } else if self.down.insert(vk) {
-            self.pressed.insert(vk);
+            *self.press_counts.entry(vk).or_insert(0) += 1;
         }
     }
 
-    /// Focus lost: a key released outside the window is not reported.
-    pub fn clear(&mut self) {
-        self.down.clear();
-        self.pressed.clear();
+    /// A mouse button event (3 middle, 4 back, 5 forward); a repeat of a held button is no new press.
+    pub fn mouse(&mut self, button: u8, down: bool) {
+        if !down {
+            self.mouse_down.remove(&button);
+        } else if self.mouse_down.insert(button) {
+            *self.mouse_press_counts.entry(button).or_insert(0) += 1;
+        }
     }
 
-    /// (held, pressed since the last call) for the bound keys; the presses are taken. Only keyboard bindings count.
+    /// Focus lost: keys or mouse buttons released outside the window are not reported.
+    pub fn clear(&mut self) {
+        self.down.clear();
+        self.press_counts.clear();
+        self.mouse_down.clear();
+        self.mouse_press_counts.clear();
+    }
+
+    /// Release held keys that the OS reports as up (recovers missed `WM_SYSKEYUP` / `WM_KEYUP` on Alt).
+    pub fn resync_keys(&mut self, mut os_down: impl FnMut(u16) -> Option<bool>) -> Vec<u16> {
+        let lost: Vec<u16> = self.down.iter().copied().filter(|&vk| os_down(vk) == Some(false)).collect();
+        for vk in &lost {
+            self.down.remove(vk);
+        }
+        lost
+    }
+
+    /// Release held mouse buttons that the OS reports as up.
+    pub fn resync_mouse(&mut self, mut os_down: impl FnMut(u8) -> Option<bool>) -> Vec<u8> {
+        let lost: Vec<u8> = self.mouse_down.iter().copied().filter(|&b| os_down(b) == Some(false)).collect();
+        for b in &lost {
+            self.mouse_down.remove(b);
+        }
+        lost
+    }
+
+    fn take_counts(&mut self, bound: [Option<Input>; 2]) -> (bool, u32) {
+        let mut held = false;
+        let mut presses = 0u32;
+        for input in bound.into_iter().flatten() {
+            match input {
+                Input::Key(vk) => {
+                    held |= self.down.contains(&vk);
+                    presses = presses.saturating_add(self.press_counts.get(&vk).copied().unwrap_or(0));
+                }
+                Input::Mouse(b) => {
+                    held |= self.mouse_down.contains(&b);
+                    presses = presses.saturating_add(self.mouse_press_counts.get(&b).copied().unwrap_or(0));
+                }
+                _ => {}
+            }
+        }
+        self.press_counts.clear();
+        self.mouse_press_counts.clear();
+        (held, presses)
+    }
+
+    /// (held, pressed since the last call) for the bound keys or mouse buttons; the presses are taken.
     pub fn take(&mut self, bound: [Option<Input>; 2]) -> (bool, bool) {
-        let keys = || bound.into_iter().flatten().filter_map(|i| if let Input::Key(vk) = i { Some(vk) } else { None });
-        let held = keys().any(|vk| self.down.contains(&vk));
-        let pressed = keys().any(|vk| self.pressed.contains(&vk));
-        self.pressed.clear();
+        let (held, presses) = self.take_counts(bound);
+        (held, presses > 0)
+    }
+
+    /// Mode-aware take: in `LabelMode::Toggle`, two rapid presses between frames cancel each other cleanly
+    /// instead of collapsing into a single toggle; in `Hold`/`Timed`, any press edge counts.
+    pub fn take_for_mode(&mut self, bound: [Option<Input>; 2], mode: LabelMode) -> (bool, bool) {
+        let (held, presses) = self.take_counts(bound);
+        let pressed = match mode {
+            LabelMode::Toggle => presses % 2 == 1,
+            LabelMode::Hold | LabelMode::Timed => presses > 0,
+        };
         (held, pressed)
     }
 }
@@ -789,5 +850,52 @@ mod tests {
         // Switching back to Toggle starts cleanly off.
         s.set_mode(LabelMode::Toggle);
         assert!(!s.update(false, false));
+    }
+
+    #[test]
+    fn show_items_keys_supports_mouse_side_buttons_double_tap_toggle_and_os_resync() {
+        let bound = SHOW_ITEMS_DEFAULT; // Alt (0x12) + Mouse 4
+        let mut keys = ShowItemsKeys::default();
+
+        // Mouse 4 works in Hold, Toggle, and Timed modes.
+        keys.mouse(4, true);
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (true, true));
+        keys.mouse(4, true); // repeat ignored
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (true, false));
+        keys.mouse(4, false);
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (false, false));
+
+        // Rapid double-tap within one frame cancels out in Toggle mode, while Timed refreshes.
+        keys.key(0x12, true);
+        keys.key(0x12, false);
+        keys.key(0x12, true);
+        keys.key(0x12, false);
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Toggle), (false, false), "two taps toggle twice");
+
+        keys.key(0x12, true);
+        keys.key(0x12, false);
+        keys.key(0x12, true);
+        keys.key(0x12, false);
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Timed), (false, true), "timed refreshes on press");
+
+        // Three rapid taps in Toggle mode produce a net single toggle.
+        for _ in 0..3 {
+            keys.mouse(4, true);
+            keys.mouse(4, false);
+        }
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Toggle), (false, true));
+
+        // OS lost-release resync clears stuck Alt and Mouse 4 without touching still-held inputs.
+        keys.key(0x12, true);
+        keys.mouse(4, true);
+        assert_eq!(keys.resync_keys(|vk| Some(vk != 0x12)), vec![0x12]);
+        assert_eq!(keys.resync_mouse(|b| Some(b != 4)), vec![4]);
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (false, false));
+
+        // Focus-loss clear releases both keyboard and side-mouse holds and pending presses.
+        keys.key(0x12, true);
+        keys.mouse(4, true);
+        keys.clear();
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (false, false));
     }
 }

@@ -72,7 +72,7 @@ impl Input {
         }
         let (k, v) = t.split_once(':')?;
         match k {
-            "key" => u16::from_str_radix(v.trim_start_matches("0x"), 16).ok().map(Input::Key),
+            "key" => u16::from_str_radix(v.trim_start_matches("0x"), 16).ok().filter(|&vk| vk != 0).map(Input::Key),
             "mouse" => v.parse().ok().filter(|b| (1..=5).contains(b)).map(Input::Mouse),
             "wheel" if v == "up" => Some(Input::WheelUp),
             "wheel" if v == "down" => Some(Input::WheelDown),
@@ -139,6 +139,7 @@ impl Input {
                 0xDC => s("KeyBackslash"),
                 0xDD => s("KeyRBracket"),
                 0xDE => s("KeyApostrophe"),
+                0xE2 => s("KeyOEM102"),
                 _ => NameKey::Lit(format!("{vk:#04x}")),
             },
         }
@@ -380,6 +381,10 @@ impl Bindings {
     /// Binds `input` to (cmd, slot); clears it wherever else it is bound (HYPOTHESIS conflict rule).
     /// Returns the (command, slot) pairs that were cleared.
     pub fn assign(&mut self, cmd: usize, slot: usize, input: Input) -> Vec<(usize, usize)> {
+        if cmd >= self.slots.len() {
+            return Vec::new();
+        }
+        let slot = slot.min(1);
         let mut cleared = Vec::new();
         for (c, s) in self.slots.iter_mut().enumerate() {
             for (i, x) in s.iter_mut().enumerate() {
@@ -390,7 +395,7 @@ impl Bindings {
             }
         }
         if let Some(s) = self.slots.get_mut(cmd) {
-            s[slot.min(1)] = Some(input);
+            s[slot] = Some(input);
         }
         cleared
     }
@@ -1087,5 +1092,35 @@ mod tests {
         for t in ["key:0x41", "mouse:3", "wheel:up", "wheel:down"] {
             assert_eq!(Input::from_token(t).unwrap().token(), t);
         }
+        assert_eq!(Input::from_token("key:0x00"), None, "zero virtual key token is rejected");
+    }
+
+    #[test]
+    fn assign_clears_conflicts_clamps_slots_and_labels_iso_and_numpad_keys() {
+        let mut b = Bindings::default();
+        let s1 = COMMANDS.iter().position(|c| c.id == "skill1").unwrap();
+        let s2 = COMMANDS.iter().position(|c| c.id == "skill2").unwrap();
+        // Out-of-bounds command index must not clear existing bindings.
+        let before = b.clone();
+        assert!(b.assign(COMMANDS.len() + 5, 0, Input::Key(0x31)).is_empty());
+        assert_eq!(b, before);
+        // Binding Mouse 4 to skill1 secondary, then moving it to skill2 primary clears skill1 secondary.
+        assert!(b.assign(s1, 9, Input::Mouse(4)).is_empty());
+        assert_eq!(b.get(s1, 1), Some(Input::Mouse(4)));
+        assert_eq!(b.assign(s2, 0, Input::Mouse(4)), vec![(s1, 1)]);
+        assert_eq!(b.get(s1, 1), None);
+        assert_eq!(b.get(s2, 0), Some(Input::Mouse(4)));
+        // Reassigning the same input onto the same clamped slot is a no-op conflict.
+        assert!(b.assign(s2, 0, Input::Mouse(4)).is_empty());
+        // ISO IntlBackslash (0xE2) and Numpad keys resolve to human-readable labels.
+        let none = |_: &str| None;
+        assert_eq!(Input::Key(0xE2).name_key().resolve(&none), "OEM102");
+        assert_eq!(
+            Input::Key(0xE2).name_key().resolve(&|k| (k == "KeyOEM102").then(|| "< / >".into())),
+            "< / >"
+        );
+        assert_eq!(Input::Key(0x67).name_key().resolve(&none), "Num Pad 7");
+        assert_eq!(Input::Mouse(4).name_key().resolve(&|k| (k == "Key4Button").then(|| "Mouse 4".into())), "Mouse 4");
+        assert_eq!(Input::Mouse(5).name_key().resolve(&|k| (k == "Key5Button").then(|| "Mouse 5".into())), "Mouse 5");
     }
 }

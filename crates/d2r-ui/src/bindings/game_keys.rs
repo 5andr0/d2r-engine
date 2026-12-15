@@ -429,6 +429,7 @@ pub fn vk_of_code_name(name: &str) -> Option<u16> {
         "ContextMenu" => 0x5D,
         "NumpadMultiply" => 0x6A,
         "NumpadAdd" => 0x6B,
+        "NumpadComma" => 0x6C,
         "NumpadSubtract" => 0x6D,
         "NumpadDecimal" => 0x6E,
         "NumpadDivide" => 0x6F,
@@ -453,6 +454,18 @@ pub fn vk_of_code_name(name: &str) -> Option<u16> {
 /// The virtual-key code of one key press (module notes): the logical character when it is an ASCII letter or
 /// digit, else the physical key's code name.
 pub fn vk_for(logical: Option<char>, code_name: &str) -> Option<u16> {
+    vk_for_with_unmodified(logical, None, code_name)
+}
+
+/// The virtual-key code of one key press with optional unmodified layout character (`key_without_modifiers`):
+/// 1. Numpad digits always map to `VK_NUMPAD0..9` (`0x60..=0x69`) so they never collide with the digit row.
+/// 2. An ASCII letter or digit in `logical` takes precedence (so QWERTZ `Y`/`Z` and AZERTY `A`/`Q`/`Z`/`W` follow
+///    the active layout's letters).
+/// 3. If `logical` is non-alphanumeric (for example under `AltGr` or `Ctrl` chords, or shifted digits), an ASCII
+///    letter or digit in `unmodified` preserves layout letters (`Y`/`Z`, `A`/`Q`).
+/// 4. Otherwise fall back to the physical W3C key code (handles dead keys such as QWERTZ `^`/`´`, umlauts,
+///    AZERTY unshifted top-row digits `&`/`é`/`-`, Numpad operators, ISO `IntlBackslash`, and non-Latin layouts).
+pub fn vk_for_with_unmodified(logical: Option<char>, unmodified: Option<char>, code_name: &str) -> Option<u16> {
     // A numpad digit is VK_NUMPAD0..9 (0x60..0x69), not the digit row's code of its character,
     // as the classic phrase keys (Numpad 0..7) need; d2r-client `wire::phrase_keys` notes.
     if code_name.starts_with("Numpad") && code_name.len() == 7 {
@@ -460,7 +473,10 @@ pub fn vk_for(logical: Option<char>, code_name: &str) -> Option<u16> {
             return Some(vk);
         }
     }
-    logical.and_then(vk_of_char).or_else(|| vk_of_code_name(code_name))
+    logical
+        .and_then(vk_of_char)
+        .or_else(|| unmodified.and_then(vk_of_char))
+        .or_else(|| vk_of_code_name(code_name))
 }
 
 #[cfg(test)]
@@ -607,6 +623,43 @@ mod tests {
         assert_eq!(vk_for(Some('3'), "Numpad3"), Some(0x63), "clientwire HOOK: a numpad digit is not the digit row");
         assert_eq!(vk_for(None, "KeyCC"), None);
         assert_eq!(vk_for(None, "Fn"), None);
+    }
+
+    #[test]
+    fn international_qwertz_azerty_dead_keys_altgr_and_numpad_resolve_consistently() {
+        // German QWERTZ: logical Y/Z follow layout letters, even when AltGr/Ctrl alters logical output.
+        assert_eq!(vk_for_with_unmodified(Some('y'), Some('y'), "KeyZ"), Some(0x59));
+        assert_eq!(vk_for_with_unmodified(Some('z'), Some('z'), "KeyY"), Some(0x5A));
+        assert_eq!(vk_for_with_unmodified(Some('«'), Some('y'), "KeyZ"), Some(0x59));
+        // German QWERTZ dead keys (^/° on Backquote, ´/` on Equal) and umlauts/ß/ISO < fall back to physical VK.
+        assert_eq!(vk_for_with_unmodified(None, None, "Backquote"), Some(0xC0));
+        assert_eq!(vk_for_with_unmodified(None, None, "Equal"), Some(0xBB));
+        assert_eq!(vk_for_with_unmodified(Some('ü'), Some('ü'), "BracketLeft"), Some(0xDB));
+        assert_eq!(vk_for_with_unmodified(Some('ö'), Some('ö'), "Semicolon"), Some(0xBA));
+        assert_eq!(vk_for_with_unmodified(Some('ä'), Some('ä'), "Quote"), Some(0xDE));
+        assert_eq!(vk_for_with_unmodified(Some('ß'), Some('ß'), "Minus"), Some(0xBD));
+        assert_eq!(vk_for_with_unmodified(Some('<'), Some('<'), "IntlBackslash"), Some(0xE2));
+        assert_eq!(vk_for_with_unmodified(None, None, "AltRight"), Some(0x12));
+        // French AZERTY: layout letters A/Q/Z/W follow logical; unshifted top-row digits (&, é, -, ...) stay Digit1..6.
+        assert_eq!(vk_for_with_unmodified(Some('a'), Some('a'), "KeyQ"), Some(0x41));
+        assert_eq!(vk_for_with_unmodified(Some('q'), Some('q'), "KeyA"), Some(0x51));
+        assert_eq!(vk_for_with_unmodified(Some('&'), Some('&'), "Digit1"), Some(0x31));
+        assert_eq!(vk_for_with_unmodified(Some('é'), Some('é'), "Digit2"), Some(0x32));
+        assert_eq!(vk_for_with_unmodified(Some('-'), Some('-'), "Digit6"), Some(0x36));
+        assert_eq!(vk_for_with_unmodified(Some('6'), Some('-'), "Digit6"), Some(0x36));
+        assert_eq!(vk_for_with_unmodified(Some('²'), Some('²'), "Backquote"), Some(0xC0));
+        // Numpad digits & operators stay distinct from digit row / OEM minus / OEM plus regardless of NumLock.
+        assert_eq!(vk_for_with_unmodified(Some('0'), Some('0'), "Numpad0"), Some(0x60));
+        assert_eq!(vk_for_with_unmodified(None, None, "Numpad0"), Some(0x60));
+        assert_eq!(vk_for_with_unmodified(Some('+'), Some('+'), "NumpadAdd"), Some(0x6B));
+        assert_eq!(vk_for_with_unmodified(Some('-'), Some('-'), "NumpadSubtract"), Some(0x6D));
+        assert_eq!(vk_for_with_unmodified(Some('*'), Some('*'), "NumpadMultiply"), Some(0x6A));
+        assert_eq!(vk_for_with_unmodified(Some('/'), Some('/'), "NumpadDivide"), Some(0x6F));
+        assert_eq!(vk_for_with_unmodified(Some('.'), Some('.'), "NumpadDecimal"), Some(0x6E));
+        assert_eq!(vk_for_with_unmodified(Some(','), Some(','), "NumpadComma"), Some(0x6C));
+        assert_eq!(vk_for_with_unmodified(None, None, "F16"), Some(0x7F));
+        // Non-Latin layout (e.g. Cyrillic) falls back cleanly to physical key positions.
+        assert_eq!(vk_for_with_unmodified(Some('с'), Some('с'), "KeyC"), Some(0x43));
     }
 
     #[test]
