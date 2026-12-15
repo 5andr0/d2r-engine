@@ -54,6 +54,18 @@ impl Pillars {
         self.selected.extend(keys);
     }
 
+    /// Retires all tracked pillars and arrival bursts immediately (e.g. on world/act unload).
+    pub(super) fn clear(&mut self, s: &mut ParticleStreamer) {
+        self.selected.clear();
+        for (_, id) in self.live.values() {
+            if let Some(fx) = s.casts.iter_mut().find(|fx| fx.serial() == *id && !fx.report.finished) {
+                fx.hard_kill();
+            }
+        }
+        self.live.clear();
+        self.bursts.clear(s);
+    }
+
     fn changes(
         &mut self,
         anchor: impl Fn(u64) -> Option<Landing>,

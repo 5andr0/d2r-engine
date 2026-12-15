@@ -42,6 +42,17 @@ impl Bursts {
         self.0.is_empty()
     }
 
+    pub(super) fn clear(&mut self, s: &mut ParticleStreamer) {
+        for ticket in self.0.values() {
+            if let Some(serial) = ticket.serial
+                && let Some(fx) = s.casts.iter_mut().find(|fx| fx.serial() == serial && !fx.report.finished)
+            {
+                fx.hard_kill();
+            }
+        }
+        self.0.clear();
+    }
+
     #[cfg(test)]
     pub(super) fn serial(&self, key: u64) -> Option<u64> {
         self.0.get(&key)?.serial

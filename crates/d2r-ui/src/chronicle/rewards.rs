@@ -127,9 +127,10 @@ pub(super) fn draw(
         ui.text(&text, &style, Rect::new(center.x - w * 0.5, center.y - h * 0.5, w, h));
         image(ui, card, &child("EntryCompletionFillBg"));
         let fill = child("EntryCompletionProgressBar");
-        if found > 0 && let Some(sheet) = ui.sheet(filename(&fill)) {
+        if found > 0 && total > 0 && let Some(sheet) = ui.sheet(filename(&fill)) {
             let at = bounds(ui, card, &fill);
-            let width = sheet.frame_w as f32 * found as f32 / total as f32;
+            let ratio = (found as f32 / total as f32).clamp(0., 1.);
+            let width = sheet.frame_w as f32 * ratio;
             let height = sheet.h as f32;
             let dst = Rect::new(at.x, at.y, ui.px(width), ui.px(height));
             ui.image_part(&sheet, 0, [0., 0., width, height], dst, [1.; 4]);

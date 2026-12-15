@@ -2628,6 +2628,7 @@ impl WorldFrameHost for WorldScene {
             // The connected client clears missile reveals at unload, before the next act reset.
             self.warlock_targets.reset();
             self.warlock_draw.clear_openings(&mut self.scene);
+            self.loot_pillars.clear(&mut self.scene.p_streamer);
             self.revealed_missiles.clear();
             self.scene.p_streamer.casts.retain(|fx| !fx.is_revealed_missile());
         }

@@ -457,6 +457,28 @@ pub fn place_box(anchor: Rect, size: [f32; 2], out_w: f32, out_h: f32) -> Rect {
     Rect::new(x, y, bw, bh)
 }
 
+/// Retail tooltip vertical placement (above -> below -> over, clamped inside screen bounds):
+/// 1. Bottom edge sits right above the hovered item (`bh <= anchor.y`).
+/// 2. If there is not enough room above, flip below the item (`anchor.bottom() + bh <= out_h`).
+/// 3. If below would clip the bottom edge, draw over the item clamped inside screen bounds
+///    (an over-height box starts at the top and is cut at the bottom).
+pub fn place_box_avoiding(anchor: Rect, size: [f32; 2], out_w: f32, out_h: f32) -> Rect {
+    let [bw, bh] = size;
+    let x = (anchor.x + anchor.w * 0.5 - bw * 0.5).clamp(0., (out_w - bw).max(0.));
+    let y = if bh <= anchor.y {
+        anchor.y - bh
+    } else if anchor.bottom() + bh <= out_h {
+        anchor.bottom()
+    } else if bh >= out_h {
+        0.
+    } else if out_h - anchor.bottom() > anchor.y {
+        (out_h - bh).max(0.)
+    } else {
+        0.
+    };
+    Rect::new(x, y, bw, bh)
+}
+
 /// Retail 14 / 15: centred immediately below the stash item. Edge fallback (HYPOTHESIS):
 /// flip above if it fits there, otherwise clamp on the side with more room.
 fn place_box_below(anchor: Rect, size: [f32; 2], out_w: f32, out_h: f32) -> Rect {
@@ -546,9 +568,21 @@ pub fn draw_compare(
         }
         return CompareDrawn { rects, cycle: None };
     }
+    let side_avail = (primary.x - gap).max(ui.w - primary.right() - gap);
+    let fit_side = |ui: &mut Ui<'_>, card: &Card<'_>, hints: &[Line<'_>], fallback: Laid| -> Laid {
+        if tooltip_fit_on()
+            && fallback.size()[0] > side_avail
+            && side_avail >= ui.px(320.)
+            && let Some(shrunk) = lay_out(ui, look, &card.body, hints, side_avail)
+        {
+            return shrunk;
+        }
+        fallback
+    };
     if laid.len() == 1 {
-        let r = place_cycle(primary, sizes[0], gap, ui.w, ui.h);
-        paint(ui, look, &laid[0], r, true);
+        let one = fit_side(ui, cards[0], &cards[0].hints, laid.into_iter().next().unwrap());
+        let r = place_cycle(primary, one.size(), gap, ui.w, ui.h);
+        paint(ui, look, &one, r, true);
         return CompareDrawn { rects: vec![r], cycle: None };
     }
     let n = cards.len();
@@ -556,16 +590,18 @@ pub fn draw_compare(
     let mut hints = cards[i].hints.clone();
     hints.extend(cycle_hints(i, n));
     let Some(one) = lay_out(ui, look, &cards[i].body, &hints, ui.w) else { return CompareDrawn::default() };
+    let one = fit_side(ui, cards[i], &hints, one);
     let r = place_cycle(primary, one.size(), gap, ui.w, ui.h);
     paint(ui, look, &one, r, true);
     CompareDrawn { rects: vec![r], cycle: Some(i) }
 }
 
-/// Draws an item card over `anchor` on the top layer (outline, body, divider, hints). Returns the card rect, or
-/// `None` when there is nothing to draw.
+/// Draws an item card over `anchor` on the top layer (outline, body, divider, hints). Flips below `anchor`
+/// when the card does not fit above and there is more room below. Returns the card rect, or `None` when there
+/// is nothing to draw.
 pub fn draw_card(ui: &mut Ui<'_>, look: &Look, anchor: Rect, card: &Card<'_>) -> Option<Rect> {
     let laid = lay_out(ui, look, &card.body, &card.hints, ui.w)?;
-    let b = place_box(anchor, laid.size(), ui.w, ui.h);
+    let b = place_box_avoiding(anchor, laid.size(), ui.w, ui.h);
     paint(ui, look, &laid, b, true);
     Some(b)
 }
@@ -1314,5 +1350,35 @@ mod tests {
         let full = Rect::new(100., 0., 1700., 400.);
         let r = place_cycle(full, [500., 300.], gap, 1920., 1080.);
         assert_eq!(r.x, 1420.);
+    }
+
+    #[test]
+    fn top_anchor_flips_below_without_overlapping_the_hovered_item() {
+        // Upper-screen item (e.g. Hireling helm, top-row Vendor/Cube): card does not fit above, fits cleanly below.
+        let helm = Rect::new(220., 120., 98., 98.);
+        let b = place_box_avoiding(helm, [420., 320.], 1920., 1080.);
+        assert_eq!(b.y, helm.bottom());
+        assert!(b.bottom() <= 1080.);
+        assert!(b.y >= helm.bottom());
+
+        // Bag item in the lower half keeps the classic above-item placement identical to `place_box`.
+        let bag = Rect::new(1200., 680., 98., 98.);
+        assert_eq!(
+            place_box_avoiding(bag, [420., 320.], 1920., 1080.),
+            place_box(bag, [420., 320.], 1920., 1080.),
+        );
+        // Tall bag item where neither side fits keeps top clamping (more room above than below).
+        assert_eq!(
+            place_box_avoiding(bag, [420., 760.], 1920., 1080.),
+            place_box(bag, [420., 760.], 1920., 1080.),
+        );
+        // Neither above nor below fits (mid-screen item, tall card): draws over the item clamped inside bounds.
+        let mid = Rect::new(220., 360., 98., 150.);
+        let over = place_box_avoiding(mid, [420., 620.], 1920., 1080.);
+        assert!(over.y >= 0. && over.bottom() <= 1080.);
+        assert_eq!(over.bottom(), 1080.);
+
+        // Over-height card always starts at y = 0.
+        assert_eq!(place_box_avoiding(helm, [420., 1200.], 1920., 1080.).y, 0.);
     }
 }

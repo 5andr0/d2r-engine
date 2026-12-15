@@ -279,7 +279,7 @@ pub struct CubePanel {
     display_only: bool,
     /// the cube item on the cursor: id and its published cell
     selected: Option<(u32, (u8, u8))>,
-    hovered: Option<u32>,
+    hovered: Option<(u32, Rect)>,
     /// a modal over the panel takes the input; the panel is still drawn
     blocked: bool,
     /// Ui owns the active widget, but the host may consume a grid press after drawing it.
@@ -382,7 +382,13 @@ impl CubePanel {
     }
 
     pub fn hovered_item(&self) -> Option<u32> {
-        self.hovered
+        self.hovered.map(|(id, _)| id)
+    }
+
+    /// Screen footprint of the hovered cube item from the last drawn frame.
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        let (id, area) = self.hovered?;
+        (id == item_id).then_some(area)
     }
 
     /// Draw confirmed sockets of the item hit by this frame's Cube draw.
@@ -390,7 +396,7 @@ impl CubePanel {
         &self, ui: &mut Ui<'_>, layout: &CubeLayout, cube: &Inventory<'_>,
         item_id: u32, pictures: &[inventory::SocketPicture<'_>],
     ) -> usize {
-        if !self.open || self.blocked || self.hovered != Some(item_id) || self.carrying(cube) || self.server_cursor.is_some() {
+        if !self.open || self.blocked || self.hovered_item() != Some(item_id) || self.carrying(cube) || self.server_cursor.is_some() {
             return 0;
         }
         let Some(item) = cube.items.iter().find(|item| item.id == item_id) else { return 0 };
@@ -598,7 +604,7 @@ impl CubePanel {
             let area = screen_grid.area(column, row, item.size);
             inventory::draw_item(ui, item, area, false);
             if area.contains(ui.input.cursor) {
-                self.hovered = Some(item.id);
+                self.hovered = Some((item.id, area));
             }
         }
         let local = frame.carried.as_ref().or(self.selection(cube));

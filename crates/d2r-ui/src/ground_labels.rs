@@ -495,17 +495,27 @@ fn font(look: &LabelLook) -> Style {
     look.tip.font.align(HAlign::Left, VAlign::Center)
 }
 
-/// The text of a row without its `ÿc` colour codes (they are not drawn).
-fn strip_codes(row: &str) -> String {
+/// The text of a row without its inline colour codes (`ÿc` and `|cAARRGGBB` / `|r`, matching `item_tooltip::chat_runs`).
+fn strip_codes(mut rest: &str) -> String {
     let mut out = String::new();
-    let mut it = row.chars().peekable();
-    while let Some(c) = it.next() {
-        if c == 'ÿ' && it.peek() == Some(&'c') {
-            it.next();
-            it.next();
-        } else {
-            out.push(c);
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("ÿc") {
+            let Some(code) = after.chars().next() else { break };
+            rest = &after[code.len_utf8()..];
+            continue;
         }
+        if (rest.starts_with("|c") || rest.starts_with("|C"))
+            && rest.get(2..10).is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            rest = &rest[10..];
+            continue;
+        }
+        if rest.starts_with("|r") || rest.starts_with("|R") {
+            rest = &rest[2..];
+            continue;
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
     }
     out
 }
@@ -638,9 +648,12 @@ mod tests {
         let axe = placed.iter().find(|p| p.key == 1).unwrap().rect;
         assert_eq!((axe.w, axe.h), (80. + 14., 22.));
         assert_eq!((axe.x + axe.w * 0.5, axe.y + axe.h), (120., 500.), "centred over the top edge of the drawn box");
-        // Colour codes take no width.
+        // Colour codes (`ÿc` and `|cAARRGGBB` / `|r`) take no width.
         let coded = [label(5, "ÿc3Cap", 0., 0.)];
         let p = layout_with(&coded.iter().collect::<Vec<_>>(), measure, 20., [0.; 4], [1920., 1080.]);
+        assert_eq!(p[0].rect.w, 30.);
+        let piped = [label(7, "|c00FF9933Cap|r", 0., 0.)];
+        let p = layout_with(&piped.iter().collect::<Vec<_>>(), measure, 20., [0.; 4], [1920., 1080.]);
         assert_eq!(p[0].rect.w, 30.);
         // Kept inside the output.
         let edge = [GroundLabel { bounds: Rect::new(-30., 5., 20., 20.), ..label(6, "Cap", 0., 0.) }];

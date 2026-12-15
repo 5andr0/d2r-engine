@@ -180,12 +180,13 @@ impl ChroniclePanel {
             tree::draw_static(ui, list.get(name)?, offset);
         }
         tree::label(ui, list.get("CompletionText")?, offset, &rewards::percent(found, total));
-        if found > 0 {
+        if found > 0 && total > 0 {
             let bar = list.get("ChronicleCompletionProgressBar")?;
             let at = tree::origin(ui, bar, offset);
             let name = bar.str("filename")?;
             let [w, h] = ui.sheet_px(name);
-            ui.push_clip(Rect::new(at[0], at[1], w * found as f32 / total as f32, h));
+            let ratio = (found as f32 / total as f32).clamp(0., 1.);
+            ui.push_clip(Rect::new(at[0], at[1], w * ratio, h));
             ui.image(name, 0, at, [1.; 4]);
             ui.pop_clip();
         }
@@ -210,7 +211,7 @@ impl ChroniclePanel {
 
 fn label(ui: &mut Ui<'_>, text: &str, mut style: Style, r: Rect) {
     let width = ui.text_width(text, &style);
-    if width > r.w {
+    if width > r.w && r.w > 0. {
         style.size *= r.w / width;
     }
     ui.text(text, &style, r);
@@ -390,7 +391,8 @@ impl Controls {
         }
         let (view, step, dy) = scroll(ui, list, offset, false, rows.len(), &mut self.reset_groups)?;
         ui.push_clip(view);
-        for (j, (i, group, category, title)) in rows.into_iter().enumerate() {
+        let skip = if step > 0. { (dy.max(0.) / step) as usize } else { 0 };
+        for (j, (i, group, category, title)) in rows.into_iter().enumerate().skip(skip) {
             let off = [offset[0], j as f32 * step - dy];
             let scope = format!("chronicle/group/{group:?}/{category:?}");
             let parent = if standalone {
@@ -398,11 +400,6 @@ impl Controls {
             } else if category.is_some() {
                 "SubCategoryContainerWidget"
             } else {
-                if let Some(toggle) = list.get("CategoryExpandButton") {
-                    if tree::toggle(ui, &scope, toggle, off, self.expanded[i], true) {
-                        self.expanded[i] = !self.expanded[i];
-                    }
-                }
                 "ParentCategoryContainerWidget"
             };
             let (Some(button), Some(text)) = (child(list, parent, "CategoryButton"), child(list, parent, "CategoryText"))
@@ -410,6 +407,18 @@ impl Controls {
                 continue;
             };
             let area = tree::rect(ui, button, off);
+            if area.y >= view.bottom() {
+                break;
+            }
+            if area.bottom() <= view.y {
+                continue;
+            }
+            if !standalone && category.is_none()
+                && let Some(toggle) = list.get("CategoryExpandButton")
+                && tree::toggle(ui, &scope, toggle, off, self.expanded[i], true)
+            {
+                self.expanded[i] = !self.expanded[i];
+            }
             let resp = ui.interact(id(&[&scope, "select"]), area, true);
             if resp.clicked {
                 self.select(group, category.map(str::to_owned));
@@ -441,11 +450,9 @@ impl Controls {
         let (view, step, dy) = scroll(ui, list, offset, true, rows.len(), &mut self.reset_rows)?;
         let mut hovered = None;
         ui.push_clip(view);
-        for (i, e) in rows.into_iter().enumerate().skip((dy / step) as usize) {
+        let skip = if step > 0. { (dy.max(0.) / step) as usize } else { 0 };
+        for (i, e) in rows.into_iter().enumerate().skip(skip) {
             let off = [offset[0], i as f32 * step - dy];
-            if ui.px(off[1]) >= view.h {
-                break;
-            }
             let found = progress.found.get(&e.key);
             let parent = if found.is_some() {
                 "ItemSlotBackground_Unlocked"
@@ -454,6 +461,12 @@ impl Controls {
             };
             let Some(bg) = list.get(parent) else { continue };
             let area = tree::rect(ui, bg, off);
+            if area.y >= view.bottom() {
+                break;
+            }
+            if area.bottom() <= view.y {
+                continue;
+            }
             tree::draw_static(ui, bg, off);
             if let Some(container) = child(list, parent, "ItemSpriteContainer") {
                 let r = tree::rect(ui, container, off);

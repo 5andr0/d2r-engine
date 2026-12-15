@@ -338,7 +338,7 @@ fn content(path: &str, sheet: &HirelingSheet<'_>, text: &dyn Fn(&str) -> String)
 #[derive(Default)]
 pub struct HirelingPanel {
     open: bool,
-    hovered: Option<u32>,
+    hovered: Option<(u32, Rect)>,
     /// a modal over the panel takes the input; the panel is still drawn
     blocked: bool,
     /// Broken or unmet-requirement merc equipment item ids tinted with the retail crimson slot backdrop.
@@ -372,7 +372,13 @@ impl HirelingPanel {
     }
     /// The equipped item under the cursor in the last drawn frame (for the item description box).
     pub fn hovered_item(&self) -> Option<u32> {
-        self.hovered
+        self.hovered.map(|(id, _)| id)
+    }
+
+    /// Screen footprint of the hovered equipment slot from the last drawn frame.
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        let (id, area) = self.hovered?;
+        (id == item_id).then_some(area)
     }
 
     /// Panel origin in output pixels: the layout anchor plus the rect offset.
@@ -444,7 +450,7 @@ impl HirelingPanel {
                             }
                             crate::inventory::draw_item(ui, item, r, true);
                             if r.contains(ui.input.cursor) && !ui.blocked {
-                                self.hovered = Some(item.id);
+                                self.hovered = Some((item.id, r));
                             }
                         }
                         None => {

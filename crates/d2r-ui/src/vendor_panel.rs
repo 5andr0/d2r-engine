@@ -427,6 +427,7 @@ pub struct VendorPanel {
     open: bool,
     tab: Option<usize>,
     hovered: Option<VendorHover>,
+    hovered_anchor: Option<(u32, Rect)>,
     /// a modal over the panel takes the input; the panel is still drawn
     blocked: bool,
     /// the item whose request the product sent and has not answered yet ([`transaction`] module HYPOTHESIS)
@@ -444,6 +445,7 @@ impl VendorPanel {
         self.open = open;
         self.tab = None;
         self.hovered = None;
+        self.hovered_anchor = None;
         self.pending = None;
     }
 
@@ -495,6 +497,12 @@ impl VendorPanel {
         self.hovered
     }
 
+    /// Screen footprint of the hovered store or bag item from the last drawn frame.
+    pub fn hovered_tooltip_anchor(&self, item_id: u32) -> Option<Rect> {
+        let (id, area) = self.hovered_anchor?;
+        (id == item_id).then_some(area)
+    }
+
     /// True while the host must block the inventory panel's input: the shop is open, not blocked, and Ctrl is held
     /// (module HYPOTHESIS: the sell click belongs to this panel).
     pub fn takes_inventory_clicks(&self, input: VendorInput) -> bool {
@@ -538,6 +546,7 @@ impl VendorPanel {
         ui.blocked = was;
         if self.blocked {
             self.hovered = None;
+            self.hovered_anchor = None;
         }
         action
     }
@@ -548,6 +557,7 @@ impl VendorPanel {
         }
         let mut action = None;
         self.hovered = None;
+        self.hovered_anchor = None;
         let live = !self.blocked;
 
         ui.interact(id(&["vendor", "click_catcher"]), transform.rect(layout.click_catcher), true);
@@ -637,6 +647,7 @@ impl VendorPanel {
                 inventory::draw_item(ui, &s.item, area, false);
                 if live && area.contains(ui.input.cursor) {
                     self.hovered = Some(VendorHover::Store { item_id: s.item.id, tab: s.tab });
+                    self.hovered_anchor = Some((s.item.id, area));
                 }
             }
             let grid_click = ui.interact(id(&["vendor", "grid"]), screen_grid.bounds(), true).clicked;
@@ -673,6 +684,9 @@ impl VendorPanel {
                 });
                 if let Some(item) = item {
                     self.hovered = Some(VendorHover::Inventory { item_id: item.id });
+                    if let Location::Bag { column, row } = item.location {
+                        self.hovered_anchor = Some((item.id, bag.area(column, row, item.size)));
+                    }
                 }
                 if self.takes_inventory_clicks(input) && ui.interact(id(&["vendor", "sell", "bag"]), bag_rect, true).clicked
                     && item.is_some()
