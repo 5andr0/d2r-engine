@@ -211,6 +211,79 @@ fn socket_pictures_sit_on_equipped_items_in_slots_with_a_socket_picture() {
 }
 
 #[test]
+fn all_five_hireling_classes_validate_equipment_slots_and_paperdoll_overrides() {
+    use HirelingClass::*;
+    let l = layout();
+    let sheet = "PANEL\\Hireling\\HireablePanel\\Hireables_Paperdoll";
+    let right_slot = l.widget("slot_right_arm").unwrap();
+    let left_slot = l.widget("slot_left_arm").unwrap();
+
+    for (raw, expected, offhand, right_frame, left_frame) in [
+        (271u32, Act1Rogue, false, 0u32, 0u32),
+        (338, Act2Desert, false, 1, 1),
+        (359, Act3IronWolf, true, 2, 3),
+        (560, Act5BarbarianFrenzy, true, 4, 4),
+        (561, Act5BarbarianTwoHand, false, 2, 2),
+    ] {
+        let class = HirelingClass::from_monster_class(raw).expect("known hireling class");
+        assert_eq!(class, expected);
+        assert_eq!(class.monster_class(), raw);
+        assert_eq!(class.allows_offhand(), offhand);
+        assert!(class.accepts_body_loc(body_loc::HEAD));
+        assert!(class.accepts_body_loc(body_loc::TORSO));
+        assert!(class.accepts_body_loc(body_loc::RIGHT_ARM));
+        assert_eq!(class.accepts_body_loc(body_loc::LEFT_ARM), offhand);
+        assert!(!class.accepts_body_loc(body_loc::BELT));
+        assert!(!class.accepts_body_loc(body_loc::GLOVES));
+        assert_eq!(l.slot_background(right_slot, Some(raw)), Some((sheet, right_frame)));
+        assert_eq!(l.slot_background(left_slot, Some(raw)), Some((sheet, left_frame)));
+        // Every merc wears standard helms, circlets, and body armor; none wear Druid pelts.
+        assert!(class.accepts_item_type(body_loc::HEAD, "helm", false));
+        assert!(class.accepts_item_type(body_loc::HEAD, "circ", false));
+        assert!(!class.accepts_item_type(body_loc::HEAD, "pelt", false));
+        assert!(class.accepts_item_type(body_loc::TORSO, "tors", false));
+        assert!(!class.accepts_item_type(body_loc::TORSO, "helm", false));
+    }
+    assert_eq!(HirelingClass::from_monster_class(999), None);
+
+    // Act I Rogue: bows & Amazon bows only (no crossbows, no off-hand).
+    assert!(Act1Rogue.accepts_item_type(body_loc::RIGHT_ARM, "bow", true));
+    assert!(Act1Rogue.accepts_item_type(body_loc::RIGHT_ARM, "abow", true));
+    assert!(!Act1Rogue.accepts_item_type(body_loc::RIGHT_ARM, "xbow", true));
+    assert!(!Act1Rogue.accepts_item_type(body_loc::LEFT_ARM, "shie", false));
+    assert!(!Act1Rogue.accepts_item_type(body_loc::HEAD, "phlm", false));
+
+    // Act II Desert Mercenary: polearms, spears, javelins (no bows, no swords, no off-hand).
+    assert!(Act2Desert.accepts_item_type(body_loc::RIGHT_ARM, "pole", true));
+    assert!(Act2Desert.accepts_item_type(body_loc::RIGHT_ARM, "spea", true));
+    assert!(Act2Desert.accepts_item_type(body_loc::RIGHT_ARM, "jave", false));
+    assert!(!Act2Desert.accepts_item_type(body_loc::RIGHT_ARM, "swor", false));
+    assert!(!Act2Desert.accepts_item_type(body_loc::LEFT_ARM, "shie", false));
+
+    // Act III Iron Wolf: 1H sword + shield (no 2H sword, no Paladin-only shield, no dual sword).
+    assert!(Act3IronWolf.accepts_item_type(body_loc::RIGHT_ARM, "swor", false));
+    assert!(!Act3IronWolf.accepts_item_type(body_loc::RIGHT_ARM, "swor", true));
+    assert!(Act3IronWolf.accepts_item_type(body_loc::LEFT_ARM, "shie", false));
+    assert!(!Act3IronWolf.accepts_item_type(body_loc::LEFT_ARM, "ashd", false));
+    assert!(!Act3IronWolf.accepts_item_type(body_loc::LEFT_ARM, "swor", false));
+
+    // Act V Barbarian 1H+1H Frenzy: Barbarian helm, dual 1H swords (no 2H sword, no shield).
+    assert!(Act5BarbarianFrenzy.accepts_item_type(body_loc::HEAD, "phlm", false));
+    assert!(Act5BarbarianFrenzy.accepts_item_type(body_loc::RIGHT_ARM, "swor", false));
+    assert!(!Act5BarbarianFrenzy.accepts_item_type(body_loc::RIGHT_ARM, "swor", true));
+    assert!(Act5BarbarianFrenzy.accepts_item_type(body_loc::LEFT_ARM, "swor", false));
+    assert!(!Act5BarbarianFrenzy.accepts_item_type(body_loc::LEFT_ARM, "swor", true));
+    assert!(!Act5BarbarianFrenzy.accepts_item_type(body_loc::LEFT_ARM, "shie", false));
+
+    // Act V Barbarian 2H: Barbarian helm, 1H or 2H sword in right arm, no off-hand.
+    assert!(Act5BarbarianTwoHand.accepts_item_type(body_loc::HEAD, "phlm", false));
+    assert!(Act5BarbarianTwoHand.accepts_item_type(body_loc::RIGHT_ARM, "swor", false));
+    assert!(Act5BarbarianTwoHand.accepts_item_type(body_loc::RIGHT_ARM, "swor", true));
+    assert!(!Act5BarbarianTwoHand.accepts_item_type(body_loc::LEFT_ARM, "swor", false));
+    assert!(!Act5BarbarianTwoHand.accepts_item_type(body_loc::LEFT_ARM, "shie", false));
+}
+
+#[test]
 fn installed_static_help_follows_buttons_and_panel_input() {
     use crate::assets::GameReader;
     use crate::draw::DrawList;

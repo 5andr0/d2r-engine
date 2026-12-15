@@ -133,6 +133,21 @@ pub const MEASURED_BAR_ENV: &str = "D2R_CLIENT_BAR_MEASURED";
 pub const LOW_BAR_RGBA: [f32; 4] = [209. / 255., 133. / 255., 33. / 255., 1.];
 /// The bar below a quarter of life (module note), measured on the 4K retail capture.
 pub const CRITICAL_BAR_RGBA: [f32; 4] = [240. / 255., 4. / 255., 29. / 255., 1.];
+/// Portrait RGB tint while server-confirmed `STATE_POISON` (states.txt row 2) is active on the unit.
+pub const POISON_PORTRAIT_TINT: [f32; 3] = [0.35, 1.0, 0.35];
+/// Horizontal clearance in 2160p layout units applied to the top-row second set (hireling + summons)
+/// when the `/fps` top-left readout (`x = 24`, two lines at `y = 24..112`) is active, keeping portraits
+/// clear of `/fps` across 720p-4K while party allies stay below `/fps` at `y = 266`.
+pub const FPS_CLEARANCE_X: f32 = 200.0;
+
+/// Returns the portrait image tint RGBA for `alpha` with optional poison green tinting.
+pub const fn portrait_tint(poisoned: bool, alpha: f32) -> [f32; 4] {
+    if poisoned {
+        [POISON_PORTRAIT_TINT[0], POISON_PORTRAIT_TINT[1], POISON_PORTRAIT_TINT[2], alpha]
+    } else {
+        [1., 1., 1., alpha]
+    }
+}
 
 /// Fill and background colours of the bar (RGBA, 0..1).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -233,6 +248,18 @@ impl HireablesLayout {
         let mut colors = self.party_bar_colors()?;
         colors.fill = life_fill(life_percent).unwrap_or(colors.fill);
         Some(colors)
+    }
+
+    /// Returns a copy whose top-row second set (hireling + summons) is shifted right by `dx` layout units
+    /// (for example [`FPS_CLEARANCE_X`] while `/fps` is displayed). First-set party allies stay at `origin`.
+    pub fn with_second_set_x_shift(&self, dx: f32) -> Self {
+        let mut out = self.clone();
+        if let Some((origin, step)) = out.second_set {
+            out.second_set = Some(([origin[0] + dx, origin[1]], step));
+        } else {
+            out.origin[0] += dx;
+        }
+        out
     }
 
     /// The origin of `slot` in layout units.
@@ -352,6 +379,18 @@ impl HireablesFrame<'_> {
 
     /// [`HireablesFrame::draw_with`] at `slot` (module note: the own hireling in `Slot::Second(0)`).
     pub fn draw_in(&self, ui: &mut Ui<'_>, layout: &HireablesLayout, colors: Option<BarColors>, slot: Slot) -> DrawnEntry {
+        self.draw_in_tinted(ui, layout, colors, slot, false)
+    }
+
+    /// [`HireablesFrame::draw_in`] with optional green portrait tint when the unit has confirmed `STATE_POISON`.
+    pub fn draw_in_tinted(
+        &self,
+        ui: &mut Ui<'_>,
+        layout: &HireablesLayout,
+        colors: Option<BarColors>,
+        slot: Slot,
+        poisoned: bool,
+    ) -> DrawnEntry {
         let mut out = DrawnEntry::default();
         if !self.present {
             return out;
@@ -361,7 +400,7 @@ impl HireablesFrame<'_> {
         let icon = self.icon.and_then(|i| ui.sheet(&icon_sheet(i)));
         if let Some(s) = &icon {
             let r = Rect::new(o[0], o[1], s.frame_w as f32 * ui.scale, s.h as f32 * ui.scale);
-            ui.image_in(s, 0, r, [1., 1., 1., portrait_a]);
+            ui.image_in(s, 0, r, portrait_tint(poisoned, portrait_a));
             out.portrait = Some(r);
         }
         if let Some(g) = self.fill_fraction().map(|f| layout.geometry_at(o, f, ui.scale)) {

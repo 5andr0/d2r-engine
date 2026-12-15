@@ -232,3 +232,51 @@ fn installed_act2_entry_draws_its_portrait_full_bar_and_name() {
     assert_eq!(flat, vec![(g.bar.arr(), [0., 0., 0., 0.95]), (g.fill.arr(), MEASURED_BAR_RGBA)]);
     assert_eq!(list.quads.iter().filter(|q| matches!(q.tex, Tex::Sheet(_))).count(), 1, "the portrait only, no bar sprite");
 }
+
+#[test]
+fn poison_portrait_tint_preserves_alpha_and_clears_when_unpoisoned() {
+    assert_eq!(portrait_tint(false, 0.65), [1.0, 1.0, 1.0, 0.65]);
+    assert_eq!(
+        portrait_tint(true, 0.65),
+        [POISON_PORTRAIT_TINT[0], POISON_PORTRAIT_TINT[1], POISON_PORTRAIT_TINT[2], 0.65]
+    );
+    assert!(POISON_PORTRAIT_TINT[1] > POISON_PORTRAIT_TINT[0] && POISON_PORTRAIT_TINT[1] > POISON_PORTRAIT_TINT[2]);
+}
+
+#[test]
+fn fps_clearance_shifts_top_row_without_overlapping_allies_across_resolutions() {
+    // Use installed horizontal step 175 for the second set so all top-row portraits advance cleanly.
+    let profile = Profile::from_value(
+        parse(r#"{ "Gold": { "r": 1, "g": 2, "b": 3, "a": 255 }, "Grey": { "r": 240, "g": 240, "b": 240, "a": 255 }, "SecondOffset": { "x": 175, "y": 0 } }"#)
+            .unwrap(),
+    );
+    let base = HireablesLayout::from_tree(&parse(LAYOUT_TEXT).unwrap(), &profile).unwrap();
+    let shifted = base.with_second_set_x_shift(FPS_CLEARANCE_X);
+
+    // First set (party allies) is untouched and already sits below the `/fps` readout (y = 24..112).
+    assert_eq!(shifted.slot_units(Slot::First(0)), [46., 266.]);
+    assert_eq!(shifted.slot_units(Slot::First(1)), [46., 470.]);
+    // Second set (hireling + summons) clears `/fps` (x = 24..~210) cleanly.
+    assert_eq!(shifted.slot_units(Slot::Second(0)), [46. + FPS_CLEARANCE_X, 60.]);
+    assert_eq!(shifted.slot_units(Slot::Second(1)), [46. + FPS_CLEARANCE_X + 175., 60.]);
+
+    for [w, h] in [[1280u32, 720], [1920, 1080], [2560, 1440], [3840, 2160]] {
+        let scale = h as f32 / 2160.0;
+        let anchor = |off: [f32; 2]| [off[0] * scale, off[1] * scale];
+        let fps_right = 220.0 * scale;
+        let fps_bottom = 112.0 * scale;
+        // Hireling + 5 summons fit on screen and stay right of `/fps`.
+        for idx in 0..6 {
+            let o = shifted.slot_origin(Slot::Second(idx), anchor);
+            let bar = shifted.geometry_at(o, 1.0, scale).bar;
+            assert!(o[0] > fps_right, "{w}x{h} slot {idx} portrait left {} must clear /fps right {fps_right}", o[0]);
+            assert!(bar.x > fps_right, "{w}x{h} slot {idx} bar must clear /fps");
+            assert!(o[0] + 120.0 * scale <= w as f32, "{w}x{h} slot {idx} fits horizontally");
+        }
+        // Party ally 0 bar sits cleanly below both `/fps` and the top-row portraits (y = 60 + 120 = 180).
+        let ally0 = shifted.slot_origin(Slot::First(0), anchor);
+        let ally0_bar = shifted.geometry_at(ally0, 1.0, scale).bar;
+        assert!(ally0_bar.y > fps_bottom, "{w}x{h} ally bar clears /fps");
+        assert!(ally0_bar.y > (60.0 + 120.0) * scale, "{w}x{h} ally bar clears top-row portrait bottom");
+    }
+}

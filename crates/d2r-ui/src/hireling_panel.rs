@@ -141,6 +141,90 @@ pub struct SlotOverride {
     pub left_frame: u32,
 }
 
+/// The five hireling monster classes defined in installed `hireling.txt` and `hirelinginventorypanelhd.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HirelingClass {
+    /// Act I Rogue Scout (`Class` 271): helm, armor, bow (including Amazon bows; no crossbows or off-hand).
+    Act1Rogue,
+    /// Act II Desert Mercenary (`Class` 338): helm, armor, polearm / spear / javelin (no off-hand).
+    Act2Desert,
+    /// Act III Iron Wolf (`Class` 359): helm, armor, 1-handed sword, shield.
+    Act3IronWolf,
+    /// Act V Barbarian Frenzy (`Class` 560): helm / barbarian helm, armor, dual 1-handed swords.
+    Act5BarbarianFrenzy,
+    /// Act V Barbarian Two-Handed (`Class` 561): helm / barbarian helm, armor, 1-handed or 2-handed sword (no off-hand).
+    Act5BarbarianTwoHand,
+}
+
+impl HirelingClass {
+    /// Resolves a `hireling.txt` `Class` column value to its mercenary archetype.
+    pub const fn from_monster_class(class: u32) -> Option<Self> {
+        match class {
+            271 => Some(Self::Act1Rogue),
+            338 => Some(Self::Act2Desert),
+            359 => Some(Self::Act3IronWolf),
+            560 => Some(Self::Act5BarbarianFrenzy),
+            561 => Some(Self::Act5BarbarianTwoHand),
+            _ => None,
+        }
+    }
+
+    /// Returns the `hireling.txt` `Class` id for this archetype.
+    pub const fn monster_class(self) -> u32 {
+        match self {
+            Self::Act1Rogue => 271,
+            Self::Act2Desert => 338,
+            Self::Act3IronWolf => 359,
+            Self::Act5BarbarianFrenzy => 560,
+            Self::Act5BarbarianTwoHand => 561,
+        }
+    }
+
+    /// Whether this mercenary archetype can equip an item in `slot_left_arm` (`BodyLoc::LeftArm` = 5).
+    pub const fn allows_offhand(self) -> bool {
+        matches!(self, Self::Act3IronWolf | Self::Act5BarbarianFrenzy)
+    }
+
+    /// Whether this mercenary archetype can equip any item in the given `bodylocs.txt` slot.
+    pub const fn accepts_body_loc(self, body_loc: u8) -> bool {
+        use crate::inventory_layout::body_loc;
+        match body_loc {
+            body_loc::HEAD | body_loc::TORSO | body_loc::RIGHT_ARM => true,
+            body_loc::LEFT_ARM => self.allows_offhand(),
+            _ => false,
+        }
+    }
+
+    /// Validates whether an item with `itemtypes.txt` code `item_type` (and `two_handed` weapon flag)
+    /// is equippable in `body_loc` by this mercenary archetype.
+    pub fn accepts_item_type(self, body_loc: u8, item_type: &str, two_handed: bool) -> bool {
+        use crate::inventory_layout::body_loc as loc;
+        if !self.accepts_body_loc(body_loc) {
+            return false;
+        }
+        match body_loc {
+            loc::HEAD => match item_type {
+                "helm" | "circ" => true,
+                "phlm" => matches!(self, Self::Act5BarbarianFrenzy | Self::Act5BarbarianTwoHand),
+                _ => false,
+            },
+            loc::TORSO => item_type == "tors",
+            loc::RIGHT_ARM => match self {
+                Self::Act1Rogue => matches!(item_type, "bow" | "abow"),
+                Self::Act2Desert => matches!(item_type, "pole" | "spea" | "jave"),
+                Self::Act3IronWolf | Self::Act5BarbarianFrenzy => item_type == "swor" && !two_handed,
+                Self::Act5BarbarianTwoHand => item_type == "swor",
+            },
+            loc::LEFT_ARM => match self {
+                Self::Act3IronWolf => item_type == "shie",
+                Self::Act5BarbarianFrenzy => item_type == "swor" && !two_handed,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
 /// One widget of the installed layout, in panel layout units (the character panel's flattening rule).
 #[derive(Clone, Debug)]
 pub struct HirelingWidget {
