@@ -182,6 +182,8 @@ pub struct ModEntryView {
     pub dependencies: Vec<String>,
     pub conflicts: Vec<String>,
     pub layer_summary: String,
+    /// Runtime/Wasm errors captured for this mod (e.g. fuel exhaustion, trap, or error log).
+    pub runtime_errors: Vec<String>,
 }
 
 /// Immutable snapshot of all mod state displayed by [`ModsPanel`].
@@ -191,6 +193,8 @@ pub struct ModsPanelData {
     pub mods_disabled_by_flag: bool,
     pub entries: Vec<ModEntryView>,
     pub patch_overlaps: Vec<PatchOverlapEntry>,
+    /// Non-mod-specific startup or configuration diagnostics (e.g. corrupt state file).
+    pub startup_diagnostics: Vec<String>,
 }
 
 impl ModsPanelData {
@@ -214,6 +218,37 @@ impl ModsPanelData {
         )
     }
 
+    /// Counts of `(composed, override)` same-cell interactions in [`Self::patch_overlaps`].
+    pub fn patch_overlap_counts(&self) -> (usize, usize) {
+        let mut composed = 0usize;
+        let mut overrides = 0usize;
+        for overlap in &self.patch_overlaps {
+            match overlap.kind {
+                PatchOverlapKind::Composed => composed += 1,
+                PatchOverlapKind::Override => overrides += 1,
+            }
+        }
+        (composed, overrides)
+    }
+
+    /// Number of mods with load errors or captured runtime/Wasm errors.
+    pub fn error_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| {
+                matches!(e.status, ModEntryStatus::Error(_)) || !e.runtime_errors.is_empty()
+            })
+            .count()
+    }
+
+    /// Returns the configured `load_order` of `mod_id`, if present in [`Self::entries`].
+    pub fn mod_load_order(&self, mod_id: &str) -> Option<i32> {
+        self.entries
+            .iter()
+            .find(|e| e.id == mod_id)
+            .map(|e| e.load_order)
+    }
+
     /// Patch overlaps involving `mod_id` (as either the earlier or later writer).
     pub fn overlaps_for<'a>(&'a self, mod_id: &str) -> Vec<&'a PatchOverlapEntry> {
         self.patch_overlaps
@@ -221,12 +256,113 @@ impl ModsPanelData {
             .filter(|p| p.previous_mod == mod_id || p.current_mod == mod_id)
             .collect()
     }
+
+    /// Default status-band summary surfacing load/Wasm errors or PatchLog merges when no
+    /// transient user-action message is active.
+    pub fn diagnostic_banner_summary(&self) -> Option<(String, bool)> {
+        if self.mods_disabled_by_flag {
+            return None;
+        }
+        let mut error_mods = 0usize;
+        let mut first_error: Option<String> = None;
+        for entry in &self.entries {
+            if let ModEntryStatus::Error(err) = &entry.status {
+                error_mods += 1;
+                if first_error.is_none() {
+                    first_error = Some(format!("{}: {err}", entry.id));
+                }
+            } else if let Some(err) = entry.runtime_errors.first() {
+                error_mods += 1;
+                if first_error.is_none() {
+                    first_error = Some(format!("{}: {err}", entry.id));
+                }
+            }
+        }
+        if let Some(first) = first_error {
+            let prefix = if error_mods == 1 {
+                "1 mod error".to_owned()
+            } else {
+                format!("{error_mods} mod errors")
+            };
+            return Some((format!("{prefix} — {first}"), true));
+        }
+        if let Some(first_warn) = self.startup_diagnostics.first() {
+            return Some((first_warn.clone(), true));
+        }
+        let (composed, overrides) = self.patch_overlap_counts();
+        if composed > 0 || overrides > 0 {
+            return Some((
+                format!(
+                    "PatchLog: {composed} merged, {overrides} override(s) — later load order wins on overrides."
+                ),
+                false,
+            ));
+        }
+        None
+    }
+}
+
+/// Formats a raw `PatchLog` cell/pointer target into a readable table/row/column summary.
+pub fn format_patch_target(target: &str) -> String {
+    if let Some((prefix, rest)) = target.split_once('[') {
+        if let Some((row_part, after)) = rest.split_once(']') {
+            let base = prefix.trim();
+            let file_label = if base.contains('/') || base.contains('\\') {
+                base.rsplit(['/', '\\']).next().unwrap_or(base).to_owned()
+            } else if base.ends_with(".txt") || base.ends_with(".tsv") || base.ends_with(".json") {
+                base.to_owned()
+            } else {
+                format!("{base}.txt")
+            };
+            let col_part = after.strip_prefix('.').unwrap_or(after).trim();
+            if col_part.is_empty() {
+                return format!("{file_label} | row {row_part}");
+            }
+            let field_lbl = if file_label.ends_with(".json") {
+                "field"
+            } else {
+                "col"
+            };
+            return format!("{file_label} | {row_part} | {field_lbl} {col_part}");
+        }
+    }
+    if let Some((path, pointer)) = target.split_once('#') {
+        let file_label = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        return format!("{file_label} | {pointer}");
+    }
+    target.to_owned()
+}
+
+/// Formats a clear provenance line stating which mods touched a cell and which won by load order.
+pub fn format_patch_winner_summary(
+    entry: &PatchOverlapEntry,
+    prev_order: Option<i32>,
+    curr_order: Option<i32>,
+) -> String {
+    let prev_tag = prev_order
+        .map(|o| format!("{} (#{o})", entry.previous_mod))
+        .unwrap_or_else(|| entry.previous_mod.clone());
+    let curr_tag = curr_order
+        .map(|o| format!("{} (#{o})", entry.current_mod))
+        .unwrap_or_else(|| entry.current_mod.clone());
+    match entry.kind {
+        PatchOverlapKind::Override => format!(
+            "Winner: {curr_tag} overrides {prev_tag} ({} -> {})",
+            entry.previous_value, entry.new_value
+        ),
+        PatchOverlapKind::Composed => format!(
+            "Composed: {prev_tag} ({}) + {curr_tag} -> {} (final: {})",
+            entry.previous_value, entry.new_value, entry.current_mod
+        ),
+    }
 }
 
 /// Action emitted by [`ModsPanel`] back to the host client.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModsPanelAction {
     ToggleMod { id: String, enable: bool },
+    /// Moves `id` earlier (`delta < 0`) or later (`delta > 0`) in persisted load order.
+    MoveMod { id: String, delta: i32 },
     Reload,
     Close,
 }
@@ -241,6 +377,8 @@ pub enum ModsKey {
     Home,
     End,
     Toggle,
+    MoveUp,
+    MoveDown,
     Reload,
     Escape,
 }
@@ -263,6 +401,8 @@ pub struct ModsPanelLayout {
     pub divider_y: f32,
     pub list_pane: Rect,
     pub list_header: Rect,
+    pub move_up_rect: Rect,
+    pub move_down_rect: Rect,
     pub list_view: Rect,
     pub list_scrollbar: Rect,
     pub detail_pane: Rect,
@@ -292,6 +432,8 @@ impl ModsPanelLayout {
 
         let list_pane = rect(100.0, 306.0, 916.0, 1212.0);
         let list_header = rect(100.0, 306.0, 916.0, 56.0);
+        let move_up_rect = rect(536.0, 313.0, 114.0, 42.0);
+        let move_down_rect = rect(658.0, 313.0, 114.0, 42.0);
         let list_view = rect(102.0, 366.0, 864.0, 1148.0);
         let list_scrollbar = rect(970.0, 366.0, SCROLLBAR_W_LU, 1148.0);
 
@@ -318,6 +460,8 @@ impl ModsPanelLayout {
             divider_y,
             list_pane,
             list_header,
+            move_up_rect,
+            move_down_rect,
             list_view,
             list_scrollbar,
             detail_pane,
@@ -551,6 +695,32 @@ impl ModsPanel {
                     enable: !entry.enabled,
                 });
             }
+            ModsKey::MoveUp => {
+                if data.mods_disabled_by_flag {
+                    return None;
+                }
+                let idx = self.selected_index(data)?;
+                if idx == 0 {
+                    return None;
+                }
+                return Some(ModsPanelAction::MoveMod {
+                    id: data.entries[idx].id.clone(),
+                    delta: -1,
+                });
+            }
+            ModsKey::MoveDown => {
+                if data.mods_disabled_by_flag {
+                    return None;
+                }
+                let idx = self.selected_index(data)?;
+                if idx + 1 >= data.entries.len() {
+                    return None;
+                }
+                return Some(ModsPanelAction::MoveMod {
+                    id: data.entries[idx].id.clone(),
+                    delta: 1,
+                });
+            }
             ModsKey::Up | ModsKey::Down | ModsKey::PageUp | ModsKey::PageDown | ModsKey::Home | ModsKey::End => {
                 let len = data.entries.len();
                 if len == 0 {
@@ -622,15 +792,21 @@ impl ModsPanel {
         // Right pane: selected mod detail & PatchLog conflict/merge inspector.
         self.draw_detail_inspector(ui, &layout, data);
 
-        // Status banner feedback line.
-        if let Some(status) = &self.status {
-            let color = if status.is_error {
+        // Status banner feedback line (falls back to live load/Wasm/PatchLog summary).
+        let banner = self
+            .status
+            .as_ref()
+            .map(|s| (s.text.clone(), s.is_error))
+            .or_else(|| data.diagnostic_banner_summary());
+        if let Some((text, is_error)) = banner {
+            let color = if is_error {
                 STATUS_ERROR
             } else {
                 TEXT_LIGHT_GOLD
             };
-            let st = label_style(Face::Formal, 23.0, color).align(HAlign::Center, VAlign::Center);
-            ui.text(&status.text, &st, layout.status_band);
+            let st = label_style(Face::Formal, 22.0, color).align(HAlign::Center, VAlign::Center);
+            let shown = truncate_text(ui, &text, &st, (layout.status_band.w - 16.0 * layout.scale).max(80.0));
+            ui.text(&shown, &st, layout.status_band);
         }
 
         // Bottom action buttons: Toggle Enable/Disable, Reload Mods, Close.
@@ -670,17 +846,56 @@ impl ModsPanel {
             Rect::new(
                 layout.list_header.x + pad,
                 layout.list_header.y,
-                layout.list_header.w * 0.65,
+                (layout.move_up_rect.x - layout.list_header.x - pad - 8.0 * layout.scale).max(120.0),
                 layout.list_header.h,
             ),
         );
+
+        let selected_idx = self.selected_index(data);
+        let mut action = None;
+
+        // Compact load-order reorder controls in the list header for the selected mod.
+        let can_move_up = !data.mods_disabled_by_flag && selected_idx.is_some_and(|i| i > 0);
+        let can_move_down = !data.mods_disabled_by_flag
+            && selected_idx.is_some_and(|i| i + 1 < data.entries.len());
+        if draw_header_reorder_button(
+            ui,
+            "mods/order-up",
+            layout.move_up_rect,
+            "^ UP",
+            can_move_up,
+            layout.scale,
+        ) {
+            if let Some(idx) = selected_idx {
+                action = Some(ModsPanelAction::MoveMod {
+                    id: data.entries[idx].id.clone(),
+                    delta: -1,
+                });
+            }
+        }
+        if draw_header_reorder_button(
+            ui,
+            "mods/order-down",
+            layout.move_down_rect,
+            "v DN",
+            can_move_down,
+            layout.scale,
+        ) {
+            if let Some(idx) = selected_idx {
+                action = Some(ModsPanelAction::MoveMod {
+                    id: data.entries[idx].id.clone(),
+                    delta: 1,
+                });
+            }
+        }
+
         ui.text(
             "STATUS",
             &hdr_style.align(HAlign::Right, VAlign::Center),
             Rect::new(
-                layout.list_header.x,
+                layout.move_down_rect.right() + 8.0 * layout.scale,
                 layout.list_header.y,
-                layout.list_header.w - pad - layout.list_scrollbar.w,
+                (layout.list_header.right() - layout.move_down_rect.right() - pad - layout.list_scrollbar.w - 8.0 * layout.scale).max(60.0),
                 layout.list_header.h,
             ),
         );
@@ -708,9 +923,6 @@ impl ModsPanel {
             self.list_scroll = 0.0;
             0.0
         };
-
-        let selected_idx = self.selected_index(data);
-        let mut action = None;
 
         ui.push_clip(layout.list_view);
         if count == 0 {
@@ -858,12 +1070,36 @@ impl ModsPanel {
                     Rect::new(text_x + name_w + 12.0 * layout.scale, top_y + 4.0 * layout.scale, ver_w, top_h),
                 );
 
-                // Bottom line: kind badges + mod id.
+                // Bottom line: kind badges + optional PatchLog overlap badge + mod id.
                 let bot_y = row_inner.y + 78.0 * layout.scale;
                 let bot_h = 40.0 * layout.scale;
                 let mut cursor_x = text_x;
                 for kind in entry.kinds.labels() {
                     let chip_w = draw_kind_badge(ui, kind, cursor_x, bot_y + 3.0 * layout.scale, 34.0 * layout.scale, layout.scale);
+                    cursor_x += chip_w + 8.0 * layout.scale;
+                }
+                let row_overlaps = data.overlaps_for(&entry.id);
+                if !row_overlaps.is_empty() {
+                    let row_ovr = row_overlaps
+                        .iter()
+                        .filter(|p| p.kind == PatchOverlapKind::Override)
+                        .count();
+                    let (badge_txt, badge_bg, badge_accent) = if row_ovr > 0 {
+                        (format!("{row_ovr} OVR"), OVERRIDE_BG, OVERRIDE_ACCENT)
+                    } else {
+                        (format!("{} MRG", row_overlaps.len()), MERGED_BG, MERGED_ACCENT)
+                    };
+                    let chip_w = draw_pill_badge(
+                        ui,
+                        &badge_txt,
+                        cursor_x,
+                        bot_y + 3.0 * layout.scale,
+                        34.0 * layout.scale,
+                        layout.scale,
+                        badge_bg,
+                        badge_accent,
+                        badge_accent,
+                    );
                     cursor_x += chip_w + 8.0 * layout.scale;
                 }
                 let id_avail = (text_x + text_w - cursor_x).max(40.0);
@@ -873,12 +1109,20 @@ impl ModsPanel {
 
                 // Status indicator (color dot + label) on right side of row.
                 let status_x = row_inner.right() - status_w - 10.0 * layout.scale;
-                let status_color = entry.status.color();
+                let (status_color, status_label) =
+                    if matches!(entry.status, ModEntryStatus::Active) && !entry.runtime_errors.is_empty() {
+                        (
+                            STATUS_ERROR,
+                            if entry.kinds.wasm { "Wasm Err" } else { "Runtime Err" },
+                        )
+                    } else {
+                        (entry.status.color(), entry.status.short_label())
+                    };
                 let dot_sz = 14.0 * layout.scale;
                 let dot_y = row_inner.center()[1] - dot_sz * 0.5;
                 ui.fill(Rect::new(status_x, dot_y, dot_sz, dot_sz), status_color);
                 ui.text(
-                    entry.status.short_label(),
+                    status_label,
                     &label_style(Face::Formal, 21.0, status_color).align(HAlign::Left, VAlign::Center),
                     Rect::new(
                         status_x + dot_sz + 10.0 * layout.scale,
@@ -934,6 +1178,7 @@ impl ModsPanel {
 
         let s = layout.scale;
         let view = layout.detail_view;
+        let w = view.w - 8.0 * s;
         let overlaps = data.overlaps_for(&entry.id);
 
         // Measure total vertical height up front so the scrollbar range is exact.
@@ -945,18 +1190,59 @@ impl ModsPanel {
         let mut body_style = label_style(Face::Formal, 23.0, TEXT_PARCHMENT).align(HAlign::Left, VAlign::Top);
         body_style.wrap = true;
         body_style.leading = 1.15;
-        let desc_h = measure_wrapped_height(ui, desc_text, &body_style, view.w - 8.0 * s);
+        let desc_h = measure_wrapped_height(ui, desc_text, &body_style, w);
 
-        let status_banner_h = if entry.status.detail_message().is_some() {
-            76.0 * s
+        let mut banner_text_style = label_style(Face::Formal, 21.0, TEXT_LIGHT_GOLD).align(HAlign::Left, VAlign::Top);
+        banner_text_style.wrap = true;
+        banner_text_style.leading = 1.14;
+
+        let status_detail = entry.status.detail_message();
+        let status_banner_box_h = status_detail.as_ref().map_or(0.0, |msg| {
+            let text_h = measure_wrapped_height(ui, msg, &banner_text_style, (w - 28.0 * s).max(60.0));
+            (text_h + 24.0 * s).max(60.0 * s)
+        });
+        let status_banner_h = if status_banner_box_h > 0.0 {
+            status_banner_box_h + 14.0 * s
         } else {
             0.0
         };
+
+        let mut runtime_err_heights: Vec<f32> = Vec::with_capacity(entry.runtime_errors.len());
+        let mut runtime_err_block_h = 0.0;
+        if !entry.runtime_errors.is_empty() {
+            runtime_err_block_h += 38.0 * s;
+            for err in &entry.runtime_errors {
+                let h = measure_wrapped_height(ui, err, &banner_text_style, (w - 28.0 * s).max(60.0));
+                let card_h = (h + 20.0 * s).max(52.0 * s);
+                runtime_err_heights.push(card_h);
+                runtime_err_block_h += card_h + 10.0 * s;
+            }
+            runtime_err_block_h += 8.0 * s;
+        }
+
+        let mut flow_st = label_style(Face::Formal, 20.0, TEXT_PARCHMENT).align(HAlign::Left, VAlign::Top);
+        flow_st.wrap = true;
+        flow_st.leading = 1.14;
+        let overlap_cards: Vec<(String, String, f32)> = overlaps
+            .iter()
+            .map(|ov| {
+                let target_fmt = format_patch_target(&ov.target);
+                let winner_fmt = format_patch_winner_summary(
+                    ov,
+                    data.mod_load_order(&ov.previous_mod),
+                    data.mod_load_order(&ov.current_mod),
+                );
+                let flow_h = measure_wrapped_height(ui, &winner_fmt, &flow_st, (w - 32.0 * s).max(80.0));
+                let card_h = (58.0 * s + flow_h + 16.0 * s).max(122.0 * s);
+                (target_fmt, winner_fmt, card_h)
+            })
+            .collect();
 
         let deps_count = entry.dependencies.len().max(1);
         let conflicts_count = entry.conflicts.len().max(1);
         let meta_block_h = 96.0 * s // Name + meta line
             + status_banner_h
+            + runtime_err_block_h
             + 20.0 * s
             + desc_h
             + 24.0 * s
@@ -970,11 +1256,10 @@ impl ModsPanel {
             + 28.0 * s // Rule
             + 44.0 * s; // PatchLog header
 
-        let overlap_card_h = 132.0 * s;
-        let patch_block_h = if overlaps.is_empty() {
-            88.0 * s
+        let patch_block_h = if overlap_cards.is_empty() {
+            96.0 * s
         } else {
-            overlaps.len() as f32 * (overlap_card_h + 14.0 * s) + 16.0 * s
+            overlap_cards.iter().map(|(_, _, h)| *h + 14.0 * s).sum::<f32>() + 16.0 * s
         };
         let total_content_h = meta_block_h + patch_block_h + 24.0 * s;
 
@@ -1002,7 +1287,6 @@ impl ModsPanel {
         ui.push_clip(view);
         let mut y = view.y - offset;
         let x = view.x;
-        let w = view.w - 8.0 * s;
 
         // 1. Mod title & metadata line.
         let name_st = label_style(Face::Exocet, 32.0, TEXT_LIGHT_GOLD);
@@ -1024,19 +1308,57 @@ impl ModsPanel {
         );
         y += 44.0 * s;
 
-        // 2. Status warning/error callout banner if applicable.
-        if let Some(detail_msg) = entry.status.detail_message() {
+        // 2. Status warning/error callout banner if applicable (wrapped for long Wasm/TOML errors).
+        if let Some(detail_msg) = &status_detail {
             let accent = entry.status.color();
-            let banner = Rect::new(x, y, w, 62.0 * s);
+            let banner = Rect::new(x, y, w, status_banner_box_h);
             ui.fill(banner, [accent[0] * 0.22, accent[1] * 0.14, accent[2] * 0.12, 0.92]);
             ui.fill(Rect::new(banner.x, banner.y, (6.0 * s).max(2.0), banner.h), accent);
             draw_rect_outline(ui, banner, accent, (1.5 * s).max(1.0));
             ui.text(
-                &detail_msg,
-                &label_style(Face::Formal, 21.0, TEXT_LIGHT_GOLD),
-                Rect::new(banner.x + 16.0 * s, banner.y, banner.w - 24.0 * s, banner.h),
+                detail_msg,
+                &banner_text_style,
+                Rect::new(
+                    banner.x + 16.0 * s,
+                    banner.y + 12.0 * s,
+                    (banner.w - 28.0 * s).max(60.0),
+                    (banner.h - 20.0 * s).max(24.0),
+                ),
             );
-            y += 76.0 * s;
+            y += status_banner_box_h + 14.0 * s;
+        }
+
+        // 2b. Captured Wasm / runtime hook errors (fuel exhaustion, traps, error logs).
+        if !entry.runtime_errors.is_empty() {
+            let err_hdr = if entry.kinds.wasm {
+                format!("WASM / RUNTIME ERRORS ({})", entry.runtime_errors.len())
+            } else {
+                format!("RUNTIME ERRORS ({})", entry.runtime_errors.len())
+            };
+            ui.text(
+                &err_hdr,
+                &label_style(Face::Exocet, 21.0, STATUS_ERROR),
+                Rect::new(x, y, w, 34.0 * s),
+            );
+            y += 38.0 * s;
+            for (err, &card_h) in entry.runtime_errors.iter().zip(runtime_err_heights.iter()) {
+                let card = Rect::new(x, y, w, card_h);
+                ui.fill(card, [0.24, 0.08, 0.08, 0.92]);
+                ui.fill(Rect::new(card.x, card.y, (6.0 * s).max(2.0), card.h), STATUS_ERROR);
+                draw_rect_outline(ui, card, [STATUS_ERROR[0], STATUS_ERROR[1], STATUS_ERROR[2], 0.78], (1.5 * s).max(1.0));
+                ui.text(
+                    err,
+                    &banner_text_style,
+                    Rect::new(
+                        card.x + 16.0 * s,
+                        card.y + 10.0 * s,
+                        (card.w - 28.0 * s).max(60.0),
+                        (card.h - 16.0 * s).max(24.0),
+                    ),
+                );
+                y += card_h + 10.0 * s;
+            }
+            y += 8.0 * s;
         }
 
         // 3. Description.
@@ -1170,15 +1492,33 @@ impl ModsPanel {
             let mut note_st = label_style(Face::Formal, 21.0, TEXT_MUTED).align(HAlign::Left, VAlign::Top);
             note_st.wrap = true;
             note_st.leading = 1.15;
+            let (global_merge, global_ovr) = data.patch_overlap_counts();
+            let note = if global_merge > 0 || global_ovr > 0 {
+                format!(
+                    "No same-cell overlaps for this mod. Global PatchLog: {global_merge} merged, {global_ovr} override(s) across other mods."
+                )
+            } else {
+                "No same-cell overlaps recorded for this mod (clean isolation or tables not yet loaded)."
+                    .to_owned()
+            };
             ui.text(
-                "No same-cell overlaps recorded for this mod (clean isolation or tables not yet loaded).",
+                &note,
                 &note_st,
-                Rect::new(x + 8.0 * s, y, w - 12.0 * s, 80.0 * s),
+                Rect::new(x + 8.0 * s, y, w - 12.0 * s, 90.0 * s),
             );
         } else {
-            for overlap in overlaps {
-                draw_patch_overlap_card(ui, Rect::new(x, y, w, overlap_card_h), overlap, s);
-                y += overlap_card_h + 14.0 * s;
+            for (overlap, (target_fmt, winner_fmt, card_h)) in
+                overlaps.iter().zip(overlap_cards.iter())
+            {
+                draw_patch_overlap_card(
+                    ui,
+                    Rect::new(x, y, w, *card_h),
+                    overlap.kind,
+                    target_fmt,
+                    winner_fmt,
+                    s,
+                );
+                y += *card_h + 14.0 * s;
             }
         }
 
@@ -1251,16 +1591,31 @@ impl ModsPanel {
 fn draw_header_band(ui: &mut Ui<'_>, layout: &ModsPanelLayout, data: &ModsPanelData) {
     let s = layout.scale;
     let band = layout.header_band;
+    let err_count = data.error_count() + data.startup_diagnostics.len();
+    let (composed, overrides) = data.patch_overlap_counts();
     let summary_color = if data.mods_disabled_by_flag {
         STATUS_WARN
+    } else if err_count > 0 {
+        STATUS_ERROR
     } else {
         TEXT_LIGHT_GOLD
     };
-    let summary_st = label_style(Face::Exocet, 27.0, summary_color);
+    let mut header_summary = data.summary_text();
+    if !data.mods_disabled_by_flag {
+        if composed > 0 || overrides > 0 {
+            header_summary.push_str(&format!("  |  {composed} merged, {overrides} ovr"));
+        }
+        if err_count > 0 {
+            header_summary.push_str(&format!("  |  {err_count} err"));
+        }
+    }
+    let summary_st = label_style(Face::Exocet, 26.0, summary_color);
+    let summary_w = band.w * 0.56;
+    let summary_shown = truncate_text(ui, &header_summary, &summary_st, summary_w);
     ui.text(
-        &data.summary_text(),
+        &summary_shown,
         &summary_st,
-        Rect::new(band.x, band.y, band.w * 0.44, 48.0 * s),
+        Rect::new(band.x, band.y, summary_w, 48.0 * s),
     );
 
     let path_raw = data
@@ -1269,7 +1624,7 @@ fn draw_header_band(ui: &mut Ui<'_>, layout: &ModsPanelLayout, data: &ModsPanelD
         .map(|p| format!("Mods folder: {p}"))
         .unwrap_or_else(|| "Mods folder: (none)".to_owned());
     let path_st = label_style(Face::Formal, 21.0, TEXT_MUTED).align(HAlign::Right, VAlign::Center);
-    let path_avail = band.w * 0.54;
+    let path_avail = band.w * 0.42;
     let path_shown = truncate_middle(ui, &path_raw, &path_st, path_avail);
     ui.text(
         &path_shown,
@@ -1340,17 +1695,67 @@ fn draw_kind_badge(
         "RUST" => (BADGE_RUST_BG, BADGE_RUST_BORDER, BADGE_RUST_TEXT),
         _ => (PANE_HEADER_BG_RGBA, PANE_BORDER_RGBA, TEXT_PARCHMENT),
     };
+    draw_pill_badge(ui, kind, x, y, h, scale, bg, border, fg)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_pill_badge(
+    ui: &mut Ui<'_>,
+    label: &str,
+    x: f32,
+    y: f32,
+    h: f32,
+    scale: f32,
+    bg: [f32; 4],
+    border: [f32; 4],
+    fg: [f32; 4],
+) -> f32 {
     let st = label_style(Face::Exocet, 18.0, fg).align(HAlign::Center, VAlign::Center);
-    let w = (ui.text_width(kind, &st) + 22.0 * scale).max(66.0 * scale);
+    let w = (ui.text_width(label, &st) + 22.0 * scale).max(66.0 * scale);
     let r = Rect::new(x, y, w, h);
     ui.fill(r, bg);
     draw_rect_outline(ui, r, border, (1.5 * scale).max(1.0));
-    ui.text(kind, &st, r);
+    ui.text(label, &st, r);
     w
 }
 
-fn draw_patch_overlap_card(ui: &mut Ui<'_>, r: Rect, entry: &PatchOverlapEntry, scale: f32) {
-    let (bg, accent, badge_label) = match entry.kind {
+fn draw_header_reorder_button(
+    ui: &mut Ui<'_>,
+    widget_id: &str,
+    r: Rect,
+    label: &str,
+    enabled: bool,
+    scale: f32,
+) -> bool {
+    let resp = ui.interact(id(&[widget_id]), r, enabled);
+    let (bg, border, fg) = if !enabled {
+        ([0.07, 0.06, 0.05, 0.72], [0.28, 0.24, 0.18, 0.55], TEXT_MUTED)
+    } else if resp.held {
+        ([0.28, 0.21, 0.10, 0.96], ROW_SELECTED_BORDER_RGBA, TEXT_LIGHT_GOLD)
+    } else if resp.hovered {
+        ([0.21, 0.16, 0.09, 0.94], ROW_SELECTED_BORDER_RGBA, TEXT_LIGHT_GOLD)
+    } else {
+        ([0.13, 0.10, 0.065, 0.92], RULE_GOLD_RGBA, TEXT_GOLD)
+    };
+    ui.fill(r, bg);
+    draw_rect_outline(ui, r, border, (1.5 * scale).max(1.0));
+    ui.text(
+        label,
+        &label_style(Face::Exocet, 18.0, fg).align(HAlign::Center, VAlign::Center),
+        r,
+    );
+    resp.clicked
+}
+
+fn draw_patch_overlap_card(
+    ui: &mut Ui<'_>,
+    r: Rect,
+    kind: PatchOverlapKind,
+    target_label: &str,
+    winner_summary: &str,
+    scale: f32,
+) {
+    let (bg, accent, badge_label) = match kind {
         PatchOverlapKind::Composed => (MERGED_BG, MERGED_ACCENT, "MERGED"),
         PatchOverlapKind::Override => (OVERRIDE_BG, OVERRIDE_ACCENT, "OVERRIDE"),
     };
@@ -1368,21 +1773,22 @@ fn draw_patch_overlap_card(ui: &mut Ui<'_>, r: Rect, entry: &PatchOverlapEntry, 
 
     let target_x = badge_r.right() + 14.0 * scale;
     let target_w = (r.right() - target_x - 14.0 * scale).max(60.0);
-    let target_st = label_style(Face::Formal, 21.0, TEXT_LIGHT_GOLD);
-    let target_shown = truncate_middle(ui, &entry.target, &target_st, target_w);
+    let target_st = label_style(Face::Formal, 20.0, TEXT_LIGHT_GOLD);
+    let target_shown = truncate_middle(ui, target_label, &target_st, target_w);
     ui.text(&target_shown, &target_st, Rect::new(target_x, r.y + 10.0 * scale, target_w, 36.0 * scale));
 
-    let flow_line = format!(
-        "{} ({})  ->  {} ({})",
-        entry.previous_mod, entry.previous_value, entry.current_mod, entry.new_value
-    );
     let mut flow_st = label_style(Face::Formal, 20.0, TEXT_PARCHMENT).align(HAlign::Left, VAlign::Top);
     flow_st.wrap = true;
-    flow_st.leading = 1.12;
+    flow_st.leading = 1.14;
     ui.text(
-        &flow_line,
+        winner_summary,
         &flow_st,
-        Rect::new(pad_x, r.y + 52.0 * scale, r.w - 32.0 * scale, 72.0 * scale),
+        Rect::new(
+            pad_x,
+            r.y + 52.0 * scale,
+            (r.w - 32.0 * scale).max(80.0),
+            (r.h - 60.0 * scale).max(36.0),
+        ),
     );
 }
 
@@ -1526,6 +1932,7 @@ mod tests {
                     dependencies: vec![],
                     conflicts: vec!["classic-strict".to_owned()],
                     layer_summary: "2 table patches, 1 string patch".to_owned(),
+                    runtime_errors: vec![],
                 },
                 ModEntryView {
                     id: "arcane-loot-wasm".to_owned(),
@@ -1546,6 +1953,7 @@ mod tests {
                     dependencies: vec!["hand-axe-boost".to_owned()],
                     conflicts: vec![],
                     layer_summary: "1 table patch, loot.wasm".to_owned(),
+                    runtime_errors: vec![],
                 },
                 ModEntryView {
                     id: "realm-telemetry-rust".to_owned(),
@@ -1566,6 +1974,7 @@ mod tests {
                     dependencies: vec![],
                     conflicts: vec![],
                     layer_summary: "native ModPlugin".to_owned(),
+                    runtime_errors: vec![],
                 },
                 ModEntryView {
                     id: "classic-strict".to_owned(),
@@ -1586,6 +1995,7 @@ mod tests {
                     dependencies: vec![],
                     conflicts: vec!["hand-axe-boost".to_owned()],
                     layer_summary: "4 table patches".to_owned(),
+                    runtime_errors: vec![],
                 },
                 ModEntryView {
                     id: "frost-aura-shader".to_owned(),
@@ -1606,6 +2016,7 @@ mod tests {
                     dependencies: vec!["shader-core".to_owned()],
                     conflicts: vec![],
                     layer_summary: "1 shader override".to_owned(),
+                    runtime_errors: vec![],
                 },
                 ModEntryView {
                     id: "minimal-hud-tweak".to_owned(),
@@ -1626,6 +2037,7 @@ mod tests {
                     dependencies: vec![],
                     conflicts: vec![],
                     layer_summary: "2 JSON patches".to_owned(),
+                    runtime_errors: vec![],
                 },
             ],
             patch_overlaps: vec![
@@ -1646,6 +2058,7 @@ mod tests {
                     new_value: "Arcane Hand Axe".to_owned(),
                 },
             ],
+            startup_diagnostics: vec![],
         }
     }
 
@@ -1656,6 +2069,9 @@ mod tests {
             assert!(l.window.x >= 0.0 && l.window.y >= 0.0, "{w}x{h}: {:?}", l.window);
             assert!(l.window.right() <= w + 0.5 && l.window.bottom() <= h + 0.5, "{w}x{h}: {:?}", l.window);
             assert!(l.list_pane.right() < l.detail_pane.x, "split panes must not overlap");
+            assert!(l.move_up_rect.x > l.list_header.x && l.move_up_rect.right() < l.move_down_rect.x);
+            assert!(l.move_down_rect.right() < l.list_header.right());
+            assert!(l.move_up_rect.y >= l.list_header.y && l.move_up_rect.bottom() <= l.list_header.bottom());
             assert!(l.list_view.right() < l.list_scrollbar.x, "list scrollbar must sit beside viewport");
             assert!(l.detail_view.right() < l.detail_scrollbar.x, "detail scrollbar must sit beside viewport");
             assert!(l.header_band.bottom() <= l.divider_y + 0.5);
@@ -1717,6 +2133,7 @@ mod tests {
                 dependencies: vec![],
                 conflicts: vec![],
                 layer_summary: String::new(),
+                runtime_errors: vec![],
             });
         }
 
@@ -1726,6 +2143,20 @@ mod tests {
 
         assert_eq!(panel.handle_key(ModsKey::Down, &data, vp), None);
         assert_eq!(panel.selected_id(), Some("arcane-loot-wasm"));
+        assert_eq!(
+            panel.handle_key(ModsKey::MoveUp, &data, vp),
+            Some(ModsPanelAction::MoveMod {
+                id: "arcane-loot-wasm".to_owned(),
+                delta: -1,
+            })
+        );
+        assert_eq!(
+            panel.handle_key(ModsKey::MoveDown, &data, vp),
+            Some(ModsPanelAction::MoveMod {
+                id: "arcane-loot-wasm".to_owned(),
+                delta: 1,
+            })
+        );
         assert_eq!(
             panel.handle_key(ModsKey::Toggle, &data, vp),
             Some(ModsPanelAction::ToggleMod {
@@ -1812,6 +2243,59 @@ mod tests {
         let short = shorten_middle_chars("C:/very/long/path/to/diablo/mods/folder", 20);
         assert_eq!(short.chars().count(), 20);
         assert!(short.contains("..."));
+    }
+
+    #[test]
+    fn patch_log_formatting_and_wasm_error_diagnostics_surface_cleanly() {
+        let mut data = sample_data();
+        assert_eq!(data.patch_overlap_counts(), (1, 1));
+        assert_eq!(data.error_count(), 0);
+        assert_eq!(data.mod_load_order("hand-axe-boost"), Some(10));
+        assert_eq!(data.mod_load_order("arcane-loot-wasm"), Some(20));
+
+        assert_eq!(
+            format_patch_target("weapons[code=hax].maxdam"),
+            "weapons.txt | code=hax | col maxdam"
+        );
+        assert_eq!(
+            format_patch_target("data/local/lng/strings/item-names.json[Key=hax].enUS"),
+            "item-names.json | Key=hax | field enUS"
+        );
+        assert_eq!(
+            format_patch_target("data/global/ui/layouts/hud.json#/scale"),
+            "hud.json | /scale"
+        );
+
+        let composed_summary = format_patch_winner_summary(
+            &data.patch_overlaps[0],
+            data.mod_load_order("hand-axe-boost"),
+            data.mod_load_order("arcane-loot-wasm"),
+        );
+        assert!(composed_summary.contains("hand-axe-boost (#10)"));
+        assert!(composed_summary.contains("arcane-loot-wasm (#20)"));
+        assert!(composed_summary.contains("10") && composed_summary.contains("13"));
+
+        let override_summary = format_patch_winner_summary(
+            &data.patch_overlaps[1],
+            data.mod_load_order("hand-axe-boost"),
+            data.mod_load_order("arcane-loot-wasm"),
+        );
+        assert!(override_summary.starts_with("Winner: arcane-loot-wasm (#20) overrides hand-axe-boost (#10)"));
+
+        // Without errors, diagnostic banner summarizes PatchLog overlaps.
+        let (banner, is_err) = data.diagnostic_banner_summary().expect("patch banner");
+        assert!(!is_err);
+        assert!(banner.contains("1 merged, 1 override"));
+
+        // Runtime Wasm fuel error immediately elevates diagnostic banner to error state.
+        data.entries[1]
+            .runtime_errors
+            .push("[item.tooltip_build] Wasm fuel exhausted for mod 'arcane-loot-wasm' (budget: 5000000)".to_owned());
+        assert_eq!(data.error_count(), 1);
+        let (err_banner, is_err) = data.diagnostic_banner_summary().expect("error banner");
+        assert!(is_err);
+        assert!(err_banner.contains("arcane-loot-wasm"));
+        assert!(err_banner.contains("Wasm fuel exhausted"));
     }
 
     #[cfg(feature = "gpu")]
