@@ -2415,10 +2415,10 @@ impl KindActors {
                 self.cows.insert(id, cow);
                 continue;
             }
-            // A new Druid summon's first skill1 play fires its object effects; its drawn
-            // body is hidden over the clip's visibility windows.
+            // A Druid summon's skill1 and death timelines fire its object effects; its drawn
+            // body is hidden over each clip's visibility windows.
             #[cfg(feature = "map-viewer")]
-            if crate::classfx::s1_objfx::stage(id, &self.set, mode == UnitMode::Skill1, t, || self.world(facing, pos).ok()) {
+            if crate::classfx::s1_objfx::stage(id, &self.set, mode, t, || self.world(facing, pos).ok()) {
                 self.states.push((id, DrawState::S1Hidden));
                 self.cows.insert(id, cow);
                 continue;

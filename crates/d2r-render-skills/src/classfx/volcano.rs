@@ -2,7 +2,8 @@
 use super::{Read, cast, int, json_of, tsv_rows};
 use crate::map_particles::cast::{Creation, MissilePlan, SubPlan, SubRole};
 use crate::map_particles::castapi::{
-    CastInput, CastTicker, Fixed, EffectMotion, TickCtx, TickOut, EffectUnit,
+    CastInput, CastTicker, EffectMotion, EffectUnit, Fixed, LifeEvent, TickCtx, TickOut,
+    push_life,
 };
 use crate::map_particles::diablo::CLASSIC_HZ;
 use crate::map_units::D2Seed;
@@ -291,6 +292,18 @@ impl Children {
                     dir,
                     land_s,
                 ));
+            } else {
+                // `volcano small fire` uses a layerless dummy particle program, so no visual unit
+                // is spawned, but missiles.txt still assigns TravelSound (`andariel_fire_loop`) to it.
+                push_life(LifeEvent {
+                    skill: ID,
+                    missile: POOL.into(),
+                    program: String::new(),
+                    after_cast_s: land_s,
+                    life_s: self.pool.plan.range_s(),
+                    world: ground,
+                    live_end: false,
+                });
             }
         }
         units
