@@ -262,7 +262,7 @@ pub fn speaker_keys(t: &Tables, id: &str) -> Option<(Vec<Key>, bool)> {
     let r = (0..ms.len()).find(|&r| ms.get(r, "Id").eq_ignore_ascii_case(id))?;
     let interact = ms.get(r, "interact") == "1";
     let name_str = ms.get(r, "NameStr");
-    let shown = t.mon_names.0.get(name_str).map(String::as_str).unwrap_or("");
+    let shown = t.mon_names.get(name_str).unwrap_or("");
     let mut keys: Vec<Key> = Vec::new();
     let mut add = |k: String, how: &'static str| {
         if k.len() >= 3 && k != "dummy" && !keys.iter().any(|x| x.key == k) {

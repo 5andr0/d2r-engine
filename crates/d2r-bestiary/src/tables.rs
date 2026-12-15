@@ -55,7 +55,16 @@ impl Strings {
         Ok(())
     }
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).map(|s| s.as_str())
+        if let Some(exact) = self.0.get(key) {
+            return Some(exact.as_str());
+        }
+        if key.is_empty() {
+            return None;
+        }
+        self.0
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
     }
 }
 

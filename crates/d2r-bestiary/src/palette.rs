@@ -45,7 +45,8 @@ pub fn select_encounter(
     let class_id = ms.get(row, "*hcIdx").parse().ok()?;
     let column = ["Utrans", "Utrans(N)", "Utrans(H)"][difficulty.min(2)];
     let ms2 = &tables.monstats2;
-    let extra = ms2.find("Id", ms.get(row, "MonStatsEx"))?;
+    let ex = ms.get(row, "MonStatsEx");
+    let extra = ms2.find("Id", if ex.is_empty() { ms.get(row, "Id") } else { ex })?;
     let su = &tables.superuniques;
     let named = named_row
         .filter(|&i| su.get(i, "Class").eq_ignore_ascii_case(monster))

@@ -920,3 +920,149 @@ fn installed_special_sound_groups() {
         }
     }
 }
+
+#[test]
+fn strings_lookup_prefers_exact_and_falls_back_case_insensitively() {
+    let mut strings = tables::Strings::default();
+    strings
+        .parse_into(br#"[{"Key":"WarGoatman","enUS":"Goatman"},{"Key":"wargoatman","enUS":"Lower Goatman"}]"#)
+        .unwrap();
+    assert_eq!(strings.get("WarGoatman"), Some("Goatman"));
+    assert_eq!(strings.get("wargoatman"), Some("Lower Goatman"));
+    assert!(matches!(strings.get("WARGOATMAN"), Some("Goatman" | "Lower Goatman")));
+    assert_eq!(strings.get(""), None);
+    assert_eq!(strings.get("absent"), None);
+}
+
+#[test]
+fn filter_rules_normalize_whitespace_and_cover_categories() {
+    let t = synthetic_with(&[
+        (
+            tables::MONSTATS,
+            "Id\tNameStr\tMonStatsEx\tMonType\tenabled\tnpc\tboss\tprimeevil\tkillable\tAlign\n\
+             claygolem\tClayGolem\tclaygolem\tgolem\t1\t\t\t\t1\t1\n\
+             townnpc\tTownNpc\ttownnpc\thuman\t1\t1\t\t\t\t1\n\
+             actboss\tActBoss\tactboss\tdemon\t1\t\t1\t1\t1\t0\n",
+        ),
+        (
+            tables::SUPERUNIQUES,
+            "Superunique\tName\tClass\tMod1\n\
+             SuperBoss\tSuperBossName\tactboss\t5\n",
+        ),
+        (
+            tables::STR_MONSTERS,
+            r#"[{"Key":"ClayGolem","enUS":"Clay Golem"},{"Key":"TownNpc","enUS":"Deckard Cain"},{"Key":"ActBoss","enUS":"Lord of Terror"},{"Key":"SuperBossName","enUS":"Bishibosh"}]"#,
+        ),
+    ]);
+    let es = t.entries();
+    let golem = es.iter().find(|e| e.id == "claygolem").unwrap();
+    let npc = es.iter().find(|e| e.id == "townnpc").unwrap();
+    let boss = es.iter().find(|e| e.id == "actboss").unwrap();
+    let su = es.iter().find(|e| e.kind == EntryKind::SuperUnique && e.id == "SuperBoss").unwrap();
+
+    // Whitespace normalization + case insensitivity.
+    assert!(Filter { kind: FilterKind::Named, search: "  CLAY   golem ".into() }.matches(golem, None));
+    assert!(Filter { kind: FilterKind::Named, search: "lord   of  terror".into() }.matches(boss, None));
+    assert!(!Filter { kind: FilterKind::Named, search: "clay".into() }.matches(npc, None));
+
+    // Category filters.
+    assert!(Filter { kind: FilterKind::Npcs, search: "cain".into() }.matches(npc, None));
+    assert!(!Filter { kind: FilterKind::Npcs, search: String::new() }.matches(golem, None));
+    assert!(Filter { kind: FilterKind::Bosses, search: String::new() }.matches(boss, None));
+    assert!(Filter { kind: FilterKind::Bosses, search: String::new() }.matches(su, None));
+    assert!(!Filter { kind: FilterKind::Bosses, search: String::new() }.matches(golem, None));
+    assert!(Filter { kind: FilterKind::SuperUniques, search: "bishi".into() }.matches(su, None));
+    assert!(!Filter { kind: FilterKind::SuperUniques, search: String::new() }.matches(boss, None));
+}
+
+#[test]
+fn palette_and_modifiers_fallback_to_id_when_monstatsex_empty() {
+    let t = synthetic_with(&[
+        (
+            tables::MONSTATS,
+            "Id\t*hcIdx\tBaseId\tNameStr\tMonStatsEx\tMonType\tenabled\tkillable\tisSpawn\tRarity\tTransLvl\tVelocity\tAlign\n\
+             bare\t42\tbare\tNameA\t\tdemon\t1\t1\t1\t2\t1\t6\t0\n",
+        ),
+        (tables::MONSTATS2, "Id\tmNU\tmWL\tmA1\tUtrans\nbare\t1\t1\t1\t0\n"),
+        (tables::LEVELS, "Name\tId\tAct\tLevelName\tMonLvl\tmon1\tumon1\tnmon1\nX\t1\t0\tLevel\t1\tbare\tbare\tbare\n"),
+        (
+            tables::MONUMOD,
+            "uniquemod\tid\tconstants\tenabled\tchampion\tfPick\tcpick\tcpick (N)\tcpick (H)\tupick\tupick (N)\tupick (H)\n\
+             extrafast\t6\t0\t1\t0\t3\t0\t0\t0\t1\t1\t1\n\
+             teleport\t26\t0\t1\t0\t1\t0\t0\t0\t1\t1\t1\n",
+        ),
+    ]);
+    let entry = t.entries().into_iter().find(|e| e.id == "bare").unwrap();
+    let palette = crate::palette::select_encounter(&t, "bare", crate::modifiers::Rank::Normal, 0, None, None);
+    assert_eq!(palette, Some(crate::palette::Selection { selector: 3, random_default: None }));
+
+    let profile = crate::modifiers::profile(&t, &entry, 0);
+    let candidates = profile.candidates(crate::modifiers::Rank::Unique, &[]);
+    assert!(candidates.iter().all(|c| c.unavailable.is_none()), "{candidates:?}");
+}
+
+#[test]
+fn modes_lookup_by_monmode_code_when_reordered() {
+    let t = synthetic_with(&[
+        (tables::MONMODE, "name\ttoken\tcode\nattack1\tA1\tA1\nneutral\tNU\tNU\nwalk\tWL\tWL\nskill1\tS1\tS1\n"),
+    ]);
+    let entry = &t.entries()[0];
+    let info = t.info(entry, &NoEngine);
+    let pairs: Vec<(&str, &str)> = info.modes.iter().map(|m| (m.token, m.clip.as_str())).collect();
+    assert_eq!(pairs, vec![("NU", "neutral"), ("WL", "walk"), ("A1", "attack1"), ("S1", "skill1")]);
+}
+
+#[test]
+fn installed_catalogue_warlock_demons_bosses_and_ubers() {
+    let t = installed();
+    let entries = t.entries();
+    let find = |id: &str| {
+        entries
+            .iter()
+            .find(|e| e.kind == EntryKind::Monster && e.id.eq_ignore_ascii_case(id))
+            .unwrap_or_else(|| panic!("missing monstats entry {id}"))
+    };
+
+    // Warlock Demons: enabled, localized, non-NPC summons with Demon type and valid NU mode.
+    for id in ["wargoatman", "warbighead", "warputriddefiler"] {
+        let entry = find(id);
+        assert!(entry.enabled, "{id} should be enabled");
+        assert!(!entry.npc, "{id} is a Warlock summon, not an NPC");
+        assert!(entry.name.as_deref().is_some_and(|n| !n.is_empty()), "{id} missing localized name");
+        assert!(Filter::default().matches(entry, None), "{id} should appear in default monster filter");
+        let info = t.info(entry, &NoEngine);
+        assert!(info.type_flags.contains(&"Demon"), "{id} type_flags {:?}", info.type_flags);
+        assert!(info.hd_dir.is_some(), "{id} missing hd_dir");
+        assert!(info.modes.iter().any(|m| m.token == "NU" && m.clip == "neutral"), "{id} missing NU mode");
+        let stats = t.base_stats(entry, true);
+        assert!(stats.iter().all(|s| s.hp[0] > 0 && s.hp[1] >= s.hp[0]), "{id} stats {stats:?}");
+    }
+
+    // Act Bosses and Uber Bosses: localized, Bosses filter, valid NU mode and stats across difficulties.
+    for id in [
+        "andariel", "duriel", "mephisto", "diablo", "baalcrab",
+        "uberandariel", "uberduriel", "uberizual", "ubermephisto", "uberdiablo", "uberbaal", "diabloclone",
+        "colossal1", "colossal2", "colossal3",
+    ] {
+        let entry = find(id);
+        assert!(entry.enabled, "{id} should be enabled");
+        assert!(entry.boss || entry.prime_evil, "{id} should be flagged boss/prime_evil");
+        assert!(entry.name.as_deref().is_some_and(|n| !n.is_empty()), "{id} missing localized name");
+        assert!(Filter { kind: FilterKind::Bosses, search: String::new() }.matches(entry, None), "{id} in Bosses filter");
+        let info = t.info(entry, &NoEngine);
+        assert!(info.hd_dir.is_some(), "{id} missing hd_dir");
+        assert!(info.modes.iter().any(|m| m.token == "NU" && !m.clip.is_empty()), "{id} missing NU mode");
+        let stats = t.base_stats(entry, true);
+        assert!(stats.iter().all(|s| s.level > 0 && s.hp[0] > 0), "{id} stats {stats:?}");
+    }
+
+    // Colossal encounter spirits added alongside the Colossal Ancients.
+    for id in ["colbarbwhirl", "colbarbthrow", "colbarbfrenzy"] {
+        let entry = find(id);
+        assert!(entry.enabled, "{id} should be enabled");
+        assert!(entry.name.as_deref().is_some_and(|n| !n.is_empty()), "{id} missing localized name");
+        let info = t.info(entry, &NoEngine);
+        assert!(info.hd_dir.is_some(), "{id} missing hd_dir");
+        assert!(info.modes.iter().any(|m| m.token == "NU" && !m.clip.is_empty()), "{id} missing NU mode");
+    }
+}

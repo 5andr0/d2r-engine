@@ -268,7 +268,7 @@ impl Tables {
             let presets = self.presets_of(&key);
             out.push(Entry {
                 kind: EntryKind::SuperUnique,
-                name: self.mon_names.get(name_key).map(str::to_owned),
+                name: self.mon_names.get(name_key).or_else(|| self.skill_names.get(name_key)).map(str::to_owned),
                 enabled: ms.flag(r, "enabled"),
                 boss: true,
                 prime_evil: false,
@@ -350,7 +350,12 @@ impl Tables {
             .filter(|(_, t)| m2.flag(r, &format!("m{t}")))
             .map(|(i, t)| Mode {
                 token: t,
-                clip: if self.monmode.len() > i { self.monmode.get(i, "name").to_owned() } else { String::new() },
+                clip: self
+                    .monmode
+                    .find("code", t)
+                    .or_else(|| (self.monmode.len() > i).then_some(i))
+                    .map(|row| self.monmode.get(row, "name").to_owned())
+                    .unwrap_or_default(),
                 directions: m2.int(r, &format!("d{t}")),
                 moves: m2.flag(r, &format!("{t}mv")),
             })
@@ -568,7 +573,26 @@ impl Filter {
         if !kind_ok {
             return false;
         }
-        let q = self.search.trim().to_lowercase();
-        q.is_empty() || e.label().to_lowercase().contains(&q) || e.id.to_lowercase().contains(&q)
+        let q = normalize_search(&self.search);
+        q.is_empty()
+            || normalize_search(&e.label()).contains(&q)
+            || normalize_search(&e.id).contains(&q)
     }
+}
+
+fn normalize_search(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.extend(ch.to_lowercase());
+    }
+    out
 }

@@ -155,7 +155,8 @@ pub fn profile(t: &Tables, entry: &Entry, difficulty: usize) -> ModifierProfile 
         curse_chance: t.monumod_constant(34),
     };
     let mt = t.montype_chain(ms.get(row, "MonType"));
-    let modes = t.monstats2.find("Id", ms.get(row, "MonStatsEx"));
+    let ex = ms.get(row, "MonStatsEx");
+    let modes = t.monstats2.find("Id", if ex.is_empty() { class } else { ex });
     let mut by_id = std::collections::HashMap::new();
     let table = &t.monumod;
     for r in 0..table.len() {
