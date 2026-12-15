@@ -1298,21 +1298,32 @@ impl SkeletonRagdoll {
                 }
                 rigid.vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
             } else {
-                let shift = Vec3::new(step_x, 0.0, step_z);
+                let mut min_clear = f32::INFINITY;
+                for bone in &self.bones {
+                    if bone.simulated {
+                        let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
+                        min_clear = min_clear.min((bone.pos.y - floor_y).max(0.0));
+                    }
+                }
+                if !min_clear.is_finite() {
+                    min_clear = 0.0;
+                }
+                let step_y = -min_clear * alpha;
+                let shift = Vec3::new(step_x, step_y, step_z);
                 let inv_sub_dt = 1.0 / sub_dt.max(1e-4);
                 let mut max_h_speed = 0.0f32;
+                let mut max_v_speed = 0.0f32;
                 for bone in &mut self.bones {
                     let vx = (bone.pos.x - bone.prev.x) * h_damp;
+                    let vy = (bone.pos.y - bone.prev.y) * h_damp;
                     let vz = (bone.pos.z - bone.prev.z) * h_damp;
-                    let vy = bone.pos.y - bone.prev.y;
                     bone.pos += shift;
                     bone.prev.x = bone.pos.x - vx;
+                    bone.prev.y = bone.pos.y - vy;
                     bone.prev.z = bone.pos.z - vz;
-                    if vy > 0.0 {
-                        bone.prev.y = bone.pos.y - vy * h_damp;
-                    }
                     if bone.simulated {
                         max_h_speed = max_h_speed.max(vx.hypot(vz) * inv_sub_dt);
+                        max_v_speed = max_v_speed.max(vy.abs() * inv_sub_dt);
                     }
                     let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
                     if bone.pos.y < floor_y {
@@ -1320,7 +1331,8 @@ impl SkeletonRagdoll {
                         bone.prev.y = floor_y;
                     }
                 }
-                settled_h = max_h_speed < 0.8;
+                let post_clear = (min_clear + step_y).max(0.0);
+                settled_h = max_h_speed < 0.8 && max_v_speed < 1.2 && post_clear <= 0.12;
             }
             self.airborne = false;
             if dist_xz < 0.06 && settled_h {
@@ -1330,14 +1342,12 @@ impl SkeletonRagdoll {
                 if let Some(rigid) = &mut self.rigid_fallback {
                     rigid.com.x += final_dx;
                     rigid.com.z += final_dz;
-                    rigid.vel.x = 0.0;
-                    rigid.vel.z = 0.0;
+                    rigid.vel = Vec3::ZERO;
                 } else {
                     let shift = Vec3::new(final_dx, 0.0, final_dz);
                     for bone in &mut self.bones {
                         bone.pos += shift;
-                        bone.prev.x = bone.pos.x;
-                        bone.prev.z = bone.pos.z;
+                        bone.prev = bone.pos;
                     }
                 }
                 self.landing_target = None;
