@@ -76,6 +76,7 @@ pub mod amazon; // Amazon Multiple Shot / Charged Strike / Poison + Plague Javel
 pub mod assassin; // Assassin Fire Blast / Shock Web lobs and Blade Fury charge blades (D2R_ASSASSIN=0 off)
 pub mod necro; // Necromancer connected Corpse/Poison Explosion, Poison Nova, Raise Skeleton/Mage/Revive corpse bursts (D2R_NECRO=0 off)
 pub mod paladin; // Paladin connected Sacrifice (96) blood1 & Fist of the Heavens (121) sky strike + radial bolts (D2R_PALADIN=0 off)
+pub mod warlock_fire; // Warlock fire skills: Blood Boil (380), Ring of Fire (394), Sigil: Rancor (396), Flame Wave (398), Apocalypse (401) (D2R_WARLOCK_FIRE=0 off)
 mod charge_overlay; // Feral Rage / Maul charge overlays (states setfunc 16)
 mod fire_claws_hit; // Fire Claws srvoverlay fire_hit on a successful hit
 mod leech_overlay; // SUNITDMG steallife / stealmana overlays on the attacker (D2R_LEECH_OVERLAY=0 off)
@@ -170,6 +171,7 @@ pub fn params() -> String {
             if assassin::blade_sentinel_fx_on() { " blade-sentinel-fx" } else { "" },
             if crate::map_particles::castapi::trap::on() { " trap-missiles" } else { "" },
             if necro::on() { " necro-connected" } else { "" })
+            + if warlock_fire::on() { " warlock-fire-v1" } else { "" }
             + if crate::host_kind::cast_catalogue() { " psychic-ward-state206 hex-confirmed-states consume-state208 engorge-caster379" } else { "" }
     } else {
         String::new()
@@ -516,6 +518,7 @@ pub(crate) fn port(skill: u32) -> bool {
         && (amazon::skill(skill).is_some()
             || assassin::skill(skill).is_some()
             || paladin::skill(skill).is_some()
+            || warlock_fire::skill(skill).is_some()
             || matches!(skill, grim_ward::FIND_POTION | grim_ward::FIND_ITEM))
 }
 
@@ -553,6 +556,9 @@ pub fn class_skill(skill: u32) -> Option<&'static dyn CastSkill> {
         return Some(k);
     }
     if let Some(k) = paladin::skill(skill) {
+        return Some(k);
+    }
+    if let Some(k) = warlock_fire::skill(skill) {
         return Some(k);
     }
     if skill == molten_boulder::ID {
@@ -1641,6 +1647,7 @@ pub fn class_plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, Str
             "ass" => assassin::skill(id),
             "nec" if matches!(id, necro::RAISE_SKELETON | necro::RAISE_MAGE | necro::REVIVE) => necro::skill(id),
             "pal" => paladin::skill(id),
+            "war" => warlock_fire::skill(id),
             "bar" if matches!(id, grim_ward::FIND_POTION | grim_ward::FIND_ITEM) => grim_ward::skill(id),
             _ => None,
         };

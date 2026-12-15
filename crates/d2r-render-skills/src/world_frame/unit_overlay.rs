@@ -81,7 +81,7 @@ pub const HORADRIC_LIGHT_ID: u16 = 182;
 pub const TELEPORT_OVERLAY_ID: u16 = 45;
 
 /// Retained live IDs with the installed HD definition and single authored particle program verified.
-pub const OVERLAY_ASSETS: [OverlayAsset; 47] = [
+pub const OVERLAY_ASSETS: [OverlayAsset; 48] = [
     OverlayAsset { id: 42, name: "frozenarmor_hit", definition: "data/hd/overlays/sorceress/frozenarmor_hit.json" },
     // Overlay.txt *ID 26 `healing` (S2C 0x11).
     OverlayAsset { id: 26, name: "healing", definition: "data/hd/overlays/common/healing.json" },
@@ -146,6 +146,8 @@ pub const OVERLAY_ASSETS: [OverlayAsset; 47] = [
     OverlayAsset { id: 290, name: "cobrastrike1", definition: "data/hd/overlays/assassin/cobrastrike_1.json" },
     OverlayAsset { id: 291, name: "cobrastrike2", definition: "data/hd/overlays/assassin/cobrastrike_2.json" },
     OverlayAsset { id: 292, name: "cobrastrike3", definition: "data/hd/overlays/assassin/cobrastrike_3.json" },
+    // Warlock Apocalypse target crack eruption (`skills.txt` 401 `srvoverlay = apocalypse`, S2C 0x11 *ID 296).
+    OverlayAsset { id: 296, name: "apocalypse", definition: "data/hd/overlays/common/apocalypse.json" },
     // Corpse soul-rise `redemption` missile (`states.txt` 99 `redeemed`).
     OverlayAsset { id: REDEEMED_GHOST_ID, name: "redemption", definition: "data/hd/missiles/redemption_ghost.json" },
 ];

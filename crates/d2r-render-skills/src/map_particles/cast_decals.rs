@@ -55,11 +55,12 @@ pub fn routed(scope: Scope, key: &str) -> bool {
         Scope::All => true,
         Scope::Compared => {
             let k = key.to_ascii_lowercase();
-            #[cfg(all(windows, feature = "map-viewer"))]
             if matches!(k.as_str(),
                 "data/hd/vfx/particles/missiles/seal_leathargy/vfx_seal_lethargy.particles"
                 | "data/hd/vfx/particles/missiles/seal_rancor/vfx_seal_rancor.particles"
                 | "data/hd/vfx/particles/missiles/seal_death/vfx_seal_death.particles"
+                | "data/hd/vfx/particles/missiles/chaos_apocalypse/vfx_chaos_apocalypse_pentagram.particles"
+                | "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles"
             ) {
                 return true;
             }
@@ -154,8 +155,11 @@ mod tests {
         let walk = "data/hd/vfx/particles/missiles/expansion_pod_walk_2/vfx_vine_beast_walk2_fade.particles";
         let other = "data/hd/vfx/particles/missiles/vine_beast/vfx_vine_beast_neutral.particles";
         let fire = "data/hd/vfx/particles/missiles/fire_small/vfx_fire_small.particles";
+        let apoc = "data/hd/vfx/particles/missiles/chaos_apocalypse/vfx_chaos_apocalypse_pentagram.particles";
+        let boil = "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles";
         assert!(routed(Scope::Compared, guts) && routed(Scope::Compared, poison));
         assert!(routed(Scope::Compared, pod) && routed(Scope::Compared, &walk.to_ascii_uppercase()));
+        assert!(routed(Scope::Compared, apoc) && routed(Scope::Compared, boil));
         assert!(!routed(Scope::Compared, other) && !routed(Scope::Compared, fire) && routed(Scope::All, fire));
         assert!(!routed(Scope::Off, guts));
     }

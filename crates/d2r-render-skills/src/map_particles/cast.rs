@@ -1466,7 +1466,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         let shape = format!("{shape}{}{}", crate::footprint::params(), crate::itemstate::params()); // clientgrass HOOK (footprint); clientgrass HOOK (itemstate) // prep HOOK host_flight (empty when on); packkey: shape-v29 / update-context (empty by default)
         #[cfg(feature = "map-viewer")]
         // item 8: the held shrine overlay plans (rows 59..68) + move Amazon/Necromancer/Druid/Assassin/Paladin holds & overlays + connected monster/boss VFX, state overlays, level-up horadric_light, hireling auras/combat procs, summon/boss death FX, cross-class oskills/auras, boss/CC overlays, full states.txt/sounds.txt sweep & ord25 openwounds/morph overlays + Immolation/Fury hit subs + Safe_arrow mask-19 + poisonhit Default_Billboard fix
-        let shape = format!("{shape} unit-overlay11-v1{} ama-hitfx1204 necro-holds1204b ama-safe-arrow1204b asn-holds1204 pal-fx1204 monfx-states1204 bossfx-lvl1204c hire-procs1204 summons-boss1204 oskills-auras1204 boss-cc1204 sounds-states1204 ord25-openwounds-morph1204{}",
+        let shape = format!("{shape} unit-overlay11-v1{} ama-hitfx1204 necro-holds1204b ama-safe-arrow1204b asn-holds1204 pal-fx1204 monfx-states1204 bossfx-lvl1204c hire-procs1204 summons-boss1204 oskills-auras1204 boss-cc1204 sounds-states1204 ord25-openwounds-morph1204 warlock-apocalypse-overlay-v1{}",
             if crate::world_frame::unit_overlay::holds_on() { " shrine-holds1204 ama-holds1204 chronicle-backlight-v1 warlock-holds-v1" } else { "" },
             // Overlay.txt row 70 (FX_itemGleam) is packed only in an entry with this tag
             if crate::world_frame::unit_overlay::item_gleam_on() { " item-gleam" } else { "" });
