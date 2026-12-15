@@ -2869,7 +2869,15 @@ impl CastFx {
         // A run + cast press of the table chain starts only its caster overlay; the plan waits for the release.
         if *part == crate::runcast::Part::Press {
             *part = crate::runcast::Part::Deferred { release_s };
-            return Ok(caster_fx(state, &plan, c, caster.other, clip_s, &clip, dirs.len())?.into_iter().collect());
+            let mut press_fx: Vec<Self> = caster_fx(state, &plan, c, caster.other, clip_s, &clip, dirs.len())?.into_iter().collect();
+            if c.skill == crate::classfx::bone_spear::ID
+                && let Some(u) = crate::classfx::bone_spear::cast_unit(&plan, c.origin, dirs.first().copied().unwrap_or([0.0, 0.0, 1.0]))
+            {
+                let mut fx = Self::fx_of_unit(state, u, &release, None, press_fx.len(), press_fx.len() + 1)?;
+                fx.report.missile_row = crate::classfx::bone_spear::CAST_MISSILE.into();
+                press_fx.push(fx);
+            }
+            return Ok(press_fx);
         }
         // A table-chain action projectile pays its installed charge once at its release build.
         let action_cost = if part.release() && caster.other.is_none() { crate::classfx::table_release_cost(c.skill).or_else(|e| server_cost(e).map(Some)).map_err(bad)? } else { None };
@@ -2966,6 +2974,7 @@ impl CastFx {
             sub_effects.insert(sp.plan.program.clone(), e);
         }
         let first = state.announced.insert(plan.program.clone());
+        let primary_dir = dirs.first().copied().unwrap_or([0.0, 0.0, 1.0]);
         let count = dirs.len() + subs.len();
         let mut out = Vec::with_capacity(count);
         for (i, dir) in dirs.into_iter().enumerate() {
@@ -3043,6 +3052,13 @@ impl CastFx {
                 bone_spear,
                 report,
             });
+        }
+        if c.skill == crate::classfx::bone_spear::ID && part.overlay()
+            && let Some(u) = crate::classfx::bone_spear::cast_unit(&plan, c.origin, primary_dir)
+        {
+            let mut fx = Self::fx_of_unit(state, u, &release, release_rel, out.len(), count + 1)?;
+            fx.report.missile_row = crate::classfx::bone_spear::CAST_MISSILE.into();
+            out.push(fx);
         }
         let base = out.len();
         for (j, sub) in subs.into_iter().enumerate() {

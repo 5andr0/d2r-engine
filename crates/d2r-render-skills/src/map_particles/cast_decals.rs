@@ -61,6 +61,8 @@ pub fn routed(scope: Scope, key: &str) -> bool {
                 | "data/hd/vfx/particles/missiles/seal_death/vfx_seal_death.particles"
                 | "data/hd/vfx/particles/missiles/chaos_apocalypse/vfx_chaos_apocalypse_pentagram.particles"
                 | "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles"
+                | "data/hd/vfx/particles/missiles/blood_large_01/vfx_bloodlarge_1.particles"
+                | "data/hd/vfx/particles/missiles/blood_large_02/vfx_bloodlarge_2.particles"
             ) {
                 return true;
             }
@@ -157,9 +159,12 @@ mod tests {
         let fire = "data/hd/vfx/particles/missiles/fire_small/vfx_fire_small.particles";
         let apoc = "data/hd/vfx/particles/missiles/chaos_apocalypse/vfx_chaos_apocalypse_pentagram.particles";
         let boil = "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles";
+        let blood1 = "data/hd/vfx/particles/missiles/blood_large_01/vfx_BloodLarge_1.particles";
+        let blood2 = "data/hd/vfx/particles/missiles/blood_large_02/vfx_BloodLarge_2.particles";
         assert!(routed(Scope::Compared, guts) && routed(Scope::Compared, poison));
         assert!(routed(Scope::Compared, pod) && routed(Scope::Compared, &walk.to_ascii_uppercase()));
         assert!(routed(Scope::Compared, apoc) && routed(Scope::Compared, boil));
+        assert!(routed(Scope::Compared, blood1) && routed(Scope::Compared, blood2));
         assert!(!routed(Scope::Compared, other) && !routed(Scope::Compared, fire) && routed(Scope::All, fire));
         assert!(!routed(Scope::Off, guts));
     }
