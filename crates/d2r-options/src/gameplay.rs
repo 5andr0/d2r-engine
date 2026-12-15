@@ -112,6 +112,10 @@ pub mod ids {
     pub const SHOW_ITEM_LEVEL: &str = "gameplay.show_item_level";
     /// Auto-Gold Pickup toggle (`bool`, default true; SOURCE `Row AutoGold`, `@AutoGoldTextSetting`).
     pub const AUTO_GOLD_PICKUP: &str = "gameplay.auto_gold_pickup";
+    /// Always show Life orb text (`bool`, default false; SOURCE `Row ShowLifeOrbText`).
+    pub const SHOW_LIFE_ORB_TEXT: &str = "gameplay.show_life_orb_text";
+    /// Always show Mana orb text (`bool`, default false; SOURCE `Row ShowManaOrbText`).
+    pub const SHOW_MANA_ORB_TEXT: &str = "gameplay.show_mana_orb_text";
 }
 
 /// Offline Difficulty Scaling range (STATIC validator + OFFICIAL patch 2.3) and default (STATIC registration getter).
@@ -291,6 +295,8 @@ pub fn defs() -> Vec<Def> {
         // Auto-Gold Pickup (`Row AutoGold`), live in d2r-client.
         Def { id: ids::SHOW_ITEM_LEVEL, kind: Kind::Bool, default: json!(true), env: None },
         Def { id: ids::AUTO_GOLD_PICKUP, kind: Kind::Bool, default: json!(true), env: None },
+        Def { id: ids::SHOW_LIFE_ORB_TEXT, kind: Kind::Bool, default: json!(false), env: None },
+        Def { id: ids::SHOW_MANA_ORB_TEXT, kind: Kind::Bool, default: json!(false), env: None },
     ]
 }
 
@@ -542,5 +548,22 @@ mod tests {
         assert!(!s.get_bool(AG), "saved Auto-Gold Pickup persists across reload");
         s.set_default(AG);
         assert!(s.get_bool(AG), "Default restores Auto-Gold Pickup ON");
+    }
+
+    #[test]
+    fn orb_text_options_default_false_and_persist() {
+        use ids::{SHOW_LIFE_ORB_TEXT as LIFE, SHOW_MANA_ORB_TEXT as MANA};
+        let mut s = store(None, &[]);
+        assert!(!s.get_bool(LIFE) && !s.get_bool(MANA));
+        assert_eq!((s.source(LIFE), s.source(MANA)), (Source::Default, Source::Default));
+        assert!(s.set(LIFE, json!(true)));
+        assert!(s.set(MANA, json!(true)));
+        assert!(exports(&s).is_empty(), "live options export nothing");
+        s.save().unwrap();
+        s.reload().unwrap();
+        assert!(s.get_bool(LIFE) && s.get_bool(MANA));
+        s.set_default(LIFE);
+        s.set_default(MANA);
+        assert!(!s.get_bool(LIFE) && !s.get_bool(MANA));
     }
 }

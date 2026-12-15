@@ -14,9 +14,11 @@
 //!   not traced.
 //! - Lines below the clock (the automap info) step by the wrapper's minHeight (HYPOTHESIS, no retail capture).
 //! - The text follows the active profile, so Large Font Mode changes its size like the game's `$MediumFontSize`.
-use crate::jsonc;
+use crate::assets::Face;
 use crate::draw::Rect;
-use crate::style::style_of;
+use crate::jsonc;
+use crate::style::{self, style_of};
+use crate::text::{HAlign, Style, VAlign};
 use crate::ui::Ui;
 use serde_json::Value;
 
@@ -122,6 +124,32 @@ pub fn top_right_line(ui: &mut Ui, line_index: usize, text: &str) {
 /// Draws the clock text at the game's place (see the module notes).
 pub fn clock(ui: &mut Ui, text: &str) {
     top_right_line(ui, 0, text);
+}
+
+/// Formats the `/fps` top-left readout lines (`FPS: <N>` and `Ping: <N>`).
+pub fn fps_ping_lines(fps: f32, ping_ms: Option<u32>) -> [String; 2] {
+    let fps_int = if fps.is_finite() && fps > 0.0 { fps.round() as u32 } else { 0 };
+    let ping = match ping_ms {
+        Some(ms) => format!("Ping: {ms}"),
+        None => "Ping: --".to_string(),
+    };
+    [format!("FPS: {fps_int}"), ping]
+}
+
+/// Draws the `/fps` clean top-left corner overlay (`FPS: <N>` over `Ping: <N>`).
+pub fn fps_ping_overlay(ui: &mut Ui<'_>, fps: f32, ping_ms: Option<u32>) {
+    let mut style = Style::new(Face::BlizzardGlobal, 26., style::WHITE);
+    style.h = HAlign::Left;
+    style.v = VAlign::Top;
+    style.shadow = Some(([0., 0., 0., 200. / 255.], [2., 2.]));
+    let x = ui.px(24.);
+    let y0 = ui.px(24.);
+    let pitch = ui.px(44.);
+    let w = (ui.w - x).max(0.);
+    let h = pitch;
+    for (idx, line) in fps_ping_lines(fps, ping_ms).iter().enumerate() {
+        ui.text(line, &style, Rect::new(x, y0 + (idx as f32) * pitch, w, h));
+    }
 }
 
 /// How far below `BatteryInfoText` the stack starts: the installed `BatteryInfoTextWrapper` minHeight 50 plus its
@@ -292,6 +320,13 @@ mod tests {
         }
         let near = |got: u32, want: f32, tol: f32| (got as f32 - want).abs() <= tol;
         assert!(near(x1, 1891., 2.) && near(y0, 40., 2.) && near(y1, 51., 2.) && near(x0, 1820., 3.), "clock glyphs {:?}", (x0, y0, x1, y1));
+    }
+
+    #[test]
+    fn fps_ping_lines_format_integer_fps_and_ping() {
+        assert_eq!(fps_ping_lines(120.6, Some(94)), ["FPS: 121", "Ping: 94"]);
+        assert_eq!(fps_ping_lines(0.0, None), ["FPS: 0", "Ping: --"]);
+        assert_eq!(fps_ping_lines(f32::NAN, Some(0)), ["FPS: 0", "Ping: 0"]);
     }
 
     #[test]

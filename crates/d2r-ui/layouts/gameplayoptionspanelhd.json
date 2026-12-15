@@ -157,6 +157,36 @@
                             ]
                         },
                         {
+                            "type": "TableRowWidget", "name": "Row ShowLifeOrbText",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShowLifeOrbTextText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ShowLifeOrbText",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.show_life_orb_text"}
+                                }
+                            ]
+                        },
+                        {
+                            "type": "TableRowWidget", "name": "Row ShowManaOrbText",
+                            "children": [
+                                {
+                                    "type": "TextBoxWidget", "name": "ShowManaOrbTextText",
+                                    "importFields": ["text", "style"],
+                                    "fields": {}
+                                },
+                                {
+                                    "type": "ToggleButtonWidget", "name": "ShowManaOrbText",
+                                    "importFields": ["rect", "sound", "focusIndicatorPadding", "focusIndicatorFilename", "filename", "tooltipString", "tooltipStyle"],
+                                    "fields": {"optionId": "gameplay.show_mana_orb_text"}
+                                }
+                            ]
+                        },
+                        {
                             "type": "TableRowWidget", "name": "Row ShowClock",
                             "children": [
                                 {

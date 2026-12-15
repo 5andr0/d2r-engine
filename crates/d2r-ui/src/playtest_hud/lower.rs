@@ -522,6 +522,10 @@ pub struct LowerHud<'a> {
     pub left_panel_open: bool,
     pub right_panel_open: bool,
     pub always_show_values: bool,
+    /// Always show Life orb text above the Life globe (`gameplay.show_life_orb_text`).
+    pub always_show_life_value: bool,
+    /// Always show Mana orb text above the Mana globe (`gameplay.show_mana_orb_text`).
+    pub always_show_mana_value: bool,
     /// The key names bound to each mini menu command `[Key 1, Key 2]`, by [`MiniMenu::index`]; the
     /// buttons' hover tooltips name them ([`mini_menu_tip`]).
     pub menu_keys: [[Option<&'a str>; 2]; 7],
@@ -659,6 +663,10 @@ pub struct HudEvents {
     pub quest_alert: bool,
     /// Clicked Life or Mana globe to toggle pinned permanent value readout.
     pub globe_toggle: bool,
+    /// Clicked the Life globe specifically.
+    pub life_globe_toggle: bool,
+    /// Clicked the Mana globe specifically.
+    pub mana_globe_toggle: bool,
 }
 
 /// `HUDPanel` placement.
@@ -1052,9 +1060,20 @@ fn draw_lower_cached(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
     let o = panel.origin(ui.w, ui.h, ui.scale);
     let mut late_texts: Vec<(String, TextSpec, Rect)> = Vec::new();
 
-    for (idx, ((_, string_key), res)) in GLOBES.into_iter().zip([hud_state.life, hud_state.mana]).enumerate() {
+    for (idx, ((name, string_key), res)) in GLOBES.into_iter().zip([hud_state.life, hud_state.mana]).enumerate() {
         let Some(g) = cache.globes[idx].as_ref() else { continue };
         let br = globe_rect(ui, o, g.rect);
+        if hud_globe_pin_on() {
+            let resp = ui.interact(id(&["lower_hud", name]), br, true);
+            if resp.clicked {
+                ev.globe_toggle = true;
+                if idx == 0 {
+                    ev.life_globe_toggle = true;
+                } else {
+                    ev.mana_globe_toggle = true;
+                }
+            }
+        }
         if let Some(fraction) = res.fraction() {
             let health = idx == 0;
             let transform = if health {
@@ -1078,7 +1097,9 @@ fn draw_lower_cached(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
                 orb_image(ui, es.clone(), frame, es.h as f32, er, edge_t);
             }
         }
-        if (hud_state.always_show_values || br.contains(ui.input.cursor))
+        let always_this = hud_state.always_show_values
+            || if idx == 0 { hud_state.always_show_life_value } else { hud_state.always_show_mana_value };
+        if (always_this || br.contains(ui.input.cursor))
             && let (Some(cur), Some(max)) = (res.current, res.maximum)
             && let Some(fmt) = ui.assets.strings.get(string_key).cloned()
         {
@@ -1211,7 +1232,7 @@ pub fn draw_lower(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
     let mut late_texts: Vec<(String, Value, Rect)> = Vec::new();
 
     draw_globe_liquids(ui, &hud, o, hud_state.life, hud_state.mana, hud_state.poisoned);
-    for ((name, string_key), res) in GLOBES.into_iter().zip([hud_state.life, hud_state.mana]) {
+    for (idx, ((name, string_key), res)) in GLOBES.into_iter().zip([hud_state.life, hud_state.mana]).enumerate() {
         let ball = fields(ui, widget(&hud, &[name]));
         if ball.is_null() {
             continue;
@@ -1222,9 +1243,16 @@ pub fn draw_lower(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
             let resp = ui.interact(id(&["lower_hud", name]), br, true);
             if resp.clicked {
                 ev.globe_toggle = true;
+                if idx == 0 {
+                    ev.life_globe_toggle = true;
+                } else {
+                    ev.mana_globe_toggle = true;
+                }
             }
         }
-        if (hud_state.always_show_values || br.contains(ui.input.cursor))
+        let always_this = hud_state.always_show_values
+            || if idx == 0 { hud_state.always_show_life_value } else { hud_state.always_show_mana_value };
+        if (always_this || br.contains(ui.input.cursor))
             && let (Some(cur), Some(max)) = (res.current, res.maximum)
             && let Some(fmt) = ui.assets.strings.get(string_key).cloned()
         {
