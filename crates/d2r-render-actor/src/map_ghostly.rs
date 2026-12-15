@@ -4,11 +4,10 @@ use d2r_assets::gr2::Reader;
 
 pub const OPACITY: f32 = 0.5;
 
-/// ghostly130: the original Standard material texture slots past t10..t13 that the threshold
-/// options add: t14 `ThresholdTexture` when Secondary alpha
-/// threshold or Material threshold is enabled, t17..t19 the second map set when Material threshold
-/// is enabled. A name the material has no `Maps` entry for binds the original
-/// `black4x4_alb.texture`, as the original texture helper.
+/// Original Standard material texture slots past t10..t13 that the threshold options add:
+/// t14 `ThresholdTexture` when Secondary alpha threshold or Material threshold is enabled,
+/// t17..t19 the second map set when Material threshold is enabled. A name the material has no
+/// `Maps` entry for binds the original `black4x4_alb.texture`, as in the original texture helper.
 pub const THRESHOLD_MAPS: [(u32, &str); 4] = [(14, "ThresholdTexture"), (17, "AlbedoTexture2"), (18, "NormalTexture2"), (19, "ORMTexture2")];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -25,11 +24,20 @@ pub struct Material {
 
 impl Material {
     pub(crate) const HAIR: Self = Self { variant: false, skin: false, double_sided: true, alpha_threshold: 0, material_threshold: false, block: [0; 4] };
-    /// ghostly130: the threshold maps this material's original request names (see [`THRESHOLD_MAPS`]).
+    /// The threshold maps this material's original request names (see [`THRESHOLD_MAPS`]).
     pub(crate) fn threshold_maps(&self) -> impl Iterator<Item = (u32, &'static str)> {
         let secondary = self.alpha_threshold >= 2;
         let material = self.material_threshold;
         THRESHOLD_MAPS.into_iter().filter(move |(slot, _)| if *slot == 14 { secondary || material } else { material })
+    }
+
+    /// Optional material maps bound by this Ghostly shader key that default to `black4x4_alb.texture`
+    /// when absent or empty in the model's `Maps` table (`MaskTexture` for `COLOR_VARIANT=1`,
+    /// `ThicknessTexture` for `SKIN_LIGHTING=1`, and any active threshold maps).
+    pub(crate) fn fallback_maps(&self) -> impl Iterator<Item = &'static str> {
+        self.variant.then_some("MaskTexture").into_iter()
+            .chain(self.skin.then_some("ThicknessTexture"))
+            .chain(self.threshold_maps().map(|(_, name)| name))
     }
 }
 
@@ -317,5 +325,20 @@ mod ghostly_tests {
         assert_eq!(names(3, false), vec![14]);
         assert_eq!(names(0, true), vec![14, 17, 18, 19]);
         assert_eq!(names(3, true), vec![14, 17, 18, 19]);
+    }
+
+    #[test]
+    fn fallback_maps_cover_variant_skin_and_threshold_slots() {
+        let maps = |variant, skin, alpha_threshold, material_threshold| -> Vec<&'static str> {
+            Material { variant, skin, alpha_threshold, material_threshold, ..Material::HAIR }.fallback_maps().collect()
+        };
+        assert!(maps(false, false, 0, false).is_empty());
+        assert_eq!(maps(true, false, 0, false), vec!["MaskTexture"]);
+        assert_eq!(maps(false, true, 0, false), vec!["ThicknessTexture"]);
+        assert_eq!(maps(true, true, 2, false), vec!["MaskTexture", "ThicknessTexture", "ThresholdTexture"]);
+        assert_eq!(
+            maps(true, false, 1, true),
+            vec!["MaskTexture", "ThresholdTexture", "AlbedoTexture2", "NormalTexture2", "ORMTexture2"],
+        );
     }
 }
