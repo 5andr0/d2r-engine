@@ -168,7 +168,7 @@ pub fn params() -> String {
         // The Amazon / Assassin ports change the prepared class plans (and their refusals), so they key the entry.
         format!(" classes aura curse cast-coverage shockwave rabies-overlay war-cry-travel warcry-recipient-overlays battle-cry poison-nova corpse-explosion volcano-children necro-teeth necro-curse-area necro-curse-events bone-spirit poison-dagger-contact poison-explosion corpse-explosion-size74 bone-armor bone-spear-mask19 smite-stun97 holy-shield-hsh117-standard molten-boulder229 molten-boulder229-fragments blessed-hammer112 sanctuary-area blessed-hammer-shell-color112 conversion druid-spirit-body grim-ward fist-of-heavens121b source-skill-overlays eldritch-blast-state221{}{}{}{}{}",
             if amazon::on() { " amazon-ports-c" } else { "" },
-            if assassin::on() { if assassin::standard_on() { " assassin-ports-b assassin-standard-b" } else { " assassin-ports-b" } } else { "" },
+            if assassin::on() { if assassin::standard_on() { " assassin-ports-c assassin-standard-b" } else { " assassin-ports-c" } } else { "" },
             if assassin::blade_sentinel_fx_on() { " blade-sentinel-fx" } else { "" },
             if crate::map_particles::castapi::trap::on() { " trap-missiles" } else { "" },
             if necro::on() { " necro-connected" } else { "" })

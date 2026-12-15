@@ -167,17 +167,17 @@ pub(crate) fn held_modes(items: &Items, worn: &[(String, ColourItem)]) -> BTreeM
 
 /// states.txt `fade` (row 159: the Assassin's Fade, also cast by Treachery on any class or mercenary).
 pub const FADE_STATE: u32 = 159;
+/// states.txt `shadowwarrior` (row 119: Shadow Warrior and Shadow Master translucency).
+pub const SHADOW_WARRIOR_STATE: u32 = 119;
 
-/// Round 6 (Fade order, CPU only until clientwire's query is wired): the draw mode of a whole unit drawn
-/// see-through (body and every item). A Ghostly champion (0xAC monster-type bit 0x40) takes mode 1 (HD: the unit
-/// initializer maps the bit to visibility mode 1; classic:
-/// every layer `DRAW_TRANSPARENT`, redivivus `Wall2.cpp`). A unit holding `fade` takes mode 1 as a **HYPOTHESIS**:
-/// the 1.14d client draws it solid with the state's overlay, D2R's amount is UNRESOLVED until a retail capture.
+/// Draw mode of a whole unit drawn see-through (body and every item). A Ghostly champion (0xAC monster-type bit 0x40)
+/// takes mode 1 (HD: the unit initializer maps the bit to visibility mode 1; classic: every layer `DRAW_TRANSPARENT`).
+/// Units holding `fade` (159) or `shadowwarrior` (119) take mode 1 as well.
 pub fn unit_see_through_mode(ghostly: bool, states: &[u32]) -> Option<u8> {
     if ghostly {
         return Some(1);
     }
-    states.contains(&FADE_STATE).then_some(1)
+    (states.contains(&FADE_STATE) || states.contains(&SHADOW_WARRIOR_STATE)).then_some(1)
 }
 
 /// The mode of an item on a see-through unit: the lower visibility of the unit's and the item's own (ethereal) mode

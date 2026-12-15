@@ -182,6 +182,9 @@ pub const EXTERNAL_CLIP_KINDS: &[(&str, &str)] = &[
     ("irongolem", "irongolem"),
     ("firegolem", "firegolem"),
     ("siegebeast1", "siegebeast1"),
+    ("chargeboltsentry", "chargeboltsentry"),
+    ("wakeofdestruction", "wakeofdestruction"),
+    ("bladecreeper", "bladecreeper"),
 ];
 /// Off switch of [`EXTERNAL_CLIP_KINDS`] and of the HD-dir kind match of the external units.
 pub const OFF_ENV_EXTERNAL: &str = "D2R_MONFX_EXTERNAL";
@@ -244,18 +247,19 @@ fn external_kind(monstats: &str, kinds: &BTreeMap<String, KindClips>) -> Option<
     if !external_on() {
         return None;
     }
-    let hd = HD_DIRS
-        .lock()
-        .ok()?
-        .get(&monstats.to_ascii_lowercase())
-        .cloned()
-        .unwrap_or_else(|| {
-            if monstats.eq_ignore_ascii_case("baalclone") {
-                "baalcrab".to_string()
-            } else {
-                monstats.to_string()
-            }
-        });
+    let hd = match monstats.to_ascii_lowercase().as_str() {
+        // Assassin trap classes inherit their skeleton and combined.timelines from the base trap HD folder
+        // while monsters.json maps them to their own class directory.
+        "lightningsentry" | "deathsentry" => "chargeboltsentry".to_string(),
+        "infernosentry" => "wakeofdestruction".to_string(),
+        "baalclone" => "baalcrab".to_string(),
+        lower => HD_DIRS
+            .lock()
+            .ok()?
+            .get(lower)
+            .cloned()
+            .unwrap_or_else(|| monstats.to_string()),
+    };
     let listed = CLIP_KINDS.iter().find(|(k, h)| *h == hd && kinds.contains_key(*k)).map(|(k, _)| k.to_string());
     let key = listed.or_else(|| EXTERNAL_CLIP_KINDS.iter().find(|(_, h)| *h == hd).map(|(k, _)| format!("{EXT_PREFIX}{k}")).filter(|k| kinds.contains_key(k)))?;
     let mut wanted = EXT_WANTED.lock().ok()?;
@@ -754,6 +758,14 @@ pub fn clip_placement(unit: u64, e: &ClipEvent, bw: &[f32; 16], dir: [f32; 3]) -
     (at, offset, std::sync::Arc::new(Placed { dir, rotation: super::spawn_offset::matrix_heading(&world) }))
 }
 
+/// Assassin sentry trap programs carrying `Diablo_Light` layers (`sentryLight_neutral`, `sentryLight`,
+/// `ChargedBolt_death_01`, `ChargedBolt_death_02`) emit dynamic point lights into the map light grid.
+fn sentry_light_program(program: &str) -> bool {
+    let lower = program.to_ascii_lowercase();
+    lower.contains("chargeboltsentry/")
+        && (lower.contains("sentrylight") || lower.contains("chargedbolt_death"))
+}
+
 /// Scene HOOK, every frame after the casts of the tick: the clip effects whose event time the units' drawn clips
 /// crossed, started as castapi units (`CastFx::equipment_fx`: overlay lifecycle, own motion).
 pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::Path) {
@@ -849,7 +861,7 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
                 motion,
                 running_for_life: true,
                 hide_at_end: e.hard_kill,
-                light: false,
+                light: sentry_light_program(&e.program),
                 label: format!("{} {} fx {} (monfx, unit {})", uc.monstats, uc.clip, e.bone, uc.id),
                 host_ints: Vec::new(),
                 seed: None,
