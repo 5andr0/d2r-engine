@@ -81,7 +81,7 @@ pub const HORADRIC_LIGHT_ID: u16 = 182;
 pub const TELEPORT_OVERLAY_ID: u16 = 45;
 
 /// Retained live IDs with the installed HD definition and single authored particle program verified.
-pub const OVERLAY_ASSETS: [OverlayAsset; 52] = [
+pub const OVERLAY_ASSETS: [OverlayAsset; 53] = [
     OverlayAsset { id: 42, name: "frozenarmor_hit", definition: "data/hd/overlays/sorceress/frozenarmor_hit.json" },
     // Overlay.txt *ID 26 `healing` (S2C 0x11).
     OverlayAsset { id: 26, name: "healing", definition: "data/hd/overlays/common/healing.json" },
@@ -127,8 +127,9 @@ pub const OVERLAY_ASSETS: [OverlayAsset; 52] = [
     OverlayAsset { id: 171, name: "dopllezon_appear", definition: "data/hd/overlays/monster/dopllezon_appear.json" },
     // Overlay.txt *ID 182 `horadric_light`.
     OverlayAsset { id: HORADRIC_LIGHT_ID, name: "horadric_light", definition: "data/hd/overlays/object/horadric_light.json" },
-    // move (Assassin Psychic Hammer 253, Martial Arts impacts, Venom 278, Dragon Flight 275, Shadow Warrior/Master 268/279).
+    // Assassin Psychic Hammer 253 / Mind Blast 273 / Martial Arts impacts / Venom 278 / Dragon Flight 275 / Shadow Warrior & Master 268/279.
     OverlayAsset { id: 190, name: "psychic_hammer_hit", definition: "data/hd/overlays/common/psychic_hammer_hit.json" },
+    OverlayAsset { id: 192, name: "fist_will_cast", definition: "data/hd/overlays/common/fist_will_cast.json" },
     // ord25 (Druid Werewolf 223 / Werebear 228 morph overlays: overlay.txt *ID 198..201 -> vfx_druidmorph.particles).
     OverlayAsset { id: 198, name: "wolf_into", definition: "data/hd/overlays/common/wolf_into.json" },
     OverlayAsset { id: 199, name: "wolf_undo", definition: "data/hd/overlays/common/wolf_undo.json" },

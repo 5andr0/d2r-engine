@@ -46,16 +46,15 @@
 //! Off switch: `D2R_ASSASSIN=0` (all three entries).
 use super::amazon::{floor_dir, level, skill_row, text, wall_life};
 use super::{int, json_of, tsv_rows, Read};
-use crate::map_particles::cast::{self, Creation, MissilePlan, MISSILES_JSON, MISSILES_TXT};
+use crate::map_particles::cast::{self, Creation, MissilePlan, SubPlan, SubRole, MISSILES_JSON, MISSILES_TXT};
 use crate::map_particles::castapi::chargedbolt::{cell_centre_world, world_cell};
-use crate::map_particles::castapi::{unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit};
+use crate::map_particles::castapi::{inferno, unit_sub, CastInput, CastSkill, CastTicker, EffectMotion, EffectUnit, TickCtx, TickOut};
 use crate::map_units::D2Seed;
 use d2r_game::missile_collision::{aim_to_cell_q12, q16_to_world, world_to_q16, MissileRow, MissileTracer, TickOutcome, UnknownPolicy};
 use d2r_game::skills::Tsv;
 use d2r_game::walkability::CollisionGrid;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 pub(crate) const FIRE_TRAUMA: u32 = 251;
 pub(crate) const PSYCHIC_HAMMER: u32 = 253;
@@ -80,7 +79,9 @@ const HZ: f32 = 25.0;
 /// `MISSILE_CreateFromUnitWithOffset`: particle height 0 -> 0x1e.
 const LOB_HEIGHT: i32 = 0x1e;
 /// `SKILLSASS_CltSetChargeUpState`: a new charge stat list lives 0x14 frames, a refreshed one 7 frames.
+#[allow(dead_code)]
 const CHARGE_NEW_FRAMES: f32 = 20.0;
+#[allow(dead_code)]
 const CHARGE_REFRESH_FRAMES: f32 = 7.0;
 
 pub(super) static FIRE_TRAUMA_SKILL: Lobbed = Lobbed(FIRE_TRAUMA);
@@ -94,12 +95,7 @@ static DRAGON_TAIL_SKILL: TargetBurst = TargetBurst {
     missile: "dragontail missile",
     life_s: 0.64,
 };
-static MIND_BLAST_SKILL: TargetBurst = TargetBurst {
-    id: MIND_BLAST,
-    name: "Mind Blast",
-    missile: "mindblast center",
-    life_s: 1.0,
-};
+static MIND_BLAST_SKILL: MindBlast = MindBlast;
 static DRAGON_FLIGHT_SKILL: DragonFlight = DragonFlight;
 static ROYAL_STRIKE_SKILL: RoyalStrike = RoyalStrike;
 
@@ -628,6 +624,7 @@ impl CastSkill for Lobbed {
 
 /// The charge counter of `Skills_CltDoFunc_Ass_AuraLevel_SpawnMissileCharge` (skill param1) and the time the charge
 /// state ends (`SKILLSASS_CltSetChargeUpState` stat list timeout).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Charge {
     pub counter: i32,
@@ -636,6 +633,7 @@ pub(crate) struct Charge {
 
 /// One cast start + do at `now_s`: `true` when a blade flies. A start without a live charge state makes a new one
 /// (counter 0, 0x14 frames); a start with one refreshes it (7 frames).
+#[allow(dead_code)]
 pub(crate) fn charge_do(state: &mut Option<Charge>, now_s: f32, reload: i32) -> bool {
     let live = state.filter(|c| now_s <= c.ends_s);
     let mut c = match live {
@@ -652,10 +650,51 @@ struct FurySource {
     plan: MissilePlan,
     row: Option<MissileRow>,
     reload: i32,
-    travel: String,
 }
 static FURY: Mutex<Option<Arc<FurySource>>> = Mutex::new(None);
-static CHARGE: Mutex<Option<(Instant, Option<Charge>)>> = Mutex::new(None);
+
+struct BladeFuryTicker {
+    release_frame: u32,
+    cadence: u32,
+}
+
+impl BladeFuryTicker {
+    fn step_due(&self, frame: u32, held: bool, input_present: bool) -> (bool, bool) {
+        if !input_present {
+            return (false, true);
+        }
+        if frame < self.release_frame {
+            return (false, !held);
+        }
+        if !held {
+            return (false, true);
+        }
+        let k = frame - self.release_frame;
+        (k > 0 && k % self.cadence == 0, false)
+    }
+}
+
+impl CastTicker for BladeFuryTicker {
+    fn frame(&mut self, frame: u32, ctx: &TickCtx) -> TickOut {
+        let (fire, done) = self.step_due(frame, ctx.held, ctx.input_present);
+        let mut out = TickOut { units: Vec::new(), done };
+        if fire {
+            let Some(src) = FURY.lock().ok().and_then(|f| f.clone()) else {
+                out.done = true;
+                return out;
+            };
+            let aim = if inferno::aim_on() { inferno::cast_aim() } else { None };
+            let dir = aim.map_or(ctx.cast.facing, |a| inferno::aim_dir(ctx.caster_pos, a, ctx.cast.facing));
+            let life_s = wall_life(ctx.cast, src.row.as_ref(), dir, src.plan.range_s());
+            let mut blade = EffectUnit::missile(&src.plan, ctx.cast, ctx.caster_pos, dir, 0.0);
+            blade.delay_s = 0.0;
+            blade.life_s = life_s;
+            blade.label = format!("{} blade (held)", src.plan.skill_name);
+            out.units.push(blade);
+        }
+        out
+    }
+}
 
 pub struct BladeFury;
 
@@ -668,10 +707,6 @@ impl CastSkill for BladeFury {
     }
     fn off_switch(&self) -> Option<(&'static str, &'static str)> {
         Some((OFF_ENV, "turned off by D2R_ASSASSIN=0"))
-    }
-    /// A cast whose charge counter is not 0 throws nothing (not a refusal).
-    fn units_later(&self) -> bool {
-        true
     }
     fn plan(&self, read: Read) -> Result<MissilePlan, String> {
         let s = skill_row(read, BLADE_FURY)?;
@@ -692,40 +727,30 @@ impl CastSkill for BladeFury {
             plan: plan.clone(),
             row: MissileRow::find(&Tsv::parse(&missile_bytes), &missile),
             reload: int(&s, "Param4").unwrap_or(0),
-            travel: text(m, "TravelSound").to_string(),
         }));
         Ok(plan)
     }
     fn spawn(&self, _plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
         Some((|| {
             let src = FURY.lock().ok().and_then(|f| f.clone()).ok_or("Blade Fury source unavailable")?;
-            let fire = {
-                let mut g = CHARGE.lock().map_err(|_| "Blade Fury charge lock poisoned")?;
-                let (epoch, mut state) = g.take().unwrap_or((Instant::now(), None));
-                let now_s = epoch.elapsed().as_secs_f32() + cast.release.time.max(0.0);
-                let fire = charge_do(&mut state, now_s, src.reload);
-                *g = Some((epoch, state));
-                fire
-            };
-            if !fire {
-                println!("906 assassin: Blade Fury cast: charge counter running, no blade");
-                return Ok(Vec::new());
-            }
             let dir = floor_dir(cast.origin, cast.target).unwrap_or(cast.facing);
             let life_s = wall_life(cast, src.row.as_ref(), dir, src.plan.range_s());
             let mut blade = EffectUnit::missile(&src.plan, cast, cast.origin, dir, 0.0);
             blade.life_s = life_s;
             blade.label = format!("{} blade", src.plan.skill_name);
             blade.policies.push(format!(
-                "Blade Fury (redivivus client do 6 SpawnMissileCharge, legacy code reconstruction): one {} ({:.1} world/s, {life_s:.2} s) toward the target when the charge counter is 0, then the counter = prgcalc1 ({}); HOST POLICY one do per connected-client cast, counter over the wall clock with the 0x14 / 7 frame state timeouts (HYPOTHESIS); start at the caster root; no unit hits; {OFF_ENV}=0 off",
-                src.plan.missile, src.plan.speed_world_per_s, src.reload
+                "Blade Fury (skills.txt 266, repeat 1, Param4 {}): initial {} ({:.1} world/s, {life_s:.2} s) at release, then one blade every {} game ticks while held toward live cursor aim; {OFF_ENV}=0 off",
+                src.reload, src.plan.missile, src.plan.speed_world_per_s, src.reload.max(0) + 1
             ));
-            // Blade Fury (`bladefragment2` -> `assassin_bladefury_throw_1` / `assassin_bladefury_hit`) flows
-            // through `cast` -> `host_cast_missiles` with exact 3D placement and unit/wall HitSound.
-            let _ = &src.travel;
             println!("906 assassin: Blade Fury blade {} toward {:?}, {life_s:.2} s, release {:.3} s", src.plan.missile, world_cell(cast.target), cast.release.time);
             Ok(vec![blade])
         })())
+    }
+    fn ticker(&self, _plan: &MissilePlan, cast: &CastInput) -> Option<Box<dyn CastTicker>> {
+        let reload = FURY.lock().ok().and_then(|f| f.as_ref().map(|s| s.reload)).unwrap_or(5);
+        let release_frame = (cast.release.time.max(0.0) * HZ).ceil() as u32;
+        let cadence = (reload.max(0) + 1) as u32;
+        Some(Box::new(BladeFuryTicker { release_frame, cadence }))
     }
 }
 
@@ -768,9 +793,10 @@ impl CastSkill for PsychicHammer {
     }
     fn plan(&self, read: Read) -> Result<MissilePlan, String> {
         let s = skill_row(read, PSYCHIC_HAMMER)?;
+        let overlays = tsv_rows(&read(crate::map_particles::castapi::castoverlay::OVERLAY_TXT)?);
         let mut plan = super::clip_plan(PSYCHIC_HAMMER, "Psychic Hammer", PSYCHIC_HAMMER_HIT_PROGRAM, 0.72);
         plan.missile = "psychic_hammer_hit".into();
-        if let Ok(c) = cast::caster_plan(read, &s) {
+        if let Ok(c) = super::class_caster(read, &s, &overlays) {
             plan.caster = c;
         }
         Ok(plan)
@@ -779,6 +805,42 @@ impl CastSkill for PsychicHammer {
         let mut u = EffectUnit::ground(plan, cast, cast.target, 0.0, plan.range_s());
         u.label = "Psychic Hammer hit".into();
         Some(Ok(vec![u]))
+    }
+}
+
+struct MindBlast;
+
+impl CastSkill for MindBlast {
+    fn id(&self) -> u32 { MIND_BLAST }
+    fn sources(&self) -> &'static [&'static str] {
+        &["installed skills.txt Mind Blast 273 (cltmissilea mindblast center + tgtoverlay fist_will_cast)"]
+    }
+    fn plan(&self, read: Read) -> Result<MissilePlan, String> {
+        let map = json_of(read, MISSILES_JSON)?;
+        let rows = tsv_rows(&read(MISSILES_TXT)?);
+        let mut plan = cast::explosion_plan(read, &map, &rows, "mindblast center", MIND_BLAST, "Mind Blast")?;
+        if plan.range_s() < 1.0 {
+            plan.range_frames = 1.0 * HZ;
+        }
+        let overlays = tsv_rows(&read(crate::map_particles::castapi::castoverlay::OVERLAY_TXT)?);
+        if let Ok(tgt) = super::named_overlay(read, "fist_will_cast", &overlays) {
+            let mut sub = super::clip_plan(MIND_BLAST, "Mind Blast", &tgt.program, 0.8);
+            sub.missile = "fist_will_cast".into();
+            sub.offset = tgt.offset;
+            plan.subs.push(SubPlan { role: SubRole::Unit, plan: sub });
+        }
+        Ok(plan)
+    }
+    fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        let mut burst = EffectUnit::ground(plan, cast, cast.target, 0.0, plan.range_s());
+        burst.label = "Mind Blast mindblast center".into();
+        let mut units = vec![burst];
+        if let Some(tgt) = plan.subs.iter().find(|s| s.role == SubRole::Unit) {
+            let mut ov = EffectUnit::ground(&tgt.plan, cast, cast.target, 0.0, tgt.plan.range_s());
+            ov.label = "Mind Blast fist_will_cast".into();
+            units.push(ov);
+        }
+        Some(Ok(units))
     }
 }
 
@@ -1760,6 +1822,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn blade_fury_ticker_fires_every_cadence_tick_while_held() {
+        let ticker = BladeFuryTicker { release_frame: 4, cadence: 6 };
+        // Without input reporting the ticker terminates immediately.
+        assert_eq!(ticker.step_due(0, true, false), (false, true));
+        // Before release frame while held: wait, do not fire yet.
+        assert_eq!(ticker.step_due(2, true, true), (false, false));
+        // At release frame (initial press blade already spawned): do not double-fire.
+        assert_eq!(ticker.step_due(4, true, true), (false, false));
+        // Every 6 game frames (Param4=5 -> reload+1=6 ticks = 0.24 s at 25 Hz) fires a blade.
+        assert_eq!(ticker.step_due(9, true, true), (false, false));
+        assert_eq!(ticker.step_due(10, true, true), (true, false));
+        assert_eq!(ticker.step_due(16, true, true), (true, false));
+        // Releasing the button stops the channel cleanly.
+        assert_eq!(ticker.step_due(17, false, true), (false, true));
+    }
+
+    #[test]
+    #[ignore = "reads installed D2R assets (D2R_GAME_FILES)"]
+    fn installed_psychic_hammer_and_mind_blast_overlays_resolve() {
+        let files = d2r_assets::gamefiles::require();
+        let read = |p: &str| files.read(p).map_err(|e| e.to_string());
+        let ph = skill(PSYCHIC_HAMMER).unwrap().plan(&read).expect("Psychic Hammer plan");
+        let ph_caster = ph.caster.as_ref().expect("Psychic Hammer castoverlay psychic_hammer_curse");
+        assert!(ph_caster.program.ends_with("vfx_psychic_hammer_curse.particles"), "{}", ph_caster.program);
+        assert!(read(&ph_caster.program).is_ok());
+
+        let mb = skill(MIND_BLAST).unwrap().plan(&read).expect("Mind Blast plan");
+        assert!(mb.program.ends_with("vfx_mindblast_hit.particles"), "{}", mb.program);
+        let fist = mb.subs.iter().find(|s| s.role == SubRole::Unit).expect("Mind Blast tgtoverlay fist_will_cast");
+        assert!(fist.plan.program.ends_with("vfx_fist_will_cast.particles"), "{}", fist.plan.program);
+        assert!(read(&fist.plan.program).is_ok());
     }
 }
 

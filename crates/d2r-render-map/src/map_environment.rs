@@ -96,6 +96,24 @@ fn load_missing(root: &Path, data: &mut EnvironmentData, index: &AreaIndex) -> R
 pub static NOIBL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 pub static NOIBL_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Assassin Cloak of Shadows (skills.txt 264, states.txt 153 `cloak_of_shadows`): ambient sky/sunlight darkening.
+static CLOAK_OF_SHADOWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Off switch for Cloak of Shadows ambient darkening: `D2R_CLOAK_DARKNESS=0`.
+pub fn cloak_darkness_on() -> bool {
+    std::env::var_os("D2R_CLOAK_DARKNESS").is_none_or(|v| v != "0")
+}
+
+/// Publish whether any unit in the active world holds `states.txt` 153 (`cloak_of_shadows`).
+pub fn set_cloak_of_shadows(active: bool) {
+    CLOAK_OF_SHADOWS.store(active, std::sync::atomic::Ordering::Relaxed);
+}
+
+const CLOAK_FADE_IN_S: f32 = 0.45;
+const CLOAK_FADE_OUT_S: f32 = 0.60;
+const CLOAK_IBL_ATTENUATION: f32 = 0.80;
+const CLOAK_KEY_ATTENUATION: f32 = 0.85;
+
 /// Environment setter rows from a blended environment and the biome SH.
 /// The exposure container is produced (`captured_inputs::exposure_container`):
 /// the setter reads only its exposure float (bytes 1552..1556). The rest of the former
@@ -198,6 +216,8 @@ pub struct MapEnvironment {
     pub vis_event: crate::map_vis_event::VisEventLayer,
     /// fade: the hero's world height for the VisualDataBox test (None: [`FOCUS_Y`]).
     focus_y: Option<f32>,
+    /// Smooth 0..1 darkening weight while Cloak of Shadows (state 153) is active.
+    cloak_fade: f32,
 }
 
 /// fade off switch: `D2R_BOX_FOCUS_Y=0` tests VisualDataBoxes at the constant [`FOCUS_Y`] again.
@@ -235,7 +255,7 @@ impl MapEnvironment {
             ClockStart::At(t, f) => GameClock::at(t, f),
         };
         let fades = vec![BoxFade { weight: 0., inside: false }; index.visual_boxes.len()];
-        Self { data, index, clock, start, fades, fade_keys: None, biome: None, rows: None, blended: None, key_world: [0.; 3], state: None, transitions: vec![], load_ms: 0., vis_event: Default::default(), focus_y: None }
+        Self { data, index, clock, start, fades, fade_keys: None, biome: None, rows: None, blended: None, key_world: [0.; 3], state: None, transitions: vec![], load_ms: 0., vis_event: Default::default(), focus_y: None, cloak_fade: 0. }
     }
     /// Generated windows (908): the joined per-piece environment of
     /// `generation::piece_environment`. Its identity is the AUTHORED composite
@@ -283,7 +303,22 @@ impl MapEnvironment {
             self.fades[i].step(b.contains(p), dt);
         }
         let (weights, ctx, flags, order) = self.contexts(biome)?;
-        let blended = env::blend(&self.data.profiles, &ctx, flags).map_err(envr)?;
+        let mut blended = env::blend(&self.data.profiles, &ctx, flags).map_err(envr)?;
+        let cloak_on = cloak_darkness_on() && CLOAK_OF_SHADOWS.load(std::sync::atomic::Ordering::Relaxed);
+        let dt_f = dt.max(0.0) as f32;
+        if cloak_on {
+            self.cloak_fade = (self.cloak_fade + dt_f / CLOAK_FADE_IN_S).min(1.0);
+        } else if self.cloak_fade > 0.0 {
+            self.cloak_fade = (self.cloak_fade - dt_f / CLOAK_FADE_OUT_S).max(0.0);
+        }
+        if self.cloak_fade > 0.0 {
+            let ibl_scale = 1.0 - CLOAK_IBL_ATTENUATION * self.cloak_fade;
+            let key_scale = 1.0 - CLOAK_KEY_ATTENUATION * self.cloak_fade;
+            blended.ibl_intensity *= ibl_scale;
+            blended.key_power *= key_scale;
+            blended.key_diffuse *= key_scale;
+            blended.key_specular *= key_scale;
+        }
         let changed = self.blended.as_ref() != Some(&blended) || NOIBL_DIRTY.swap(false, std::sync::atomic::Ordering::Relaxed); // Noibl
         if changed {
             self.rows = Some(setter_rows(&blended, biome)?);
@@ -395,7 +430,18 @@ impl MapEnvironment {
         let inside = if self.inside_lighting() {
             self.active_box().map(|b| b.filename.as_str()).filter(|p| !p.is_empty())
         } else { None };
-        Ok(env::light_sets(&env::runtime_directionals(&self.data.profiles, &ctx, flags, inside).map_err(envr)?))
+        let mut sets = env::light_sets(&env::runtime_directionals(&self.data.profiles, &ctx, flags, inside).map_err(envr)?);
+        if self.cloak_fade > 0.0 {
+            let key_scale = 1.0 - CLOAK_KEY_ATTENUATION * self.cloak_fade;
+            for set in &mut sets {
+                for l in set {
+                    l.power *= key_scale;
+                    l.diffuse *= key_scale;
+                    l.specular *= key_scale;
+                }
+            }
+        }
+        Ok(sets)
     }
     /// Blended characterBrightnessFactor and characterContrastPoints of the last
     /// `update()` (never box-weighted; source of the player CB2[18]/[19], `map_player`).
