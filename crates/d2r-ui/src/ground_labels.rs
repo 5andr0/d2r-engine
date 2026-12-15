@@ -888,6 +888,7 @@ mod tests {
         // OS lost-release resync clears stuck Alt and Mouse 4 without touching still-held inputs.
         keys.key(0x12, true);
         keys.mouse(4, true);
+        assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (true, true));
         assert_eq!(keys.resync_keys(|vk| Some(vk != 0x12)), vec![0x12]);
         assert_eq!(keys.resync_mouse(|b| Some(b != 4)), vec![4]);
         assert_eq!(keys.take_for_mode(bound, LabelMode::Hold), (false, false));
