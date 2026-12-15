@@ -158,6 +158,18 @@ impl CastFx {
             fx.report.class_skill = Some(aura_skill);
             fx.report.aura = Some(aura_skill);
         }
+        // Energy Shield damage absorption overlays (`energyshieldhit0..7`, overlay.txt *ID 87..=94) play
+        // `sorceress_energyshield_hit_1` (sounds.txt 2405, 5-variant HD redirect group).
+        if matches!(id, 87..=94) {
+            crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
+                skill: "Energy Shield".into(),
+                missile: "energyshield".into(),
+                after_cast_s: 0.0,
+                world: origin,
+                hit_sound: Some("sorceress_energyshield_hit_1".into()),
+                wall: false,
+            });
+        }
         Ok(fx)
     }
 }
@@ -191,6 +203,9 @@ fn paladin_aura_skill_of_overlay(id: u16) -> Option<u32> {
 
 pub(super) fn pack_host(plan: &MissilePlan, sim: &InstanceConfig) -> Option<SimulationHost> {
     connected_assets().any(|asset| plan.skill == key(asset.id)).then(|| {
+        if crate::map_particles::castapi::units::is_hit_program(&plan.program) {
+            return crate::map_particles::castapi::units::impact_pack_host();
+        }
         let sim = InstanceConfig { missile_frames: None, ..sim.clone() };
         let update_context = plan.program.replace('\\', "/").eq_ignore_ascii_case(MANA_SHRINE_PROGRAM) && mana_shrine_context_on();
         SimulationHost(Arc::new(OneShotOverlay { sim, life_s: plan.range_s(), update_context }))

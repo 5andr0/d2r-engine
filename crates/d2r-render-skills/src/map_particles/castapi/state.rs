@@ -1089,6 +1089,14 @@ impl HitTicker {
                 let o = &self.hit.overlays[i];
                 let root = avatar_root();
                 let yaw = root.map_or(0.0, |r| r.yaw);
+                super::push_hit(super::HitEvent {
+                    skill: self.name.clone(),
+                    missile: "energyshield".into(),
+                    after_cast_s: 0.0,
+                    world: caster_pos,
+                    hit_sound: Some("sorceress_energyshield_hit_1".into()),
+                    wall: false,
+                });
                 self.unit(o, caster_pos, Arc::new(Follow::new(caster_pos, yaw, root)), format!("{} {} (direction {i})", self.name, o.overlay))
             }
         };

@@ -860,11 +860,18 @@ impl CastSkill for Hydra {
         let t = tables(read)?;
         let mut plan = t.missile.clone();
         plan.skill_name = "Hydra".into();
-        // Every program the heads play, once each (first wins).
-        let mut programs: Vec<MissilePlan> = Vec::new();
-        if impact_on() {
-            programs.push(t.impact.clone());
+        let mut seen = std::collections::BTreeSet::new();
+        seen.insert(plan.program.to_ascii_lowercase());
+        if impact_on() && seen.insert(t.impact.program.to_ascii_lowercase()) {
+            // Live/server shots resolve `ExplosionMissile = fireexplode` through `CastFx::hit_effects`,
+            // which matches `SubRole::WallHit`.
+            plan.subs.push(crate::map_particles::cast::SubPlan {
+                role: crate::map_particles::cast::SubRole::WallHit,
+                plan: t.impact.clone(),
+            });
         }
+        // Every head-attached program, once each (first wins).
+        let mut programs: Vec<MissilePlan> = Vec::new();
         let life = t.life_frames as f32;
         for s in &t.species {
             for a in &s.attachments {
@@ -876,8 +883,6 @@ impl CastSkill for Hydra {
             let frames = ((s.attack1_timeline_s - s.muzzle.0).max(0.0) * CLASSIC_HZ).max(1.0);
             programs.push(program_plan(&format!("hydra_{}", s.muzzle.1.rsplit('/').next().unwrap_or(&s.muzzle.1)), &s.muzzle.1, [0.0; 3], frames, None));
         }
-        let mut seen = std::collections::BTreeSet::new();
-        seen.insert(plan.program.to_ascii_lowercase());
         for p in programs {
             if seen.insert(p.program.to_ascii_lowercase()) {
                 plan.subs.push(unit_sub(p));

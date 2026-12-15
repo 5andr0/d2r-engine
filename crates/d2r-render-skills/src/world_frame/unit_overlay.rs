@@ -81,8 +81,14 @@ pub const HORADRIC_LIGHT_ID: u16 = 182;
 pub const TELEPORT_OVERLAY_ID: u16 = 45;
 
 /// Retained live IDs with the installed HD definition and single authored particle program verified.
-pub const OVERLAY_ASSETS: [OverlayAsset; 50] = [
+pub const OVERLAY_ASSETS: [OverlayAsset; 54] = [
     OverlayAsset { id: 42, name: "frozenarmor_hit", definition: "data/hd/overlays/sorceress/frozenarmor_hit.json" },
+    // Overlay.txt *ID 1 `lightning` (Static Field, Thunder Storm, Nova, Chain Lightning, Charged Bolt, Lightning).
+    OverlayAsset { id: 1, name: "lightning", definition: "data/hd/overlays/common/lightning.json" },
+    // Overlay.txt *ID 43 `shiverarmor_hit` (Shiver Armor `cltoverlaya`).
+    OverlayAsset { id: 43, name: "shiverarmor_hit", definition: "data/hd/overlays/sorceress/shiverarmor_hit.json" },
+    // Overlay.txt *ID 44 `chillarmor_hit` (Chilling Armor `cltoverlaya`).
+    OverlayAsset { id: 44, name: "chillarmor_hit", definition: "data/hd/overlays/sorceress/chillarmor_hit.json" },
     // Overlay.txt *ID 26 `healing` (S2C 0x11).
     OverlayAsset { id: 26, name: "healing", definition: "data/hd/overlays/common/healing.json" },
     // Overlay.txt *ID 45 `teleport`.
