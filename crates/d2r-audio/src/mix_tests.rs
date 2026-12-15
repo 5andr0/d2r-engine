@@ -659,6 +659,27 @@ fn ui_scroll_burst_never_steals_ambient_loop() {
     assert!(m.playing(wind), "Act I wind howling loop must survive UI click bursts");
 }
 
+#[test]
+fn ambient_3d_loops_respect_3d_voice_cap() {
+    let mut m = Mixer::new(48_000, [4, 2]);
+    let obj_bus = m.bus(&[
+        ("sfx/ambient/environment-objects_hd".into(), vec![]),
+        ("sfx/ambient".into(), vec![]),
+        ("sfx/eax".into(), vec![]),
+        ("sfx".into(), vec![]),
+        ("master".into(), vec![]),
+    ]);
+    let clip = Arc::new(Clip { path: "fire".into(), rate: 48_000, source_channels: 2, frames: vec![[0.25, 0.25]; 256].into() });
+    let s = || VoiceSpec { looped: true, is_2d: false, bus: Some(obj_bus), ..spec(0.5, 100) };
+    let v1 = m.start_at_prio(Source::Clip(clip.clone()), s(), None, 100).expect("first 3D ambient loop fits");
+    let v2 = m.start_at_prio(Source::Clip(clip.clone()), s(), None, 100).expect("second 3D ambient loop fits");
+    assert!(
+        m.start_at_prio(Source::Clip(clip), s(), None, 100).is_none(),
+        "third equal-priority 3D ambient loop must be refused by the 3D voice cap"
+    );
+    assert!(m.playing(v1) && m.playing(v2));
+}
+
 /// A 3D cap full of same-row monster weapon swings (sounds.txt
 /// `Priority` 80, all on `sfx/combat/weapon_hd`) admits the local hero's own swing, because the local player's
 /// sounds play at `Priority + 0x50` (1.14d `SOUND_PlaySound`); the monsters' further swings (80) can neither
