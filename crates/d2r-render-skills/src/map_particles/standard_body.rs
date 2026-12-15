@@ -34,12 +34,16 @@ mod vine_death;
 pub use vine_death::VineDeathAhead;
 
 /// The routed programs (installed paths, compared without case).
-pub const PROGRAMS: [&str; 5] = [
+pub const PROGRAMS: [&str; 9] = [
     "data/hd/vfx/particles/missiles/expansion_molten_boulder_roll/vfx_expansion_molten_boulder_roll.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_base/vfx_expansion_volcano_base.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_rock/vfx_expansion_volcano_rock.particles",
     "data/hd/vfx/particles/missiles/expansion_armageddon_rock/fx_armageddon_rock.particles",
     "data/hd/vfx/particles/character/enemy/nihlathakboss/vfx_nihlathakboss_death_eruption_crack.particles",
+    "data/hd/vfx/particles/missiles/expansion_ice_cave_eruption/ice_cave_eruption.particles",
+    "data/hd/vfx/particles/missiles/korlic_coldfissure/vfx_korlic_coldfissure.particles",
+    "data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_ice_cracks.particles",
+    "data/hd/vfx/particles/overlays/warlock/apocalypse/vfx_chaos_apocalypse.particles",
 ];
 const STANDARD: &str = "Diablo_Standard_Mesh.pkma";
 

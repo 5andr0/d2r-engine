@@ -2012,4 +2012,49 @@ mod tests {
             &ALPHA_PS_SHA[..8],
         );
     }
+
+    /// All 8 installed stencil-mask programs' companion `Diablo_Standard_Mesh` layers: every crack
+    /// program carrying `Diablo_Standard_Mesh` renderers routes through `standard_body`, binds its
+    /// exact companion count with zero refusals, and resolves every animated clip cleanly; programs
+    /// without `Diablo_Standard_Mesh` renderers stay unrouted.
+    #[test]
+    fn installed_stencil_programs_companion_standard_bodies_route_and_bind() {
+        use crate::map_particles::standard_body;
+        let game = d2r_assets::gamefiles::require();
+        let expected: [(&str, usize); 8] = [
+            ("data/hd/vfx/particles/character/enemy/nihlathakboss/vfx_nihlathakboss_death_eruption_crack.particles", 5),
+            ("data/hd/vfx/particles/character/enemy/sandmaggot1/vfx_sandmaggot_skill1.particles", 0),
+            ("data/hd/vfx/particles/missiles/expansion_eruption_crack/vfx_expansion_eruption_crack.particles", 7),
+            ("data/hd/vfx/particles/missiles/expansion_ice_cave_eruption/ice_cave_eruption.particles", 1),
+            ("data/hd/vfx/particles/missiles/korlic_coldfissure/vfx_korlic_coldfissure.particles", 7),
+            ("data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_ice_cracks.particles", 1),
+            ("data/hd/vfx/particles/objects/vfx_only/fissure/vfx_fissure_lava.particles", 0),
+            ("data/hd/vfx/particles/overlays/warlock/apocalypse/vfx_chaos_apocalypse.particles", 4),
+        ];
+        assert_eq!(expected.len(), INSTALLED_STENCIL_PROGRAMS.len());
+        let read = |p: &str| game.read(p).ok();
+        let exists = |p: &str| game.read(p).is_ok();
+        for ((program_path, want_bodies), (listed_path, _)) in expected.iter().zip(&INSTALLED_STENCIL_PROGRAMS) {
+            assert_eq!(program_path, listed_path);
+            let program = Arc::new(EffectProgram::bind(&game.read(program_path).unwrap()).unwrap());
+            let found = standard_body::Bodies::find(&program, |_, _| false, exists)
+                .unwrap_or_else(|e| panic!("{program_path}: companion Standard body refused: {e}"));
+            let routed = standard_body::routed(program_path);
+            if *want_bodies == 0 {
+                assert!(!routed, "{program_path} has no Diablo_Standard_Mesh layer and must not be routed");
+                assert!(found.is_none(), "{program_path} unexpectedly found Standard bodies");
+                println!("STENCIL COMPANION {program_path}: 0 standard_body (unrouted)");
+            } else {
+                assert!(routed, "{program_path} must be routed through standard_body");
+                let mut bodies = found.unwrap_or_else(|| panic!("{program_path}: missing expected Standard bodies"));
+                assert_eq!(bodies.bodies.len(), *want_bodies, "{program_path}: companion Standard body count");
+                let warnings = bodies.animate(read);
+                assert!(warnings.is_empty(), "{program_path}: clip warnings {warnings:?}");
+                println!(
+                    "STENCIL COMPANION {program_path}: {} standard_body bound and routed (0 refusals)",
+                    bodies.bodies.len()
+                );
+            }
+        }
+    }
 }

@@ -1887,8 +1887,11 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 let meditation_fog = (r.layer, r.renderer) == (4, 0)
                     && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                     && r.convert.mode == 0 && r.props.num("SoftParticles") != 0;
+                // Plane-aligned (mode 5) FastLit Uber billboards have original vertex normal/tangent
+                // generation in `plane_lit::corners` for every `source-plane5.d12` + `source-lit.d12` draw.
+                let plane5_fastlit = r.convert.mode == 5 && r.convert.plane5;
                 let source_fastlit = lit_plain_billboard
-                    && (opt.cinematic_fastlit_billboards || meditation_fog)
+                    && (opt.cinematic_fastlit_billboards || meditation_fog || plane5_fastlit)
                     && cinematic_fastlit_billboard(r, arach_spurt);
                 if lit_plain_billboard {
                     need(source_fastlit || knight_fire_lit_billboard(&spec.source, r),

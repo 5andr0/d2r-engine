@@ -208,4 +208,105 @@ mod tests {
         assert!(corners_from(&lit(1, 0.5), [0., 1., 0., 0., 0., -1., 0.], 0.).unwrap().is_none());
         assert!(corners_from(&lit(1, 0.5), [0., 1., 0., f32::NAN, f32::NAN, f32::NAN, 0.], 3.).unwrap().is_none());
     }
+
+    /// Water Watcher A1 splash (`FX_tentacle_splash.particles`) uses mode-5 FastLit `Diablo_Uber`
+    /// billboards on layers 1 and 3 and a mode-5 FastLit atlas billboard on layer 6. Both the
+    /// direct and prepared particle packs admit it with default `cinematic_fastlit_billboards: false`,
+    /// its original shader pairs translate cleanly, and live frames produce finite plane5 normals.
+    #[test]
+    #[cfg(feature = "map-particles")]
+    fn installed_tentacle_splash_packs_translates_and_computes_plane5_normals() {
+        use crate::map_particles::native_particles::NativeEffect;
+        use crate::map_particles::particle_gpu::PreviewSources;
+        use crate::prepared::packaging::{self, EffectSpec, PackOptions, direct::{DirectSession, bind_direct_effect_in}};
+        use d2r_assets::prepared::{Inputs, InstalledGame, Outputs};
+        use d2r_particles::pvm::{EffectInstance, InstanceConfig};
+        use std::sync::Arc;
+
+        const SPLASH: &str = "data/hd/vfx/particles/character/enemy/tentacle1/fx_tentacle_splash.particles";
+        let game = d2r_assets::gamefiles::require();
+        let mirror = game.mirror();
+        let spec = EffectSpec {
+            key: "tentacle-splash".into(),
+            source: SPLASH.into(),
+            frames: 60,
+            sim: InstanceConfig::default(),
+            soft_ps: true,
+            atlas_screen_aligned: false,
+            lit: true,
+            withhold_capsule_quads: false,
+        };
+        let opt = PackOptions {
+            axial_quads: true,
+            painted_meshes: true,
+            soft_all_records: true,
+            default_mesh_adapter: true,
+            cinematic_fastlit_billboards: false,
+            ..Default::default()
+        };
+
+        // 1. Direct pack admits all 3 mode-5 FastLit renderers (layers 1, 3, 6).
+        let direct_session = DirectSession::shared(mirror).unwrap();
+        let direct_effect = bind_direct_effect_in(&direct_session, &spec, &opt, None, "tentacle-splash-test").unwrap();
+        assert_eq!(direct_effect.records.len(), 3, "expected layers 1, 3 and 6 records");
+        for rec in &direct_effect.records {
+            assert!(rec.files.contains_key("source-lit.d12"), "missing source-lit.d12 on part {}", rec.part);
+            assert!(rec.files.contains_key("source-soft11.d12"), "missing source-soft11.d12 on part {}", rec.part);
+        }
+
+        // 2. Prepared pack also admits the program with default options.
+        struct SplashPreparer(EffectSpec, PackOptions, std::sync::Mutex<usize>);
+        impl d2r_assets::prepared::Preparer for SplashPreparer {
+            fn kind(&self) -> String { "test-tentacle-splash".into() }
+            fn version(&self) -> u32 { 1 }
+            fn label(&self) -> String { "tentacle splash (test)".into() }
+            fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
+                let s = packaging::Session::new(input, "tentacle-splash-test")?;
+                let n = packaging::pack_with(&s, &self.0, &self.1, out)?;
+                *self.2.lock().unwrap() = n;
+                s.write_textures(out)
+            }
+        }
+        let prep_dir = std::env::temp_dir().join(format!("prep-tentacle-splash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&prep_dir);
+        let cache = d2r_assets::prepared::Cache::open(&prep_dir, d2r_assets::prepared::Mode::On).unwrap();
+        let preparer = SplashPreparer(spec.clone(), opt.clone(), std::sync::Mutex::new(0));
+        let _entry = cache.ensure(&preparer, &InstalledGame).unwrap();
+        let prepared_count = *preparer.2.lock().unwrap();
+        let _ = std::fs::remove_dir_all(&prep_dir);
+        assert!(prepared_count > 0, "prepared pack must emit drawn records for FX_tentacle_splash");
+
+        // 3. Original shader pairs translate cleanly through dxbc-shader-translator.
+        let catalogue = Arc::new(Catalogue {
+            effects: BTreeMap::from([(SPLASH.to_owned(), direct_effect.clone())]),
+        });
+        let sources = PreviewSources::prepare(mirror, catalogue).unwrap();
+        assert!(!sources.catalogue().effects.is_empty());
+
+        // 4. Live PVM simulation emits enabled mode-5 FastLit frames with valid finite plane_lit corners.
+        let native = NativeEffect::load(mirror, direct_effect).unwrap();
+        let mut inst = EffectInstance::new(native.program.clone(), InstanceConfig::default()).unwrap();
+        let mut lit_corners_checked = 0usize;
+        for _ in 0..45 {
+            inst.tick_frame(1.0 / 60.0).unwrap();
+            let frames = native.frames(&inst).unwrap();
+            for (rec, frame) in native.effect.records.iter().zip(&frames) {
+                if !crate::map_particles::live_skull::enabled(frame) {
+                    continue;
+                }
+                if let Some(c) = corners(rec, frame).unwrap() {
+                    for corner in c {
+                        assert!(corner.normal.iter().all(|v| v.is_finite()), "non-finite plane5 normal {:?}", corner.normal);
+                        assert!(corner.tangent.iter().all(|v| v.is_finite()), "non-finite plane5 tangent {:?}", corner.tangent);
+                        assert_eq!(corner.tangent[3], 1.0);
+                    }
+                    lit_corners_checked += 1;
+                }
+            }
+        }
+        assert!(lit_corners_checked > 0, "expected live mode-5 FastLit frames with computed plane5 corners");
+        println!(
+            "TENTACLE SPLASH OK: direct_records=3 prepared_records={prepared_count} lit_corners_checked={lit_corners_checked}"
+        );
+    }
 }
