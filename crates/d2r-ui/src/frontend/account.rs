@@ -390,6 +390,9 @@ impl Account {
                 _ => None,
             };
         }
+        if self.busy {
+            return None;
+        }
         if self.inputs.is_empty() {
             return if k == TextKey::Escape { self.cancel() } else { None };
         }
@@ -433,12 +436,12 @@ impl Account {
                     if let Some(s) = n.str("filename").and_then(|f| ui.sheet(f)) {
                         ui.image_in(&s, 0, entry, [1.; 4]);
                     }
-                    if press.is_some_and(|p| entry.contains(p)) {
+                    if !self.busy && press.is_some_and(|p| entry.contains(p)) {
                         self.focus = b;
                     }
                     let style = n.style("style").size(trial::SEARCH_TEXT_EM / PX_PER_POINT);
                     let hint = n.fields.get("hintColor").and_then(|c| crate::jsonc::color_of(Some(c))).unwrap_or([0.6, 0.6, 0.6, 1.]);
-                    let focused = open && self.focus == b;
+                    let focused = open && !self.busy && self.focus == b;
                     self.inputs[b].draw(ui, trial::name_text(entry), &style, focused, hint, &[]);
                 }
                 "Ok" | "Register" => {
@@ -623,6 +626,8 @@ mod tests {
         g.set_text(1, "me@mail.com");
         assert!(matches!(g.submit(), Some(AccountEvent::Submit(Request::GetNewPassword { .. }))));
         g.busy = true;
+        assert_eq!(g.key(TextKey::Char('x')), None);
+        assert_eq!(g.text(1), "me@mail.com", "busy account form ignores text mutations");
         assert_eq!(g.answer(Some("@strAccountRecoverDone")), None);
         assert_eq!(g.key(TextKey::Enter), Some(AccountEvent::Close));
     }

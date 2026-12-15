@@ -143,7 +143,6 @@ pub enum LobbyEvent {
     Commands(Vec<String>),
 }
 
-#[derive(Debug)]
 pub struct Lobby {
     pub tab: usize,
     pub game_name: TextInput,
@@ -171,6 +170,33 @@ pub struct Lobby {
     pub filter_difficulty: Option<usize>,
     /// Create Game: Friends List Joining, Item Spacing, Terrorized (presentation only)
     pub create_options: [bool; 3],
+    reset_games_scroll: bool,
+    reset_players_scroll: bool,
+}
+
+impl std::fmt::Debug for Lobby {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lobby")
+            .field("tab", &self.tab)
+            .field("game_name", &self.game_name.text())
+            .field("game_password", &self.game_password.shown())
+            .field("description", &self.description.text())
+            .field("difficulty", &self.difficulty)
+            .field("max_players", &self.max_players)
+            .field("limit_level", &self.limit_level)
+            .field("level_difference", &self.level_difference)
+            .field("join_name", &self.join_name.text())
+            .field("join_password", &self.join_password.shown())
+            .field("search", &self.search.text())
+            .field("selected", &self.selected)
+            .field("details_tab", &self.details_tab)
+            .field("focus", &self.focus)
+            .field("message", &self.message)
+            .field("gem", &self.gem)
+            .field("filter_difficulty", &self.filter_difficulty)
+            .field("create_options", &self.create_options)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The online game settings page's values (clientui `d2r_options::online`: the installed
@@ -213,6 +239,8 @@ impl Default for Lobby {
             members: Members::default(),
             filter_difficulty: None,
             create_options: [true; 3],
+            reset_games_scroll: false,
+            reset_players_scroll: false,
         }
     }
 }
@@ -254,23 +282,46 @@ impl Lobby {
     }
 
     pub fn create_request(&self) -> Option<NewGameRequest> {
-        (!self.game_name.is_empty()).then(|| NewGameRequest {
-            name: self.game_name.text().into(),
+        self.create_request_for(2)
+    }
+
+    /// Builds a create-game request validated against `max_difficulty` (0 Normal .. 2 Hell).
+    pub fn create_request_for(&self, max_difficulty: u8) -> Option<NewGameRequest> {
+        let name = self.game_name.text().trim();
+        (!name.is_empty()).then(|| NewGameRequest {
+            name: name.into(),
             password: self.game_password.text().into(),
             description: self.description.text().into(),
-            difficulty: self.difficulty,
+            difficulty: self.difficulty.min(max_difficulty.min(2)),
             max_players: self.max_players.clamp(1, 8) as u8,
             level_difference: if self.limit_level { self.level_difference.clamp(0, 99) as u8 } else { 0xff },
         })
     }
 
     fn join_request(&self) -> Option<LobbyEvent> {
-        (!self.join_name.is_empty()).then(|| LobbyEvent::Join { name: self.join_name.text().into(), password: self.join_password.text().into() })
+        let name = self.join_name.text().trim();
+        (!name.is_empty()).then(|| LobbyEvent::Join { name: name.into(), password: self.join_password.text().into() })
+    }
+
+    fn clear_selection_for_filter(&mut self) {
+        if let Some(prev) = self.selected.take() {
+            if self.join_name.text().trim().eq_ignore_ascii_case(&prev) {
+                self.join_name.clear();
+                self.join_password.clear();
+            }
+        }
+        self.reset_games_scroll = true;
+        self.reset_players_scroll = true;
+    }
+
+    fn effective_filter_difficulty(&self, max_difficulty: u8) -> usize {
+        let max_d = usize::from(max_difficulty.min(2));
+        self.filter_difficulty.unwrap_or(max_d).min(max_d)
     }
 
     /// The games the search field lets through.
     pub fn shown_games<'g>(&self, games: &'g [GameRow]) -> Vec<&'g GameRow> {
-        let q = self.search.text().to_lowercase();
+        let q = self.search.text().trim().to_lowercase();
         games.iter().filter(|g| q.is_empty() || g.name.to_lowercase().contains(&q)).collect()
     }
 
@@ -323,7 +374,33 @@ impl Lobby {
         if self.friends.adding.is_some() {
             return None;
         }
+        if escape {
+            if self.members.menu.take().is_some() {
+                return None;
+            }
+            if self.friends.menu.take().is_some() {
+                return None;
+            }
+            if self.friends.status_open {
+                self.friends.status_open = false;
+                return None;
+            }
+            if self.friends.open {
+                self.friends.open = false;
+                return None;
+            }
+            if self.chat.channels_open {
+                self.chat.channels_open = false;
+                return None;
+            }
+        }
         if self.chat.focused {
+            if f.busy {
+                if escape {
+                    self.chat.focused = false;
+                }
+                return None;
+            }
             let a = self.chat.keys_with(keys, f.chat.users, &words)?;
             return self.chat_event(a);
         }
@@ -332,6 +409,8 @@ impl Lobby {
             return keys.contains(&TextKey::Escape).then_some(LobbyEvent::Exit);
         }
         let n_focus = Self::focus_count();
+        let search_focus = Self::field_focus_index(2);
+        let max_diff = f.max_difficulty.min(2);
         for &k in keys {
             let focus = self.focus % n_focus;
             if super::character_select::realm_keynav_polish_on() && focus == DIFFICULTY_FOCUS {
@@ -340,41 +419,71 @@ impl Lobby {
                     TextKey::BackTab => self.focus = (focus + n_focus - 1) % n_focus,
                     TextKey::Left | TextKey::Up if !f.busy => {
                         if tab == TAB_CREATE {
-                            self.difficulty = self.difficulty.min(f.max_difficulty).saturating_sub(1);
+                            self.difficulty = self.difficulty.min(max_diff).saturating_sub(1);
                         } else {
-                            let cur = self.filter_difficulty.unwrap_or(usize::from(f.max_difficulty)).min(usize::from(f.max_difficulty));
+                            let cur = self.effective_filter_difficulty(max_diff);
                             let next = cur.saturating_sub(1);
                             if next != cur {
                                 self.filter_difficulty = Some(next);
-                                return Some(LobbyEvent::Filter { difficulty: next as u8, search: self.search.text().into() });
+                                self.clear_selection_for_filter();
+                                return Some(LobbyEvent::Filter { difficulty: next as u8, search: self.search.text().trim().into() });
                             }
                         }
                     }
                     TextKey::Right | TextKey::Down if !f.busy => {
                         if tab == TAB_CREATE {
-                            self.difficulty = (self.difficulty.min(f.max_difficulty) + 1).min(f.max_difficulty);
+                            self.difficulty = (self.difficulty.min(max_diff) + 1).min(max_diff);
                         } else {
-                            let cur = self.filter_difficulty.unwrap_or(usize::from(f.max_difficulty)).min(usize::from(f.max_difficulty));
-                            let next = (cur + 1).min(usize::from(f.max_difficulty));
+                            let cur = self.effective_filter_difficulty(max_diff);
+                            let next = (cur + 1).min(usize::from(max_diff));
                             if next != cur {
                                 self.filter_difficulty = Some(next);
-                                return Some(LobbyEvent::Filter { difficulty: next as u8, search: self.search.text().into() });
+                                self.clear_selection_for_filter();
+                                return Some(LobbyEvent::Filter { difficulty: next as u8, search: self.search.text().trim().into() });
                             }
                         }
                     }
                     TextKey::Enter if !f.busy => {
-                        return if tab == TAB_CREATE { self.create_request().map(LobbyEvent::Create) } else { self.join_request() };
+                        if tab == TAB_CREATE {
+                            if let Some(req) = self.create_request_for(max_diff) {
+                                return Some(LobbyEvent::Create(req));
+                            }
+                            self.focus = 0;
+                        } else if let Some(req) = self.join_request() {
+                            return Some(req);
+                        } else {
+                            self.focus = 0;
+                        }
                     }
                     TextKey::Escape => return Some(LobbyEvent::Exit),
                     _ => {}
                 }
                 continue;
             }
-            match self.field(tab, focus).apply(k, &[]) {
+            let event = self.field(tab, focus).apply(k, &[]);
+            if tab == TAB_JOIN && focus == 0 {
+                if self.selected.as_deref().is_some_and(|s| !self.join_name.text().trim().eq_ignore_ascii_case(s)) {
+                    self.selected = None;
+                }
+            }
+            match event {
                 Some(TextEvent::Next) => self.focus = (focus + 1) % n_focus,
                 Some(TextEvent::Previous) => self.focus = (focus + n_focus - 1) % n_focus,
                 Some(TextEvent::Submit) if !f.busy => {
-                    return if tab == TAB_CREATE { self.create_request().map(LobbyEvent::Create) } else { self.join_request() };
+                    if tab == TAB_CREATE {
+                        if let Some(req) = self.create_request_for(max_diff) {
+                            return Some(LobbyEvent::Create(req));
+                        }
+                        self.focus = 0;
+                    } else if focus == search_focus {
+                        self.reset_games_scroll = true;
+                        let diff = self.effective_filter_difficulty(max_diff) as u8;
+                        return Some(LobbyEvent::Filter { difficulty: diff, search: self.search.text().trim().into() });
+                    } else if let Some(req) = self.join_request() {
+                        return Some(req);
+                    } else {
+                        self.focus = 0;
+                    }
                 }
                 Some(TextEvent::Escape) => return Some(LobbyEvent::Exit),
                 _ => {}
@@ -466,10 +575,11 @@ impl Lobby {
         mut zones: Option<([bool; 3], &mut bool)>,
     ) -> Option<LobbyEvent> {
         let mut out = None;
+        let max_diff = f.max_difficulty.min(2);
+        self.difficulty = self.difficulty.min(max_diff);
         let normal_at = t.get("DifficultyNormal").map(|n| n.at);
-        let chosen_at = t.get(["DifficultyNormal", "DifficultyNightmare", "DifficultyHell"][self.difficulty.min(2) as usize]).map(|n| n.at);
-        self.difficulty = self.difficulty.min(f.max_difficulty);
-        let can_create = !f.busy && !self.game_name.is_empty();
+        let chosen_at = t.get(["DifficultyNormal", "DifficultyNightmare", "DifficultyHell"][self.difficulty as usize]).map(|n| n.at);
+        let can_create = !f.busy && !self.game_name.text().trim().is_empty();
         walk(ui, t, [0., 0.], HIDDEN_CREATE, |ui, _, n| match n.name.as_str() {
             "GameNameInput" | "PasswordInput" | "DescriptionInput" => {
                 self.input(ui, n, TAB_CREATE, &CREATE_FIELDS, !f.busy);
@@ -477,11 +587,11 @@ impl Lobby {
             }
             name @ ("DifficultyNormal" | "DifficultyNightmare" | "DifficultyHell") => {
                 let d = ["DifficultyNormal", "DifficultyNightmare", "DifficultyHell"].iter().position(|x| *x == name).unwrap_or(0) as u8;
-                if tree::button(ui, "frontend/create-game", n, [0., 0.], !f.busy && d <= f.max_difficulty) {
+                if tree::button(ui, "frontend/create-game", n, [0., 0.], !f.busy && d <= max_diff) {
                     self.difficulty = d;
+                    self.chat.focused = false;
                     if super::character_select::realm_keynav_polish_on() {
                         self.focus = DIFFICULTY_FOCUS;
-                        self.chat.focused = false;
                     }
                 }
                 // The keyboard focus mark on the Difficulty slot is unresolved: no retail layout node or sprite for it
@@ -497,21 +607,22 @@ impl Lobby {
             // the counter images are the number fields' backgrounds (drawn by them)
             "MaxPlayerCounter" | "MaxLevelCounter" => true,
             "MaxPlayersInput" => {
-                let mut v = self.max_players;
+                let mut v = self.max_players.clamp(1, 8);
                 numeric(ui, "frontend/create-game/players", n, t.get("MaxPlayerCounter"), &mut v, !f.busy);
-                self.max_players = v;
+                self.max_players = v.clamp(1, 8);
                 true
             }
             "CharacterDifferenceToggle" => {
                 if tree::toggle(ui, "frontend/create-game", n, [0., 0.], self.limit_level, !f.busy) {
                     self.limit_level = !self.limit_level;
+                    self.chat.focused = false;
                 }
                 true
             }
             "MaxLevelDifferenceInput" => {
-                let mut v = self.level_difference;
+                let mut v = self.level_difference.clamp(0, 99);
                 numeric(ui, "frontend/create-game/level", n, t.get("MaxLevelCounter"), &mut v, !f.busy && self.limit_level);
-                self.level_difference = v;
+                self.level_difference = v.clamp(0, 99);
                 true
             }
             name if CREATE_OPTIONS.contains(&name) => {
@@ -524,12 +635,14 @@ impl Lobby {
                 };
                 if tree::toggle(ui, "frontend/create-game", n, [0., 0.], allowed && *value, allowed && !f.busy) {
                     *value = !*value;
+                    self.chat.focused = false;
                 }
                 true
             }
             "CreateGameButton" => {
                 if tree::button(ui, "frontend/create-game", n, [0., 0.], can_create) {
-                    out = self.create_request().map(LobbyEvent::Create);
+                    self.chat.focused = false;
+                    out = self.create_request_for(max_diff).map(LobbyEvent::Create);
                 }
                 true
             }
@@ -544,10 +657,15 @@ impl Lobby {
         let list_i = t.index("GamesList");
         let tpl = list_i.and_then(|li| t.index_in(li, "Template"));
         let row_h = tpl.map_or(54., |i| t.nodes[i].size[1]);
-        let scroll = ui.st.scroll.get(&id(&[GAMES_SCROLL])).copied().unwrap_or(0.);
+        if std::mem::take(&mut self.reset_games_scroll) {
+            ui.st.scroll.insert(id(&[GAMES_SCROLL]), 0.);
+        }
+        if std::mem::take(&mut self.reset_players_scroll) {
+            ui.st.scroll.insert(id(&[PLAYERS_SCROLL]), 0.);
+        }
         let hidden: Vec<&str> = HIDDEN_JOIN.iter().copied().chain([if self.details_tab == 0 { "PlayerListContainer" } else { "GameDescriptionContainer" }]).collect();
-        let details = f.details.filter(|d| Some(&d.name) == self.selected.as_ref());
-        let can_join = !f.busy && !self.join_name.is_empty();
+        let details = f.details.filter(|d| self.selected.as_deref().is_some_and(|s| d.name.eq_ignore_ascii_case(s)));
+        let can_join = !f.busy && !self.join_name.text().trim().is_empty();
         let labels: Vec<String> = t
             .nodes
             .first()
@@ -555,13 +673,18 @@ impl Lobby {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(|k| ui.assets.text(k)).collect())
             .unwrap_or_default();
-        let mut difficulty = self.filter_difficulty.unwrap_or(f.max_difficulty as usize).min(labels.len().saturating_sub(1));
+        let max_diff = usize::from(f.max_difficulty.min(2));
+        let allowed_len = (max_diff + 1).min(labels.len());
+        let allowed_labels = &labels[..allowed_len];
+        let mut difficulty = self.effective_filter_difficulty(f.max_difficulty).min(allowed_labels.len().saturating_sub(1));
         walk(ui, t, [0., 0.], &hidden, |ui, i, n| match n.name.as_str() {
             "DifficultyDropdown" => {
                 let field = super::ladder::with_art(n);
-                if tree::dropdown(ui, "frontend/join", &field, [0., 0.], &mut difficulty, &labels, !f.busy) {
+                if tree::dropdown(ui, "frontend/join", &field, [0., 0.], &mut difficulty, allowed_labels, !f.busy) {
+                    self.chat.focused = false;
                     self.filter_difficulty = Some(difficulty);
-                    out = Some(LobbyEvent::Filter { difficulty: difficulty as u8, search: self.search.text().into() });
+                    self.clear_selection_for_filter();
+                    out = Some(LobbyEvent::Filter { difficulty: difficulty as u8, search: self.search.text().trim().into() });
                 }
                 true
             }
@@ -571,6 +694,11 @@ impl Lobby {
             }
             "GamesList" => {
                 let view = tree::rect(ui, n, [0., 0.]);
+                let content = ui.px(row_h) * games.len() as f32;
+                let max_scroll = (content - view.h).max(0.);
+                let scroll_key = id(&[GAMES_SCROLL]);
+                let scroll = ui.st.scroll.get(&scroll_key).copied().unwrap_or(0.).clamp(0., max_scroll);
+                ui.st.scroll.insert(scroll_key, scroll);
                 ui.push_clip(view);
                 for (r, g) in games.iter().enumerate() {
                     let dy = row_h * r as f32 - scroll / ui.scale;
@@ -582,11 +710,15 @@ impl Lobby {
                         if super::character_create::realm_polish_on() {
                             self.chat.focused = false;
                         }
-                        if self.selected.as_deref() == Some(g.name.as_str()) {
+                        let already_selected = self.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&g.name))
+                            && self.join_name.text().trim().eq_ignore_ascii_case(&g.name);
+                        if already_selected {
                             out = self.join_request();
                         } else {
                             self.selected = Some(g.name.clone());
                             self.join_name.set_text(&g.name);
+                            self.join_password.clear();
+                            self.reset_players_scroll = true;
                             if super::character_create::realm_polish_on() {
                                 self.focus = 1; // Focus PasswordInput so typing password never leaks into chat
                             }
@@ -594,7 +726,7 @@ impl Lobby {
                         }
                     }
                     game_row(ui, t, tpl, [0., dy], g);
-                    if self.selected.as_deref() == Some(g.name.as_str()) {
+                    if self.selected.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&g.name)) {
                         if let Some(si) = t.index_in(i, "JoinGameSelector") {
                             border(ui, &t.nodes[si], [0., dy]);
                         }
@@ -614,6 +746,7 @@ impl Lobby {
             "DetailsTabs" => {
                 if let Some(tab) = tree::tabs(ui, "frontend/join", n, [0., 0.], self.details_tab, &[true, true]) {
                     self.details_tab = tab;
+                    self.chat.focused = false;
                 }
                 true
             }
@@ -649,18 +782,23 @@ impl Lobby {
             "Description" => {
                 if let Some(d) = details {
                     let st = n.style("style");
-                    ui.text(&d.description, &st, tree::rect(ui, n, [0., 0.]));
+                    let r = tree::rect(ui, n, [0., 0.]);
+                    ui.push_clip(r);
+                    super::wrapped_text(ui, &d.description, &st, r);
+                    ui.pop_clip();
                 }
                 true
             }
             "JoinButton" => {
                 if tree::button(ui, "frontend/join", n, [0., 0.], can_join) {
+                    self.chat.focused = false;
                     out = self.join_request();
                 }
                 true
             }
             "Refresh" => {
                 if tree::button(ui, "frontend/join", n, [0., 0.], !f.busy) {
+                    self.chat.focused = false;
                     out = Some(LobbyEvent::Refresh);
                 }
                 true
@@ -1053,5 +1191,169 @@ mod tests {
         assert_eq!(join_lobby.focus, DIFFICULTY_FOCUS);
         let filter_ev = step(&mut join_lobby, 2, &[TextKey::Left]);
         assert_eq!(filter_ev, Some(LobbyEvent::Filter { difficulty: 1, search: String::new() }));
+    }
+
+    #[test]
+    fn create_validation_difficulty_gating_search_and_masked_debug() {
+        let mut l = Lobby::open(TAB_CREATE);
+        l.game_name.set_text("   ");
+        assert_eq!(l.create_request(), None, "whitespace-only game names must be rejected");
+        assert_eq!(l.create_request_for(0), None);
+
+        l.game_name.set_text("  baal-01  ");
+        l.game_password.set_text("s3cretPW");
+        l.join_password.set_text("j0inPW");
+        l.description.set_text("fast run");
+        l.difficulty = 2;
+        l.max_players = 0;
+        l.limit_level = true;
+        l.level_difference = 150;
+
+        let normal_only = l.create_request_for(0).unwrap();
+        assert_eq!(normal_only.name, "baal-01");
+        assert_eq!(normal_only.password, "s3cretPW");
+        assert_eq!(normal_only.difficulty, 0, "Normal-only character cannot create Hell game");
+        assert_eq!(normal_only.max_players, 1, "max_players clamps to 1..=8");
+        assert_eq!(normal_only.level_difference, 99, "level_difference clamps to 0..=99");
+
+        let nm = l.create_request_for(1).unwrap();
+        assert_eq!(nm.difficulty, 1);
+
+        l.difficulty = 7;
+        assert_eq!(l.create_request_for(2).unwrap().difficulty, 2);
+
+        let dbg = format!("{l:?}");
+        assert!(!dbg.contains("s3cretPW") && !dbg.contains("j0inPW"), "passwords must be masked in Debug: {dbg}");
+        assert!(dbg.contains("********") && dbg.contains("******"), "masked stars expected: {dbg}");
+
+        // Search filter trims whitespace and matches case-insensitively.
+        let games = [
+            GameRow { name: "Cow Run".into(), players: 2 },
+            GameRow { name: "Baal-99".into(), players: 8 },
+        ];
+        l.search.set_text("   ");
+        assert_eq!(l.shown_games(&games).len(), 2, "whitespace-only search shows all games");
+        l.search.set_text("  BAAL ");
+        let shown = l.shown_games(&games);
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].name, "Baal-99");
+
+        // Join request trims game name and rejects blank names.
+        l.join_name.set_text("   ");
+        assert_eq!(l.join_request(), None);
+        l.join_name.set_text("  Baal-99 ");
+        assert_eq!(l.join_request(), Some(LobbyEvent::Join { name: "Baal-99".into(), password: "j0inPW".into() }));
+
+        // Filter switch clears stale selection and matching join fields, but keeps a manually typed other game name.
+        l.selected = Some("Baal-99".into());
+        l.clear_selection_for_filter();
+        assert_eq!(l.selected, None);
+        assert!(l.join_name.is_empty());
+        assert!(l.join_password.is_empty());
+
+        l.selected = Some("Baal-99".into());
+        l.join_name.set_text("manual-game");
+        l.join_password.set_text("pw");
+        l.clear_selection_for_filter();
+        assert_eq!(l.selected, None);
+        assert_eq!(l.join_name.text(), "manual-game");
+        assert_eq!(l.join_password.text(), "pw");
+    }
+
+    #[test]
+    fn installed_lobby_escape_hierarchy_search_enter_and_password_clear() {
+        let (assets, mut fonts) = installed();
+        let l = Layouts::load(&assets).expect("installed realm layouts");
+        let (w, h) = (1920, 1080);
+        let scale = h as f32 / 2160.;
+        let me = CharacterRow { name: "Vexamara".into(), class: 1, level: 24, expansion: true, ..Default::default() };
+        let bob = LobbyMember { user: "Bob*acc".into(), ..Default::default() };
+        let members = [bob.clone()];
+        let games = vec![
+            GameRow { name: "cows-4".into(), players: 3 },
+            GameRow { name: "baal-12".into(), players: 7 },
+        ];
+        let mut st = UiState::default();
+        let mut lobby = Lobby::open(TAB_JOIN);
+        let mut step = |lobby: &mut Lobby, inputs: &[crate::ui::Input], keys: &[TextKey], busy: bool| {
+            let frame = LobbyFrame {
+                character: &me,
+                games: &games,
+                details: None,
+                max_difficulty: 1,
+                busy,
+                chat: ChatView::default(),
+                friends: FriendsView::default(),
+                ladder: LadderView::default(),
+                members: &members,
+                right_click: None,
+            };
+            let mut got = None;
+            frames(&assets, &mut fonts, &mut st, inputs, w, h, |ui, i| {
+                if let Some(e) = lobby.draw(ui, &l, &frame, if i == 0 { keys } else { &[] }) {
+                    got = Some(e);
+                }
+            });
+            got
+        };
+
+        // Escape dismisses member menu -> friends menu -> friends panel -> chat dropdown before exiting.
+        lobby.members.menu = Some((bob, [100., 100.]));
+        lobby.friends.open = true;
+        lobby.friends.menu = Some(("Alice".into(), [100., 100.]));
+        lobby.chat.channels_open = true;
+
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Escape], false), None);
+        assert!(lobby.members.menu.is_none() && lobby.friends.menu.is_some());
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Escape], false), None);
+        assert!(lobby.friends.menu.is_none() && lobby.friends.open);
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Escape], false), None);
+        assert!(!lobby.friends.open && lobby.chat.channels_open);
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Escape], false), None);
+        assert!(!lobby.chat.channels_open);
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Escape], false), Some(LobbyEvent::Exit));
+
+        // While busy, chat Enter does not emit Chat, while Escape still unfocuses chat.
+        lobby.chat.focused = true;
+        lobby.chat.input.set_text("hello");
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Enter], true), None);
+        assert_eq!(lobby.chat.input.text(), "hello");
+        assert_eq!(step(&mut lobby, &[idle()], &[TextKey::Escape], true), None);
+        assert!(!lobby.chat.focused);
+
+        // Selecting row 0, typing a password, then selecting row 1 clears stale join_password.
+        let list = l.join_game.get("GamesList").unwrap();
+        let row_pt = |r: usize| [
+            list.anchor[0] * w as f32 + (list.at[0] + 200.) * scale,
+            list.anchor[1] * h as f32 + (list.at[1] + 54. * r as f32 + 27.) * scale,
+        ];
+        assert_eq!(step(&mut lobby, &click(row_pt(0)), &[], false), Some(LobbyEvent::Details("cows-4".into())));
+        lobby.join_password.set_text("oldpw");
+        assert_eq!(step(&mut lobby, &click(row_pt(1)), &[], false), Some(LobbyEvent::Details("baal-12".into())));
+        assert_eq!(lobby.join_name.text(), "baal-12");
+        assert!(lobby.join_password.is_empty(), "selecting a different game clears stale password");
+
+        // Pressing Enter in SearchInput emits Filter rather than joining the previously selected game.
+        lobby.focus = Lobby::field_focus_index(2);
+        lobby.search.set_text("baal");
+        assert_eq!(
+            step(&mut lobby, &[idle()], &[TextKey::Enter], false),
+            Some(LobbyEvent::Filter { difficulty: 1, search: "baal".into() }),
+        );
+
+        // Difficulty Left clears stale selection & matching join_name.
+        lobby.focus = DIFFICULTY_FOCUS;
+        assert_eq!(
+            step(&mut lobby, &[idle()], &[TextKey::Left], false),
+            Some(LobbyEvent::Filter { difficulty: 0, search: "baal".into() }),
+        );
+        assert_eq!(lobby.selected, None);
+        assert!(lobby.join_name.is_empty());
+
+        // Enter on Create tab with blank name redirects focus to GameNameInput (0).
+        let mut create_lobby = Lobby::open(TAB_CREATE);
+        create_lobby.focus = 1;
+        assert_eq!(step(&mut create_lobby, &[idle()], &[TextKey::Enter], false), None);
+        assert_eq!(create_lobby.focus, 0);
     }
 }

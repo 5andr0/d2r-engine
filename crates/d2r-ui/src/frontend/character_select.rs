@@ -125,6 +125,10 @@ pub struct CharacterSelect {
     pub selected: Option<usize>,
     roster: RosterTab,
     roster_selection: [Option<usize>; 2],
+    roster_selection_name: [Option<String>; 2],
+    last_synced_selected: Option<usize>,
+    last_roster_names: [Vec<String>; 2],
+    scroll_to_selected: bool,
     modal: Option<(Modal, ModalFor)>,
     /// a message modal from the host (realm errors)
     pub message: Option<Modal>,
@@ -157,6 +161,86 @@ impl CharacterSelect {
         self.roster_selection[self.roster as usize] = self.selected;
         self.roster = tab;
         self.selected = self.roster_selection[tab as usize];
+        self.last_synced_selected = self.selected;
+        self.scroll_to_selected = true;
+    }
+
+    /// Name of the currently remembered character on the active roster tab, if any.
+    pub fn selected_name(&self) -> Option<&str> {
+        self.roster_selection_name[self.roster as usize].as_deref()
+    }
+
+    /// Selects the character matching `name` (case-insensitively) in `rows` and schedules a scroll-into-view.
+    pub fn select_by_name(&mut self, name: &str, rows: &[CharacterRow]) -> bool {
+        let Some(idx) = rows.iter().position(|r| r.name.eq_ignore_ascii_case(name)) else {
+            return false;
+        };
+        let tab = self.roster as usize;
+        self.selected = Some(idx);
+        self.roster_selection[tab] = Some(idx);
+        self.roster_selection_name[tab] = Some(rows[idx].name.clone());
+        self.last_synced_selected = Some(idx);
+        self.last_roster_names[tab] = rows.iter().map(|r| r.name.clone()).collect();
+        self.scroll_to_selected = true;
+        true
+    }
+
+    /// Reconciles `self.selected` against a potentially refreshed/reordered `rows` slice:
+    /// preserves the remembered character by name when the server reorders or removes another row,
+    /// honors explicit caller updates to `self.selected` (including newly created heroes),
+    /// and clamps out-of-range indices to the nearest remaining row rather than jumping to index 0.
+    pub fn reconcile_selection(&mut self, rows: &[CharacterRow]) {
+        let tab = self.roster as usize;
+        if rows.is_empty() {
+            self.selected = None;
+            self.last_synced_selected = None;
+            self.last_roster_names[tab].clear();
+            return;
+        }
+        let find_saved = |saved: &Option<String>| {
+            saved.as_deref().and_then(|name| rows.iter().position(|r| r.name.eq_ignore_ascii_case(name)))
+        };
+        if self.selected != self.last_synced_selected {
+            let next = match self.selected {
+                Some(i) if i < rows.len() => i,
+                Some(i) => i.min(rows.len() - 1),
+                None => find_saved(&self.roster_selection_name[tab]).unwrap_or(0),
+            };
+            self.selected = Some(next);
+            self.scroll_to_selected = true;
+        } else {
+            match self.selected {
+                Some(i) if i >= rows.len() => {
+                    let next = find_saved(&self.roster_selection_name[tab]).unwrap_or_else(|| i.min(rows.len() - 1));
+                    self.selected = Some(next);
+                    self.scroll_to_selected = true;
+                }
+                Some(i) => {
+                    if let Some(saved) = self.roster_selection_name[tab].as_deref()
+                        && !rows[i].name.eq_ignore_ascii_case(saved)
+                        && self.last_roster_names[tab].iter().any(|n| n.eq_ignore_ascii_case(&rows[i].name))
+                        && let Some(idx) = rows.iter().position(|r| r.name.eq_ignore_ascii_case(saved))
+                    {
+                        self.selected = Some(idx);
+                        self.scroll_to_selected = true;
+                    }
+                }
+                None => {
+                    let next = find_saved(&self.roster_selection_name[tab]).unwrap_or(0);
+                    self.selected = Some(next);
+                    self.scroll_to_selected = true;
+                }
+            }
+        }
+        self.record_selection(rows);
+        self.last_roster_names[tab] = rows.iter().map(|r| r.name.clone()).collect();
+    }
+
+    fn record_selection(&mut self, rows: &[CharacterRow]) {
+        let tab = self.roster as usize;
+        self.roster_selection[tab] = self.selected;
+        self.roster_selection_name[tab] = self.selected.and_then(|i| rows.get(i)).map(|r| r.name.clone());
+        self.last_synced_selected = self.selected;
     }
 
     pub fn show_message(&mut self, text: impl Into<String>) {
@@ -169,9 +253,7 @@ impl CharacterSelect {
 
     /// Draws the screen. `busy` disables the buttons while the host waits for the realm.
     pub fn draw(&mut self, ui: &mut Ui<'_>, l: &Layouts, rows: &[CharacterRow], busy: bool, keys: &[TextKey]) -> Option<SelectEvent> {
-        if self.selected.is_none_or(|s| s >= rows.len()) {
-            self.selected = if rows.is_empty() { None } else { Some(0) };
-        }
+        self.reconcile_selection(rows);
         let enter = keys.contains(&TextKey::Enter);
         let escape = keys.contains(&TextKey::Escape);
         let blocked = self.modal_open();
@@ -218,15 +300,22 @@ impl CharacterSelect {
             let n = rows.len();
             let before = self.selected;
             if let (Some(i), true) = (self.selected, n > 0) {
-                // Up and Down move the selection (HYPOTHESIS: the list's keyboard rule)
+                // Up/Down/Home/End move the selection
                 if keys.contains(&TextKey::Up) && i > 0 {
                     self.selected = Some(i - 1);
                 }
                 if keys.contains(&TextKey::Down) && i + 1 < n {
                     self.selected = Some(i + 1);
                 }
+                if keys.contains(&TextKey::Home) && i > 0 {
+                    self.selected = Some(0);
+                }
+                if keys.contains(&TextKey::End) && i + 1 < n {
+                    self.selected = Some(n - 1);
+                }
             }
             if self.selected != before {
+                self.record_selection(rows);
                 selection_sound(ui, &l.select);
                 if realm_keynav_polish_on() && let Some(next_i) = self.selected {
                     if let Some(li) = l.select.index("CharacterList") {
@@ -308,6 +397,23 @@ impl CharacterSelect {
             }
             "CharacterList" => {
                 let view = tree::rect(ui, n, [0., 0.]);
+                let row_px = ui.px(row_h);
+                let max_scroll = (row_px * rows.len() as f32 - view.h).max(0.);
+                let scroll_key = crate::ui::id(&[SCROLL_ID]);
+                let mut scroll = scroll.clamp(0., max_scroll);
+                if std::mem::take(&mut self.scroll_to_selected)
+                    && let Some(sel) = self.selected
+                {
+                    let top = row_px * sel as f32;
+                    let bot = top + row_px;
+                    if top < scroll {
+                        scroll = top;
+                    } else if bot > scroll + view.h {
+                        scroll = bot - view.h;
+                    }
+                    scroll = scroll.clamp(0., max_scroll);
+                }
+                ui.st.scroll.insert(scroll_key, scroll);
                 ui.push_clip(view);
                 for (r, row) in rows.iter().enumerate() {
                     let dy = row_h * r as f32 - scroll / ui.scale;
@@ -322,6 +428,7 @@ impl CharacterSelect {
                             selection_sound(ui, t);
                         }
                         self.selected = Some(r);
+                        self.record_selection(rows);
                         out = Some(SelectEvent::Select(r));
                     }
                     draw_row(ui, t, i, off, row, name_color, dead_tint, no_title_name, no_title_level, shift2);
@@ -791,5 +898,56 @@ This is a longer test line that wraps at the width of the message of the day tex
         assert_eq!(step(&mut screen, &[TextKey::Enter]), None);
         // Esc with no modal emits Exit.
         assert_eq!(step(&mut screen, &[TextKey::Escape]), Some(SelectEvent::Exit));
+    }
+
+    #[test]
+    fn selection_persists_across_reorders_deletes_new_heroes_and_roster_tabs() {
+        let row = |name: &str| CharacterRow { name: name.into(), class: 1, level: 10, expansion: true, ..Default::default() };
+        let mut screen = CharacterSelect::default();
+        let initial = vec![row("Alpha"), row("Bravo"), row("Charlie")];
+
+        screen.reconcile_selection(&initial);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(0), Some("Alpha")));
+
+        // Select Charlie by name.
+        assert!(screen.select_by_name("charlie", &initial));
+        assert_eq!((screen.selected, screen.selected_name()), (Some(2), Some("Charlie")));
+
+        // Server reorders roster after playing Charlie (moves Charlie to index 0).
+        let reordered = vec![row("Charlie"), row("Alpha"), row("Bravo")];
+        screen.reconcile_selection(&reordered);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(0), Some("Charlie")));
+
+        // Select Bravo at index 2, then delete Alpha above it -> Bravo shifts to index 1 and stays selected.
+        assert!(screen.select_by_name("Bravo", &reordered));
+        let alpha_deleted = vec![row("Charlie"), row("Bravo")];
+        screen.reconcile_selection(&alpha_deleted);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(1), Some("Bravo")));
+
+        // Delete Bravo itself (the last row) -> clamps cleanly to index 0 instead of panicking or losing selection.
+        let bravo_deleted = vec![row("Charlie")];
+        screen.reconcile_selection(&bravo_deleted);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(0), Some("Charlie")));
+
+        // Brand-new character created at slot 0: host keeps selected = Some(0) and reconcile honors the new hero.
+        let with_new = vec![row("NewHero"), row("Charlie")];
+        screen.reconcile_selection(&with_new);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(0), Some("NewHero")));
+
+        // Separate selection persists across Online <-> Offline tab switches even if Online reorders while away.
+        let offline = vec![row("LocalOne"), row("LocalTwo")];
+        screen.set_roster(RosterTab::Offline);
+        screen.reconcile_selection(&offline);
+        assert!(screen.select_by_name("LocalTwo", &offline));
+        assert_eq!((screen.selected, screen.selected_name()), (Some(1), Some("LocalTwo")));
+
+        screen.set_roster(RosterTab::Online);
+        let online_reordered = vec![row("Charlie"), row("NewHero")];
+        screen.reconcile_selection(&online_reordered);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(1), Some("NewHero")));
+
+        screen.set_roster(RosterTab::Offline);
+        screen.reconcile_selection(&offline);
+        assert_eq!((screen.selected, screen.selected_name()), (Some(1), Some("LocalTwo")));
     }
 }

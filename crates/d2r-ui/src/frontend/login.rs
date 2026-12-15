@@ -170,6 +170,9 @@ impl Login {
 
     /// One key in the window's order (module note).
     pub fn key(&mut self, k: TextKey) -> Option<LoginEvent> {
+        if self.busy {
+            return (k == TextKey::Escape).then_some(LoginEvent::Quit);
+        }
         let focus = self.focus;
         match self.field(focus).apply(k, &[])? {
             TextEvent::Next | TextEvent::Previous => {
@@ -204,12 +207,12 @@ impl Login {
                     if let Some(s) = n.str("filename").and_then(|f| ui.sheet(f)) {
                         ui.image_in(&s, 0, entry, [1.; 4]);
                     }
-                    if press.is_some_and(|p| entry.contains(p)) {
+                    if !self.busy && press.is_some_and(|p| entry.contains(p)) {
                         self.focus = f;
                     }
                     let style = n.style("style").size(trial::SEARCH_TEXT_EM / PX_PER_POINT);
                     let hint = n.fields.get("hintColor").and_then(|c| crate::jsonc::color_of(Some(c))).unwrap_or([0.6, 0.6, 0.6, 1.]);
-                    let focused = self.focus == f;
+                    let focused = !self.busy && self.focus == f;
                     self.field(f).draw(ui, trial::name_text(entry), &style, focused, hint, &[]);
                 }
                 "SavePasswordCheckbox" => {
@@ -348,8 +351,11 @@ mod tests {
         assert_eq!(l.focus, Field::Account);
         assert_eq!(l.key(TextKey::Tab), None);
         assert_eq!(l.focus, Field::Password);
-        // a request under way: Enter waits
+        // a request under way: Enter and text edits wait, Escape still quits
         l.busy = true;
+        assert_eq!(l.key(TextKey::Char('z')), None);
+        assert_eq!(l.key(TextKey::Backspace), None);
+        assert_eq!(l.take_password(), "pw", "busy login must not mutate in-flight password");
         assert_eq!(l.key(TextKey::Enter), None);
         assert_eq!(l.key(TextKey::Escape), Some(LoginEvent::Quit));
         // the account box takes at most 15 characters (strnomorethantwenty)

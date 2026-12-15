@@ -160,10 +160,41 @@ pub fn menu_items(ui: &Ui<'_>, m: &LobbyMember) -> Vec<String> {
 }
 
 impl Members {
+    /// Prunes stale selection and open menu entries for members who have left the channel,
+    /// and keeps open menu flags synchronized with live member state.
+    pub fn sync_members(&mut self, members: &[LobbyMember]) {
+        if let Some(sel) = &self.selected {
+            if !members.iter().any(|m| m.user.eq_ignore_ascii_case(sel)) {
+                self.selected = None;
+            }
+        }
+        if let Some((menu_member, _)) = &mut self.menu {
+            match members.iter().find(|m| m.user.eq_ignore_ascii_case(&menu_member.user)) {
+                Some(live) => menu_member.user_flags = live.user_flags,
+                None => self.menu = None,
+            }
+        }
+    }
+
     /// The arrows, names, flames and click areas; `right` is this frame's right click (pixels).
     pub fn draw(&mut self, ui: &mut Ui<'_>, t: &Tree, members: &[LobbyMember], right: Option<[f32; 2]>, enabled: bool) {
+        self.sync_members(members);
         let max_first = members.len().saturating_sub(SLOTS);
         self.first = self.first.min(max_first);
+        if max_first > 0 && enabled && !ui.pointer_blocked() && ui.input.wheel != 0 {
+            let over_strip = (1..=SLOTS).any(|slot| {
+                t.get(&format!("Figurine{slot}"))
+                    .is_some_and(|fig| tree::rect(ui, fig, [0., 0.]).contains(ui.input.cursor))
+            });
+            if over_strip {
+                let delta = ui.input.wheel;
+                if delta > 0 {
+                    self.first = self.first.saturating_sub(delta as usize);
+                } else {
+                    self.first = self.first.saturating_add(delta.unsigned_abs() as usize).min(max_first);
+                }
+            }
+        }
         self.figures.clear();
         self.capture_split = None;
         if let Some(n) = t.get("MainFigurine") {
@@ -211,8 +242,8 @@ impl Members {
                 }
             }
             let r = tree::rect(ui, name_t, off);
-            // the highlight: black 127 behind the text
-            let w = ui.text_width(&text, &st);
+            // the highlight: black 127 behind the text, clamped to the slot width
+            let w = ui.text_width(&text, &st).min(r.w);
             let hl = crate::jsonc::color_of(name_t.fields.get("style").and_then(|s| s.get("highlight")).and_then(|h| h.get("backgroundColor")));
             if let Some(c) = hl {
                 ui.fill(Rect::new(r.x + (r.w - w) * 0.5 - ui.px(4.), r.y + r.h * 0.2, w + ui.px(8.), r.h * 0.6), c);
@@ -235,8 +266,8 @@ impl Members {
                     2 | 3 => Some(MemberAction::Rank { member: m.clone(), by_class: k == 3 }),
                     4 if m.squelched() => Some(MemberAction::Unblock(m.user.clone())),
                     4 => Some(MemberAction::Block(m.user.clone())),
-                    // Report: UNRESOLVED (see the module)
-                    _ => return None,
+                    // Report: UNRESOLVED (see the module); still dismiss the open menu
+                    _ => None,
                 };
                 self.menu = None;
                 out
@@ -281,5 +312,32 @@ mod tests {
         assert!(!m.squelched());
         m.user_flags = FLAG_SQUELCHED;
         assert!(m.squelched());
+    }
+
+    #[test]
+    fn sync_members_prunes_departed_selection_and_refreshes_menu_flags() {
+        let mut strip = Members::default();
+        let mut alice = member(1, 0x20);
+        alice.user = "Alice*acct".into();
+        let mut bob = member(3, 0x20);
+        bob.user = "Bob*acct".into();
+
+        strip.selected = Some("bob*acct".into());
+        strip.menu = Some((alice.clone(), [200., 300.]));
+
+        // Case-insensitive flag update keeps menu open with refreshed squelch bit.
+        let mut alice_muted = alice.clone();
+        alice_muted.user_flags = FLAG_SQUELCHED;
+        strip.sync_members(&[alice_muted.clone(), bob.clone()]);
+        assert_eq!(strip.selected.as_deref(), Some("bob*acct"));
+        assert!(strip.menu.as_ref().is_some_and(|(m, _)| m.squelched()));
+
+        // When Bob leaves, selected is cleared; when Alice leaves, open menu closes.
+        strip.sync_members(&[alice_muted]);
+        assert_eq!(strip.selected, None);
+        assert!(strip.menu.is_some());
+
+        strip.sync_members(&[]);
+        assert!(strip.menu.is_none());
     }
 }

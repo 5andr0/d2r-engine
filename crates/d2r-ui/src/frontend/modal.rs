@@ -62,7 +62,7 @@ impl Modal {
                     let mut style = n.style("style");
                     style.h = crate::text::HAlign::Center;
                     let r = tree::rect(ui, n, [0., 0.]);
-                    super::wrapped_text(ui, &text, &style, r); // Long prompts wrap in the frame
+                    draw_wrapped_prompt(ui, &text, &style, r);
                 }
                 "Confirm" => {
                     let sheet = n.str("filename").unwrap_or("");
@@ -73,7 +73,8 @@ impl Modal {
                             let resp = ui.button("frontend/modal/confirm", sheet, n.frames(), at, "", &style, true, false, None);
                             let mut shown = ui.assets.text(&self.confirm);
                             if resp.held {
-                                self.held += ui.input.dt;
+                                let dt = if ui.input.dt.is_finite() && ui.input.dt > 0. { ui.input.dt } else { 0. };
+                                self.held += dt;
                                 if self.held >= need {
                                     self.held = 0.;
                                     out = Some(true);
@@ -133,6 +134,50 @@ pub fn hold_countdown_seconds(need: f32, held: f32) -> u32 {
     ((need - held).ceil() as u32).clamp(1, max_sec)
 }
 
+/// Renders a modal prompt preserving explicit line breaks (`\n`), greedy-wrapping each paragraph to `r.w`,
+/// and clipping to `r` so long server/error messages stay cleanly inside the modal frame.
+fn draw_wrapped_prompt(ui: &mut Ui<'_>, text: &str, style: &crate::text::Style, r: Rect) {
+    if r.w <= 0. || (!text.contains('\n') && ui.text_width(text, style) <= r.w) {
+        ui.push_clip(r);
+        ui.text(text, style, r);
+        ui.pop_clip();
+        return;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let para = para.trim_end_matches('\r');
+        if para.trim().is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let start = lines.len();
+        for word in para.split_whitespace() {
+            let has_line = lines.len() > start;
+            match lines.last_mut().filter(|_| has_line) {
+                Some(line) if ui.text_width(&format!("{line} {word}"), style) <= r.w => {
+                    line.push(' ');
+                    line.push_str(word);
+                }
+                _ => lines.push(word.to_string()),
+            }
+        }
+    }
+    let line_h = ui.px(style.size * crate::text::PX_PER_POINT * 1.2);
+    let total_h = line_h * lines.len() as f32;
+    let top = match style.v {
+        crate::text::VAlign::Center if total_h <= r.h => r.y + (r.h - total_h) * 0.5,
+        _ => r.y,
+    };
+    let one = style.clone().align(style.h, crate::text::VAlign::Center);
+    ui.push_clip(r);
+    for (k, line) in lines.iter().enumerate() {
+        if !line.is_empty() {
+            ui.text(line, &one, Rect::new(r.x, top + line_h * k as f32, r.w, line_h));
+        }
+    }
+    ui.pop_clip();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +192,44 @@ mod tests {
         assert_eq!(hold_countdown_seconds(HOLD_S, 3.01), 2);
         assert_eq!(hold_countdown_seconds(HOLD_S, 4.01), 1);
         assert_eq!(hold_countdown_seconds(HOLD_S, 4.99), 1);
+    }
+
+    #[test]
+    fn installed_modal_enter_escape_and_hold_safety() {
+        use crate::frontend::testing::{frames, idle, installed};
+        use crate::ui::UiState;
+
+        let (assets, mut fonts) = installed();
+        let confirm_tree = Tree::load(&assets, CONFIRM_FILE).expect("confirm modal layout");
+        let delete_tree = Tree::load(&assets, DELETE_FILE).expect("delete modal layout");
+        let mut st = UiState::default();
+
+        // Single-button error modal dismisses on both Enter (true) and Escape (false), preserving newlines.
+        let mut err_modal = Modal::message("Failed to join game.\nThe game name was not found.");
+        let mut res = None;
+        frames(&assets, &mut fonts, &mut st, &[idle()], 1920, 1080, |ui, _| {
+            res = err_modal.draw(ui, &confirm_tree, true, false);
+        });
+        assert_eq!(res, Some(true));
+
+        let mut res = None;
+        frames(&assets, &mut fonts, &mut st, &[idle()], 1920, 1080, |ui, _| {
+            res = err_modal.draw(ui, &confirm_tree, false, true);
+        });
+        assert_eq!(res, Some(false));
+
+        // Hold-to-confirm delete modal never confirms on Enter, but cancels cleanly on Escape.
+        let mut del_modal = Modal::delete(&delete_tree);
+        let mut res = None;
+        frames(&assets, &mut fonts, &mut st, &[idle()], 1920, 1080, |ui, _| {
+            res = del_modal.draw(ui, &delete_tree, true, false);
+        });
+        assert_eq!(res, None, "Enter must never bypass 5-second delete hold");
+
+        let mut res = None;
+        frames(&assets, &mut fonts, &mut st, &[idle()], 1920, 1080, |ui, _| {
+            res = del_modal.draw(ui, &delete_tree, false, true);
+        });
+        assert_eq!(res, Some(false), "Escape cancels hold modal");
     }
 }
