@@ -98,7 +98,11 @@ impl Noise {
             table[i + 256] = g;
             basis[i] = inverse_sine(g);
             let raw = f((state[i + 256] & 0x7fffff) | 0x3f800000) * span + bias;
-            spin[i] = (raw - old_low) * factor + new_low;
+            spin[i] = if d.variation < 1.0e-5 {
+                tau
+            } else {
+                (raw - old_low) * factor + new_low
+            };
         }
         table[512] = table[0];
         Self {
@@ -124,12 +128,44 @@ impl Noise {
         Ok(())
     }
     pub(super) fn velocity(&self, d: &Definition, p: [f32; 3]) -> ContextResult<[f32; 3]> {
-        if d.interpolator == 1 {
+        if d.fast_fake_flow {
+            let step = f(0x38d1b717) + f(0x38d1b717);
+            let base = [
+                p,
+                [p[0] + step, p[1], p[2]],
+                [p[0], p[1] + step, p[2]],
+                [p[0], p[1], p[2] + step],
+            ];
+            let mut acc = [0.; 4];
+            for &(frequency, amplitude) in &d.octaves {
+                let mut probes = base;
+                for probe in &mut probes {
+                    for k in 0..3 {
+                        probe[k] = probe[k] * frequency + OFFSETS[1][k];
+                    }
+                }
+                let values = self.shared_cell_with(probes, d.interpolator)?;
+                for k in 0..4 {
+                    acc[k] += amplitude * values[k];
+                }
+            }
+            let result = [
+                (acc[1] - acc[0]) * 5000.,
+                (acc[2] - acc[0]) * 5000.,
+                (acc[3] - acc[0]) * 5000.,
+            ];
+            need(
+                result.iter().all(|v| v.is_finite()),
+                "source fast-fake-flow vector-field overflow",
+            )?;
+            return Ok(result);
+        }
+        if d.flow == 1. && d.divergence == 0. {
             let mut potential = [[0.; 3]; 3];
             for &(frequency, amplitude) in &d.octaves {
                 for j in 0..3 {
                     let q = std::array::from_fn(|k| p[k] * frequency + OFFSETS[j][k]);
-                    let g = self.gradient(q)?;
+                    let g = self.gradient(q, d.interpolator)?;
                     for k in 0..3 {
                         potential[j][k] += amplitude * g[k];
                     }
@@ -163,12 +199,12 @@ impl Noise {
                             probe[k] = probe[k] * frequency + OFFSETS[j][k];
                         }
                     }
-                    let values = self.shared_cell(probes)?;
+                    let values = self.shared_cell_with(probes, d.interpolator)?;
                     for k in 0..4 {
                         potential[j][k] += amplitude * values[k];
                     }
                     let q = std::array::from_fn(|k| p[k] * frequency + OFFSETS[j][k]);
-                    vector[j] += amplitude * self.value(q)?;
+                    vector[j] += amplitude * self.value(q, d.interpolator)?;
                 }
             }
             // For each curl component, subtract each pair separately before adding and scaling.
@@ -198,11 +234,11 @@ impl Noise {
             })
         })
     }
-    fn gradient(&self, q: [f32; 3]) -> ContextResult<[f32; 3]> {
+    fn gradient(&self, q: [f32; 3], interpolator: u32) -> ContextResult<[f32; 3]> {
         let (cell, t) = cell(q)?;
         let v = self.corners(cell);
-        let s = t.map(|x| (3. - (x + x)) * (x * x));
-        let ds = t.map(|x| x * 6. - x * (x * 6.));
+        let s = t.map(|x| fade(x, interpolator));
+        let ds = t.map(|x| fade_deriv(x, interpolator));
         let [v000, v100, v010, v110, v001, v101, v011, v111] = [
             v[0][0][0], v[1][0][0], v[0][1][0], v[1][1][0], v[0][0][1], v[1][0][1], v[0][1][1],
             v[1][1][1],
@@ -217,11 +253,19 @@ impl Noise {
             ((b[1] * s[1] - (coefficient * s[1]) * s[0]) + (s[0] * b[2] + a[2])) * ds[2],
         ])
     }
-    fn value(&self, q: [f32; 3]) -> ContextResult<f32> {
+    fn value(&self, q: [f32; 3], interpolator: u32) -> ContextResult<f32> {
         let (c, t) = cell(q)?;
-        Ok(value_in_cell(self.corners(c), t))
+        Ok(value_in_cell(self.corners(c), t, interpolator))
     }
+    #[cfg(test)]
     pub(super) fn shared_cell(&self, probes: [[f32; 3]; 4]) -> ContextResult<[f32; 4]> {
+        self.shared_cell_with(probes, 2)
+    }
+    fn shared_cell_with(
+        &self,
+        probes: [[f32; 3]; 4],
+        interpolator: u32,
+    ) -> ContextResult<[f32; 4]> {
         let (c, first) = cell(probes[0])?;
         let corners = self.corners(c);
         let mut result = [0.; 4];
@@ -235,9 +279,28 @@ impl Noise {
             } else {
                 std::array::from_fn(|k| (probes[i][k] - probes[0][k]) + first[k])
             };
-            result[i] = value_in_cell(corners, t);
+            result[i] = value_in_cell(corners, t, interpolator);
         }
         Ok(result)
+    }
+}
+fn fade(v: f32, interpolator: u32) -> f32 {
+    match interpolator {
+        0 => v,
+        1 => (3. - (v + v)) * (v * v),
+        2 => {
+            let cube = (v * v) * v;
+            ((6. * v - 15.) * v + 10.) * cube
+        }
+        _ => v,
+    }
+}
+fn fade_deriv(v: f32, interpolator: u32) -> f32 {
+    match interpolator {
+        0 => 1.,
+        1 => v * 6. - v * (v * 6.),
+        2 => ((30. * v - 60.) * v + 30.) * (v * v),
+        _ => 1.,
     }
 }
 fn cell(q: [f32; 3]) -> ContextResult<([i32; 3], [f32; 3])> {
@@ -252,11 +315,8 @@ fn cell(q: [f32; 3]) -> ContextResult<([i32; 3], [f32; 3])> {
     let t = std::array::from_fn(|i| (q[i] - trunc[i] as f32) + if negative[i] { 1. } else { 0. });
     Ok((c, t))
 }
-fn value_in_cell(v: [[[f32; 2]; 2]; 2], t: [f32; 3]) -> f32 {
-    let s = t.map(|v| {
-        let cube = (v * v) * v;
-        ((6. * v - 15.) * v + 10.) * cube
-    });
+fn value_in_cell(v: [[[f32; 2]; 2]; 2], t: [f32; 3], interpolator: u32) -> f32 {
+    let s = t.map(|v| fade(v, interpolator));
     // Interpolate along X, then Y, then Z.
     let x00 = (v[1][0][0] - v[0][0][0]) * s[0] + v[0][0][0];
     let x10 = (v[1][1][0] - v[0][1][0]) * s[0] + v[0][1][0];

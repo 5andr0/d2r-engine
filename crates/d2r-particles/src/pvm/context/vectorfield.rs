@@ -13,7 +13,7 @@ use std::{
 };
 mod kernel;
 use kernel::Noise;
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Definition {
     seed: u32,
     variation: f32,
@@ -22,7 +22,8 @@ struct Definition {
     interpolator: u32,
     flow: f32,
     divergence: f32,
-    octaves: [(f32, f32); 2],
+    fast_fake_flow: bool,
+    octaves: Vec<(f32, f32)>,
 }
 struct Sampler {
     definition: Definition,
@@ -134,12 +135,13 @@ impl SourceContext {
                         samplers.len() < max_definitions,
                         "source vector-field definition budget",
                     )?;
+                    let noise = Mutex::new(Noise::new(&definition));
                     samplers.insert(
                         uid,
                         Sampler {
                             definition,
                             source_uid: data_uid,
-                            noise: Mutex::new(Noise::new(&definition)),
+                            noise,
                         },
                     );
                 }
@@ -374,21 +376,27 @@ fn integer(data: &Object, name: &str, default: u32) -> ContextResult<u32> {
     )?;
     Ok(u32::from_le_bytes(field.bytes[..4].try_into().unwrap()))
 }
+fn boolean(data: &Object, name: &str, default: bool) -> ContextResult<bool> {
+    let Some(field) = data.field(name) else {
+        return Ok(default);
+    };
+    need(
+        field.kind == "bool" && field.bytes.len() == 1,
+        format!("source vector-field {name} type/width"),
+    )?;
+    Ok(field.bytes[0] != 0)
+}
 fn definition(data: &Object) -> ContextResult<Definition> {
     need(
         integer(data, "DataSource", 0)? == 0,
         "source external vector-field resource not characterized",
     )?;
+    let raw_octaves = integer(data, "Octaves", 2)?;
     need(
-        integer(data, "Octaves", 2)? == 2,
-        "source vector-field supported two-octave domain",
+        (1..=24).contains(&raw_octaves),
+        "source vector-field octave count out of range",
     )?;
-    if let Some(f) = data.field("FastFakeFlow") {
-        need(
-            f.kind == "bool" && f.bytes.as_slice() == [0],
-            "source FastFakeFlow branch unsupported",
-        )?;
-    }
+    let fast_fake_flow = boolean(data, "FastFakeFlow", false)?;
     let global = number(data, "GlobalScale", 1.)?;
     let strength = number(data, "Strength", 0.1)?;
     let mut wavelength = global * number(data, "Wavelength", 0.5)?;
@@ -398,35 +406,46 @@ fn definition(data: &Object) -> ContextResult<Definition> {
     )?;
     let lambda = number(data, "Lacunarity", 0.5)?.max(crate::pvm::libm::powf(
         f32::from_bits(0x33d6bf95) / wavelength,
-        0.5,
+        1.0 / raw_octaves as f32,
     ));
     let gain = number(data, "GainMultiplier", 1.)? * number(data, "Gain", 0.5)?;
     let mut amplitude = global * strength;
-    let mut octaves = [(0., 0.); 2];
     need(
-        lambda.is_finite() && lambda > 0. && lambda != 1. && gain.is_finite() && gain != 0.,
-        "source vector-field selected ordinary two-pair domain",
+        lambda.is_finite() && lambda > 0. && gain.is_finite(),
+        "source vector-field lacunarity/gain domain",
     )?;
-    for pair in &mut octaves {
-        *pair = (1. / wavelength, amplitude);
-        wavelength *= lambda;
-        amplitude *= gain;
-    }
+    let octaves = if lambda == 1. || gain == 0. {
+        let mut sum = 0.0f32;
+        let mut a = amplitude;
+        for _ in 0..raw_octaves {
+            sum += a;
+            a *= gain;
+        }
+        vec![(1. / wavelength, sum)]
+    } else {
+        let mut pairs = Vec::with_capacity(raw_octaves as usize);
+        for _ in 0..raw_octaves {
+            pairs.push((1. / wavelength, amplitude));
+            wavelength *= lambda;
+            amplitude *= gain;
+        }
+        pairs
+    };
     need(
         octaves.iter().all(|(f, a)| f.is_finite() && a.is_finite()),
         "source vector-field octave overflow",
     )?;
     let interpolator = integer(data, "Interpolator", 1)?;
+    need(
+        interpolator <= 2,
+        "source vector-field interpolator out of range",
+    )?;
     let flow = number(data, "FlowFactor", 1.)?;
     let divergence = number(data, "DivergenceFactor", 0.)?;
-    need(
-        (interpolator == 1 && flow == 1. || interpolator == 2 && flow == 1.5) && divergence == 0.,
-        "source vector-field selected kernel/flow branch unsupported",
-    )?;
     let variation = number(data, "TimeRandomVariation", 0.5)?;
     need(
-        variation == 0.5 || variation == 1.,
-        "source vector-field selected variation profile unsupported",
+        variation >= 0.,
+        "source vector-field negative TimeRandomVariation",
     )?;
     Ok(Definition {
         seed: integer(data, "InitialSeed", 0x4269cafe)?,
@@ -436,6 +455,7 @@ fn definition(data: &Object) -> ContextResult<Definition> {
         interpolator,
         flow,
         divergence,
+        fast_fake_flow,
         octaves,
     })
 }
