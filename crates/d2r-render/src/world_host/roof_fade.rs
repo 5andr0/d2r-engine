@@ -528,10 +528,13 @@ impl RoofFade {
             for ((entity, world), e) in entities.iter().filter(|(_, e)| e.wall_transparency) {
                 let key = (k.clone(), entity.clone(), world.clone());
                 let st = self.wall.entry(key).or_insert(WallFade::OPAQUE);
-                let cell = regions.and_then(|r| r.cell(e.wall_cell(), player, region));
+                let tile = e.wall_cell();
+                let cell = regions.and_then(|r| r.cell(tile, player, region));
+                let outside_window = !d2r_map::generation::wall2_regions::Wall2Regions::in_window(tile, player);
                 match (regions, cell) {
                     (None, _) | (_, Some(false)) => st.retarget(1.),
                     (_, Some(true)) => st.retarget(alpha),
+                    (Some(_), None) if outside_window => st.retarget(1.),
                     (_, None) => {}
                 }
                 st.step(dt);
@@ -918,6 +921,11 @@ mod tests {
         assert!(rf.wall.values().all(|v| v.target == 1. && (v.value - 0.75).abs() < 1e-4));
         rf.step_walls(Some(&regions), [1045., 0., 2075.], 1.);
         assert_eq!(below(&rf), 0);
+        // Leaving the 20x20 occlusion window while faded also restores opacity instead of staying stuck faded.
+        rf.step_walls(Some(&regions), [1045., 0., 2045.], 1.);
+        assert_eq!(below(&rf), 3);
+        rf.step_walls(Some(&regions), [1045., 0., 1955.], 1.);
+        assert_eq!(below(&rf), 0, "walls outside the 20x20 window return to opaque");
         // The roof (no WallTransparency) has no Wall2 state.
         assert_eq!(rf.wall.len(), 3);
     }
