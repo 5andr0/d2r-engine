@@ -3945,6 +3945,26 @@ impl CastFx {
         Ok(())
     }
 
+    fn particle_view(&self, view: &M4) -> d2r_particles::pvm::runtime::ViewInput {
+        let local_view = mat(&translate(self.anchor), view);
+        #[allow(unused_mut)]
+        let mut particle_view = crate::classfx::paladin_aura::particle_view(self.report.class_skill, &self.key, local_view);
+        // The gleam program reads the optical camera too (unit_overlay::gleam_optical).
+        #[cfg(feature = "map-viewer")]
+        if crate::world_frame::unit_overlay::gleam_optical(&self.key) {
+            for row in particle_view.view.chunks_exact_mut(4) {
+                row[2] = -row[2];
+            }
+        }
+        // The wereform morph reads the optical camera.
+        if super::castapi::druid::optical_view(&self.key) {
+            for row in particle_view.view.chunks_exact_mut(4) {
+                row[2] = -row[2];
+            }
+        }
+        particle_view
+    }
+
     fn step_projected(&mut self, view: &M4, projection: Option<&M4>, now: f64) -> Result<()> {
         if self.report.finished {
             return Ok(());
@@ -3988,6 +4008,17 @@ impl CastFx {
             }
         }
         if last <= first {
+            if !self.frames.is_empty() && self.curse_area.is_none() && self.effect.has_view_aligned_ribbon() {
+                let pv = self.particle_view(view);
+                if pv.camera().0 != self.inst.view_camera() {
+                    self.inst.set_view(pv);
+                    self.frames = self.effect.frames_indexed(&self.inst)?;
+                    if let Some(m) = self.motion.as_ref() {
+                        let t = first.saturating_sub(1) as f32 / 60.0;
+                        m.frames_indexed(t, &mut self.frames);
+                    }
+                }
+            }
             return Ok(());
         }
         let t0 = std::time::Instant::now();
@@ -4103,22 +4134,7 @@ impl CastFx {
         };
         (self.anchor, self.dir) = caster_follow(self.overlay, self.equipment, (self.anchor, self.dir), root, dir);
         if self.curse_area.is_none() {
-            let local_view = mat(&translate(self.anchor), view);
-            #[allow(unused_mut)]
-            let mut particle_view = crate::classfx::paladin_aura::particle_view(self.report.class_skill, &self.key, local_view);
-            // The gleam program reads the optical camera too (unit_overlay::gleam_optical).
-            #[cfg(feature = "map-viewer")]
-            if crate::world_frame::unit_overlay::gleam_optical(&self.key) {
-                for row in particle_view.view.chunks_exact_mut(4) {
-                    row[2] = -row[2];
-                }
-            }
-            // druid-skills3 (missing fire effect): the wereform morph reads the optical camera.
-            if super::castapi::druid::optical_view(&self.key) {
-                for row in particle_view.view.chunks_exact_mut(4) {
-                    row[2] = -row[2];
-                }
-            }
+            let particle_view = self.particle_view(view);
             self.inst.set_view(particle_view);
         }
         for k in first..last {

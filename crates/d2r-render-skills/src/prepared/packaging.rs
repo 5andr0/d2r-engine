@@ -1538,7 +1538,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
             }
             let mut textures: [String; 10] = Default::default();
             let mip_biased = native_mips_on()
-                && props.num("EnableMipBiasing") != 0
+                && (props.num("EnableMipBiasing") != 0 || spec.source.eq_ignore_ascii_case(ACT2_GUSTS))
                 && !crate::map_particles::default_mesh::stored_levels_program(&spec.source);
             for (i, n) in TEXTURE_SLOTS.iter().enumerate() {
                 let p = n.map(|n| props.path(n)).unwrap_or_default();

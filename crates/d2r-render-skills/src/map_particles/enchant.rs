@@ -399,8 +399,11 @@ pub fn node_geometry(rec: &super::ParticleRecord, vertex: &mut [u8]) -> Option<V
     Some([0u32, 1, 2, 2, 1, 3].into_iter().flat_map(|i| i.to_le_bytes()).collect())
 }
 
+fn len_sq(v: [f64; 3]) -> f64 {
+    v[0] * v[0] + v[1] * v[1] + v[2] * v[2]
+}
 fn unit(v: [f64; 3]) -> [f64; 3] {
-    let n = (0.0 + v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+    let n = len_sq(v).sqrt();
     if n > 1e-8 { [v[0] / n, v[1] / n, v[2] / n] } else { [0.; 3] }
 }
 fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -415,6 +418,86 @@ pub fn node_side(mode: u32, hi: [f64; 3], lo: [f64; 3], x: [f64; 3], axis: Optio
         (2, Some(a)) => unit(a),
         _ => [0.; 3],
     }
+}
+
+/// Deterministic unit vector perpendicular to `dir` (and `hint` when collinear) so an edge-on
+/// or axis-collinear ribbon node never collapses its width to zero or emits NaN/Inf UV ratios.
+fn fallback_side(dir: [f64; 3], hint: Option<[f64; 3]>) -> [f64; 3] {
+    if let Some(h) = hint {
+        let s = unit(cross(h, dir));
+        if len_sq(s) >= 0.25 {
+            return s;
+        }
+    }
+    let d = unit(dir);
+    if len_sq(d) >= 0.25 {
+        let basis = if d[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+        let s = unit(cross(basis, d));
+        if len_sq(s) >= 0.25 {
+            return s;
+        }
+    }
+    if let Some(h) = hint {
+        let u = unit(h);
+        if len_sq(u) >= 0.25 {
+            let basis = if u[1].abs() < 0.9 { [0.0, 1.0, 0.0] } else { [1.0, 0.0, 0.0] };
+            let s = unit(cross(basis, u));
+            if len_sq(s) >= 0.25 {
+                return s;
+            }
+        }
+    }
+    [1.0, 0.0, 0.0]
+}
+
+/// Side vectors `(side_b, side_a)` for segment `a -> b` (chain `lo, a, b, hi`).
+/// Matches `node_side` bit-for-bit on non-degenerate nodes; when a node tangent is collinear with
+/// the view ray (mode 0 viewed edge-on) or axis (mode 1), falls back to the segment-local tangent,
+/// then the paired endpoint's valid side vector, then a deterministic orthogonal unit vector so
+/// ribbon quads never pinch to a zero-width seam.
+#[allow(clippy::too_many_arguments)]
+pub fn segment_node_sides(
+    mode: u32,
+    lo: [f64; 3],
+    a: [f64; 3],
+    b: [f64; 3],
+    hi: [f64; 3],
+    axis_a: Option<[f64; 3]>,
+    axis_b: Option<[f64; 3]>,
+    eye: [f64; 3],
+) -> ([f64; 3], [f64; 3]) {
+    let mut side_b = node_side(mode, hi, a, b, axis_b, eye);
+    let mut side_a = node_side(mode, b, lo, a, axis_a, eye);
+    if len_sq(side_b) < 0.25 {
+        let local = node_side(mode, b, a, b, axis_b, eye);
+        if len_sq(local) >= 0.25 {
+            side_b = local;
+        }
+    }
+    if len_sq(side_a) < 0.25 {
+        let local = node_side(mode, b, a, a, axis_a, eye);
+        if len_sq(local) >= 0.25 {
+            side_a = local;
+        }
+    }
+    if len_sq(side_b) < 0.25 && len_sq(side_a) >= 0.25 {
+        side_b = side_a;
+    } else if len_sq(side_a) < 0.25 && len_sq(side_b) >= 0.25 {
+        side_a = side_b;
+    } else if len_sq(side_b) < 0.25 && len_sq(side_a) < 0.25 {
+        let seg_dir: [f64; 3] = std::array::from_fn(|k| b[k] - a[k]);
+        let fb = match mode {
+            2 => axis_b.or(axis_a).map(unit).filter(|v| len_sq(*v) >= 0.25).unwrap_or([1.0, 0.0, 0.0]),
+            1 => fallback_side(seg_dir, axis_b.or(axis_a)),
+            _ => {
+                let to_eye: [f64; 3] = std::array::from_fn(|k| 0.5 * (a[k] + b[k]) - eye[k]);
+                fallback_side(seg_dir, Some(to_eye))
+            }
+        };
+        side_b = fb;
+        side_a = fb;
+    }
+    (side_b, side_a)
 }
 
 /// A ribbon point's position, half width, axis and TextureU from its input rows (the `ribbon_segments` reader:
@@ -435,8 +518,7 @@ pub fn node_vertices(points: &dyn Fn(usize) -> Option<([f64; 3], f64, Option<[f6
     let (pl, pa, pb, ph) = (points(lo)?, points(a)?, points(b)?, points(hi)?);
     // TextureU: both endpoints or the former 0 (older) .. 1 (newer).
     let (ua, ub) = pa.3.zip(pb.3).unwrap_or((0.0, 1.0));
-    let side_b = node_side(mode, ph.0, pa.0, pb.0, pb.2, eye);
-    let side_a = node_side(mode, pb.0, pl.0, pa.0, pa.2, eye);
+    let (side_b, side_a) = segment_node_sides(mode, pl.0, pa.0, pb.0, ph.0, pa.2, pb.2, eye);
     let mut out = [[0f64; 5]; 4];
     for (k, (p, side, w, x)) in [(pb.0, side_b, pb.1, 0.5), (pb.0, side_b, pb.1, 0.5), (pa.0, side_a, pa.1, -0.5), (pa.0, side_a, pa.1, -0.5)].into_iter().enumerate() {
         let sign = if k % 2 == 0 { 1.0 } else { -1.0 };
@@ -1644,5 +1726,31 @@ mod tests {
             std::fs::write(p, &report).unwrap();
         }
         assert!(lines.iter().any(|l| l.starts_with(PROGRAM) && l.contains("node strip")));
+    }
+
+    #[test]
+    fn edge_on_and_collinear_ribbon_sides_stay_unit_and_non_degenerate() {
+        // Mode 0 head-on along the view ray: `node_side` alone collapses to zero,
+        // while `segment_node_sides` produces unit side vectors orthogonal to the segment.
+        let eye = [0.0, 0.0, -10.0];
+        let lo = [0.0, 0.0, 0.0];
+        let a = [0.0, 0.0, 1.0];
+        let b = [0.0, 0.0, 2.0];
+        let hi = [0.0, 0.0, 3.0];
+        assert_eq!(node_side(0, hi, a, b, None, eye), [0.0; 3]);
+        let (sb, sa) = segment_node_sides(0, lo, a, b, hi, None, None, eye);
+        assert!((len_sq(sb) - 1.0).abs() < 1e-12 && (len_sq(sa) - 1.0).abs() < 1e-12);
+        assert!((sb[2]).abs() < 1e-12 && (sa[2]).abs() < 1e-12);
+
+        // Mode 1 moving vertically along its vertical axis: never collapses to zero width.
+        let axis = Some([0.0, 1.0, 0.0]);
+        let (sb1, sa1) = segment_node_sides(1, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 2.0, 0.0], [0.0, 3.0, 0.0], axis, axis, eye);
+        assert!((len_sq(sb1) - 1.0).abs() < 1e-12 && (len_sq(sa1) - 1.0).abs() < 1e-12);
+        assert!(sb1[1].abs() < 1e-12 && sa1[1].abs() < 1e-12);
+
+        // Non-degenerate segment matches `node_side` bit-for-bit.
+        let (sb_ok, sa_ok) = segment_node_sides(0, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.5, 0.0], [3.0, 1.0, 0.0], None, None, eye);
+        assert_eq!(sb_ok, node_side(0, [3.0, 1.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.5, 0.0], None, eye));
+        assert_eq!(sa_ok, node_side(0, [2.0, 0.5, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], None, eye));
     }
 }

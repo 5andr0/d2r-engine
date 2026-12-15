@@ -66,15 +66,24 @@ pub fn corners(rec: &ParticleRecord, fr: &ParticleFrame) -> Result<Option<[Corne
     }
     let (Some(lit), Some(p)) = (rec.files.get("source-lit.d12"), fr.side.get("source-plane5.d12")) else { return Ok(None) };
     let sc: [f32; 4] = floats(&fr.sample[..], 16)?;
-    corners_from(lit, floats::<7>(p, 0)?, sc[0])
+    let extents = match fr.side.get(PLANE5_SIZE2D) {
+        Some(bytes) => floats::<2>(bytes, 0)?.map(|half_extent| 2. * half_extent),
+        None => [sc[0]; 2],
+    };
+    corners_from_extents(lit, floats::<7>(p, 0)?, extents)
 }
 
-/// [`corners`] from its inputs: the source-lit.d12 words, the source-plane5 words (Axis0, Axis1, angle) and
-/// the sample's first scale word (the exporter scales both plane rows by it).
+/// [`corners`] from its inputs with uniform square scale `sc0`.
 pub fn corners_from(lit: &[u8], a: [f32; 7], sc0: f32) -> Result<Option<[Corner; 4]>> {
+    corners_from_extents(lit, a, [sc0, sc0])
+}
+
+/// [`corners`] from its inputs: the `source-lit.d12` words, the `source-plane5` words
+/// (`Axis0`, `Axis1`, angle), and the exported quad `[width, height]` extents.
+pub fn corners_from_extents(lit: &[u8], a: [f32; 7], [width, height]: [f32; 2]) -> Result<Option<[Corner; 4]>> {
     need(lit.len() == 24 && &lit[..8] == b"D2LIT001", "source-lit sidecar")?;
     let factor = if u32_at(lit, 16)? != 0 { floats::<1>(lit, 20)?[0] } else { 0. };
-    if sc0 == 0. {
+    if width == 0. || height == 0. {
         return Ok(None);
     }
     // export_frame_at plane5 branch, same arithmetic (basis before the angle).
@@ -109,8 +118,8 @@ pub fn corners_from(lit: &[u8], a: [f32; 7], sc0: f32) -> Result<Option<[Corner;
             },
         })
     };
-    // local = effect * inverse(tr3), tr3 rows = rr_t*sc0, up_t*sc0, nn (row vectors), as normal_bend_corners.
-    let m: [[f64; 3]; 3] = [rr_t.map(|x| x as f64 * sc0 as f64), up_t.map(|x| x as f64 * sc0 as f64), nn.map(|x| x as f64)];
+    // local = effect * inverse(tr3), tr3 rows = rr_t*width, up_t*height, nn (row vectors), matching export_camera_into.
+    let m: [[f64; 3]; 3] = [rr_t.map(|x| x as f64 * width as f64), up_t.map(|x| x as f64 * height as f64), nn.map(|x| x as f64)];
     let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
     if !det.is_finite() || det == 0. {
         return Ok(None);
@@ -206,7 +215,27 @@ mod tests {
     #[test]
     fn zero_size_and_zero_area_give_none() {
         assert!(corners_from(&lit(1, 0.5), [0., 1., 0., 0., 0., -1., 0.], 0.).unwrap().is_none());
+        assert!(corners_from_extents(&lit(1, 0.5), [0., 1., 0., 0., 0., -1., 0.], [4., 0.]).unwrap().is_none());
         assert!(corners_from(&lit(1, 0.5), [0., 1., 0., f32::NAN, f32::NAN, f32::NAN, 0.], 3.).unwrap().is_none());
+    }
+
+    #[test]
+    fn non_uniform_size2d_plane_recovers_exact_effect_normal_and_tangent() {
+        let a = [0.0, 1.0, 0.0, 0.0, 0.0, -1.0, 0.0];
+        let [w, h] = [40.0f32, 10.0f32];
+        let k = corners_from_extents(&lit(1, 0.5), a, [w, h]).unwrap().unwrap();
+        let rr = norm(cross([0., 1., 0.], [0., 0., -1.])).unwrap();
+        let up = cross([0., 0., -1.], rr);
+        let nn = norm(cross(rr, up)).unwrap();
+        let m = [rr.map(|x| x * w), up.map(|x| x * h), nn];
+        for (c, (u, v)) in k.iter().zip(d2r_particles::normal_bend::CORNERS) {
+            let n = apply(m, c.normal);
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            assert!((len - 1.0).abs() < 1e-4, "non-uniform plane5 effect normal length {len}");
+            let dr: f32 = (0..3).map(|i| n[i] * rr[i]).sum();
+            let du: f32 = (0..3).map(|i| n[i] * up[i]).sum();
+            assert!((dr.abs() - du.abs()).abs() < 1e-4, "corner ({u},{v}) normal tilt skewed: dr={dr} du={du}");
+        }
     }
 
     /// Water Watcher A1 splash (`FX_tentacle_splash.particles`) uses mode-5 FastLit `Diablo_Uber`

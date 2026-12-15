@@ -259,13 +259,9 @@ pub(super) struct Level {
     up_ps: wgpu::BindGroup,
 }
 
-/// Extent-bound state: the levels, the full additive target (resolve t13) and the resolve groups over it.
+/// Extent-bound state: the reduced-resolution level targets.
 pub(super) struct Targets {
     pub(super) levels: Vec<Level>,
-    _add_full: wgpu::Texture,
-    add_full: wgpu::TextureView,
-    resolve_ps: wgpu::BindGroup,
-    resolve_pair: Option<([wgpu::BindGroup; 2], u64)>,
 }
 
 pub(super) struct Transp {
@@ -359,7 +355,7 @@ impl Transp {
     }
 
     /// Builds the extent-bound targets over the scene `depth` (the view the soft depth reads).
-    pub(super) fn targets(&self, device: &wgpu::Device, depth: &wgpu::TextureView, extent: [u32; 2], resolve: &WeightedResolve, sum: &wgpu::TextureView, reveal: &wgpu::TextureView) -> Targets {
+    pub(super) fn targets(&self, device: &wgpu::Device, depth: &wgpu::TextureView, extent: [u32; 2]) -> Targets {
         let p = &self.programs;
         let hdr = crate::formats::hdr_format();
         let tex = |label, e: [u32; 2], format| {
@@ -392,34 +388,17 @@ impl Transp {
             ]);
             levels.push(Level { extent: e, _depth: dt, depth: dv, _sum: st, sum: sv, _reveal: rt, reveal: rv, _add: at, add: av, _tone: tt, tone: tv, mips_ps, tone_ps, up_ps });
         }
-        let (aft, afv) = tex("transp full additive (resolve t13)", extent, hdr);
-        let rl = resolve.pipeline.get_bind_group_layout(1);
-        let resolve_group = |t10: &wgpu::TextureView| {
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("transp resolve t13 = full additive"),
-                layout: &rl,
-                entries: &[
-                    wgpu::BindGroupEntry { binding: 42, resource: wgpu::BindingResource::TextureView(t10) },
-                    wgpu::BindGroupEntry { binding: 43, resource: wgpu::BindingResource::TextureView(sum) },
-                    wgpu::BindGroupEntry { binding: 44, resource: wgpu::BindingResource::TextureView(reveal) },
-                    wgpu::BindGroupEntry { binding: 45, resource: wgpu::BindingResource::TextureView(&afv) },
-                    wgpu::BindGroupEntry { binding: 64, resource: wgpu::BindingResource::Sampler(&resolve._sampler) },
-                ],
-            })
-        };
-        let resolve_ps = resolve_group(&resolve.base.create_view(&Default::default()));
-        let resolve_pair = resolve.hdr_views.as_ref().and_then(|_| crate::hdr_pair::views_gen()).map(|(pv, g)| (pv.map(|v| resolve_group(&v)), g));
         // The runtime extents and the bytes of the level targets (one line per creation or resize).
         let bytes = |f: wgpu::TextureFormat, e: [u32; 2]| f.block_copy_size(None).unwrap_or(4) as u64 * e[0] as u64 * e[1] as u64;
         let depth_f = crate::map_terrain::scene_depth_format();
-        let mut total = bytes(hdr, extent);
+        let mut total = 0u64;
         let mut list = Vec::new();
         for l in &levels {
             total += bytes(depth_f, l.extent) + 2 * bytes(wgpu::TextureFormat::Rgba16Float, l.extent) + 2 * bytes(hdr, l.extent);
             list.push(format!("level {} {}x{}", list.len() + 1, l.extent[0], l.extent[1]));
         }
-        println!("906 transp targets: full {}x{}, {}; level targets + full additive {:.1} MiB", extent[0], extent[1], list.join(", "), total as f64 / 1048576.0);
-        Targets { levels, _add_full: aft, add_full: afv, resolve_ps, resolve_pair }
+        println!("transp targets: full {}x{}, {}; level targets {:.1} MiB", extent[0], extent[1], list.join(", "), total as f64 / 1048576.0);
+        Targets { levels }
     }
 
     /// The targets when this frame routes any draw below level 0.
@@ -517,8 +496,8 @@ impl MapParticlesGpu {
         Ok(())
     }
 
-    /// Step 3 (after the full weighted pass): additive tonemap and upsample, quarter -> half -> full.
-    pub(super) fn encode_upsample(&self, t: &Targets, encoder: &mut wgpu::CommandEncoder) {
+    /// Step 3 (after the full weighted and optional full additive pass): additive tonemap and upsample, quarter -> half -> full.
+    pub(super) fn encode_upsample(&self, t: &Targets, encoder: &mut wgpu::CommandEncoder, load_full_additive: bool) {
         let p = &self.transp.as_ref().expect("targets belong to the reduced path").programs;
         for (i, l) in t.levels.iter().enumerate().rev() {
             {
@@ -535,7 +514,13 @@ impl MapParticlesGpu {
                 pass.draw(0..6, 0..1);
             }
             let (sum, reveal, add, extent, add_ops) = match i {
-                0 => (&self.sum_view, &self.reveal_view, &t.add_full, self.extent, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)),
+                0 => (
+                    &self.sum_view,
+                    &self.reveal_view,
+                    &self.add_view,
+                    self.extent,
+                    if load_full_additive { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT) },
+                ),
                 _ => {
                     let d = &t.levels[i - 1];
                     (&d.sum, &d.reveal, &d.add, d.extent, wgpu::LoadOp::Load)
@@ -554,35 +539,6 @@ impl MapParticlesGpu {
             pass.set_viewport(0., 0., extent[0] as f32, extent[1] as f32, 0., 1.);
             pass.draw(0..6, 0..1);
         }
-    }
-
-    /// Step 4: the original resolve with t13 = the full additive target (`WeightedResolve::encode` otherwise).
-    pub(super) fn encode_resolve(&self, t: &Targets, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, view: &wgpu::TextureView) -> Result<()> {
-        let r = &self.resolve;
-        let [w, h] = r.extent;
-        let draw = |encoder: &mut wgpu::CommandEncoder, dst: &wgpu::TextureView, g1: &wgpu::BindGroup, label| {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor { label: Some(label), color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })], ..Default::default() });
-            pass.set_pipeline(&r.pipeline);
-            pass.set_bind_group(0, &r.groups[0], &[]);
-            pass.set_bind_group(1, g1, &[]);
-            pass.set_vertex_buffer(0, r.quad.slice(..));
-            pass.set_viewport(0., 0., w as f32, h as f32, 0., 1.);
-            pass.set_scissor_rect(0, 0, w, h);
-            pass.draw(0..6, 0..1);
-        };
-        if let (Some((pg, generation)), Some(i)) = (t.resolve_pair.as_ref(), crate::hdr_pair::index_of(hdr)) {
-            if *generation == crate::hdr_pair::generation() && r.hdr_views.as_ref().is_some_and(|p| p.1 == *generation) {
-                if let Some((_, dst)) = crate::hdr_pair::get(i ^ 1) {
-                    draw(encoder, &dst, &pg[i], "ORIGINAL weighted transparent resolve0 + t13 additive (transp, HDR pair)");
-                    crate::hdr_pair::flip();
-                    return Ok(());
-                }
-            }
-        }
-        need(hdr.format() == crate::formats::hdr_format() && [hdr.width(), hdr.height()] == r.extent && hdr.usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::RENDER_ATTACHMENT), "actual HDR target for original resolve copy/output")?;
-        encoder.copy_texture_to_texture(hdr.as_image_copy(), r.base.as_image_copy(), wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 });
-        draw(encoder, view, &t.resolve_ps, "ORIGINAL weighted transparent resolve0 + t13 additive (transp)");
-        Ok(())
     }
 }
 

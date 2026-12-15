@@ -186,6 +186,11 @@ pub fn native_records(program: &EffectProgram, effect: &ParticleEffect) -> Resul
     Ok((out, ribbons))
 }
 impl NativeEffect {
+    /// True when any packed record is a view-aligned (BillboardingMode 0) ribbon whose vertex
+    /// side vectors depend on the live camera eye position.
+    pub fn has_view_aligned_ribbon(&self) -> bool {
+        self.ribbons.iter().any(|mode| *mode == Some(0))
+    }
     pub fn load(extracted: &Path, effect: Arc<ParticleEffect>) -> Result<Self> {
         let (program, plans, configs, ribbons, direct_pvm) = if let Some(d) = &effect.direct_pvm {
             let program = d.program.clone();
@@ -442,6 +447,8 @@ pub struct NativeSim {
     game_view: bool,
     /// Packaged frames of simulation frame `inst.frame - 1`: `(template_or_record_index, ParticleFrame)`.
     current: Option<Vec<(usize, ParticleFrame)>>,
+    /// Effect-space camera eye baked into `current` for view-aligned (mode 0) ribbons.
+    last_ribbon_camera: Option<[f32; 3]>,
     pub tick_ms: f64,
     /// perf trace (timing only): frame epoch of `trace_ns` and this frame's advance time.
     trace_epoch: u64,
@@ -633,7 +640,9 @@ impl NativeSim {
             add(Slot::ParticleTickNs, ns);
             add(Slot::ParticleTicks, stepped as u64);
         }
-        if stepped > 0 {
+        let ribbon_camera_changed = self.effect.has_view_aligned_ribbon()
+            && self.last_ribbon_camera != Some(self.inst.view_camera());
+        if stepped > 0 || ribbon_camera_changed {
             self.current = None;
         }
         err.map_or(Ok(()), Err)
@@ -785,7 +794,7 @@ impl NativeSet {
         };
         match made {
             Ok(inst) => {
-                self.sims.insert(instance.serial, NativeSim { inst, effect, world: instance.world, world_inv: inverse(&instance.world).ok(), source_scene_view, game_view, current: None, tick_ms: 0.0, trace_epoch: u64::MAX, trace_ns: 0 });
+                self.sims.insert(instance.serial, NativeSim { inst, effect, world: instance.world, world_inv: inverse(&instance.world).ok(), source_scene_view, game_view, current: None, last_ribbon_camera: None, tick_ms: 0.0, trace_epoch: u64::MAX, trace_ns: 0 });
                 self.report.started += 1;
                 self.report.max_active = self.report.max_active.max(self.sims.len());
             }
@@ -999,9 +1008,9 @@ impl NativeSet {
         if !self.parallel || !crate::workers::steal_on() || visible.is_empty() {
             return;
         }
-        // First ensure any lagging visible sim has caught up (usually already at `f` from `advance_all`).
+        // First ensure any lagging visible sim (or view-aligned ribbon whose camera moved) has updated.
         for &(serial, f) in visible {
-            if self.sims.get(&serial).is_some_and(|s| (s.inst.frame as usize) <= f) {
+            if self.sims.get(&serial).is_some_and(|s| (s.inst.frame as usize) <= f || s.effect.has_view_aligned_ribbon()) {
                 self.advance(serial, f);
             }
         }
@@ -1044,7 +1053,10 @@ impl NativeSet {
                         sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
                     };
                     match res {
-                        Ok(fr) => sim.current = Some(fr),
+                        Ok(fr) => {
+                            sim.last_ribbon_camera = Some(sim.inst.view_camera());
+                            sim.current = Some(fr);
+                        }
                         Err(e) => errors.lock().unwrap_or_else(|p| p.into_inner()).push((serial, e.to_string())),
                     }
                 });
@@ -1059,7 +1071,10 @@ impl NativeSet {
                 sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
             };
             match res {
-                Ok(fr) => sim.current = Some(fr),
+                Ok(fr) => {
+                    sim.last_ribbon_camera = Some(sim.inst.view_camera());
+                    sim.current = Some(fr);
+                }
                 Err(e) => errors.lock().unwrap_or_else(|p| p.into_inner()).push((serial, e.to_string())),
             }
         }
@@ -1095,7 +1110,10 @@ impl NativeSet {
                 sim.effect.frames(&sim.inst).map(|v| v.into_iter().enumerate().collect())
             };
             match res {
-                Ok(fr) => sim.current = Some(fr),
+                Ok(fr) => {
+                    sim.last_ribbon_camera = Some(sim.inst.view_camera());
+                    sim.current = Some(fr);
+                }
                 Err(e) => err = Some(e.to_string()),
             }
         }

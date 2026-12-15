@@ -21,7 +21,7 @@
 //! packet; a longer chain continues in the next packet from its last node).
 use super::super::M4;
 use super::{LiquidBillboardParticle, LiquidMaterial, LiquidPacket, MAX_QUADS, put_entry, vertex_camera};
-use crate::map_particles::enchant::{affine, kernel_uv, node_side, ratios};
+use crate::map_particles::enchant::{affine, kernel_uv, ratios, segment_node_sides};
 use crate::{Result, need};
 use bytemuck::{Pod, Zeroable};
 
@@ -118,15 +118,22 @@ pub fn quad(chain: &[RibbonNode], k: usize, request: &RibbonRequest, eye: [f32; 
     let pos = |i: usize| f64x3(chain[i].fields.position);
     let axis = |i: usize| (request.mode != 0).then(|| f64x3(chain[i].fields.axis0));
     let last = chain.len() - 1;
-    // node_side(mode, hi = newer neighbour, lo = older neighbour, x, axis, eye); the node itself at a chain end.
-    let side = |i: usize| node_side(request.mode, pos(i.saturating_sub(1)), pos((i + 1).min(last)), pos(i), axis(i), eye);
     let (b, a) = (k, k + 1);
     // The TextureU of both endpoints, or the former 0 (older) .. 1 (newer) (`node_vertices`).
     let (ua, ub) = match (chain[a].texture_u, chain[b].texture_u) {
         (Some(ua), Some(ub)) => (f64::from(ua), f64::from(ub)),
         _ => (0.0, 1.0),
     };
-    let (sb, sa) = (side(b), side(a));
+    let (sb, sa) = segment_node_sides(
+        request.mode,
+        pos((a + 1).min(last)),
+        pos(a),
+        pos(b),
+        pos(b.saturating_sub(1)),
+        axis(a),
+        axis(b),
+        eye,
+    );
     let mut p = [[0f64; 3]; 4];
     let mut uv = [(0f64, 0f64); 4];
     for (v, (node, s, x)) in [(b, sb, 0.5), (b, sb, 0.5), (a, sa, -0.5), (a, sa, -0.5)].into_iter().enumerate() {
@@ -136,16 +143,46 @@ pub fn quad(chain: &[RibbonNode], k: usize, request: &RibbonRequest, eye: [f32; 
         p[v] = std::array::from_fn(|j| c[j] + sign * s[j] * w);
         uv[v] = kernel_uv(request.flags, ua, ub, x, 0.5 * sign);
     }
-    // HYPOTHESIS: face normal of triangle (0, 1, 2) turned to the eye; tangent = d position / d u of that triangle.
-    let (e1, e2) = (sub(p[1], p[0]), sub(p[2], p[0]));
-    let mut normal = unit(cross(e1, e2));
-    let centre: [f64; 3] = std::array::from_fn(|j| (p[0][j] + p[3][j]) * 0.5);
+    // Face normal from full quad diagonals `(p2 - p1) x (p3 - p0)` so tapered tips (where either
+    // endpoint has width 0) keep a valid non-zero face normal, then orient toward the eye.
+    let mut normal = unit(cross(sub(p[2], p[1]), sub(p[3], p[0])));
+    if dot(normal, normal) < 0.25 {
+        let spine = sub(pos(b), pos(a));
+        normal = unit(cross(spine, sb));
+        if dot(normal, normal) < 0.25 {
+            normal = unit(cross(spine, sa));
+        }
+    }
+    let centre: [f64; 3] = std::array::from_fn(|j| (p[0][j] + p[1][j] + p[2][j] + p[3][j]) * 0.25);
     if dot(normal, sub(eye, centre)) < 0.0 {
         normal = normal.map(|x| -x);
     }
-    let (du1, dv1, du2, dv2) = (uv[1].0 - uv[0].0, uv[1].1 - uv[0].1, uv[2].0 - uv[0].0, uv[2].1 - uv[0].1);
-    let det = du1 * dv2 - du2 * dv1;
-    let tangent = if det.abs() > 1e-12 { unit(std::array::from_fn(|j| (e1[j] * dv2 - e2[j] * dv1) / det)) } else { unit(e2) };
+    // Tangent = d position / d u from triangle (0, 1, 2) or (2, 1, 3) when a tip tapers to zero width,
+    // Gram-Schmidt orthogonalized against `normal` so grazing/twisted quads keep an orthonormal frame.
+    let tri_tangent = |i0: usize, i1: usize, i2: usize| -> [f64; 3] {
+        let (e1, e2) = (sub(p[i1], p[i0]), sub(p[i2], p[i0]));
+        if dot(e1, e1) <= 1e-18 || dot(e2, e2) <= 1e-18 {
+            return [0.0; 3];
+        }
+        let (du1, dv1) = (uv[i1].0 - uv[i0].0, uv[i1].1 - uv[i0].1);
+        let (du2, dv2) = (uv[i2].0 - uv[i0].0, uv[i2].1 - uv[i0].1);
+        let det = du1 * dv2 - du2 * dv1;
+        if det.abs() > 1e-12 {
+            unit(std::array::from_fn(|j| (e1[j] * dv2 - e2[j] * dv1) / det))
+        } else {
+            [0.0; 3]
+        }
+    };
+    let mut raw_t = tri_tangent(0, 1, 2);
+    if dot(raw_t, raw_t) < 0.25 {
+        raw_t = tri_tangent(2, 1, 3);
+    }
+    if dot(raw_t, raw_t) < 0.25 {
+        raw_t = unit(sub(pos(b), pos(a)));
+    }
+    let proj = dot(raw_t, normal);
+    let ortho_t = unit(std::array::from_fn(|j| raw_t[j] - proj * normal[j]));
+    let tangent = if dot(ortho_t, ortho_t) >= 0.25 { ortho_t } else { raw_t };
     let remap = affine(request.flags, ub as f32, ua as f32);
     let pf: [[f32; 3]; 4] = p.map(|q| q.map(|x| x as f32));
     let ratios = ratios(&pf);
@@ -374,5 +411,35 @@ mod tests {
         for (p, first) in packets.iter().zip([0usize, 63, 126]) {
             assert_eq!(floats::<1>(&p.stream[..], p.material[42] as usize).unwrap(), [chain[first].fields.roughness]);
         }
+    }
+
+    #[test]
+    fn tapered_tip_and_edge_on_quad_keep_orthonormal_frame() {
+        let mut chain = chains(&nodes(3, false)).remove(0);
+        // Taper the newest tip to width 0 (`p[0] == p[1]`), where triangle (0, 1, 2) has zero area.
+        chain[0].fields.size = 0.0;
+        let r = request(0, [false; 3]);
+        let q = quad(&chain, 0, &r, [3.0, -9.0, 14.0]);
+        for v in &q {
+            let n_len = (v.normal[0] * v.normal[0] + v.normal[1] * v.normal[1] + v.normal[2] * v.normal[2]).sqrt();
+            let t_len = (v.tangent[0] * v.tangent[0] + v.tangent[1] * v.tangent[1] + v.tangent[2] * v.tangent[2]).sqrt();
+            let nt = v.normal[0] * v.tangent[0] + v.normal[1] * v.tangent[1] + v.normal[2] * v.tangent[2];
+            assert!((n_len - 1.0).abs() < 1e-4, "tapered tip normal length {n_len}");
+            assert!((t_len - 1.0).abs() < 1e-4, "tapered tip tangent length {t_len}");
+            assert!(nt.abs() < 1e-4, "normal/tangent not orthogonal: dot={nt}");
+            assert_eq!(v.tangent[3], 1.0);
+        }
+
+        // Edge-on mode-0 chain aligned with the camera ray keeps valid width and orthonormal frame.
+        let mut straight = chains(&nodes(3, false)).remove(0);
+        for (i, node) in straight.iter_mut().enumerate() {
+            node.fields.position = [0.0, 0.0, (2 - i) as f32];
+            node.fields.size = 0.5;
+        }
+        let q_edge = quad(&straight, 0, &r, [0.0, 0.0, -10.0]);
+        let edge_width = sub(q_edge[0].position.map(f64::from), q_edge[1].position.map(f64::from));
+        assert!((dot(edge_width, edge_width).sqrt() - 1.0).abs() < 1e-4, "edge-on quad collapsed");
+        let n0 = q_edge[0].normal;
+        assert!(((n0[0] * n0[0] + n0[1] * n0[1] + n0[2] * n0[2]).sqrt() - 1.0).abs() < 1e-4);
     }
 }

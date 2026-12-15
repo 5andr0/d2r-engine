@@ -876,7 +876,7 @@ pub fn bind_direct_effect_in(
             let mut textures: [String; 10] = Default::default();
             let mut tex_modes = [default_tex_mode; 10];
             let mip_biased = super::native_mips_on()
-                && props.num("EnableMipBiasing") != 0
+                && (props.num("EnableMipBiasing") != 0 || spec.source.eq_ignore_ascii_case(ACT2_GUSTS))
                 && !default_mesh::stored_levels_program(&spec.source);
             for (i, n) in TEXTURE_SLOTS.iter().enumerate() {
                 let p = n.map(|n| props.path(n)).unwrap_or_default();

@@ -1941,7 +1941,7 @@ impl Core {
         }
         // The reduced levels' targets over the scene depth.
         if let Some(t) = gpu.transp.as_ref() {
-            let targets = t.targets(device, depth, gpu.extent, &gpu.resolve, &gpu.sum_view, &gpu.reveal_view);
+            let targets = t.targets(device, depth, gpu.extent);
             gpu.transp.as_mut().unwrap().targets = Some(targets);
         }
         Ok(gpu)
@@ -1983,8 +1983,10 @@ pub struct PreparedParticleResize {
     soft: Option<SoftDepth>,
     sum: wgpu::Texture,
     reveal: wgpu::Texture,
+    add: wgpu::Texture,
     sum_view: wgpu::TextureView,
     reveal_view: wgpu::TextureView,
+    add_view: wgpu::TextureView,
     resolve: WeightedResolve,
     extent: [u32; 2],
     transp: Option<transp::Targets>,
@@ -1999,8 +2001,10 @@ pub struct MapParticlesGpu {
     lit: Option<LitResources>,
     _sum: wgpu::Texture,
     _reveal: wgpu::Texture,
+    _add: wgpu::Texture,
     sum_view: wgpu::TextureView,
     reveal_view: wgpu::TextureView,
+    add_view: wgpu::TextureView,
     resolve: WeightedResolve,
     /// The frame ring, its CPU bytes, the vertex ring (buffer, capacity) and the shared groups.
     ring: Option<Ring>,
@@ -2207,26 +2211,29 @@ impl MapParticlesGpu {
         let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, class);
         let sum = texture("887 original OIT accumulation", crate::rt_pool::Class::OitSum);
         let reveal = texture("887 original OIT revealage", crate::rt_pool::Class::OitReveal);
+        let (add, add_view) = additive_target(device, extent);
         let (sum_view, reveal_view) = (sum.create_view(&Default::default()), reveal.create_view(&Default::default()));
-        let resolve = WeightedResolve::prepare_with_pair(
+        let resolve = WeightedResolve::prepare_with_additive(
             device, queue, (&resolve_vs, &resolve_fs), "887 original transparent resolve0",
-            &sum_view, &reveal_view, extent, use_registered_pair,
+            &sum_view, &reveal_view, Some(&add_view), extent, use_registered_pair,
         )?;
-        let transp = self.transp.as_ref().map(|t| t.targets(device, depth, extent, &resolve, &sum_view, &reveal_view));
-        Ok(PreparedParticleResize { soft, sum, reveal, sum_view, reveal_view, resolve, extent, transp })
+        let transp = self.transp.as_ref().map(|t| t.targets(device, depth, extent));
+        Ok(PreparedParticleResize { soft, sum, reveal, add, sum_view, reveal_view, add_view, resolve, extent, transp })
     }
 
     /// Install after the scene validates the generation and quiesces its old frame.
     pub fn commit_resize(&mut self, prepared: PreparedParticleResize) {
-        let PreparedParticleResize { soft, sum, reveal, sum_view, reveal_view, resolve, extent, transp } = prepared;
+        let PreparedParticleResize { soft, sum, reveal, add, sum_view, reveal_view, add_view, resolve, extent, transp } = prepared;
         if let Some(t) = self.transp.as_mut() {
             t.targets = transp;
         }
         self.soft = soft;
         self._sum = sum;
         self._reveal = reveal;
+        self._add = add;
         self.sum_view = sum_view;
         self.reveal_view = reveal_view;
+        self.add_view = add_view;
         self.resolve = resolve;
         self.extent = extent;
         self.groups.clear();
@@ -2377,9 +2384,10 @@ impl MapParticlesGpu {
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
                 })
             };
+            let (add, add_view) = additive_target(device, extent);
             let sum_view = sum.create_view(&Default::default());
             let reveal_view = reveal.create_view(&Default::default());
-            let resolve = WeightedResolve::prepare_at(device, queue, (&resolve_vs, &resolve_fs), "887 original transparent resolve0", &sum_view, &reveal_view, extent)?;
+            let resolve = WeightedResolve::prepare_with_additive(device, queue, (&resolve_vs, &resolve_fs), "887 original transparent resolve0", &sum_view, &reveal_view, Some(&add_view), extent, true)?;
             let total = started.elapsed().as_secs_f64() * 1e3;
             let split = serde_json::json!({"pairs (prepare_pairs)":pairs_ms,"validate_artifact":laps.validate,"shader modules":laps.modules,"render pipelines":laps.pipelines,
                 "bind group and pipeline layouts":0f64.max(gpu_pairs_done - pairs_ms - laps.validate - laps.modules - laps.pipelines),
@@ -2431,7 +2439,7 @@ impl MapParticlesGpu {
                 };
                 Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream })
             };
-            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, sum_view, reveal_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: BTreeMap::new(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
+            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: BTreeMap::new(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
             // cast-stability 1212 HOOK (liquid ahead): the liquid programs of the hero's class and the shared effects,
             // in the cast stream's order (classpre::order), computed and loaded on the receiver's worker.
             if super::liquid::ahead_on() {
@@ -3300,87 +3308,95 @@ impl MapParticlesGpu {
             self.encode_levels(t, encoder, begin(first), st)?;
             first = false;
         }
-        for &kind in stages.kinds {
-            if soft_pending && kind != ParticlePass::Opaque {
-                self.encode_soft_depth(encoder, begin(first));
+        let separate_add = separate_additive_on()
+            && stages.kinds.contains(&ParticlePass::Weighted)
+            && stages.kinds.contains(&ParticlePass::Additive);
+        let ts_pair = |is_first: bool, is_last: bool| match (timestamps, is_first, is_last) {
+            (Some((q, base)), true, true) => Some(wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: Some(base + 1) }),
+            (Some((q, base)), true, false) => Some(wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: None }),
+            (Some((q, base)), false, true) => Some(wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(base + 1) }),
+            _ => None,
+        };
+        if separate_add {
+            // Native D2R pass order: Opaque -> Weighted (sum/reveal) -> Additive (0-cleared target)
+            // -> optional reduced-level upsample -> single transparent resolve (`HDR * reveal + sum + t13`).
+            let filter_items = |kind: ParticlePass| -> Vec<&Item> {
+                self.frame_items.iter().filter(|x| x.pass == kind && (low.is_none() || self.level(x) == 0)).collect()
+            };
+            let opaque_items = if stages.kinds.contains(&ParticlePass::Opaque) { filter_items(ParticlePass::Opaque) } else { Vec::new() };
+            let weighted_items = filter_items(ParticlePass::Weighted);
+            let additive_items = filter_items(ParticlePass::Additive);
+            let has_opaque = !opaque_items.is_empty();
+            let has_weighted = !weighted_items.is_empty() || extra_weighted.is_some() || low.is_some() || !self.liquid.is_empty();
+            let has_additive = !additive_items.is_empty();
+            let will_resolve = has_weighted || has_additive;
+            if has_opaque {
+                let out = crate::hdr_pair::follow(hdr_view);
+                let mut colors = vec![Some(wgpu::RenderPassColorAttachment { view: &out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })];
+                let ts = ts_pair(first, !soft_pending && !will_resolve);
+                first = false;
+                self.encode_pass_items(encoder, &mut colors, depth_view, caster, &mut caster_depth, &opaque_items, ParticlePass::Opaque, None, ts, st)?;
+            }
+            if soft_pending {
+                let ts = ts_pair(first, !will_resolve);
+                self.encode_soft_depth(encoder, ts);
                 first = false;
                 soft_pending = false;
             }
-            let items: Vec<_> = self.frame_items.iter().filter(|x| x.pass == kind && (low.is_none() || self.level(x) == 0)).collect();
-            if items.is_empty() && (kind == ParticlePass::Opaque || (kind == ParticlePass::Weighted && extra_weighted.is_none() && low.is_none() && self.liquid.is_empty())) {
-                continue;
-            }
-            let out = crate::hdr_pair::follow(hdr_view); // The HDR pair target current after the weighted resolve
-            let hdr_now = crate::hdr_pair::current().filter(|_| crate::hdr_pair::index_of(hdr).is_some()).map(|(t, _)| t).unwrap_or_else(|| hdr.clone());
-            let mut colors = if kind == ParticlePass::Weighted {
-                vec![
+            if has_weighted {
+                let mut colors = vec![
                     Some(wgpu::RenderPassColorAttachment { view: &self.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
                     Some(wgpu::RenderPassColorAttachment { view: &self.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
-                ]
-            } else {
-                vec![Some(wgpu::RenderPassColorAttachment { view: &out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })]
-            };
-            let last = kind == ParticlePass::Additive;
-            let ts = match (timestamps, first, last) {
-                (Some((q, base)), true, true) => Some(wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: Some(base + 1) }),
-                (Some((q, base)), true, false) => Some(wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: Some(base), end_of_pass_write_index: None }),
-                (Some((q, base)), false, true) => Some(wgpu::RenderPassTimestampWrites { query_set: q, beginning_of_pass_write_index: None, end_of_pass_write_index: Some(base + 1) }),
-                _ => None,
-            };
-            first = false;
-            let mut remaining = items.as_slice();
-            let mut liquid_done = kind != ParticlePass::Weighted;
-            loop {
-                let use_caster = |i: &Item| i.behind_caster && caster.is_some();
-                let protected = remaining.first().is_some_and(|i| use_caster(i));
-                let end = remaining.iter().position(|i| use_caster(i) != protected).unwrap_or(remaining.len());
-                let (group, rest) = remaining.split_at(end);
-                if protected && caster_depth.is_none() {
-                    caster_depth = caster.map(|c| c.build(encoder));
-                }
-                let depth = if protected { caster_depth.unwrap_or(depth_view) } else { depth_view };
-                let timestamp_writes = ts.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
-                    query_set: t.query_set,
-                    beginning_of_pass_write_index: t.beginning_of_pass_write_index.filter(|_| remaining.len() == items.len()),
-                    end_of_pass_write_index: t.end_of_pass_write_index.filter(|_| rest.is_empty()),
-                }).filter(|t| t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some());
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("887 original map particle pass"),
-                    color_attachments: &colors,
-                    // The opaque pass writes depth (native05 opaqueSource DepthWriteMask ALL).
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: opaque_depth_write(kind).then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
-                    timestamp_writes,
-                    ..Default::default()
-                });
-                pass.set_viewport(0., 0., self.extent[0] as f32, self.extent[1] as f32, 0., 1.);
-                pass.set_scissor_rect(0, 0, self.extent[0], self.extent[1]);
-                self.draw_group(&mut pass, group, st.war_cry_frame.as_deref_mut())?; // The former per-item loop, unchanged, as a method
-                if !liquid_done && (!protected || rest.is_empty()) {
-                    // The cast liquid receiver, once, in a scene-depth group of the weighted pass.
-                    st.weighted_draws += self.liquid.encode(&mut pass);
-                    liquid_done = true;
-                }
-                if kind == ParticlePass::Weighted && let Some(record) = extra_weighted.take() {
-                    // Only the preview entry point supplies this callback. It uses scene depth.
-                    st.weighted_draws += record(&mut pass);
-                }
-                drop(pass);
-                if opaque_depth_write(kind) {
-                    if protected { caster.unwrap().commit_opaque(encoder); }
-                    caster_depth = None;
-                }
-                if rest.is_empty() { break; }
-                for target in colors.iter_mut().flatten() { target.ops.load = wgpu::LoadOp::Load; }
-                remaining = rest;
+                ];
+                let ts = ts_pair(first, false);
+                first = false;
+                self.encode_pass_items(encoder, &mut colors, depth_view, caster, &mut caster_depth, &weighted_items, ParticlePass::Weighted, extra_weighted.take(), ts, st)?;
             }
-            if kind == ParticlePass::Weighted {
-                match low {
-                    // Upsample quarter -> half -> full, then the resolve with t13 = the full additive.
-                    Some(t) => {
-                        self.encode_upsample(t, encoder);
-                        self.encode_resolve(t, encoder, &hdr_now, &out)?;
+            if has_additive {
+                let mut colors = vec![Some(wgpu::RenderPassColorAttachment { view: &self.add_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })];
+                let ts = ts_pair(first, false);
+                first = false;
+                self.encode_pass_items(encoder, &mut colors, depth_view, caster, &mut caster_depth, &additive_items, ParticlePass::Additive, None, ts, st)?;
+            }
+            if let Some(t) = low {
+                self.encode_upsample(t, encoder, has_additive);
+            }
+            if will_resolve {
+                let out = crate::hdr_pair::follow(hdr_view);
+                let hdr_now = crate::hdr_pair::current().filter(|_| crate::hdr_pair::index_of(hdr).is_some()).map(|(t, _)| t).unwrap_or_else(|| hdr.clone());
+                let ts = ts_pair(first, true);
+                self.resolve.encode_with_options(encoder, &hdr_now, &out, has_weighted, has_additive || low.is_some(), ts)?;
+            }
+        } else {
+            for &kind in stages.kinds {
+                if soft_pending && kind != ParticlePass::Opaque {
+                    self.encode_soft_depth(encoder, begin(first));
+                    first = false;
+                    soft_pending = false;
+                }
+                let items: Vec<_> = self.frame_items.iter().filter(|x| x.pass == kind && (low.is_none() || self.level(x) == 0)).collect();
+                if items.is_empty() && (kind == ParticlePass::Opaque || (kind == ParticlePass::Weighted && extra_weighted.is_none() && low.is_none() && self.liquid.is_empty())) {
+                    continue;
+                }
+                let out = crate::hdr_pair::follow(hdr_view); // The HDR pair target current after the weighted resolve
+                let hdr_now = crate::hdr_pair::current().filter(|_| crate::hdr_pair::index_of(hdr).is_some()).map(|(t, _)| t).unwrap_or_else(|| hdr.clone());
+                let mut colors = if kind == ParticlePass::Weighted {
+                    vec![
+                        Some(wgpu::RenderPassColorAttachment { view: &self.sum_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } }),
+                        Some(wgpu::RenderPassColorAttachment { view: &self.reveal_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store } }),
+                    ]
+                } else {
+                    vec![Some(wgpu::RenderPassColorAttachment { view: &out, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })]
+                };
+                let ts = ts_pair(first, kind == ParticlePass::Additive);
+                first = false;
+                let extra = if kind == ParticlePass::Weighted { extra_weighted.take() } else { None };
+                self.encode_pass_items(encoder, &mut colors, depth_view, caster, &mut caster_depth, &items, kind, extra, ts, st)?;
+                if kind == ParticlePass::Weighted {
+                    if let Some(t) = low {
+                        self.encode_upsample(t, encoder, false);
                     }
-                    None => self.resolve.encode(encoder, &hdr_now, &out)?,
+                    self.resolve.encode_with_options(encoder, &hdr_now, &out, true, low.is_some(), None)?;
                 }
             }
         }
@@ -3388,6 +3404,65 @@ impl MapParticlesGpu {
             self.encode_soft_depth(encoder, begin(first));
         }
         st.encode_ms = t0.elapsed().as_secs_f64() * 1e3;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_pass_items<'a>(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        colors: &mut [Option<wgpu::RenderPassColorAttachment<'_>>],
+        depth_view: &'a wgpu::TextureView,
+        caster: Option<&'a crate::classfx::paladin_aura::caster_depth::CasterDepth>,
+        caster_depth: &mut Option<&'a wgpu::TextureView>,
+        items: &[&Item],
+        kind: ParticlePass,
+        mut extra_weighted: Option<&mut dyn FnMut(&mut wgpu::RenderPass<'_>) -> usize>,
+        ts: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        st: &mut ParticleGpuStats,
+    ) -> Result<()> {
+        let mut remaining = items;
+        let mut liquid_done = kind != ParticlePass::Weighted;
+        loop {
+            let use_caster = |i: &Item| i.behind_caster && caster.is_some();
+            let protected = remaining.first().is_some_and(|i| use_caster(i));
+            let end = remaining.iter().position(|i| use_caster(i) != protected).unwrap_or(remaining.len());
+            let (group, rest) = remaining.split_at(end);
+            if protected && caster_depth.is_none() {
+                *caster_depth = caster.map(|c| c.build(encoder));
+            }
+            let depth = if protected { caster_depth.unwrap_or(depth_view) } else { depth_view };
+            let timestamp_writes = ts.as_ref().map(|t| wgpu::RenderPassTimestampWrites {
+                query_set: t.query_set,
+                beginning_of_pass_write_index: t.beginning_of_pass_write_index.filter(|_| remaining.len() == items.len()),
+                end_of_pass_write_index: t.end_of_pass_write_index.filter(|_| rest.is_empty()),
+            }).filter(|t| t.beginning_of_pass_write_index.is_some() || t.end_of_pass_write_index.is_some());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("original map particle pass"),
+                color_attachments: colors,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: opaque_depth_write(kind).then_some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }), stencil_ops: None }),
+                timestamp_writes,
+                ..Default::default()
+            });
+            pass.set_viewport(0., 0., self.extent[0] as f32, self.extent[1] as f32, 0., 1.);
+            pass.set_scissor_rect(0, 0, self.extent[0], self.extent[1]);
+            self.draw_group(&mut pass, group, st.war_cry_frame.as_deref_mut())?;
+            if !liquid_done && (!protected || rest.is_empty()) {
+                st.weighted_draws += self.liquid.encode(&mut pass);
+                liquid_done = true;
+            }
+            if kind == ParticlePass::Weighted && let Some(record) = extra_weighted.take() {
+                st.weighted_draws += record(&mut pass);
+            }
+            drop(pass);
+            if opaque_depth_write(kind) {
+                if protected { caster.unwrap().commit_opaque(encoder); }
+                *caster_depth = None;
+            }
+            if rest.is_empty() { break; }
+            for target in colors.iter_mut().flatten() { target.ops.load = wgpu::LoadOp::Load; }
+            remaining = rest;
+        }
         Ok(())
     }
 
@@ -3448,6 +3523,28 @@ impl MapParticlesGpu {
         }
         Ok(())
     }
+}
+
+/// Separate 0-cleared additive accumulation target composited through `ps_transparent_resolve` `t13`.
+/// Off switch: `D2R_SEPARATE_ADDITIVE=0` draws additive particles directly into scene HDR after resolve.
+fn separate_additive_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("D2R_SEPARATE_ADDITIVE").map_or(true, |v| v != "0"))
+}
+
+fn additive_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("original particle additive accumulation (resolve t13)"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: crate::formats::hdr_format(),
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&Default::default());
+    (tex, view)
 }
 
 /// prep joint: the parts of `encode_passes` one call encodes. [`Stages::ALL`] is the former whole
