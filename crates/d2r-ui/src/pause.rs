@@ -44,12 +44,14 @@ pub struct Row {
 pub enum GardenAction {
     LootFilter,
     Chronicle,
+    Mods,
 }
 
 fn garden_action(message: &str) -> Option<GardenAction> {
     match message {
         "PausePanelMessage:OpenLootFilter" => Some(GardenAction::LootFilter),
         "PanelManager:OpenPanel:ChroniclePanel" => Some(GardenAction::Chronicle),
+        m if m == crate::mods_panel::OPEN_MESSAGE => Some(GardenAction::Mods),
         _ => None,
     }
 }
@@ -58,6 +60,7 @@ fn garden_action(message: &str) -> Option<GardenAction> {
 struct Garden {
     loot: bool,
     chronicle: bool,
+    mods: bool,
     selected: Option<GardenAction>,
 }
 
@@ -68,11 +71,21 @@ thread_local! {
 /// Scope the optional rows to this host frame, including the overlay's keyboard focus calculation.
 /// Other viewers and other windows retain their original menus.
 pub fn garden_frame<T>(loot: bool, chronicle: bool, frame: impl FnOnce() -> T) -> (T, Option<GardenAction>) {
+    garden_frame_with_mods(loot, chronicle, false, frame)
+}
+
+/// Scope the optional host rows (including the Mods button) to this host frame.
+pub fn garden_frame_with_mods<T>(
+    loot: bool,
+    chronicle: bool,
+    mods: bool,
+    frame: impl FnOnce() -> T,
+) -> (T, Option<GardenAction>) {
     struct Restore(Option<Garden>);
     impl Drop for Restore {
         fn drop(&mut self) { GARDEN.set(self.0); }
     }
-    let _restore = Restore(GARDEN.replace(Some(Garden { loot, chronicle, selected: None })));
+    let _restore = Restore(GARDEN.replace(Some(Garden { loot, chronicle, mods, selected: None })));
     let out = frame();
     (out, GARDEN.get().and_then(|state| state.selected))
 }
@@ -124,19 +137,28 @@ pub fn all_rows(ui: &Ui) -> Vec<Row> {
         v.extend(rows(ui, GARDEN_LAYOUT, "PauseTableExtra").into_iter().filter(|row| match garden_action(&row.message) {
             Some(GardenAction::LootFilter) => host.loot,
             Some(GardenAction::Chronicle) => host.chronicle,
-            None => false,
+            Some(GardenAction::Mods) | None => false,
         }));
     }
-    if !BESTIARY_ROW.load(std::sync::atomic::Ordering::Relaxed) {
-        return v;
-    }
-    if let Some(first) = v.first() {
-        let mut fields = first.fields.clone();
-        if let Some(m) = fields.as_object_mut() {
-            m.insert("textString".into(), Value::from("Bestiary"));
-            m.insert("onClickMessage".into(), Value::from(crate::bestiary::OPEN_MESSAGE));
+    if BESTIARY_ROW.load(std::sync::atomic::Ordering::Relaxed) {
+        if let Some(first) = v.first() {
+            let mut fields = first.fields.clone();
+            if let Some(m) = fields.as_object_mut() {
+                m.insert("textString".into(), Value::from("Bestiary"));
+                m.insert("onClickMessage".into(), Value::from(crate::bestiary::OPEN_MESSAGE));
+            }
+            v.push(Row { name: "Bestiary".into(), message: crate::bestiary::OPEN_MESSAGE.into(), fields });
         }
-        v.push(Row { name: "Bestiary".into(), message: crate::bestiary::OPEN_MESSAGE.into(), fields });
+    }
+    if GARDEN.get().is_some_and(|host| host.mods) {
+        if let Some(first) = v.first() {
+            let mut fields = first.fields.clone();
+            if let Some(m) = fields.as_object_mut() {
+                m.insert("textString".into(), Value::from("Mods"));
+                m.insert("onClickMessage".into(), Value::from(crate::mods_panel::OPEN_MESSAGE));
+            }
+            v.push(Row { name: "Mods".into(), message: crate::mods_panel::OPEN_MESSAGE.into(), fields });
+        }
     }
     v
 }
