@@ -2,7 +2,8 @@
 use super::{Read, cast, int, json_of, shock_wave, tsv_rows};
 use super::transformed_melee::ManaCost;
 use crate::map_particles::cast::{Creation, MissilePlan, SubPlan, SubRole};
-use crate::map_particles::castapi::{CastInput, CastSkill, Straight, EffectUnit};
+use crate::map_particles::castapi::{CastInput, CastSkill, EffectUnit, Fixed, Straight};
+use crate::map_particles::diablo::CLASSIC_HZ;
 use crate::map_units::{DamageRule, with_units};
 use d2r_game::missile_collision::{MissileRow, cell_of, world_to_q16};
 use d2r_game::missile_unit_hit::eval_skill_calc;
@@ -15,11 +16,14 @@ use std::{
 pub(crate) const ID: u32 = 67;
 const SKILL_NAME: &str = "Teeth";
 const MISSILE: &str = "teeth";
+const CAST_MISSILE: &str = "bonecast";
+const CAST_PROGRAM: &str = "data/hd/vfx/particles/missiles/bone_cast/vfx_bone_cast.particles";
 pub(super) static SKILL: Teeth = Teeth;
 static SOURCE: Mutex<Option<Arc<Source>>> = Mutex::new(None);
 
 struct Source {
     missile: MissileRow,
+    cast_flash: MissilePlan,
     params: [i32; 8],
     mana: ManaCost,
 }
@@ -55,9 +59,11 @@ pub(super) fn load(
             ("charclass", "nec"),
             ("anim", "SC"),
             ("srvdofunc", "8"),
+            ("cltstfunc", "19"),
             ("cltdofunc", "17"),
             ("srvmissilea", MISSILE),
             ("cltmissilea", MISSILE),
+            ("cltmissilec", CAST_MISSILE),
             ("calc1", "min(ln12,24)"),
             ("calc2", "par3"),
             ("EType", "mag"),
@@ -112,8 +118,18 @@ pub(super) fn load(
             role: SubRole::WallHit,
             plan: impact,
         });
+        let cast_flash =
+            cast::explosion_plan(read, &map, &rows, CAST_MISSILE, ID, SKILL_NAME)?;
+        if cast_flash.program != CAST_PROGRAM {
+            return Err("Teeth bonecast start flash differs from installed program".into());
+        }
+        plan.subs.push(SubPlan {
+            role: SubRole::Unit,
+            plan: cast_flash.clone(),
+        });
         let source = Source {
             missile,
+            cast_flash,
             params: std::array::from_fn(|i| int(skill, &format!("Param{}", i + 1)).unwrap_or(0)),
             mana: ManaCost::parse(skill)?,
         };
@@ -121,7 +137,7 @@ pub(super) fn load(
         Ok((plan, Arc::new(source)))
     };
     let result = build();
-    if install {
+    if install || SOURCE.lock().is_ok_and(|s| s.is_none()) {
         *SOURCE.lock().map_err(|_| "Teeth source lock poisoned")? =
             result.as_ref().ok().map(|(_, source)| source.clone());
     }
@@ -187,7 +203,7 @@ impl CastSkill for Teeth {
                     .collect(),
                 None => vec![None; dirs.len()],
             };
-            let mut units = Vec::with_capacity(dirs.len());
+            let mut units = Vec::with_capacity(dirs.len() + 1);
             for (dir, contact) in dirs.into_iter().zip(contacts) {
                 let mut unit = EffectUnit::missile(plan, cast, cast.origin, dir, 0.);
                 if std::env::var("D2R_CAST_TRACK").as_deref() != Ok("0") {
@@ -205,6 +221,28 @@ impl CastSkill for Teeth {
                 ));
                 units.push(unit);
             }
+            let cast_dir = if cast.facing.iter().all(|v| v.is_finite()) {
+                cast.facing
+            } else {
+                [0., 0., 1.]
+            };
+            units.push(EffectUnit {
+                program: source.cast_flash.program.clone(),
+                anchor: cast.origin,
+                delay_s: 0.,
+                life_s: source.cast_flash.range_s(),
+                offset: source.cast_flash.offset,
+                track: None,
+                missile_frames: Some((source.cast_flash.range_frames, CLASSIC_HZ)),
+                motion: Arc::new(Fixed { dir: cast_dir }),
+                running_for_life: false,
+                hide_at_end: false,
+                light: true,
+                label: CAST_MISSILE.into(),
+                host_ints: Vec::new(),
+                seed: None,
+                policies: vec!["Teeth cltstfunc 19: installed bonecast start flash".into()],
+            });
             Ok(units)
         })())
     }
@@ -228,6 +266,13 @@ mod tests {
         assert_eq!(plan.missile, MISSILE);
         assert_eq!(plan.range_frames, 50.);
         assert!(read(&plan.program).is_ok());
+        let bonecast = plan
+            .subs
+            .iter()
+            .find(|sub| sub.role == SubRole::Unit && sub.plan.missile == CAST_MISSILE)
+            .expect("installed bonecast sub-plan");
+        assert_eq!(bonecast.plan.program, CAST_PROGRAM);
+        assert!(read(&bonecast.plan.program).is_ok());
         let source = SOURCE.lock().unwrap().clone().unwrap();
         for (rank, count) in [(1, 2), (4, 5), (22, 23), (23, 24), (40, 24)] {
             assert_eq!(source.count(rank), Ok(count));

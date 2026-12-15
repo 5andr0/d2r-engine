@@ -256,13 +256,15 @@ pub fn plan(read: Read, row: &Row, install: bool) -> Result<MissilePlan, String>
         role: SubRole::Unit,
         plan: layers[FLASH].plan.clone(),
     });
-    if install {
+    let needs_source = install || SOURCE.lock().is_ok_and(|s| s.is_none());
+    if needs_source {
         for name in [LARGE_BLOOD, MEDIUM_BLOOD] {
             match layer(read, &map, &missiles, name, false, ID, NAME) {
                 Ok(blood) => {
                     layers.insert(name, blood);
                 }
-                Err(error) => println!("906 {NAME} {name} unavailable ({error})"),
+                Err(error) if install => println!("906 {NAME} {name} unavailable ({error})"),
+                Err(_) => {}
             }
         }
         // The viewer runs Normal, non-ladder. Keep level rows for champion and unique corpses
