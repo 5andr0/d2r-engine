@@ -365,8 +365,12 @@ fn sequence_step_release(skill: u32, clip: &str, clip_s: f32) -> Option<(cast::R
     let timelines = timelines(skill)?;
     let at = crate::map_avatar::unit_skill_step_at(&timelines, clip, skill, 1)?;
     let pose = clip.split('_').next()?;
-    let sequence = format!("{pose}_sequence");
-    let inner = cast::clip_release(&timelines, &sequence).ok()?;
+    let preferred = format!("{pose}_sequence");
+    let (sequence, inner) = match cast::clip_release(&timelines, &preferred) {
+        Ok(inner) => (preferred, inner),
+        Err(_) if pose != "hth" => ("hth_sequence".to_string(), cast::clip_release(&timelines, "hth_sequence").ok()?),
+        Err(_) => return None,
+    };
     let time = at + inner.time;
     (time <= clip_s).then(|| (cast::Release { time, bone: inner.bone.clone(), offset: inner.offset },
         format!("{clip} StartUnitSkillStep {{{skill}, 1}} at {at:.4} s starts {sequence}, AnimationReleasePoint {:.3} s on {} (combined.timelines); sequence-step release HYPOTHESIS", inner.time, inner.bone)))

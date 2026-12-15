@@ -11,7 +11,7 @@
 //! cast (HYPOTHESIS, as the Inferno port). The first missile at the release is `srvmissilea` (the table chain).
 //! Mechanics (cold damage, mana per request) belong to the ES overhaul: not run. `D2R_ARCTIC_BLAST=0` off.
 use super::super::cast::{caster_plan, hd_missile, int, json_of, tsv_rows, missile_unit_plan, Creation, MissilePlan, Read, SubPlan, SubRole, MISSILES_JSON, MISSILES_TXT};
-use super::inferno::{aim_dir, aim_on, cast_aim, inferno_plan, turn_y, Channel, REPEAT_FRAMES};
+use super::inferno::{aim_dir, aim_on, cast_aim, inferno_plan, set_face, turn_y, Channel, REPEAT_FRAMES};
 use super::{CastInput, CastSkill, CastTicker, TickCtx, TickOut, EffectUnit};
 
 pub const ARCTIC_BLAST: u32 = 230;
@@ -100,6 +100,9 @@ impl CastTicker for ArcticTicker {
             let aim = if aim_on() { cast_aim() } else { None };
             let dir = aim.map_or(cast.facing, |a| aim_dir(ctx.caster_pos, a, cast.facing));
             let rel = turn_y(cast.release_rel.unwrap_or([0.0; 3]), cast.facing, dir);
+            if let Some(a) = aim {
+                set_face(a);
+            }
             let mut u = EffectUnit::missile(p, cast, ctx.caster_pos, dir, 0.0);
             u.delay_s = 0.0;
             u.track = p.track_transition.map(|tt| (tt, rel));

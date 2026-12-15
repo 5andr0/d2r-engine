@@ -77,6 +77,9 @@ pub struct Summon {
 /// The live summons. A summon of a ported skill seen for the first time
 /// mounts its body effect.
 pub fn publish(summons: Vec<Summon>) {
+    // Feed summon timeline object effects for every caller (standalone companions and connected units)
+    // before checking the body-effect off switch so both toggles stay independent.
+    super::s1_objfx::publish(&summons);
     if off() {
         return;
     }

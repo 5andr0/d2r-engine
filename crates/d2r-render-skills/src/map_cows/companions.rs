@@ -933,7 +933,6 @@ impl Roster {
                 skill: p.spec.skill, unit: p.id | FRIENDLY_BIT, monstats: u.monstats.clone(), pos: u.pos, facing: u.facing,
             })
         }).collect();
-        crate::classfx::s1_objfx::publish(&summons); // First skill1 play
         crate::classfx::summon_body::publish(summons);
         support.aura = aura_at(owner);
         if support.aura.retaliation256 > 0 {
