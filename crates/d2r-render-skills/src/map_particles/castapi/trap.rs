@@ -455,6 +455,7 @@ fn monster_plan_row(read: Read, map: &Value, m: &BTreeMap<String, String>, key: 
 
 #[derive(Clone, Debug)]
 struct MonAttackRow {
+    code: String,
     miss_a1: Option<String>,
     miss_a2: Option<String>,
     miss_c: Option<String>,
@@ -475,6 +476,7 @@ struct MonSkillRow {
     cltmissilea: Option<String>,
     param1: i32,
     param2: i32,
+    calc2: Option<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -484,6 +486,7 @@ struct MonsterTables {
     missiles: BTreeMap<String, BTreeMap<String, String>>,
     missiles_by_id: BTreeMap<i32, String>,
     missiles_json: Value,
+    animdata: Option<Vec<u8>>,
 }
 
 impl MonsterTables {
@@ -503,9 +506,11 @@ impl MonsterTables {
             let base = r.get("BaseId").filter(|v| !v.is_empty()).map(|s| s.to_ascii_lowercase()).unwrap_or_else(|| lower.clone());
             let chain_offset = (hc - base_idx.get(&base).copied().unwrap_or(hc)).max(0);
             let opt = |col: &str| r.get(col).map(|v| v.trim()).filter(|v| !v.is_empty() && *v != "0").map(str::to_ascii_lowercase);
+            let code = r.get("Code").map(|v| v.trim().to_ascii_uppercase()).unwrap_or_default();
             monstats.insert(
                 lower,
                 MonAttackRow {
+                    code,
                     miss_a1: opt("MissA1"),
                     miss_a2: opt("MissA2"),
                     miss_c: opt("MissC"),
@@ -533,6 +538,7 @@ impl MonsterTables {
                     cltmissilea: opt("cltmissilea"),
                     param1: int(r, "Param1").unwrap_or(0),
                     param2: int(r, "Param2").unwrap_or(0),
+                    calc2: int(r, "calc2"),
                 },
             );
         }
@@ -548,7 +554,30 @@ impl MonsterTables {
             missiles.insert(lower, r.clone());
         }
         let missiles_json = json_of(read, MISSILES_JSON)?;
-        Ok(Self { monstats, skills, missiles, missiles_by_id, missiles_json })
+        let animdata = read(crate::map_avatar::diablo_timing::ANIMDATA).ok();
+        Ok(Self { monstats, skills, missiles, missiles_by_id, missiles_json, animdata })
+    }
+
+    /// Resolve the first `animdata.d2` action event tick for `monstats_lower` in COF mode `cof_mode`.
+    fn action_ticks(&self, monstats_lower: &str, cof_mode: &str) -> Option<u32> {
+        let bytes = self.animdata.as_deref()?;
+        let code = &self.monstats.get(monstats_lower)?.code;
+        if code.is_empty() {
+            return None;
+        }
+        const WCLASSES: [&str; 7] = ["HTH", "1HS", "2HS", "BOW", "2HT", "1HT", "STF"];
+        let mode_up = cof_mode.trim().to_ascii_uppercase();
+        for wc in WCLASSES {
+            let cof = format!("{code}{mode_up}{wc}");
+            if let Ok(ad) = crate::map_avatar::diablo_timing::read_animdata(bytes, &cof) {
+                if let Some((frame, _)) = ad.events.first().copied() {
+                    if let Some(tick) = crate::map_avatar::diablo_timing::event_tick(frame, ad.speed) {
+                        return Some(tick);
+                    }
+                }
+            }
+        }
+        None
     }
 
     fn chained_missile(&self, base_missile: &str, offset: i32) -> String {
@@ -695,8 +724,18 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 } else {
                     raw_mname
                 };
-                // Classic monster ranged attack release (~4 ticks = 0.16 s windup, velocity * 0.75 per D2MOO Missiles.cpp).
-                let delay_s = 4.0 / CLASSIC_HZ;
+                // Resolve the ranged attack release frame from animdata.d2 (e.g. Quill Rat SIA2HTH = 5 ticks),
+                // falling back to 4 ticks when offline; velocity * 0.75 per D2MOO Missiles.cpp.
+                let cof_mode = match monmode {
+                    5 => "A2",
+                    7 => "SC",
+                    10 => "S1",
+                    11 => "S2",
+                    12 => "S3",
+                    13 => "S4",
+                    _ => "A1",
+                };
+                let delay_s = tables.action_ticks(&mon_lower, cof_mode).unwrap_or(4) as f32 / CLASSIC_HZ;
                 let Some(spec) = resolve_monster_missile(read, &tables, mname, "", 0.75) else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
@@ -707,15 +746,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             let sub = classic_subtiles_per_frame(12);
                             plan.speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
                         }
-                        if mon_lower.starts_with("quillrat") {
-                            for (idx, spread) in [-0.14f32, 0.0, 0.14].into_iter().enumerate() {
-                                let (sa, ca) = spread.sin_cos();
-                                let d = [dir[0] * ca - dir[2] * sa, 0.0, dir[0] * sa + dir[2] * ca];
-                                units.push(monster_straight_unit(&plan, origin, d, delay_s, format!("mon {} {mname} #{idx}", c.monster)));
-                            }
-                        } else {
-                            units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {mname}", c.monster)));
-                        }
+                        units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {mname}", c.monster)));
                     }
                 }
             }
@@ -893,11 +924,33 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                             }
                         }
                         // Inferno / Mana Rift / Arctic Blast streams (Inferno 41, FetishInferno 178, Imp Inferno 282, Baal Inferno 317, MegademonInferno 319, Horror Arctic Blast 323).
-                        // druid-skills3: srvdofunc 132 (Imp Fire Missile 299) is not a stream: one missile per cast (D2MOO
-                        // `SKILLS_SrvDo132_ImpFireMissile`, a single `SKILLS_CreateMissileAtOffset`), the default arm below.
+                        // Shared Inferno (skill 41) uses the same calc1 = ln12/2 range formula and 2-tick repeat cadence as
+                        // Sorceress Inferno, bounded by skills.txt calc2 (monster channel duration) and delayed to the
+                        // caster's animdata.d2 cast action frame (IWSC1HS = 7 ticks for Iron Wolf hireling Mode1 = 7 SC).
                         19 | 95 | 126 => {
-                            for i in 0..8 {
-                                units.push(monster_straight_unit(&plan, origin, dir, (i as f32) * (2.0 / CLASSIC_HZ), format!("mon {} {} {i}", c.monster, sk.name)));
+                            let mut flame_plan = plan;
+                            let (count, base_delay_s) = if skill == super::inferno::INFERNO {
+                                flame_plan.range_frames = super::inferno::inferno_range(i32::from(level.max(1)), sk.param1, sk.param2) as f32;
+                                let dur_ticks = sk.calc2.filter(|&d| d > 0).map_or(16u32, |d| d as u32);
+                                let flames = (dur_ticks / super::inferno::REPEAT_FRAMES).clamp(1, 16);
+                                let release = if mon_lower == "act3hire" {
+                                    tables.action_ticks(&mon_lower, "SC").map_or(0.0, |t| t as f32 / CLASSIC_HZ)
+                                } else {
+                                    0.0
+                                };
+                                (flames, release)
+                            } else {
+                                (8u32, 0.0)
+                            };
+                            let cadence_s = super::inferno::REPEAT_FRAMES as f32 / CLASSIC_HZ;
+                            for i in 0..count {
+                                units.push(monster_straight_unit(
+                                    &flame_plan,
+                                    origin,
+                                    dir,
+                                    base_delay_s + (i as f32) * cadence_s,
+                                    format!("mon {} {} {i}", c.monster, sk.name),
+                                ));
                             }
                         }
                         // DiabLight (193): lightning hose stream.
@@ -1050,8 +1103,15 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         // AndyPoisonBolt 201, VampireFireball 169, VampireMissile 333, PrimeLightning 185, ZakarumLightning 332,
                         // PrimeSpike 189, PrimePoisonball 191, FingerMageSpider 196, MonBoneSpirit 211, MephistoMissile 334,
                         // DoomKnightMissile 335, MonFire/Cold/Exploding/FreezingArrow 340..343, SuccubusBolt 345, ShamanIce 348, etc.).
+                        // Fallen Shaman sequence casts (seq_shamanresurrect -> mode A2, FSA2HTH event 2 at frame 12) delay
+                        // launch to the sequence action frame so both ordinary and revived Shamans align visually and audibly.
                         _ => {
-                            units.push(monster_straight_unit(&plan, origin, dir, 0.0, format!("mon {} {}", c.monster, sk.name)));
+                            let delay_s = if mon_lower.starts_with("fallenshaman") && matches!(skill, 160 | 348 | 355) {
+                                tables.action_ticks(&mon_lower, "A2").map_or(0.0, |t| t as f32 / CLASSIC_HZ)
+                            } else {
+                                0.0
+                            };
+                            units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
                         }
                     },
                 }
@@ -1883,6 +1943,57 @@ mod tests {
                 total_live += (0..inst.pools.len()).map(|l| inst.alive(l)).sum::<usize>();
             }
             assert!(total_live > 0, "andariel_spell.particles produced live particles for dir {dir:?}");
+        }
+    }
+
+    #[test]
+    fn iron_wolf_inferno_shaman_fire_and_quill_rat_spike_timing_and_missiles() {
+        let game = d2r_assets::casc::CascSource::locate().unwrap_or_else(|e| panic!("the installed game: {}", e.0));
+        let game = Mutex::new(game);
+        let read = |p: &str| game.lock().unwrap().read_raw(p).map_err(|e| format!("{p}: {}", e.0));
+        let tables = MonsterTables::load(&read).expect("MonsterTables");
+
+        // Iron Wolf (act3hire) Inferno 41: SC cast action frame (IWSC1HS = 7), calc2 = 20 ticks, calc1 = ln12/2.
+        assert_eq!(tables.action_ticks("act3hire", "SC"), Some(7));
+        let inferno = tables.skills.get(&super::inferno::INFERNO).expect("skill 41 Inferno");
+        assert_eq!(inferno.srvdofunc, 19);
+        assert_eq!(inferno.calc2, Some(20));
+        assert_eq!(super::inferno::inferno_range(1, inferno.param1, inferno.param2), 17);
+        assert_eq!(super::inferno::inferno_range(6, inferno.param1, inferno.param2), 25);
+        assert!(matches!(
+            resolve_monster_missile(&read, &tables, "infernoflame1", "Inferno", 1.0),
+            Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_flamethrower.particles")
+        ));
+
+        // Fallen Shaman (fallenshaman1..5): seq_shamanresurrect A2 action frame (FSA2HTH = 12), chained shafire1..5.
+        assert_eq!(tables.action_ticks("fallenshaman1", "A2"), Some(12));
+        for n in 1..=5 {
+            let mon = format!("fallenshaman{n}");
+            let offset = tables.monstats.get(&mon).expect(&mon).chain_offset;
+            let missile = tables.chained_missile("shafire1", offset);
+            assert_eq!(missile, format!("shafire{n}"));
+            assert!(matches!(
+                resolve_monster_missile(&read, &tables, &missile, "ShamanFire", 1.0),
+                Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_shaman_fireball_trail.particles")
+            ));
+        }
+
+        // Quill Rat (quillrat1..8): A2 action frame (SIA2HTH = 5), single MissA2 spike1..6.
+        assert_eq!(tables.action_ticks("quillrat1", "A2"), Some(5));
+        for (mon, want) in [
+            ("quillrat1", "spike1"),
+            ("quillrat2", "spike2"),
+            ("quillrat3", "spike3"),
+            ("quillrat4", "spike4"),
+            ("quillrat5", "spike5"),
+            ("quillrat6", "spike6"),
+        ] {
+            let miss = tables.monstats.get(mon).and_then(|r| r.miss_a2.as_deref());
+            assert_eq!(miss, Some(want), "{mon} MissA2");
+            assert!(matches!(
+                resolve_monster_missile(&read, &tables, want, "", 0.75),
+                Some(MonsterMissileSpec::Particle(ref p)) if p.program.ends_with("vfx_spikefiend_missile.particles")
+            ));
         }
     }
 }
