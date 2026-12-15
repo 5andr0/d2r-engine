@@ -2043,8 +2043,14 @@ mod tests {
             let frames = (dur * 60.0).ceil() as usize + 6;
             let fired = run_external(&kinds, frames, &|f| vec![(key, ext_unit(kind, M::HirelingJab, f as f32 / 60.0), Some(clip))]);
             let id = crate::map_external_units::external_id(key).unwrap();
+            let max_t = frames.saturating_sub(1) as f32 / 60.0;
+            let mut expected: BTreeMap<String, u32> = BTreeMap::new();
+            for e in kinds[kind][clip].0.iter().filter(|e| e.time <= max_t) {
+                *expected.entry(e.program.clone()).or_default() += 1;
+            }
             for e in kinds[kind][clip].0.iter().filter(|e| e.time < dur - 1e-4) {
-                assert_eq!(fired.get(&(id, clip.to_string(), e.program.clone())), Some(&1), "{kind} {skill} {clip} {} at {}: {fired:?}", e.program, e.time);
+                let want = expected[&e.program];
+                assert_eq!(fired.get(&(id, clip.to_string(), e.program.clone())), Some(&want), "{kind} {skill} {clip} {} at {}: {fired:?}", e.program, e.time);
             }
             if clip != M::HirelingJab.clip() {
                 fixed += 1;

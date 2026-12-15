@@ -293,8 +293,8 @@ mod tests {
                  2hs\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
                  clm\tswor\tclm\t1hs\t1\t1\t2hs\t5\n\
                  spr\tspea\tspr\t2ht\t1\t\t2ht\t5\n\
-                 sst\tstaf\tbst\tstf\t1\t\t\tstf\t5\n\
-                 bst\tstaf\tbst\tstf\t1\t\t\tstf\t5\n\
+                 sst\tstaf\tbst\tstf\t1\t\tstf\t5\n\
+                 bst\tstaf\tbst\tstf\t1\t\tstf\t5\n\
                  sbw\tbow\tsbw\tbow\t1\t\tbow\t6\n\
                  lxb\txbow\tlxb\txbw\t1\t\txbw\t5\n\
                  ktr\th2h\tktr\tht1\t\t\tht1\t5\n\

@@ -873,7 +873,7 @@ fn ensure_lazy_program(streamer: &mut ParticleStreamer, root: Option<&Path>, fil
 /// Bind wanted server object & shrine programs directly from CASC in parallel (zero `.pack` files).
 /// With lazy binding enabled (default), only universal portals and the Act I cave shrine bind at startup;
 /// all other entries in [`PROGRAMS`] bind on demand when first placed.
-fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<String> {
+fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool, lazy_active: bool) -> Vec<String> {
     use crate::prepared::packaging::direct::DirectSession;
     let t0 = std::time::Instant::now();
     LAZY_LIT.store(lit, std::sync::atomic::Ordering::Relaxed);
@@ -892,7 +892,6 @@ fn extend_catalogue_direct(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<S
     };
     let omit_unported_env = std::env::var("D2R_OBJFX_OMIT_UNPORTED").map_or(true, |v| v.trim() != "0");
     let use_object_host = object_host_enabled();
-    let lazy_active = lazy_bind_on() && std::env::var_os("D2R_OBJECT_FX_ONLY").is_none();
     let all_allowed: Vec<(&'static str, &'static str, i32)> = PROGRAMS
         .iter()
         .copied()
@@ -985,7 +984,8 @@ pub fn extend_catalogue(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<Stri
     }
     set_root(root);
     if direct_pvm_on() {
-        return extend_catalogue_direct(cat, root, lit);
+        let lazy_active = lazy_bind_on() && std::env::var_os("D2R_OBJECT_FX_ONLY").is_none();
+        return extend_catalogue_direct(cat, root, lit, lazy_active);
     }
     let base = ObjectFxPrep { lit, shrines: false };
     let (t0, released0) = (std::time::Instant::now(), crate::map_particles::RELEASED.load(std::sync::atomic::Ordering::Relaxed));
@@ -1018,7 +1018,14 @@ pub fn extend_catalogue(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<Stri
     lines
 }
 
-/// converts the shrine entry on one background thread per process (castbg priority). Its programs
+/// Bind all allowed server object and shrine programs eagerly via direct PVM without mutating env vars.
+#[cfg(test)]
+pub(crate) fn extend_catalogue_direct_eager(cat: &mut Catalogue, root: &Path, lit: bool) -> Vec<String> {
+    set_root(root);
+    extend_catalogue_direct(cat, root, lit, false)
+}
+
+/// Converts the shrine entry on one background thread per process (castbg priority). Its programs
 /// are not added to this start's catalogue; the next start finds the entry cached. Returns the console line.
 fn convert_in_background(root: &Path, lit: bool) -> String {
     static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -2830,8 +2837,8 @@ mod tests {
         assert!(standard_mesh_albedo_on());
         let prep_base = ObjectFxPrep { lit: true, shrines: false };
         let prep_shrine = ObjectFxPrep { lit: true, shrines: true };
-        // objfx 28 (7e6b8521): the base pack also holds the Chronicle town portal.
-        assert_eq!(prep_base.version(), 28);
+        // Base pack version includes the Chronicle town portal and Act I-V quest setpiece missile effects.
+        assert_eq!(prep_base.version(), 29);
         assert_eq!(prep_shrine.version(), 11);
         let host = ObjectHost {
             sim: d2r_particles::pvm::InstanceConfig { object_state: Some(0), ..Default::default() },

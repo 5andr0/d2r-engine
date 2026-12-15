@@ -167,12 +167,29 @@ fn direct_bind_and_dynamic_live_pvm() {
     }
 
     // 3) Server objects + shrines and camp fires (`camp`):
-    //    all bind directly in memory (0 `.pack` files), stay in the start catalogue (not deferred),
+    //    default lazy bind prebinds the 5 eager portal/shrine programs on startup and defers the rest
+    //    on demand; eager direct bind loads all >=70 object/shrine programs in memory (0 `.pack` files),
     //    and CASC content-key dedup collapses duplicate `.texture` paths.
     #[cfg(feature = "map-viewer")]
     {
+        let mut lazy_cat = crate::map_particles::Catalogue { effects: Default::default() };
+        let lazy_lines = crate::world_host::object_fx::extend_catalogue(&mut lazy_cat, std::path::Path::new("."), true);
+        if crate::world_host::object_fx::lazy_bind_on() && std::env::var_os("D2R_OBJECT_FX_ONLY").is_none() {
+            assert_eq!(
+                lazy_cat.effects.len(),
+                5,
+                "expected 5 eager portal/shrine programs in default lazy mode, got {} ({:?})",
+                lazy_cat.effects.len(),
+                lazy_lines.last()
+            );
+            assert!(
+                lazy_lines.last().is_some_and(|line| line.contains("deferred on-demand")),
+                "expected deferred on-demand summary in lazy mode ({:?})",
+                lazy_lines.last()
+            );
+        }
         let mut cat = crate::map_particles::Catalogue { effects: Default::default() };
-        let obj_lines = crate::world_host::object_fx::extend_catalogue(&mut cat, std::path::Path::new("."), true);
+        let obj_lines = crate::world_host::object_fx::extend_catalogue_direct_eager(&mut cat, std::path::Path::new("."), true);
         assert!(cat.effects.len() >= 70, "expected >=70 direct object/shrine programs, got {} ({:?})", cat.effects.len(), obj_lines.last());
         for quest_fx in [
             "data/hd/vfx/particles/overlays/common/handofgod/handofgodmissile.particles",

@@ -744,7 +744,8 @@ mod tests {
 
     #[test]
     fn load_leap_dust_builds_a_catalogue_plan_for_dust_overlay() {
-        let overlay_tsv = b"overlay\tCharacter\t*Frames\tAnimRate\ndust\tcommon\t8\t8\n".to_vec();
+        let overlay_tsv = b"overlay\tFilename\tCharacter\t*Frames\tAnimRate\ndust\tBAJumpLandPuff01\tcommon\t8\t8\n".to_vec();
+        let dust_dcc = [0x74, 6, 1, 8, 0, 0, 0].to_vec();
         let dust_json = serde_json::to_vec(&serde_json::json!({
             "entities": [{
                 "components": [{
@@ -757,6 +758,8 @@ mod tests {
         let read = |path: &str| -> Result<Vec<u8>, String> {
             match path {
                 "data/global/excel/overlay.txt" => Ok(overlay_tsv.clone()),
+                "data/global/celheaders.dcx" => Ok(Vec::new()),
+                "data/global/overlays/bajumplandpuff01.dcc" => Ok(dust_dcc.clone()),
                 "data/hd/overlays/common/dust.json" => Ok(dust_json.clone()),
                 other => Err(format!("unexpected path {other}")),
             }
@@ -766,7 +769,7 @@ mod tests {
         assert_eq!(plan.skill, 0x1262_c000 + LEAP);
         assert_eq!(plan.missile, LEAP_DUST);
         assert_eq!(plan.program, "data/hd/vfx/particles/overlays/common/dust/vfx_dust.particles");
-        assert!((plan.range_s() - 0.64).abs() < 1e-4, "expected 8 * 16 / 8 / 25 = 0.64 s, got {}", plan.range_s());
+        assert!((plan.range_s() - 39.0 / 60.0).abs() < 1e-4, "expected 39 / 60 = 0.65 s from Q8 60 Hz overlay clock, got {}", plan.range_s());
     }
 
     #[test]
