@@ -997,18 +997,19 @@ impl Mixer {
         // Level music is not counted against or refused by the voice caps
         // (HYPOTHESIS: the game streams music on its own path; a cross-fade holds two songs).
         // pool: map emitter voices are outside the caps too (their own pool).
-        // Looping ambient beds (`sfx/ambient/*`, e.g. Act I scene-2d wind/rain
-        // beds, `prio=100`) are exempt from the 4-slot 2D transient voice cap so rapid UI scroll/click
-        // bursts (`sfx/cursor-ui_hd`, `prio=255`) can never steal or silence ambient beds.
-        let exempt_bus = |bus: Option<usize>, looped: bool, prio: i64| {
+        // Looping 2D ambient beds (`sfx/ambient/*`, e.g. scene-2d wind/rain beds, `prio=100`)
+        // are exempt from the 4-slot 2D transient voice cap so rapid UI scroll/click bursts
+        // (`sfx/cursor-ui_hd`, `prio=255`) can never steal or silence ambient beds.
+        // 3D ambient/object loops remain bounded by the 3D voice cap (`soundsettings.json`).
+        let exempt_bus = |bus: Option<usize>, is_2d: bool, looped: bool, prio: i64| {
             self.class_of(bus) == Class::Music
                 || prio == PRIORITY_EMITTER_POOL
-                || (looped && self.is_ambient_bus(bus))
+                || (is_2d && looped && self.is_ambient_bus(bus))
         };
-        let music = exempt_bus(spec.bus, spec.looped, priority);
+        let exempt = exempt_bus(spec.bus, spec.is_2d, spec.looped, priority);
         let new_is_ui = self.class_of(spec.bus) == Class::Ui;
-        let counted = |v: &&Voice| !v.done && v.spec.is_2d == spec.is_2d && !exempt_bus(v.spec.bus, v.spec.looped, v.priority);
-        if !music && self.voices.iter().filter(counted).count() >= self.caps[class] {
+        let counted = |v: &&Voice| !v.done && v.spec.is_2d == spec.is_2d && !exempt_bus(v.spec.bus, v.spec.is_2d, v.spec.looped, v.priority);
+        if !exempt && self.voices.iter().filter(counted).count() >= self.caps[class] {
             // events (SOURCE: 1.14d `SOUND_FindAvailableChannel` / `SOUND_IsChannelAvailable`, redivivus
             // Source/D2Client/Sound/SoundInst.cpp, MIT): the candidate is the weakest playing voice of the class:
             // lowest priority, then the farthest from the listener, then the oldest. The start takes its place

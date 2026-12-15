@@ -275,6 +275,11 @@ impl ItemPlayer {
         self.bank.resolve(sound).is_ok_and(|r| self.bank.rows[r.base].looped)
     }
 
+    /// Whether `sound`'s resolved sounds.txt row has `Compound < 0` (all active instances share one voice).
+    pub fn is_compound_negative(&self, sound: &str) -> bool {
+        self.bank.resolve(sound).is_ok_and(|r| self.bank.rows[r.base].compound < 0)
+    }
+
     /// recompute a playing voice's 3D gains for a moved emitter or listener (the row `member` that
     /// started it, from file `path`; a stream counts as one channel, as at its start). Stops the voice with its
     /// `Fade Out` and returns `false` when the emitter moves outside its 3.5x falloff radius.
@@ -291,8 +296,15 @@ impl ItemPlayer {
             return false;
         }
         let channels = self.clips.get(path).map_or(1, |c| c.source_channels.clamp(1, 2));
-        let Ok((m, _, _)) = crate::tables::voice_matrix_hd(emitter_hd, listener_hd, falloffs, row.falloff, row.spread, channels) else { return false };
-        self.mixer.as_ref().and_then(|x| x.lock().ok()).is_some_and(|mut x| x.set_matrix(voice, Some(m)))
+        let Ok((m, rel, _)) = crate::tables::voice_matrix_hd(emitter_hd, listener_hd, falloffs, row.falloff, row.spread, channels) else { return false };
+        let dist2 = rel[0] * rel[0] + rel[1] * rel[1];
+        self.mixer.as_ref().and_then(|x| x.lock().ok()).is_some_and(|mut x| {
+            let ok = x.set_matrix(voice, Some(m));
+            if ok {
+                x.set_distance(voice, dist2);
+            }
+            ok
+        })
     }
 
     pub fn play_at(&mut self, sound: &str, emitter_hd: [f32; 3], listener_hd: [f32; 3]) -> Played {
@@ -373,11 +385,11 @@ impl ItemPlayer {
             Source::Clip(c) => c.source_channels.clamp(1, 2),
             _ => 1,
         };
-        let matrix = if row.is_2d {
-            None
+        let (matrix, dist2) = if row.is_2d {
+            (None, 0.0)
         } else {
             match crate::tables::voice_matrix_hd(emitter_hd, listener_hd, &falloffs, row.falloff, row.spread, channels) {
-                Ok((m, _, _)) => Some(m),
+                Ok((m, rel, _)) => (Some(m), rel[0] * rel[0] + rel[1] * rel[1]),
                 Err(e) => return silent(format!("{}: 3D matrix {e}", row.sound)),
             }
         };
@@ -395,6 +407,9 @@ impl ItemPlayer {
         let started = match mixer.lock() {
             Ok(mut m) => m.start_at_prio(src, spec, matrix, row.priority).inspect(|&v| {
                 m.set_duration(v, row.duration); // duration: the row's `Duration` ends the voice
+                if dist2 > 0.0 {
+                    m.set_distance(v, dist2);
+                }
             }),
             Err(_) => return silent("mixer poisoned".into()),
         };
