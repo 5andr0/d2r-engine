@@ -937,6 +937,9 @@ pub fn absorb_lazy_catalogue(streamer: &mut ParticleStreamer) {
     let mut effects = streamer.catalogue.effects.clone();
     let mut for_gpu = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
     for (k, e) in items {
+        if let Some(n) = streamer.native.as_mut() {
+            n.ensure_registered(&k, e.clone());
+        }
         effects.entry(k.clone()).or_insert_with(|| e.clone());
         for_gpu.entry(k).or_insert(e);
     }

@@ -759,6 +759,30 @@ impl NativeSet {
         let report = NativeReport { seed_source: "HOST POLICY root word = FNV-1a32(source#entity@x,z) (887r A.3); native child rule parentWord+RandomSeedModifier+111 (887r A.1)".into(), slot_rule: format!("{:?}", cfg.slot_rule), ..Default::default() };
         Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0") })
     }
+    /// Bind and register a lazily-loaded catalogue effect into `self.effects` if not already bound.
+    pub fn ensure_registered(&mut self, key: &str, effect: Arc<ParticleEffect>) {
+        if self.effects.contains_key(key)
+            || super::experience_orbs::ORB_BUNDLES.iter().any(|(f, _)| *f == key)
+            || super::skull::is_skull(key)
+        {
+            return;
+        }
+        let bound = if let Some(n) = share()
+            .then(|| super::cast::bound_effect(key))
+            .flatten()
+            .filter(|n| Arc::ptr_eq(&n.effect, &effect))
+        {
+            Ok(n)
+        } else {
+            NativeEffect::load(&self.cfg.extracted, effect).map(Arc::new)
+        };
+        match bound {
+            Ok(n) => {
+                self.effects.insert(key.to_owned(), n);
+            }
+            Err(e) => self.error(format!("register {key}: {e}")),
+        }
+    }
     pub fn start(&mut self, instance: &ParticleInstance) {
         let Some(effect) = self.effects.get(&instance.key).cloned() else {
             self.error(format!("#{}: effect {} not bound", instance.serial, instance.key));

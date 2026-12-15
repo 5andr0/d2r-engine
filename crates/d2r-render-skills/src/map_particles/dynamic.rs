@@ -12,12 +12,18 @@ impl ParticleStreamer {
     /// attach). Returns the instance serial.
     pub fn spawn_dynamic(&mut self, p: &VfxPlacement, owner: ParticleOwner, now: f64) -> Result<u64> {
         let key = p.effect_key();
-        need(self.catalogue.effects.contains_key(&key), "object effect without loaded original effect")?;
-        let bounds = self.catalogue.effects[&key].bounds;
+        let effect = self
+            .catalogue
+            .effects
+            .get(&key)
+            .cloned()
+            .ok_or_else(|| bad("object effect without loaded original effect"))?;
+        let bounds = effect.bounds;
         self.serial += 1;
         let world = world_f32(p);
         let inst = ParticleInstance { serial: self.serial, window: p.window, key, world, spawned: now, entity_id: p.id, source: p.source.clone(), owner: Some(owner), world_bounds: cull_world_bounds(&bounds, &world) };
         if let Some(n) = &mut self.native {
+            n.ensure_registered(&inst.key, effect);
             n.start(&inst);
         }
         self.instances.insert(self.serial, inst);

@@ -248,6 +248,8 @@ pub struct QuestBurst {
 pub struct CairnStorm {
     pub started: Option<f64>,
     pub next_bolt: f64,
+    pub next_pillar: f64,
+    pub warmed: bool,
     pub seq: u32,
     pub live_bolts: Vec<(u64, f64)>,
 }

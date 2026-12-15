@@ -1578,6 +1578,7 @@ impl ParticleStreamer {
                 let world = world_f32(p);
                 let inst = ParticleInstance { serial: self.serial, window: *w, key: p.effect_key(), world, spawned: now, entity_id: p.id, source: p.source.clone(), owner: self.owners.get(&p.id).cloned(), world_bounds: cull_world_bounds(&effect.bounds, &world) };
                 if let Some(n) = &mut self.native {
+                    n.ensure_registered(&inst.key, effect.clone());
                     n.start(&inst);
                 }
                 #[cfg(test)]

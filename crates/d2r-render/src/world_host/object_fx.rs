@@ -858,6 +858,9 @@ fn ensure_lazy_program(streamer: &mut ParticleStreamer, root: Option<&Path>, fil
             let mut effects = streamer.catalogue.effects.clone();
             effects.insert(cat_key.clone(), effect.clone());
             streamer.catalogue = std::sync::Arc::new(Catalogue { effects });
+            if let Some(n) = streamer.native.as_mut() {
+                n.ensure_registered(&cat_key, effect.clone());
+            }
             crate::map_particles::cast::enqueue_lazy_effect(cat_key, effect);
         }
         Err(why) => {
@@ -1573,6 +1576,8 @@ pub fn trigger_cairn_stones_portal() {
         s.cairn_storm = Some(CairnStorm {
             started: None,
             next_bolt: 0.0,
+            next_pillar: 0.0,
+            warmed: false,
             seq: 0,
             live_bolts: Vec::new(),
         });
@@ -2049,9 +2054,60 @@ pub fn frame(streamer: &mut ParticleStreamer, bound: &dyn Fn(u64) -> bool, groun
     })
 }
 
-/// Cairn Stones activation reference (0:00-0:52): advance an armed `missiles.txt` row 288
-/// (`cairnstones`) lightning storm (`Range = 300` frames = 12 s, `CltParam2 = 2` frames, `CltParam3 = 17` subtiles)
-/// centered on the supplied Cairn Stones (`stone_alpha..stone_lambda`).
+/// `missiles.txt` row 288 (`cairnstones`) storm timing at 25 Hz:
+/// - `Range = 300` frames (12.0 s)
+/// - `Param1 = CltParam1 = 40` frames (1.6 s opening delay while `cairn_success` plays and closing fade)
+/// - Active storm window: `1.6 s .. 10.4 s`, with the 5-stone lightning crescendo from `5.4 s .. 10.4 s`
+///   spanning Red Portal spawn at `6.4 s` (`Param5 = 100` + `Param1 = 40` remaining).
+const CAIRN_STORM_OPEN_S: f64 = 1.6;
+const CAIRN_STORM_CRESCENDO_S: f64 = 5.4;
+const CAIRN_STORM_CLOSE_S: f64 = 10.4;
+const CAIRN_STORM_DURATION_S: f64 = 12.0;
+const CAIRN_BOLT_FX: &str = "data/hd/vfx/particles/missiles/lightningbolt_big/lightning_bolt_big_cairn.particles";
+const CAIRN_GROUND_FX: &str = "data/hd/vfx/particles/missiles/lightning_strike/lightning_cairn.particles";
+
+fn cairn_storm_spawn_at(
+    streamer: &mut ParticleStreamer,
+    root: Option<&Path>,
+    ground: &dyn Fn(f32, f32) -> Option<f32>,
+    storm: &mut CairnStorm,
+    gx: f32,
+    gz: f32,
+    include_ground: bool,
+    now: f64,
+    lines: &mut Vec<String>,
+) -> Option<[f32; 3]> {
+    let gy = ground(gx, gz)?;
+    let [fx, y, fz] = crate::unit_ray::feet([gx, gz], gy);
+    let owner = ParticleOwner { q: [0., 0., 0., 1.], state: 0 };
+    let bolt_key = 0x00CA_0001_0000_0000u64 | u64::from(storm.seq);
+    let bolt_vfx = [
+        Vfx {
+            entity: "cairn_stones_bolt".into(),
+            filename: CAIRN_BOLT_FX.into(),
+            local: [0., 0., 0.],
+            hard_kill: false,
+        },
+        Vfx {
+            entity: "cairnstonesground".into(),
+            filename: CAIRN_GROUND_FX.into(),
+            local: [0., 4.0, 0.], // cairnstonesground.json TransformDefinitionComponent position.y = 4.0
+            hard_kill: false,
+        },
+    ];
+    let wanted = if include_ground { &bolt_vfx[..] } else { &bolt_vfx[..1] };
+    for p in placements(bolt_key, "cairnstones", [0., 0., 0., 1.], wanted, [fx, fz], y) {
+        ensure_lazy_program(streamer, root, &p.filename, lines);
+        if let Ok(serial) = streamer.spawn_dynamic(&p, owner.clone(), now) {
+            storm.live_bolts.push((serial, now));
+        }
+    }
+    storm.seq = storm.seq.wrapping_add(1);
+    Some([fx, y, fz])
+}
+
+/// Advance an armed `missiles.txt` row 288 (`cairnstones`) lightning storm centered on the supplied
+/// Cairn Stones (`stone_alpha..stone_lambda`).
 fn cairn_storm_frame(
     s: &mut State,
     streamer: &mut ParticleStreamer,
@@ -2063,71 +2119,93 @@ fn cairn_storm_frame(
         return;
     };
     let start = *storm.started.get_or_insert(now);
-    // Despawn bolts whose animation finished (> 1.4 s).
+    // Despawn bolts whose animation finished (`cairn stones bolt` Range = 9 frames = 0.36 s; fades by 0.75 s).
     storm.live_bolts.retain(|&(serial, born)| {
-        if now - born >= 1.4 || !streamer.resident(serial) {
+        if now - born >= 0.75 || !streamer.resident(serial) {
             streamer.despawn_dynamic(serial);
             false
         } else {
             true
         }
     });
-    // Centroid of supplied Cairn Stones (`stone_alpha..stone_lambda`).
+    // Positions and centroid of supplied Cairn Stones (`stone_alpha..stone_lambda`).
+    let mut stones: Vec<[f32; 2]> = Vec::new();
     let mut sum = [0.0f32; 2];
     let mut count = 0u32;
     for sup in s.supplied.values() {
         let d = sup.definition.to_ascii_lowercase();
-        if d.contains("/env_stone/stone_") || d.contains("portal_permanent") {
+        if d.contains("/env_stone/stone_") {
+            stones.push(sup.ground_hd);
+            sum[0] += sup.ground_hd[0];
+            sum[1] += sup.ground_hd[1];
+            count += 1;
+        } else if d.contains("portal_permanent") {
             sum[0] += sup.ground_hd[0];
             sum[1] += sup.ground_hd[1];
             count += 1;
         }
     }
+    let root = s.root.clone();
+    // Pre-bind both lightning programs during the opening delay so the first strike has no hitch.
+    if !storm.warmed {
+        storm.warmed = true;
+        ensure_lazy_program(streamer, root.as_deref(), CAIRN_BOLT_FX, lines);
+        ensure_lazy_program(streamer, root.as_deref(), CAIRN_GROUND_FX, lines);
+    }
     let elapsed = now - start;
-    // missiles.txt 288 Range = 300 frames (12 s); spawn bolts every ~0.16 s while < 8.5 s (fade window).
-    if count > 0 && elapsed < 8.5 && now >= storm.next_bolt && storm.live_bolts.len() < 10 {
+    if count > 0 && elapsed >= CAIRN_STORM_OPEN_S && elapsed < CAIRN_STORM_CLOSE_S {
         let center = [sum[0] / count as f32, sum[1] / count as f32];
-        // Deterministic pseudo-random offset within radius ~16 HD around the stone ring.
-        let h = storm.seq.wrapping_mul(2654435761);
-        let angle = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65536.0);
-        let frac = ((h >> 16) & 0xFFFF) as f32 / 65536.0;
-        let radius = 3.0 + 13.0 * frac.sqrt();
-        let gx = center[0] + radius * angle.cos();
-        let gz = center[1] + radius * angle.sin();
-        if let Some(gy) = ground(gx, gz) {
-            let [fx, y, fz] = crate::unit_ray::feet([gx, gz], gy);
-            let owner = ParticleOwner { q: [0., 0., 0., 1.], state: 0 };
-            let bolt_key = 0x00CA_1204_0000_0000u64 | u64::from(storm.seq);
-            let bolt_vfx = [
-                Vfx {
-                    entity: "cairn_stones_bolt".into(),
-                    filename: "data/hd/vfx/particles/missiles/lightningbolt_big/lightning_bolt_big_cairn.particles".into(),
-                    local: [0., 0., 0.],
-                    hard_kill: false,
-                },
-                Vfx {
-                    entity: "cairnstonesground".into(),
-                    filename: "data/hd/vfx/particles/missiles/lightning_strike/lightning_cairn.particles".into(),
-                    local: [0., 4.0, 0.], // cairnstonesground.json TransformDefinitionComponent position.y = 4.0
-                    hard_kill: false,
-                },
-            ];
-            let wanted = if storm.seq % 3 == 0 { &bolt_vfx[..] } else { &bolt_vfx[..1] };
-            let root = s.root.clone();
-            for p in placements(bolt_key, "cairnstones", [0., 0., 0., 1.], wanted, [fx, fz], y) {
-                ensure_lazy_program(streamer, root.as_deref(), &p.filename, lines);
-                if let Ok(serial) = streamer.spawn_dynamic(&p, owner.clone(), now) {
-                    storm.live_bolts.push((serial, now));
+        // Random outer/ring sky bolts (`CltSubMissile1` + `CltSubMissile2`) across the active storm window.
+        let bolt_cap = if elapsed >= CAIRN_STORM_CRESCENDO_S { 48 } else { 16 };
+        if now >= storm.next_bolt && storm.live_bolts.len() < bolt_cap {
+            let h = storm.seq.wrapping_mul(2654435761);
+            let angle = (h & 0xFFFF) as f32 * (std::f32::consts::TAU / 65536.0);
+            let frac = ((h >> 16) & 0xFFFF) as f32 / 65536.0;
+            let radius = 4.0 + 14.0 * frac.sqrt();
+            let gx = center[0] + radius * angle.cos();
+            let gz = center[1] + radius * angle.sin();
+            let was_first = storm.seq == 0;
+            let include_ground = storm.seq % 2 == 0;
+            if let Some([fx, y, fz]) = cairn_storm_spawn_at(
+                streamer,
+                root.as_deref(),
+                ground,
+                &mut storm,
+                gx,
+                gz,
+                include_ground,
+                now,
+                lines,
+            ) {
+                if was_first {
+                    lines.push(format!(
+                        "cairn: Cairn Stones lightning storm started at ({fx:.1}, {y:.1}, {fz:.1}) over {} stone(s)",
+                        stones.len().max(count as usize)
+                    ));
                 }
+                storm.next_bolt = now + 0.22;
             }
-            if storm.seq == 0 {
-                lines.push(format!("cairn: Cairn Stones lightning storm started at ({:.1}, {:.1}, {:.1}) over {count} stone(s)", fx, y, fz));
+        }
+        // Crescendo (`5.4 s .. 10.4 s`, spanning Red Portal open at `6.4 s`): continuous sky lightning pillars
+        // onto all 5 Cairn Stones plus ground arcs across the stone ring.
+        if elapsed >= CAIRN_STORM_CRESCENDO_S && !stones.is_empty() && now >= storm.next_pillar && storm.live_bolts.len() < 48 {
+            for (idx, &[sx, sz]) in stones.iter().enumerate() {
+                let _ = cairn_storm_spawn_at(
+                    streamer,
+                    root.as_deref(),
+                    ground,
+                    &mut storm,
+                    sx,
+                    sz,
+                    idx == 0 || idx == 2,
+                    now,
+                    lines,
+                );
             }
-            storm.seq = storm.seq.wrapping_add(1);
-            storm.next_bolt = now + 0.16;
+            storm.next_pillar = now + 0.22;
         }
     }
-    if elapsed < 12.0 || !storm.live_bolts.is_empty() {
+    if elapsed < CAIRN_STORM_DURATION_S || !storm.live_bolts.is_empty() {
         s.cairn_storm = Some(storm);
     }
 }
@@ -3739,5 +3817,61 @@ mod tests {
         }
         assert!(!is_eager_object_key("1319shrinehealth"));
         assert!(!is_eager_object_key("1204wellfountain1"));
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn cairn_lightning_lazy_bind_simulates_live_frames() {
+        use crate::map_particles::{Catalogue, ParticleOwner, ParticleStreamer};
+        use crate::map_particles::native_particles::NativeConfig;
+        use d2r_particles::pvm::SlotRule;
+        let _ = d2r_assets::gamefiles::require();
+        let root = Path::new(".");
+        let mut streamer = ParticleStreamer::new(
+            std::sync::Arc::new(Catalogue { effects: BTreeMap::new() }),
+            BTreeMap::new(),
+        )
+        .expect("streamer");
+        let cfg = NativeConfig {
+            extracted: root.join(".local/extracted"),
+            slot_rule: SlotRule::ReferenceAddsSlot,
+            camera: [0.0, 40.0, 40.0],
+            catch_up: 16,
+        };
+        streamer.attach_native(cfg).expect("attach native");
+        let mut lines = Vec::new();
+        for &(source, local) in &[(CAIRN_BOLT_FX, [0.0, 0.0, 0.0]), (CAIRN_GROUND_FX, [0.0, 4.0, 0.0])] {
+            ensure_lazy_program(&mut streamer, Some(root), source, &mut lines);
+            let vfx = [Vfx {
+                entity: "test".into(),
+                filename: source.into(),
+                local,
+                hard_kill: false,
+            }];
+            let p = placements(1, "cairnstones", [0., 0., 0., 1.], &vfx, [0.0, 0.0], 0.0).pop().unwrap();
+            let serial = streamer
+                .spawn_dynamic(&p, ParticleOwner { q: [0., 0., 0., 1.], state: 0 }, 0.0)
+                .expect("spawn dynamic");
+            let native = streamer.native.as_mut().expect("native");
+            let mut max_live = 0usize;
+            let mut live_frames = 0usize;
+            for f in 0..75usize {
+                if let Some(frames) = native.view_indexed(serial, f) {
+                    let count = frames
+                        .iter()
+                        .filter(|(_, s)| matches!(s, crate::map_particles::live_particles::ParticleSource::Live { frame, .. } if frame.sample[304..308] != [0; 4]))
+                        .count();
+                    if count > 0 {
+                        live_frames += 1;
+                        max_live = max_live.max(count);
+                    }
+                }
+            }
+            let report = native.report();
+            eprintln!("cairn lazy sim {source}: live_frames={live_frames}/75 max_live={max_live} errors={:?}", report.errors);
+            assert!(report.errors.is_empty(), "{source} native errors: {:?}", report.errors);
+            assert!(max_live > 0, "{source} produced zero live frames across 75 ticks");
+            streamer.despawn_dynamic(serial);
+        }
     }
 }

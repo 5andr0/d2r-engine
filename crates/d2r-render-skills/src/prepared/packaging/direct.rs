@@ -1445,7 +1445,7 @@ fn direct_bounds(namespace: &str, source: &str) -> [f32; 6] {
             }
         }
         "camp" | "objfx" | "objshrine" => {
-            if low.contains("beam") {
+            if low.contains("beam") || low.contains("lightning_bolt_big") || low.contains("lightning_cairn") {
                 [-32.0, -4.0, -32.0, 32.0, 48.0, 32.0]
             } else if low.contains("mist") {
                 [-24.0, -16.0, -24.0, 24.0, 24.0, 24.0]
