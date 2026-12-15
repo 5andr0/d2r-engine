@@ -100,6 +100,7 @@ pub mod storm_server; // Thunder Storm strikes from the server's 0xA3 (connected
 pub mod druid_state; // druid-recast 1212 HOOK: Armageddon / Hurricane recast refresh, server meteors (0xA3) and state lifetime
 pub mod trap; // Assassin trap missiles from the server trap monsters 0x4C / 0x4D (connected client)
 pub mod andariel; // Andariel death sequence (column fire, firewall makers, ceiling debris)
+pub mod boss_deaths; // Blood Raven, Duriel, Mephisto, Baal, and Shenk death control sequences
 pub mod suicide; // Suicide minion explosion (overlay 204, modifier-33 missiles 426 / 427 / 428)
 pub mod units; // Monster targets (monster registry)
 pub mod diabskills; // Diablo release / level rules

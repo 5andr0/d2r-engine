@@ -178,6 +178,46 @@ pub const CASTOVERLAY_POLICY: &str = "monfx cast overlay: skills.txt castoverlay
 
 static OVERLAYS: Mutex<BTreeMap<i32, Arc<MonOverlay>>> = Mutex::new(BTreeMap::new());
 
+/// Player-class skills cast by bosses and monsters in connected gameplay whose cast overlays
+/// reuse already-packed player caster bundles (Izual Frost Nova 44, Mephisto Blizzard 59,
+/// Uber Izual / Uber Baal Chilling Armor 60, Nova 48, Meteor 56).
+const SHARED_SERVER_OVERLAY_SKILLS: &[i32] = &[44, 48, 56, 59, 60];
+
+fn load_shared_server_overlays(read: Read) -> Vec<MonOverlay> {
+    let Ok(sk_bytes) = read(SKILLS_TXT) else { return Vec::new() };
+    let Ok(ov_bytes) = read(OVERLAY_TXT) else { return Vec::new() };
+    let skills = tsv_rows(&sk_bytes);
+    let overlays = tsv_rows(&ov_bytes);
+    let mut out = Vec::new();
+    for s in skills.iter() {
+        let Some(skill_id) = s.get("*Id").and_then(|v| v.parse::<i32>().ok()) else { continue };
+        if !SHARED_SERVER_OVERLAY_SKILLS.contains(&skill_id) {
+            continue;
+        }
+        let Some(overlay) = s.get("castoverlay").filter(|v| !v.is_empty()) else { continue };
+        let Some(o) = overlays.iter().find(|r| r.get("overlay").is_some_and(|n| n.eq_ignore_ascii_case(overlay))) else { continue };
+        let ch = o.get("Character").map(String::as_str).unwrap_or("");
+        let overlay_id = o.get("*ID").and_then(|v| v.parse().ok()).unwrap_or(0u32);
+        if ch.is_empty() {
+            continue;
+        }
+        let definition = format!("data/hd/overlays/{}/{}.json", ch.to_ascii_lowercase(), overlay.to_ascii_lowercase());
+        if let Ok((program, offset, hard_kill_on_destroy)) = json_of(read, &definition).and_then(|d| overlay_program(&d, &definition)) {
+            out.push(MonOverlay {
+                skill_id,
+                skill: s.get("skill").cloned().unwrap_or_default(),
+                overlay: overlay.to_ascii_lowercase(),
+                overlay_id,
+                definition,
+                program,
+                offset,
+                hard_kill_on_destroy,
+            });
+        }
+    }
+    out
+}
+
 /// One program-only plan per overlay named by a monster skill.
 pub fn castoverlay_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<MissilePlan, String>)> {
     if !castoverlay_on() {
@@ -213,7 +253,11 @@ pub fn castoverlay_plans(read: Read, print: bool) -> Vec<(u32, std::result::Resu
             println!("906 monfx cast overlay WITHHELD {b}");
         }
         if let Ok(mut g) = OVERLAYS.lock() {
-            *g = good.into_iter().map(|o| (o.skill_id, Arc::new(o))).collect();
+            let mut map: BTreeMap<i32, Arc<MonOverlay>> = good.into_iter().map(|o| (o.skill_id, Arc::new(o))).collect();
+            for shared in load_shared_server_overlays(read) {
+                map.entry(shared.skill_id).or_insert_with(|| Arc::new(shared));
+            }
+            *g = map;
         }
     }
     plans

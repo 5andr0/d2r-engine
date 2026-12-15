@@ -1588,7 +1588,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
         let meditation = if crate::classfx::on() { " meditation-original-lit-atlas" } else { "" };
         let shape = d2r_particles::pvm::bind::shape_frame_tag(); // shape_frame (empty in the default frame)
         let shape = format!("{shape}{}{}", crate::prepared::packaging::flight_host_tag(), crate::prepared::packaging::pvm_params()) + &crate::prepared::packaging::pack_rev_tag() + super::liquid::pack_params(); // liquid HOOK (token) // paladin packrev HOOK
-        let shape = shape + super::castapi::andariel::params(); // Andariel debris model route / lit shatter meshes
+        let shape = shape + super::castapi::andariel::params() + super::castapi::boss_deaths::params(); // Boss death control & missile pack programs
         #[cfg(feature = "map-viewer")]
         let shape = format!("{shape}{}{}", crate::footprint::params(), crate::itemstate::params()); // clientgrass HOOK (footprint); clientgrass HOOK (itemstate) // prep HOOK host_flight (empty when on); packkey: shape-v29 / update-context (empty by default)
         #[cfg(feature = "map-viewer")]
