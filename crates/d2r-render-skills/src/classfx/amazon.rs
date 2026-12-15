@@ -710,9 +710,13 @@ impl CastSkill for MultipleShot {
             let src = SHOT.lock().ok().and_then(|s| s.clone()).ok_or("Multiple Shot source unavailable")?;
             let level = level(MULTIPLE_SHOT);
             let count = multiple_count(src.p1, src.p2, level);
-            // weapon class 1 (bow) shoots cltmissilea, any other class cltmissileb
+            // weapon class 1 (bow) shoots cltmissilea, any other class cltmissileb; fall back to clip prefix when local arms are empty.
             let arms = super::double_throw::arms();
-            let bow = arms.iter().flatten().find_map(|code| src.wclass.get(code).filter(|w| *w == "bow" || *w == "xbw")).map_or(true, |w| w == "bow");
+            let bow = arms
+                .iter()
+                .flatten()
+                .find_map(|code| src.wclass.get(code).filter(|w| *w == "bow" || *w == "xbw"))
+                .map_or(!cast.clip.starts_with("xbw_"), |w| w == "bow");
             let missile = &src.missiles[if bow { 0 } else { 1 }];
             let (vel, range, travel, row) = src.rows.get(missile).ok_or("Multiple Shot missile not planned")?;
             let speed = crate::map_monster_missile::speed_world_per_s(*vel);
@@ -773,9 +777,20 @@ fn strike_count(p1: i32, p2: i32, level: i32) -> usize {
 }
 
 /// The bolts of a Charged Strike on target subtile `t` from caster subtile `o`: created at the target, aimed at
-/// 2 * target - caster.
+/// 2 * target - caster (falling back one subtile along `facing` when `o == t` on a point-blank strike).
+#[cfg(test)]
 pub(crate) fn strike_lanes(plan: &ChargedPlan, o: [i32; 2], t: [i32; 2]) -> Vec<ChargedLane> {
-    let aim = [2 * t[0] - o[0], 2 * t[1] - o[1]];
+    strike_lanes_with_facing(plan, o, t, [1.0, 0.0, 0.0])
+}
+
+pub(crate) fn strike_lanes_with_facing(plan: &ChargedPlan, o: [i32; 2], t: [i32; 2], facing: [f32; 3]) -> Vec<ChargedLane> {
+    let aim = if o == t {
+        let dx = facing[0].round() as i32;
+        let dz = facing[2].round() as i32;
+        if dx == 0 && dz == 0 { [t[0] + 1, t[1]] } else { [t[0] + dx, t[1] + dz] }
+    } else {
+        [2 * t[0] - o[0], 2 * t[1] - o[1]]
+    };
     (0..plan.count).map(|lane| ChargedLane::new(plan, lane, t, aim)).collect()
 }
 
@@ -852,15 +867,19 @@ impl CastSkill for ChargedStrike {
             c.vel = src.base.vel + level * src.velev / 8;
             c.stored_vel = charged_bolt_velocity(c.vel);
             let (o, t) = (world_cell(cast.origin), world_cell(cast.target));
-            if o == t {
-                return Err("Charged Strike: no confirmed target apart from the caster (the client do needs one)".into());
-            }
-            let mut lanes = strike_lanes(&c, o, t);
+            let aim_cell = if o == t {
+                let dx = cast.facing[0].round() as i32;
+                let dz = cast.facing[2].round() as i32;
+                if dx == 0 && dz == 0 { [t[0] + 1, t[1]] } else { [t[0] + dx, t[1] + dz] }
+            } else {
+                [2 * t[0] - o[0], 2 * t[1] - o[1]]
+            };
+            let mut lanes = strike_lanes_with_facing(&c, o, t, cast.facing);
             super::charged_bolt_path::wall_stops(&mut lanes, src.size);
             let anchor = cell_centre_world(t, cast.origin[1]);
-            let aim_world = cell_centre_world([2 * t[0] - o[0], 2 * t[1] - o[1]], cast.origin[1]);
+            let aim_world = cell_centre_world(aim_cell, cast.origin[1]);
             let delay = cast.release.time.max(0.0);
-            println!("906 amazon: Charged Strike level {level}: {} {} bolts (cltdofunc 19) at subtile {t:?} toward {:?}, release {delay:.3} s", c.count, c.missile, [2 * t[0] - o[0], 2 * t[1] - o[1]]);
+            println!("906 amazon: Charged Strike level {level}: {} {} bolts (cltdofunc 19) at subtile {t:?} toward {aim_cell:?}, release {delay:.3} s", c.count, c.missile);
             let policy = format!(
                 "Charged Strike (redivivus cltdofunc 19 LinearMissileSpray, legacy code reconstruction): {} bolts = par1 + lvl / par2 at level {level} (connected client's noted level, else 1), created at the target subtile and aimed at 2 * target - caster; SKILLSMON_SetMissilePathLinear = the approved Charged Bolt mode-10 path (seed low = path target x + bolt index, high 666, lifetime min(Range {}, 77)); program {} (installed {} -> {}); HOST POLICY coordinates viewer world / 2; no unit hits (server authority); {OFF_ENV}=0 off",
                 c.count, c.range_frames, c.program, c.missile, c.entity
@@ -898,6 +917,15 @@ impl CastSkill for ChargedStrike {
                 flash.label = "Charged Strike lightning hit".into();
                 units.push(flash);
             }
+            // EType = ltng melee impact crack (`impact_lightning_1`) at target on A1 release.
+            crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
+                skill: "Charged Strike".into(),
+                missile: c.missile.clone(),
+                after_cast_s: delay,
+                world: anchor,
+                hit_sound: Some("impact_lightning_1".into()),
+                wall: false,
+            });
             Ok(units)
         })())
     }
@@ -1084,7 +1112,14 @@ impl CastSkill for Javelin {
                 let d = speed * life_s;
                 let hit_pos = [cast.origin[0] + dir[0] * d, cast.origin[1], cast.origin[2] + dir[2] * d];
                 if !src.hit_sound.is_empty() {
-                    super::double_throw::queue_travel(&src.hit_sound, delay + life_s);
+                    crate::map_particles::castapi::push_hit(crate::map_particles::castapi::HitEvent {
+                        skill: src.cloud.skill_name.clone(),
+                        missile: src.missile.clone(),
+                        after_cast_s: delay + life_s,
+                        world: hit_pos,
+                        hit_sound: Some(src.hit_sound.clone()),
+                        wall: false,
+                    });
                 }
                 // 16 radial directions matching classic MISSMODE_SrvHit02_PlagueJavelin / CltHit02 expanding cloud ring
                 // (inner ring at 2.0 HD, outer ring at 4.5 HD staggered +0.12 s, plus center puff).
@@ -1213,11 +1248,15 @@ impl CastSkill for Strafe {
             let level = level(STRAFE);
             let (min_a, max_a) = strafe_bounds(src.p3, src.p4, level);
             let arms = super::double_throw::arms();
-            let bow = arms.iter().flatten().find_map(|code| src.wclass.get(code).filter(|w| *w == "bow" || *w == "xbw")).map_or(true, |w| w == "bow");
+            let bow = arms
+                .iter()
+                .flatten()
+                .find_map(|code| src.wclass.get(code).filter(|w| *w == "bow" || *w == "xbw"))
+                .map_or(!cast.clip.starts_with("xbw_"), |w| w == "bow");
             let missile = &src.missiles[if bow { 0 } else { 1 }];
             let (vel, range, travel, row) = src.rows.get(missile).ok_or("Strafe missile not planned")?;
             let speed = crate::map_monster_missile::speed_world_per_s(*vel);
-            // Collect live hostile external monsters within radius_hd, ordered nearest first.
+            // Collect live hostile monsters (connected ExternalUnits + offline UnitRegistry) within radius_hd, ordered nearest first.
             let mut targets: Vec<(f32, [f32; 3])> = Vec::new();
             crate::map_external_units::with_external_units(|store| {
                 for (_, u) in store.iter() {
@@ -1227,6 +1266,14 @@ impl CastSkill for Strafe {
                     {
                         continue;
                     }
+                    let d = (u.pos[0] - cast.origin[0]).hypot(u.pos[2] - cast.origin[2]);
+                    if d <= src.radius_hd && d > 1e-3 {
+                        targets.push((d, u.pos));
+                    }
+                }
+            });
+            crate::map_units::with_units(|reg| {
+                for u in reg.units().iter().filter(|u| u.targetable() && !crate::corpse::in_town(reg, u.pos)) {
                     let d = (u.pos[0] - cast.origin[0]).hypot(u.pos[2] - cast.origin[2]);
                     if d <= src.radius_hd && d > 1e-3 {
                         targets.push((d, u.pos));
@@ -1402,7 +1449,6 @@ struct LightningStrikeSource {
     hit_plan: MissilePlan,
     hit_life_s: f32,
     hit_hard_kill: bool,
-    travel: String,
 }
 static LIGHTNING_STRIKE_SRC: Mutex<Option<Arc<LightningStrikeSource>>> = Mutex::new(None);
 
@@ -1451,7 +1497,6 @@ impl CastSkill for LightningStrike {
             hit_plan,
             hit_life_s,
             hit_hard_kill,
-            travel: text(m, "TravelSound").to_string(),
         }));
         Ok(plan)
     }
@@ -1470,6 +1515,11 @@ impl CastSkill for LightningStrike {
                         continue;
                     }
                     candidates.push((id, u.pos));
+                }
+            });
+            crate::map_units::with_units(|reg| {
+                for u in reg.units().iter().filter(|u| u.targetable() && !crate::corpse::in_town(reg, u.pos)) {
+                    candidates.push((u.id | (1u64 << 63), u.pos));
                 }
             });
             let hops = lightning_chain_hops(cast.target, &candidates, src.radius_hd, total_hits.saturating_sub(1));
@@ -1503,9 +1553,10 @@ impl CastSkill for LightningStrike {
                 let dir = floor_dir(*from, *to).unwrap_or(dir0);
                 let dist = (to[0] - from[0]).hypot(to[2] - from[2]);
                 let hop_s = (dist / speed).clamp(0.08, range_s);
+                let hop_speed = (dist / hop_s).min(speed);
                 let mut bolt = EffectUnit::ground(&src.plan, cast, *from, elapsed, hop_s);
                 bolt.missile_frames = Some((hop_s * HZ, HZ));
-                bolt.motion = Arc::new(crate::map_particles::castapi::Straight { dir, speed, range_s: hop_s });
+                bolt.motion = Arc::new(crate::map_particles::castapi::Straight { dir, speed: hop_speed, range_s: hop_s });
                 bolt.light = true;
                 bolt.label = format!("Lightning Strike hop {}", i + 1);
                 bolt.seed = Some(i as u32 + 1);
@@ -1572,6 +1623,11 @@ mod tests {
         }
         // the seed low is the path target x + bolt index: different lanes take different paths
         assert_ne!(lanes[0].path.points, lanes[1].path.points);
+        // point-blank strike (o == t): falls back one subtile along facing instead of withholding bolts
+        let pb = strike_lanes_with_facing(&plan, [6, 2], [6, 2], [0.0, 0.0, 1.0]);
+        assert_eq!(pb.len(), 3);
+        assert_eq!(pb[0].origin_cell, [6, 2]);
+        assert_eq!(pb[0].target_cell, [6, 3]);
     }
 
     #[test]
@@ -1661,11 +1717,11 @@ mod installed_plans {
                 println!("CLOUD {m}: CltParam1={} CltParam2={} Range={} pCltDo={}", super::text(r, "CltParam1"), super::text(r, "CltParam2"), super::text(r, "Range"), super::text(r, "pCltDoFunc"));
             }
         }
-        // Check overlay_effects plans for innersight (48), valkyriestart (165), valkyrie (166)
+        // Check overlay_effects plans for cast_innersight (47), innersight (48), cast_slowmissiles (49), valkyriestart (165), valkyrie (166)
         let ov_plans = crate::map_particles::cast::unit_overlay_plans_test(&read);
         for (k, r) in &ov_plans {
             let id = k - 0x1100_0000;
-            if matches!(id, 48 | 165 | 166) {
+            if matches!(id, 47 | 48 | 49 | 165 | 166) {
                 println!("OVPLAN {id}: {:?}", r.as_ref().map(|p| (&p.missile, &p.program, p.range_frames)));
                 assert!(r.is_ok(), "overlay {id} failed: {r:?}");
             }
@@ -1684,6 +1740,7 @@ mod installed_plans {
         println!("IMMO27 subs: {:?}", immo.subs.iter().map(|s| (&s.plan.missile, &s.plan.program)).collect::<Vec<_>>());
         let fury = all_plans.get(&35).and_then(|r| r.as_ref().ok()).expect("Lightning Fury plan");
         assert!(fury.subs.iter().any(|s| s.plan.missile == "furylightning"), "Lightning Fury missing furylightning sub: {:?}", fury.subs.iter().map(|s| &s.plan.missile).collect::<Vec<_>>());
+        assert!(fury.subs.iter().any(|s| s.plan.missile == "lightning"), "Lightning Fury missing lightning hit sub: {:?}", fury.subs.iter().map(|s| &s.plan.missile).collect::<Vec<_>>());
         println!("FURY35 subs: {:?}", fury.subs.iter().map(|s| (&s.plan.missile, &s.plan.program)).collect::<Vec<_>>());
     }
 

@@ -824,7 +824,7 @@ impl UnitFlight {
             contact.frame0 = frame0;
             // The missile cell after this tick (`CLIENTS_GetUnitX/Y` of the hit function) and the end of the flight.
             let at_cell: [i64; 2];
-            let ended = match &mut self.mode {
+            let (ended, range_end) = match &mut self.mode {
                 Mode::Tracer { tracer, grid } => {
                     contact.frames_left = tracer.frame - 1;
                     let r = {
@@ -839,8 +839,8 @@ impl UnitFlight {
                     self.ticks = tracer.tick;
                     at_cell = cell_of(tracer.pos);
                     match r {
-                        TickOutcome::Ended(c) => !matches!(c.end, End::Unit(_)),
-                        TickOutcome::Moving(_) => false,
+                        TickOutcome::Ended(c) => (!matches!(c.end, End::Unit(_)), matches!(c.end, End::RangeEnd { .. })),
+                        TickOutcome::Moving(_) => (false, false),
                     }
                 }
                 Mode::Path { last, frame, activate_frame } => {
@@ -866,7 +866,8 @@ impl UnitFlight {
                             }
                         }
                     }
-                    *frame <= 0
+                    let done = *frame <= 0;
+                    (done, done)
                 }
                 Mode::Steps { steps, applied } => {
                     self.ticks += 1;
@@ -898,7 +899,7 @@ impl UnitFlight {
                         }
                     }
                     at_cell = cell_of(steps.position(*applied));
-                    ended
+                    (ended, false)
                 }
             };
             self.contact_state = contact.state.clone();
@@ -947,6 +948,33 @@ impl UnitFlight {
             // SrvHit01 / 13 run at a unit hit (above), at a missile barrier and at the range end: the server calls
             // `MISSMODE_SrvDmgHitHandler(missile, NULL, bForceCollision 1)` there, which runs the hit function too
             // (SOURCE `MISSMODE_HandleMissileCollision`, `MissMode.cpp`).
+            // Amazon AlwaysExplode arrows (Exploding Arrow 16, Immolation Arrow 27, Freezing Arrow 31)
+            // detonate at range expiry when no unit or barrier stopped them earlier.
+            if range_end
+                && !self.done
+                && self.row.always_explode
+                && matches!(self.skill_id, 16 | 27 | 31)
+            {
+                let hit = hit_result(&self.row, EndKind::RangeEnd);
+                if hit.client_dispatch {
+                    let world = [(2 * at_cell[0] + 1) as f32, y, (2 * at_cell[1] + 1) as f32];
+                    let s = Strike {
+                        tick: self.ticks,
+                        age_s: self.ticks as f32 / FRAMES_PER_SECOND as f32,
+                        world,
+                        cell: at_cell,
+                        unit: 0,
+                        damaged: false,
+                        dealt: false,
+                        removed: true,
+                        hit,
+                        area: false,
+                        cold: None,
+                    };
+                    self.strikes.push(s.clone());
+                    out.push(s);
+                }
+            }
             if hit_func_ran || (ended && d2r_game::missile_unit_hit::is_area_hit_func(self.row.srv_hit_func)) {
                 self.area_damage(at_cell, y, units, &mut out);
             }

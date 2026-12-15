@@ -522,7 +522,7 @@ pub fn plan(read: Read, skill: u32) -> std::result::Result<MissilePlan, String> 
                 plan.subs.push(SubPlan { role: SubRole::WallHit, plan: xp });
             }
         }
-        if skill == 20 && !plan.subs.iter().any(|sp| sp.plan.missile == "lightning") {
+        if matches!(skill, 20 | 35) && !plan.subs.iter().any(|sp| sp.plan.missile == "lightning") {
             if let Ok((hp, _, _)) = crate::classfx::amazon::lightning_hit_plan(read, skill, &name) {
                 plan.subs.push(SubPlan { role: SubRole::WallHit, plan: hp });
             }
@@ -3205,6 +3205,14 @@ impl CastFx {
                                 }
                             }
                         });
+                        crate::map_units::with_units(|reg| {
+                            for u in reg.units().iter().filter(|u| u.targetable() && !crate::corpse::in_town(reg, u.pos)) {
+                                let d = (u.pos[0] - at[0]).hypot(u.pos[2] - at[2]);
+                                if d > 1.0 && d <= 30.0 {
+                                    targets.push((d, u.pos));
+                                }
+                            }
+                        });
                         targets.sort_by(|a, b| a.0.total_cmp(&b.0));
                         targets.truncate(cap);
                         let n_bolts = targets.len();
@@ -3240,8 +3248,8 @@ impl CastFx {
                 _ => {}
             }
         }
-        if plan.skill == 20 {
-            spawns.push(("lightning".into(), vec![at], "Lightning Bolt EType ltng hit overlay (ShockhitSm_overlay.particles) at contact".into()));
+        if matches!(plan.skill, 20 | 35) {
+            spawns.push(("lightning".into(), vec![at], "Amazon lightning javelin EType ltng hit overlay (ShockhitSm_overlay.particles) at contact".into()));
         }
         if plan.skill == 27 {
             // Burning ground fire disc
