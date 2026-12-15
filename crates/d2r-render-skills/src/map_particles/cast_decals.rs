@@ -61,6 +61,9 @@ pub fn routed(scope: Scope, key: &str) -> bool {
                 | "data/hd/vfx/particles/missiles/seal_death/vfx_seal_death.particles"
                 | "data/hd/vfx/particles/missiles/chaos_apocalypse/vfx_chaos_apocalypse_pentagram.particles"
                 | "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles"
+                | "data/hd/vfx/particles/missiles/engorge/vfx_demon_engorgecorpseeffect.particles"
+                | "data/hd/vfx/particles/missiles/chaos_miasma/vfx_chaos_miasma_bolt_chain.particles"
+                | "data/hd/vfx/particles/missiles/chaos_abyss/vfx_chaos_abyss_hole.particles"
             ) {
                 return true;
             }
@@ -157,9 +160,13 @@ mod tests {
         let fire = "data/hd/vfx/particles/missiles/fire_small/vfx_fire_small.particles";
         let apoc = "data/hd/vfx/particles/missiles/chaos_apocalypse/vfx_chaos_apocalypse_pentagram.particles";
         let boil = "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles";
+        let engorge_corpse = "data/hd/vfx/particles/missiles/engorge/vfx_demon_engorgeCorpseEffect.particles";
+        let miasma_chain = "data/hd/vfx/particles/missiles/chaos_miasma/vfx_chaos_miasma_bolt_chain.particles";
+        let abyss_hole = "data/hd/vfx/particles/missiles/chaos_abyss/vfx_chaos_abyss_hole.particles";
         assert!(routed(Scope::Compared, guts) && routed(Scope::Compared, poison));
         assert!(routed(Scope::Compared, pod) && routed(Scope::Compared, &walk.to_ascii_uppercase()));
         assert!(routed(Scope::Compared, apoc) && routed(Scope::Compared, boil));
+        assert!(routed(Scope::Compared, engorge_corpse) && routed(Scope::Compared, miasma_chain) && routed(Scope::Compared, abyss_hole));
         assert!(!routed(Scope::Compared, other) && !routed(Scope::Compared, fire) && routed(Scope::All, fire));
         assert!(!routed(Scope::Off, guts));
     }
