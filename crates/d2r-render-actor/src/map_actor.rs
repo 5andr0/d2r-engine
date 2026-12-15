@@ -1649,11 +1649,13 @@ impl ActorSet {
             let mut groups = std::collections::BTreeMap::<_, Vec<_>>::new();
             for group in &mesh.groups {
                 let Some(&material) = self.ghost_materials.get(&(i, group.first_index)) else { continue };
-                // ghostly130: a threshold map name with no `Maps` entry binds the original default
-                // black4x4 (wiki Technical/Model part admission 2d); an existing entry is kept.
+                // Optional maps bound by this Ghostly shader key (MaskTexture, ThicknessTexture,
+                // threshold maps) default to black4x4 when absent or empty; existing entries stay.
                 let mut maps = group.maps.clone();
-                for (_, name) in material.threshold_maps() {
-                    maps.entry(name.to_owned()).or_insert_with(|| d2r_map::generation::model_import::MISSING_MAP_TEXTURE.to_owned());
+                for name in material.fallback_maps() {
+                    if maps.get(name).is_none_or(String::is_empty) {
+                        maps.insert(name.to_owned(), d2r_map::generation::model_import::MISSING_MAP_TEXTURE.to_owned());
+                    }
                 }
                 groups.entry(material).or_default().push(SkinGroup {
                     first_index: group.first_index, index_count: group.index_count, material_name: group.material_name.clone(), maps,
