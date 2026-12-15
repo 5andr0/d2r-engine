@@ -4041,6 +4041,10 @@ impl Scene {
         if let Some(w) = self.weapons.as_mut() {
             w.holy_shield_core(&mut self.p_streamer, &f.view, mp::cast::clock(now));
         }
+        if let Some(o) = self.others.as_mut() {
+            o.update_holy_shields(&mut self.p_streamer);
+            o.holy_shield_cores(&mut self.p_streamer, &f.view, mp::cast::clock(now));
+        }
         if crate::map_particle_lights::cast_lights_enabled() {
             // Particle Light layers of the shown skill casts (cast), as of the
             // last cast select.

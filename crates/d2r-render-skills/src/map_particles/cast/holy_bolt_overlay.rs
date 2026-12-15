@@ -37,7 +37,7 @@ static ADMISSION: Mutex<Admission> = Mutex::new(Admission {
     linked_until: BTreeMap::new(),
 });
 
-/// ord26 addendum: load authentic `overlay.txt` / `celheaders.dcx` durations for EVERY planned caster overlay
+/// Load authentic `overlay.txt` / `celheaders.dcx` durations for every planned caster overlay
 /// (`ice_cast_3`, `fire_cast_2`, `light_cast_1`, `cast_undead`, `cast_poison`, `druid_cast`, etc.).
 /// Retail D2R skips spawning a duplicate overlapping cast overlay on the same actor while its previous
 /// cast overlay is still active, while the model's FCR cast animation governs next-cast cadence.
@@ -95,14 +95,19 @@ impl Admission {
             return create(life_s);
         };
         let slot = (owner, key);
-        if let Some(&until) = self.linked_until.get(&slot).filter(|&&until| tick < until) {
-            if holy_bolt_tracked {
-                println!("906 cast Holy Bolt caster overlay retained at tick {tick} (unlinks at {until})");
-                COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            } else {
-                println!("906 cast caster overlay {overlay} retained at tick {tick} (unlinks at {until})");
+        if let Some(&until) = self.linked_until.get(&slot) {
+            let started_at = until.saturating_sub(timing.updates_until_unlink);
+            if tick >= started_at && tick < until {
+                if holy_bolt_tracked {
+                    println!("906 cast Holy Bolt caster overlay retained at tick {tick} (unlinks at {until})");
+                    COUNTS[1].fetch_add(1, Ordering::Relaxed);
+                } else {
+                    println!("906 cast caster overlay {overlay} retained at tick {tick} (unlinks at {until})");
+                }
+                return Ok(None);
             }
-            return Ok(None);
+            // Expired or stale entry from an earlier clock epoch: remove before creating a fresh overlay.
+            self.linked_until.remove(&slot);
         }
         // Drive the cast overlay by its authentic `overlay.txt` / `celheaders.dcx` duration (`owner_seconds`)
         // independently of the model's FCR cast-clip length (never cut short by FCR, never stretched by an unscaled HD clip).
@@ -117,6 +122,7 @@ impl Admission {
                 COUNTS[0].fetch_add(1, Ordering::Relaxed);
                 println!("906 cast Holy Bolt caster overlay created at tick {tick}");
             }
+            self.linked_until.retain(|_, &mut u| u > tick);
             self.linked_until.insert(slot, tick.saturating_add(timing.updates_until_unlink));
         }
         Ok(effect)
@@ -182,6 +188,22 @@ mod tests {
     }
 
     #[test]
+    fn holy_bolt_spiral_recovers_after_clock_reset_and_isolates_owners() {
+        let mut a = admission_with(&[(HOLY_BOLT_OVERLAY, 17, 0.65)]);
+        // Connected local Paladin (Some(1)) casting at 0% FCR (15 ticks): create / retain / create / retain.
+        let zero_fcr = [0, 15, 30, 45].map(|tick| {
+            a.start_for(tick, Some(1), HOLY_BOLT_OVERLAY, true, 0.60, |_| Ok(Some(()))).unwrap().is_some()
+        });
+        assert_eq!(zero_fcr, [true, false, true, false]);
+        // A second Paladin (Some(2)) casting at tick 48 is independent of Paladin 1's active overlay.
+        assert!(a.start_for(48, Some(2), HOLY_BOLT_OVERLAY, true, 0.36, |_| Ok(Some(()))).unwrap().is_some());
+        // If the world clock restarts back to tick 0 without an explicit clear, stale future deadlines must not block spirals.
+        assert!(a.start_for(0, Some(1), HOLY_BOLT_OVERLAY, true, 0.60, |_| Ok(Some(()))).unwrap().is_some());
+        assert!(a.start_for(9, Some(1), HOLY_BOLT_OVERLAY, true, 0.36, |_| Ok(Some(()))).unwrap().is_none());
+        assert!(a.start_for(18, Some(1), HOLY_BOLT_OVERLAY, true, 0.36, |_| Ok(Some(()))).unwrap().is_some());
+    }
+
+    #[test]
     #[ignore = "requires the installed Holy Bolt overlay metadata"]
     fn installed_holy_bolt_spiral_reentry() {
         let game = d2r_assets::gamefiles::require();
@@ -220,7 +242,7 @@ mod tests {
         assert_eq!(undead.updates(CLASSIC_HZ), 16, "cast_undead = 16 classic updates (+1 unlink = 17 ticks = 680 ms)");
     }
 
-    /// ord28 Priority 3: real-CASC cross-class OverlayClock + skip-if-playing verification across Fire (`fire_cast_2`),
+    /// Real-CASC cross-class OverlayClock + skip-if-playing verification across Fire (`fire_cast_2`),
     /// Lightning (`light_cast_1`), Cold (`ice_cast_1..3`), Paladin/Necro (`cast_undead`), Amazon (`cast_innersight`),
     /// Druid (`druid_fire_cast_1`, `druid_fire_cast_2`), Assassin (`psychic_hammer_curse`), and Barbarian (`warcry`).
     #[test]
