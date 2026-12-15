@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Mutex, OnceLock};
 
-use super::{Cows, KindActors, Weapon, COMPONENT_LH, COMPONENT_SH};
+use super::{Cows, KindActors, Weapon, COMPONENT_HD, COMPONENT_LH, COMPONENT_SH};
 use crate::map_units::{COMPONENT_RH, COMPONENT_TR};
 
 pub const ENV: &str = "D2R_HIRELING_ITEM";
@@ -72,15 +72,16 @@ pub(super) fn hands(
 ) -> (Option<String>, Option<String>, Option<String>) {
     let Some(kind) = kinds.iter().find(|k| k.monstats == monstats && k.body_tier == 0) else { return (rh, lh, sh) };
     // When a hireling has no 0xAC component selection (ModelParts::NotSent),
-    // fall back to its entity's first declared hand attachments (e.g. act2hire `spr`, act5hire1 dual `lsd`,
-    // act5hire2 `bsd`, act3hire `lsd`+`buc`, rogue2 `lbw`) before any 0x9D equipped item override.
+    // fall back to its class defaults from installed monstats2.txt intersected with its
+    // entity attachments (e.g. act2hire `spr`, act5hire1 dual `lsd`, act5hire2 single `bsd`,
+    // act3hire `lsd`+`buc`, roguehire/rogue2 `sbw`) before any 0x9D equipped item override.
     let (mut rh, mut lh, mut sh) = (rh, lh, sh);
     if rh.is_none() && lh.is_none() && sh.is_none()
-        && matches!(monstats, "act2hire" | "act3hire" | "act5hire1" | "act5hire2" | "rogue2")
+        && matches!(monstats, "act2hire" | "act3hire" | "act5hire1" | "act5hire2" | "roguehire" | "rogue2")
     {
-        rh = kind.weapons.iter().find(|w| w.slot == COMPONENT_RH && !w.variant.starts_with("item:")).map(|w| w.variant.clone());
-        lh = kind.weapons.iter().find(|w| w.slot == COMPONENT_LH && !w.variant.starts_with("item:")).map(|w| w.variant.clone());
-        sh = kind.weapons.iter().find(|w| w.slot == COMPONENT_SH && !w.variant.starts_with("item:")).map(|w| w.variant.clone());
+        rh = kind.default_attachments.rh.clone();
+        lh = kind.default_attachments.lh.clone();
+        sh = kind.default_attachments.sh.clone();
     }
     if !on() {
         return (rh, lh, sh);
@@ -212,7 +213,12 @@ impl Cows {
                         println!("906 monster held {monstats}: equipped {code} drawn in slot {slot} ({}, {} models) (HYPOTHESIS; {ENV}=0 off)", w.item, w.model_paths.len());
                         kind.weapons.push(w);
                         let slot_max = |s: usize| kind.weapons.iter().filter(|w| w.slot == s).map(|w| w.model_paths.len() as u32).max().unwrap_or(0);
-                        kind.banks_per_unit = 1 + slot_max(COMPONENT_RH) + slot_max(COMPONENT_LH) + slot_max(COMPONENT_SH) + slot_max(COMPONENT_TR);
+                        kind.banks_per_unit = 1
+                            + slot_max(COMPONENT_HD)
+                            + slot_max(COMPONENT_RH)
+                            + slot_max(COMPONENT_LH)
+                            + slot_max(COMPONENT_SH)
+                            + slot_max(COMPONENT_TR);
                     }
                     None => println!("906 monster held {monstats}: equipped {code} loaded after its kind left"),
                 },
@@ -362,5 +368,94 @@ mod tests {
                 Err(e) => println!("HIRE {unit}: {e}"),
             }
         }
+    }
+
+    #[test]
+    fn installed_merc_default_weapons_and_helm_match_monstats2() {
+        use d2r_assets::monster_catalog::parts::{PartChoice, PartSelection};
+        let read = installed_read();
+        let load = |monstats: &str, hd_dir: &str| {
+            super::super::KindActors::load_tier_body(
+                &read,
+                crate::map_units::UnitKind::blank(monstats, hd_dir),
+                0,
+                true,
+            )
+            .unwrap_or_else(|e| panic!("{monstats} ({hd_dir}): {e}"))
+            .0
+        };
+        let kinds = vec![
+            load("act2hire", "act2hire"),
+            load("act3hire", "act3hire"),
+            load("act5hire1", "act5hire1"),
+            load("act5hire2", "act5hire1"),
+            load("roguehire", "roguehire"),
+        ];
+        for kind in &kinds {
+            assert!(
+                !kind.weapon_note.contains("socket bone"),
+                "{}: unexpected socket-bone failure: {}",
+                kind.monstats,
+                kind.weapon_note
+            );
+        }
+
+        let mut wants = vec![];
+        // Act II Desert Guard (class 338): spear (`rhand/spr`), no head attachment.
+        let a2 = kinds.iter().find(|k| k.monstats == "act2hire").unwrap();
+        assert_eq!(super::hands(&kinds, "act2hire", 1, None, None, None, &mut wants), (Some("spr".into()), None, None));
+        assert_eq!(super::super::head_attachment_code(Some(a2), None), None);
+        let a2_rh = a2.attachment_for(super::COMPONENT_RH, Some("spr")).expect("act2hire rhand/spr");
+        assert!(a2.weapons[a2_rh].item.ends_with("kaelan_spear.json"));
+
+        // Act V Frenzy mercenary (class 560, `act5hire1`): dual long swords (`lsd` + `lsd`) and full helm (`head/fhm`).
+        let a5f = kinds.iter().find(|k| k.monstats == "act5hire1").unwrap();
+        assert_eq!(
+            super::hands(&kinds, "act5hire1", 2, None, None, None, &mut wants),
+            (Some("lsd".into()), Some("lsd".into()), None)
+        );
+        assert_eq!(super::super::head_attachment_code(Some(a5f), None).as_deref(), Some("fhm"));
+        let a5f_hd = a5f.attachment_for(super::COMPONENT_HD, Some("fhm")).expect("act5hire1 head/fhm");
+        assert!(a5f.weapons[a5f_hd].item.ends_with("full_helm.json"));
+        assert_eq!(a5f.weapons[a5f_hd].socket_name, super::super::HELMET_SOCKET);
+        let a5f_rh = a5f.attachment_for(super::COMPONENT_RH, Some("lsd")).expect("act5hire1 rhand/lsd");
+        let a5f_lh = a5f.attachment_for(super::COMPONENT_LH, Some("lsd")).expect("act5hire1 lhand/lsd");
+        assert!(a5f.weapons[a5f_rh].item.ends_with("long_sword.json"));
+        assert!(a5f.weapons[a5f_lh].item.ends_with("long_sword.json"));
+        assert!(a5f.banks_per_unit >= 4, "body + head + rhand + lhand banks");
+
+        // Act V Bash mercenary (class 561, `act5hire2`): single bastard sword (`rhand/bsd`, no off-hand) and full helm (`head/fhm`).
+        let a5b = kinds.iter().find(|k| k.monstats == "act5hire2").unwrap();
+        assert_eq!(
+            super::hands(&kinds, "act5hire2", 3, None, None, None, &mut wants),
+            (Some("bsd".into()), None, None)
+        );
+        assert_eq!(super::super::head_attachment_code(Some(a5b), None).as_deref(), Some("fhm"));
+        let a5b_hd = a5b.attachment_for(super::COMPONENT_HD, Some("fhm")).expect("act5hire2 head/fhm");
+        assert!(a5b.weapons[a5b_hd].item.ends_with("full_helm.json"));
+        let a5b_rh = a5b.attachment_for(super::COMPONENT_RH, Some("bsd")).expect("act5hire2 rhand/bsd");
+        assert!(a5b.weapons[a5b_rh].item.ends_with("bastard_sword.json"));
+        // Server 0xAC part selection can still switch to great helm (`ghm`) or suppress (`nil`).
+        let mut sel = PartSelection { parts: std::array::from_fn(|_| PartChoice::Unlisted) };
+        sel.parts[super::COMPONENT_HD] = PartChoice::Code("ghm".into());
+        assert_eq!(super::super::head_attachment_code(Some(a5b), Some(&sel)).as_deref(), Some("ghm"));
+        let a5b_ghm = a5b.attachment_for(super::COMPONENT_HD, Some("ghm")).expect("act5hire2 head/ghm");
+        assert!(a5b.weapons[a5b_ghm].item.ends_with("great_helm.json"));
+        sel.parts[super::COMPONENT_HD] = PartChoice::Code("nil".into());
+        assert_eq!(a5b.attachment_for(super::COMPONENT_HD, super::super::head_attachment_code(Some(a5b), Some(&sel)).as_deref()), None);
+
+        // Act III Iron Wolf (`act3hire`): long sword + buckler.
+        assert_eq!(
+            super::hands(&kinds, "act3hire", 4, None, None, None, &mut wants),
+            (Some("lsd".into()), None, Some("buc".into()))
+        );
+        // Act I Rogue (`roguehire`): monstats2 lists `sbw,lbw` in `LHv`; rigid attachment loader withholds
+        // skinned bow meshes, so `hands()` never returns an unloaded attachment code.
+        let a1 = kinds.iter().find(|k| k.monstats == "roguehire").unwrap();
+        assert_eq!(
+            super::hands(&kinds, "roguehire", 5, None, None, None, &mut wants),
+            (a1.default_attachments.rh.clone(), a1.default_attachments.lh.clone(), a1.default_attachments.sh.clone())
+        );
+        assert!(wants.is_empty());
     }
 }

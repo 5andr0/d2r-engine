@@ -120,17 +120,18 @@ pub fn kind_mode_flags(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, Strin
     installed_kind_mode_info(read, monstats).map(|(flags, _)| flags)
 }
 
-fn installed_kind_mode_info(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, monstats: &str) -> Option<(u16, Option<String>)> {
-    // follow `monstats.txt` `MonStatsEx` when looking up `monstats2.txt` (e.g. `uberdiablo` -> `diablo`,
-    // `dkmag1..3` -> `doomknight3`, `demonhole` -> `evilhole1`, `maggotegg6` -> `maggotegg1`,
-    // `demonspawner` -> `minionspawner8`, `suicideminion9..11` -> `suicideminion1`).
+fn monstats2_row_id(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, monstats: &str) -> String {
+    // Follow `monstats.txt` `MonStatsEx` when looking up `monstats2.txt`.
     let mut row2_id = monstats.to_owned();
     if let Ok(ms_bytes) = read("data/global/excel/monstats.txt") {
         let ms_text = String::from_utf8_lossy(&ms_bytes);
         let mut ms_lines = ms_text.lines();
         if let Some(ms_hdr) = ms_lines.next() {
-            let hdr: Vec<&str> = ms_hdr.split('\t').collect();
-            if let (Some(id_c), Some(ex_c)) = (hdr.iter().position(|h| *h == "Id"), hdr.iter().position(|h| *h == "MonStatsEx")) {
+            let hdr: Vec<&str> = ms_hdr.split('\t').map(str::trim).collect();
+            if let (Some(id_c), Some(ex_c)) = (
+                hdr.iter().position(|h| h.eq_ignore_ascii_case("Id")),
+                hdr.iter().position(|h| h.eq_ignore_ascii_case("MonStatsEx")),
+            ) {
                 if let Some(ex) = ms_lines
                     .map(|l| l.split('\t').collect::<Vec<_>>())
                     .find(|r| r.get(id_c).is_some_and(|id| id.trim().eq_ignore_ascii_case(monstats)))
@@ -143,6 +144,11 @@ fn installed_kind_mode_info(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, 
             }
         }
     }
+    row2_id
+}
+
+fn installed_kind_mode_info(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>, monstats: &str) -> Option<(u16, Option<String>)> {
+    let row2_id = monstats2_row_id(read, monstats);
     let text = read("data/global/excel/monstats2.txt").ok()?;
     let text = String::from_utf8_lossy(&text);
     let mut lines = text.lines();
@@ -153,6 +159,126 @@ fn installed_kind_mode_info(read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, 
     let flags = cols.iter().enumerate().fold(0u16, |f, (bit, c)| if row.get(*c).is_some_and(|v| v.trim() == "1") { f | 1 << bit } else { f });
     let base_w = header.iter().position(|name| *name == "BaseW").and_then(|i| row.get(i)).map(|value| value.trim().to_owned());
     Some((flags, base_w))
+}
+
+/// Default attachment variants per slot resolved from installed `monstats2.txt` (`HD`/`RH`/`LH`/`SH`
+/// component flags and `HDv`/`RHv`/`LHv`/`SHv` choice-0 codes) intersected with the entity's loaded attachments.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct DefaultAttachments {
+    pub(super) hd: Option<String>,
+    pub(super) rh: Option<String>,
+    pub(super) lh: Option<String>,
+    pub(super) sh: Option<String>,
+}
+
+/// Resolve one attachment slot's default variant from an installed `monstats2.txt` row (`(enabled, code_list)`)
+/// intersected with the entity's declared attachment variants for that slot.
+///
+/// When `monstats2` defines a row for the class:
+/// - an unset component flag suppresses the slot even when a shared entity JSON declares variants for it
+///   (e.g. `act5hire2` shares `act5hire1.json` but has no `LH` component);
+/// - a set flag with a non-empty code list selects choice 0 (`"nil"` draws nothing);
+/// - a set flag with an empty code list falls back to the entity's first declared variant (e.g. `colbarbwhirl`
+///   `HD=1, HDv=""` with `head/lit`).
+/// When no `monstats2` row is available, falls back to the entity's first declared variant.
+fn default_slot_variant(row: Option<(bool, &str)>, entity_variants: &[&str]) -> Option<String> {
+    if entity_variants.is_empty() {
+        return None;
+    }
+    match row {
+        Some((false, _)) => None,
+        Some((true, list)) => {
+            let choices = crate::map_units::component_choices(list);
+            if let Some(first) = choices.first() {
+                if first == "nil" {
+                    None
+                } else {
+                    entity_variants.iter().find(|&&v| v == first.as_str()).map(|&v| v.to_owned())
+                }
+            } else {
+                entity_variants.first().map(|&v| v.to_owned())
+            }
+        }
+        None => entity_variants.first().map(|&v| v.to_owned()),
+    }
+}
+
+fn installed_default_attachments(
+    read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>,
+    monstats: &str,
+    weapons: &[Weapon],
+) -> DefaultAttachments {
+    let variants_of = |slot: usize| -> Vec<&str> {
+        weapons
+            .iter()
+            .filter(|w| w.slot == slot && !w.variant.starts_with("item:"))
+            .map(|w| w.variant.as_str())
+            .collect()
+    };
+    let hd_v = variants_of(COMPONENT_HD);
+    let rh_v = variants_of(COMPONENT_RH);
+    let lh_v = variants_of(COMPONENT_LH);
+    let sh_v = variants_of(COMPONENT_SH);
+    let row2_id = monstats2_row_id(read, monstats);
+    let table_bytes = read("data/global/excel/monstats2.txt").ok();
+    let table_text = table_bytes.as_deref().map(String::from_utf8_lossy);
+    let parsed_row = table_text.as_deref().and_then(|text| {
+        let mut lines = text.lines();
+        let header: Vec<&str> = lines.next()?.split('\t').map(str::trim).collect();
+        let col = |name: &str| header.iter().position(|h| h.eq_ignore_ascii_case(name));
+        let row: Vec<&str> = lines
+            .map(|l| l.split('\t').collect::<Vec<_>>())
+            .find(|r| r.first().is_some_and(|id| id.trim().eq_ignore_ascii_case(&row2_id)))?;
+        let slot_entry = |flag_col: &str, list_col: &str| -> Option<(bool, String)> {
+            let flag = col(flag_col)
+                .and_then(|i| row.get(i))
+                .is_some_and(|v| v.trim() == "1");
+            let list = col(list_col)
+                .and_then(|i| row.get(i))
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default();
+            Some((flag, list))
+        };
+        Some((
+            slot_entry("HD", "HDv")?,
+            slot_entry("RH", "RHv")?,
+            slot_entry("LH", "LHv")?,
+            slot_entry("SH", "SHv")?,
+        ))
+    });
+    let (hd_row, rh_row, lh_row, sh_row) = match parsed_row.as_ref() {
+        Some(((hf, hl), (rf, rl), (lf, ll), (sf, sl))) => (
+            Some((*hf, hl.as_str())),
+            Some((*rf, rl.as_str())),
+            Some((*lf, ll.as_str())),
+            Some((*sf, sl.as_str())),
+        ),
+        None => (None, None, None, None),
+    };
+    DefaultAttachments {
+        hd: default_slot_variant(hd_row, &hd_v),
+        rh: default_slot_variant(rh_row, &rh_v),
+        lh: default_slot_variant(lh_row, &lh_v),
+        sh: default_slot_variant(sh_row, &sh_v),
+    }
+}
+
+/// Resolve the head attachment code of a unit from its `PartSelection` (`0xAC` component choices),
+/// falling back to the kind's installed `monstats2` / entity default when components were not sent
+/// or the class leaves `HDv` unlisted.
+fn head_attachment_code(
+    kind: Option<&KindActors>,
+    parts: Option<&d2r_assets::monster_catalog::parts::PartSelection>,
+) -> Option<String> {
+    use d2r_assets::monster_catalog::parts::PartChoice;
+    if let Some(selection) = parts {
+        match &selection.parts[COMPONENT_HD] {
+            PartChoice::Code(code) => return Some(code.clone()),
+            PartChoice::Blank => return None,
+            PartChoice::Unlisted | PartChoice::OutOfRange { .. } | PartChoice::ActUnknown { .. } => {}
+        }
+    }
+    kind.and_then(|k| k.default_attachments.hd.clone())
 }
 
 /// move sentries / ord24: a kind without any attack clip passes the attack check with the clips of its monstats2
@@ -385,6 +511,8 @@ pub const COW_WEAPON_SOCKET: &str = "R_weapon_attach";
 pub const LEFT_WEAPON_SOCKET: &str = "L_weapon_attach";
 /// kinds: socket bone of a shield attachment without `overrideBoneName` (SOURCE wiki Fallen page, see the module notes).
 pub const SHIELD_SOCKET: &str = "shield_attach";
+/// Monstats2 component slot index of the head (`HD`, `COMPONENT_SLOTS` index 0).
+pub const COMPONENT_HD: usize = 0;
 /// Monstats2 component slot index of the left hand (`LH`, `COMPONENT_SLOTS` index 6).
 pub const COMPONENT_LH: usize = 6;
 /// socket bone of a head/helmet attachment without `overrideBoneName` (SOURCE installed `act5barb1`/`act5hire1`/
@@ -1218,6 +1346,8 @@ struct KindActors {
     layers: Option<Arc<crate::mesh_layers::KindLayers>>,
     /// Loaded attachments (every variant of the slots when seeded, else the forced cow weapon).
     weapons: Vec<Weapon>,
+    /// Class default attachments per slot from installed `monstats2.txt` intersected with `weapons`.
+    default_attachments: DefaultAttachments,
     /// true: each unit draws its own RH / SH components; false: every cow draws `weapons[0]` (D2R_COW_WEAPON).
     weapon_seeded: bool,
     weapon_note: String,
@@ -1946,7 +2076,12 @@ impl KindActors {
         } else if kind.monstats == "valkyrie" {
             wanted.push((COMPONENT_RH, "torso", "lit".into()));
         } else if weapon_seeded {
-            for (slot, part) in [(COMPONENT_RH, "rhand"), (COMPONENT_LH, "lhand"), (COMPONENT_SH, "shield")] {
+            for (slot, part) in [
+                (COMPONENT_HD, "head"),
+                (COMPONENT_RH, "rhand"),
+                (COMPONENT_LH, "lhand"),
+                (COMPONENT_SH, "shield"),
+            ] {
                 for v in part_variants(&entity, part)? {
                     wanted.push((slot, part, v));
                 }
@@ -1980,9 +2115,15 @@ impl KindActors {
             }
         }
         notes.extend(vfx_notes);
+        let default_attachments = installed_default_attachments(read, &kind.monstats, &weapons);
         // Each drawn unit stages one more bank per model of each slot's attachment (the largest item counts).
         let slot_max = |slot: usize| weapons.iter().filter(|w| w.slot == slot).map(|w| w.model_paths.len() as u32).max().unwrap_or(0);
-        let banks_per_unit = 1 + slot_max(COMPONENT_RH) + slot_max(COMPONENT_LH) + slot_max(COMPONENT_SH) + slot_max(COMPONENT_TR);
+        let banks_per_unit = 1
+            + slot_max(COMPONENT_HD)
+            + slot_max(COMPONENT_RH)
+            + slot_max(COMPONENT_LH)
+            + slot_max(COMPONENT_SH)
+            + slot_max(COMPONENT_TR);
         let hair_note = if std::env::var(COW_FUR_ENV).is_ok_and(|v| v == "0") { format!("{COW_FUR_ENV}=0: fur off") } else { String::new() };
         // A kind built without its table columns (on demand: every kind of the connected client) takes
         // its classic token and weapon class from the installed tables (`hover_box::monstats_code`)
@@ -2040,6 +2181,7 @@ impl KindActors {
                 custom_shifts,
                 layers,
                 weapons,
+                default_attachments,
                 weapon_seeded,
                 weapon_note: notes.join("; "),
                 weapon_drawn: BTreeMap::new(),
@@ -2164,7 +2306,7 @@ impl KindActors {
         #[cfg(feature = "map-viewer")] revived: &std::collections::BTreeSet<UnitId>,
         #[cfg(feature = "map-viewer")] ghost_frame: Option<&ghostly::Frame<'_>>,
         #[cfg(feature = "map-viewer")] ghost_targets: &mut Option<Arc<crate::map_ghostly::Targets>>,
-        units: Vec<(UnitId, [f32; 3], f32, UnitMode, f32, Option<String>, Option<String>, Option<String>, Option<u8>)>,
+        units: Vec<(UnitId, [f32; 3], f32, UnitMode, f32, Option<String>, Option<String>, Option<String>, Option<String>, Option<u8>)>,
         ring_full: &mut bool,
         skipped_ring_full: &mut u64,
         posted: Option<HashMap<UnitId, crate::preskin::Done>>,
@@ -2231,7 +2373,7 @@ impl KindActors {
         let trace = crate::world_frame::monster_admission::enabled();
         let trace_hireling = hireling_trace::enabled(&self.monstats);
         let over = crate::map_external_units::with_external_units(|u| u.clips());
-        for (id, pos, facing, mode, t, rh, lh, sh, _ghost_mode) in units {
+        for (id, pos, facing, mode, t, hd, rh, lh, sh, _ghost_mode) in units {
             // Out of the map for this unit's staging (the closure below borrows `self` mutably); put back below.
             let mut cow = self.cows.remove(&id).unwrap_or_default();
             cow.pick_items.clear();
@@ -2295,12 +2437,13 @@ impl KindActors {
             let slots_scratch = *COW_SLOTS_SCRATCH.get_or_init(|| {
                 std::env::var("D2R_COW_SLOTS_SCRATCH").map_or(true, |v| v.trim() != "0")
             });
-            let mut slots_arr = [0usize; 4];
+            let mut slots_arr = [0usize; 5];
             let mut slots_len = 0usize;
             let slots_vec: Vec<usize>;
             let slots: &[usize] = if slots_scratch {
                 let tr_wi = self.attachment_for(COMPONENT_TR, Some(self.body_variant.as_str()));
                 for (slot, code) in [
+                    (COMPONENT_HD, hd.as_deref()),
                     (COMPONENT_RH, rh.as_deref()),
                     (COMPONENT_LH, lh.as_deref()),
                     (COMPONENT_SH, sh.as_deref()),
@@ -2309,12 +2452,11 @@ impl KindActors {
                         slots_arr[slots_len] = wi;
                         slots_len += 1;
                     } else {
-                        let part = if slot == COMPONENT_RH {
-                            "rhand"
-                        } else if slot == COMPONENT_LH {
-                            "lhand"
-                        } else {
-                            "shield"
+                        let part = match slot {
+                            COMPONENT_HD => "head",
+                            COMPONENT_RH => "rhand",
+                            COMPONENT_LH => "lhand",
+                            _ => "shield",
                         };
                         if code.is_some_and(|c| attachment_withheld(part, c)) {
                             self.attachment_withheld += 1;
@@ -2331,6 +2473,7 @@ impl KindActors {
             } else {
                 let body_variant = self.body_variant.clone();
                 slots_vec = [
+                    (COMPONENT_HD, hd.as_deref()),
                     (COMPONENT_RH, rh.as_deref()),
                     (COMPONENT_LH, lh.as_deref()),
                     (COMPONENT_SH, sh.as_deref()),
@@ -2340,12 +2483,11 @@ impl KindActors {
                     .filter_map(|(slot, code)| {
                         let wi = self.attachment_for(slot, code);
                         if wi.is_none() && slot != COMPONENT_TR {
-                            let part = if slot == COMPONENT_RH {
-                                "rhand"
-                            } else if slot == COMPONENT_LH {
-                                "lhand"
-                            } else {
-                                "shield"
+                            let part = match slot {
+                                COMPONENT_HD => "head",
+                                COMPONENT_RH => "rhand",
+                                COMPONENT_LH => "lhand",
+                                _ => "shield",
                             };
                             if code.is_some_and(|c| attachment_withheld(part, c)) {
                                 self.attachment_withheld += 1;
@@ -3310,34 +3452,46 @@ impl Cows {
         self.cold.begin_frame();
         ring.begin_frame(self.frame);
         self.appearance.begin_frame(); // This frame's unit masks
-        type Staged = (UnitId, [f32; 3], f32, UnitMode, f32, Option<String>, Option<String>, Option<String>, Option<u8>);
+        type Staged = (UnitId, [f32; 3], f32, UnitMode, f32, Option<String>, Option<String>, Option<String>, Option<String>, Option<u8>);
         let mut tc = std::time::Instant::now(); // Crowd split (timing only)
         let mut identities = Vec::new();
+        let kinds = &self.kinds;
         let mut units: Vec<(String, u8, Staged)> = crate::map_units::with_units(|r| {
             r.units()
                 .iter()
                 .map(|u| {
                     let k = r.kind(u.kind);
                     identities.push((u.id, if u.live() { u.life_generation } else { u.corpse_death }));
-                    (u.monstats.clone(), 0, (u.id, u.pos, u.facing, u.mode, u.clip_t, u.component_code(k, COMPONENT_RH).map(String::from), u.component_code(k, COMPONENT_LH).map(String::from), u.component_code(k, COMPONENT_SH).map(String::from), None))
+                    let hd = u
+                        .component_code(k, COMPONENT_HD)
+                        .map(String::from)
+                        .or_else(|| kinds.iter().find(|ka| ka.monstats == u.monstats && ka.body_tier == 0).and_then(|ka| ka.default_attachments.hd.clone()));
+                    (u.monstats.clone(), 0, (u.id, u.pos, u.facing, u.mode, u.clip_t, hd, u.component_code(k, COMPONENT_RH).map(String::from), u.component_code(k, COMPONENT_LH).map(String::from), u.component_code(k, COMPONENT_SH).map(String::from), None))
                 })
                 .collect()
         });
         #[cfg(feature = "map-viewer")]
-        units.extend(companions::render_units(|u,k,id| (u.monstats.clone(), companions::raise_skeleton::body_tier(u), (id,u.pos,u.facing,u.mode,u.clip_t,u.component_code(k,COMPONENT_RH).map(String::from),u.component_code(k,COMPONENT_LH).map(String::from),u.component_code(k,COMPONENT_SH).map(String::from),None))));
+        units.extend(companions::render_units(|u,k,id| {
+            let hd = u
+                .component_code(k, COMPONENT_HD)
+                .map(String::from)
+                .or_else(|| kinds.iter().find(|ka| ka.monstats == u.monstats && ka.body_tier == 0).and_then(|ka| ka.default_attachments.hd.clone()));
+            (u.monstats.clone(), companions::raise_skeleton::body_tier(u), (id,u.pos,u.facing,u.mode,u.clip_t,hd,u.component_code(k,COMPONENT_RH).map(String::from),u.component_code(k,COMPONENT_LH).map(String::from),u.component_code(k,COMPONENT_SH).map(String::from),None))
+        }));
         // The externally supplied units (crate::map_external_units), same kinds and shared sets;
         // never in the registry, so no simulation, hold or corpse bookkeeping touches them.
         // The selected appearance (unit mask kept for record, RH / LH / SH codes; appearance).
         // Without parts: the kind's default body and the supplier's own codes, as before.
         let looks = &mut self.appearance;
-        let kinds = &self.kinds; // item 6: the hireling's equipped items (held_item)
         let mut held_wants = Vec::new();
         let (external, supplier_stamp) = crate::map_external_units::with_external_units(|store| {
             let stamp = body_view.as_ref().map(|_| (store.revision(), store.len()));
             let rows = store.render_units(|u, id, facing| {
+                let kind = kinds.iter().find(|k| k.monstats == u.monstats && k.body_tier == 0);
+                let hd = head_attachment_code(kind, u.parts.as_deref());
                 let (rh, lh, sh) = looks.unit(&u.monstats, id, u.parts.as_ref(), u.rh.clone(), u.sh.clone());
                 let (rh, lh, sh) = held_item::hands(kinds, &u.monstats, id, rh, lh, sh, &mut held_wants);
-                (u.monstats.clone(), 0, (id, u.pos, facing, u.mode, u.clip_t, rh, lh, sh, u.ghostly_mode))
+                (u.monstats.clone(), 0, (id, u.pos, facing, u.mode, u.clip_t, hd, rh, lh, sh, u.ghostly_mode))
             });
             (rows, stamp)
         });
@@ -5249,5 +5403,61 @@ mod tests {
             "unexpected monster roster admission failures ({}): {unexpected:?}",
             unexpected.len()
         );
+    }
+
+    #[test]
+    fn default_slot_variant_respects_monstats2_flags_and_choice_zero() {
+        // Shared entity JSON (`act5hire1.json` has rhand=[axe, lsd, bsd], lhand=[axe, lsd], head=[fhm, ghm]).
+        let rh = ["axe", "lsd", "bsd"];
+        let lh = ["axe", "lsd"];
+        let hd = ["fhm", "ghm"];
+
+        // act5hire2: RH=1 RHv="bsd", LH unset -> single bastard sword, no off-hand.
+        assert_eq!(default_slot_variant(Some((true, "bsd")), &rh).as_deref(), Some("bsd"));
+        assert_eq!(default_slot_variant(Some((false, "")), &lh), None);
+        assert_eq!(default_slot_variant(Some((true, "\"fhm,ghm\"")), &hd).as_deref(), Some("fhm"));
+
+        // act5hire1: RH=1 RHv="lsd", LH=1 LHv="lsd" -> dual long swords + full helm.
+        assert_eq!(default_slot_variant(Some((true, "lsd")), &rh).as_deref(), Some("lsd"));
+        assert_eq!(default_slot_variant(Some((true, "lsd")), &lh).as_deref(), Some("lsd"));
+
+        // act2hire: RH=1 RHv="spr,glv", no head attachment on entity -> spear only.
+        assert_eq!(default_slot_variant(Some((true, "\"spr,glv\"")), &["spr", "glv"]).as_deref(), Some("spr"));
+        assert_eq!(default_slot_variant(Some((true, "\"lit,med\"")), &[]), None);
+
+        // nil choice-0 suppresses attachment; set flag with empty list falls back to entity first (`colbarbwhirl`).
+        assert_eq!(default_slot_variant(Some((true, "\"nil,buc\"")), &["buc"]), None);
+        assert_eq!(default_slot_variant(Some((true, "")), &["lit"]).as_deref(), Some("lit"));
+
+        // Missing monstats2 row falls back to entity first variant.
+        assert_eq!(default_slot_variant(None, &rh).as_deref(), Some("axe"));
+    }
+
+    #[test]
+    fn head_attachment_code_respects_part_selection_and_default() {
+        use d2r_assets::monster_catalog::parts::{PartChoice, PartSelection};
+        let mut selection = PartSelection {
+            parts: std::array::from_fn(|_| PartChoice::Unlisted),
+        };
+        let resolve_with = |default_hd: Option<&str>, parts: Option<&PartSelection>| {
+            if let Some(sel) = parts {
+                match &sel.parts[COMPONENT_HD] {
+                    PartChoice::Code(code) => return Some(code.clone()),
+                    PartChoice::Blank => return None,
+                    PartChoice::Unlisted | PartChoice::OutOfRange { .. } | PartChoice::ActUnknown { .. } => {}
+                }
+            }
+            default_hd.map(str::to_owned)
+        };
+        assert_eq!(head_attachment_code(None, None), None);
+        assert_eq!(resolve_with(Some("fhm"), None).as_deref(), Some("fhm"));
+        selection.parts[COMPONENT_HD] = PartChoice::Code("ghm".into());
+        assert_eq!(head_attachment_code(None, Some(&selection)).as_deref(), Some("ghm"));
+        selection.parts[COMPONENT_HD] = PartChoice::Code("nil".into());
+        assert_eq!(head_attachment_code(None, Some(&selection)).as_deref(), Some("nil"));
+        selection.parts[COMPONENT_HD] = PartChoice::Blank;
+        assert_eq!(resolve_with(Some("fhm"), Some(&selection)), None);
+        selection.parts[COMPONENT_HD] = PartChoice::Unlisted;
+        assert_eq!(resolve_with(Some("lit"), Some(&selection)).as_deref(), Some("lit"));
     }
 }
