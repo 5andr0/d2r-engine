@@ -153,6 +153,9 @@ impl ChroniclePanel {
             tree::draw_static(ui, b.panel.get(name)?, offset);
         }
         if tree::button(ui, SCOPE, b.panel.get("CloseButton")?, offset, true) {
+            if ui.st.open_dropdown == Some(id(&[SCOPE, "FilterRules"])) {
+                ui.st.open_dropdown = None;
+            }
             self.close();
             return None;
         }
@@ -192,6 +195,9 @@ impl ChroniclePanel {
         }
         if tree::toggle(ui, SCOPE, list.get("RewardsButton")?, offset, was_open, true) {
             c.rewards = !was_open;
+            if ui.st.open_dropdown == Some(id(&[SCOPE, "FilterRules"])) {
+                ui.st.open_dropdown = None;
+            }
         }
         let key = if was_open {
             "@CloseRewardsButton"
@@ -1014,8 +1020,12 @@ mod tests {
         assert_eq!(p.controls.filter.kind, Kind::Runeword);
         frame(&mut p, 640., 800., 0);
         assert!(p.controls.rewards);
+        // Opening FilterRules then toggling Rewards must dismiss the dropdown cleanly.
+        frame(&mut p, 1525., 215., 0);
+        assert_eq!(state.open_dropdown, Some(id(&[SCOPE, "FilterRules"])));
         frame(&mut p, 865., 800., 0);
         assert!(!p.controls.rewards);
+        assert_eq!(state.open_dropdown, None);
     }
 
     #[test]

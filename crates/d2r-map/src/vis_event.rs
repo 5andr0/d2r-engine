@@ -166,6 +166,7 @@ impl VisEventState {
     pub fn step(&mut self, map: &VisEventMap, dt: f32) -> Option<(VisEvent, f32)> {
         let slot = self.slot.as_mut()?;
         let def = map.events.get(&slot.event)?;
+        let dt = if dt.is_finite() { dt.max(0.) } else { 0. };
         slot.remaining = (slot.remaining - dt).max(0.);
         if slot.remaining <= 0. {
             if slot.active {

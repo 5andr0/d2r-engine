@@ -81,6 +81,20 @@ fn stop_during_fade_in_and_restart_use_the_remaining_time() {
 }
 
 #[test]
+fn non_positive_or_non_finite_dt_never_rewinds_a_desecrated_fade() {
+    let m = map();
+    let mut s = VisEventState::default();
+    assert!(s.start(&m, VisEvent::Desecrated, false));
+    close(s.step(&m, 1.0).unwrap().1, 0.25);
+    close(s.step(&m, -5.0).unwrap().1, 0.25);
+    close(s.step(&m, f32::NAN).unwrap().1, 0.25);
+    close(s.step(&m, f32::INFINITY).unwrap().1, 0.25);
+    assert!(s.stop(&m, VisEvent::Desecrated, true));
+    assert_eq!(s.step(&m, -1.0), None);
+    assert_eq!(s.slot, None);
+}
+
+#[test]
 fn full_weight_event_replaces_the_time_of_day_contexts() {
     let mut ctx = vec![];
     push_context(&mut ctx, "night", 1.0, false);

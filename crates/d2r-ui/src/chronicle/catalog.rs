@@ -41,6 +41,8 @@ pub fn source_name(id: u16) -> Option<String> {
                 "ui",
                 "item-names",
                 "item-modifiers",
+                "shrines",
+                "skills",
             ] {
                 let path = format!("data/local/lng/strings/{table}.json");
                 if let Ok(rows) = translations(files, &path) {
@@ -415,6 +417,9 @@ mod tests {
         assert_eq!(phoenix.tooltip.first().unwrap().0, "'VexVexLoJah'");
         assert_eq!(source_name(3060).as_deref(), Some("Diablo"));
         assert_eq!(source_name(27774).as_deref(), Some("???"));
+        assert_eq!(source_name(3255).as_deref(), Some("Shrine"));
+        assert_eq!(source_name(3125).as_deref(), Some("Clay Golem"));
+        assert_eq!(source_name(0), None);
         assert_eq!(source_name(u16::MAX), None);
     }
 }

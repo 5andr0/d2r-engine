@@ -204,6 +204,8 @@ impl Tables<'_> {
         let mut enhanced = Roll::default();
         let mut flat = Roll::default();
         let mut ease = 0;
+        let mut ethereal = false;
+        let mut sockets: Option<Roll> = None;
         let [code, param, min, max] = if base.is_some() {
             ["prop", "par", "min", "max"]
         } else {
@@ -212,9 +214,32 @@ impl Tables<'_> {
         for slot in 1..=12 {
             let get = |key: &str| field(row, &format!("{key}{slot}"));
             let Some(prop) = self.properties.get(get(code)) else { continue };
+            let function = field(prop, "func1");
+            if function == "23" {
+                ethereal = true;
+                continue;
+            }
             let stat = field(prop, "stat1");
-            let roll = get(min).parse::<i32>().ok().zip(get(max).parse::<i32>().ok())
+            let parsed = get(min).parse::<i32>().ok().zip(get(max).parse::<i32>().ok())
                 .map(|(lo, hi)| Roll(i64::from(lo), i64::from(hi)));
+            let roll = parsed.or_else(|| match function {
+                "14" | "17" => get(param).parse::<i32>().ok().map(|v| Roll(i64::from(v), i64::from(v))),
+                "20" => Some(Roll(1, 1)),
+                _ => None,
+            });
+            if function == "14" {
+                if let Some(mut roll) = roll.filter(|r| r.0 > 0 && r.0 <= r.1) {
+                    if let Some(max_sockets) = base
+                        .and_then(|b| field(b, "gemsockets").parse::<i64>().ok())
+                        .filter(|&cap| cap > 0)
+                    {
+                        roll.0 = roll.0.min(max_sockets);
+                        roll.1 = roll.1.min(max_sockets);
+                    }
+                    sockets = Some(roll);
+                }
+                continue;
+            }
             if weapon { damage.include(prop, roll); }
             let Some(roll) = roll else { continue };
             match stat {
@@ -267,6 +292,18 @@ impl Tables<'_> {
         }
         mods.sort_by_key(|(priority, _)| std::cmp::Reverse(*priority));
         out.extend(mods.into_iter().map(|(_, text)| (text, 3)));
+        let footer = match (ethereal, sockets) {
+            (true, Some(sock)) => self
+                .strings
+                .get("strItemModEtherealSocketed")
+                .and_then(|t| self.scalar(t, sock)),
+            (true, None) => self.strings.get("strethereal").cloned(),
+            (false, Some(sock)) => self.strings.get("Socketable").and_then(|t| self.scalar(t, sock)),
+            (false, None) => None,
+        };
+        if let Some(line) = footer {
+            out.push((line, 3));
+        }
         out
     }
 
@@ -277,6 +314,7 @@ impl Tables<'_> {
             "5" => "mindamage",
             "6" => "maxdamage",
             "7" => "item_mindamage_percent",
+            "20" => "item_indesctructible",
             _ => field(prop, "stat1"),
         };
         let row = self.stats.get(stat)?;
@@ -312,6 +350,30 @@ impl Tables<'_> {
             ("11", "15") if hi > 0 => sprintf(template()?, &[Int(lo), Int(hi), Str(name()?)])?,
             ("19", "24") if hi > 0 && lo > 0 => {
                 sprintf(template()?, &[Int(hi), Str(name()?), Int(lo), Int(lo)])?
+            }
+            (_, "5") => self.scalar(template()?, Roll(lo * 100 / 128, hi * 100 / 128))?,
+            (_, "11") if lo == hi && lo > 0 => {
+                if lo < 100 {
+                    let secs = 100 / lo;
+                    let tmpl = self.strings.get("ModStre9u").map(String::as_str).or_else(template)?;
+                    sprintf(tmpl, &[Int(1), Int(secs)])
+                        .or_else(|| format_value(tmpl, secs.try_into().ok()?))?
+                } else {
+                    let per_sec = lo / 100;
+                    let tmpl = template()?;
+                    sprintf(tmpl, &[Int(per_sec), Int(1)])
+                        .or_else(|| format_value(tmpl, per_sec.try_into().ok()?))?
+                }
+            }
+            (_, "12") if lo == hi && lo > 0 => {
+                let tmpl = template()?;
+                if tmpl.contains('%') {
+                    format_value(tmpl, lo.try_into().ok()?)?
+                } else if lo > 1 {
+                    format!("{tmpl} +{lo}")
+                } else {
+                    tmpl.to_owned()
+                }
             }
             (_, "13") => {
                 let class = self.names.class(field(prop, "val1").parse().ok()?)?;
@@ -460,5 +522,22 @@ mod tests {
         for kind in [Kind::Set, Kind::Runeword] {
             assert!(previews.iter().any(|(key, lines)| key.kind == kind && lines.iter().any(|(_, color)| *color == 3)));
         }
+        let has_line = |id, expected: &str| {
+            previews[&Key { kind: Kind::Unique, id }]
+                .iter()
+                .any(|(line, color)| *color == 3 && line == expected)
+        };
+        assert!(has_line(253, "Indestructible"), "Stormshield");
+        assert!(has_line(217, "Repairs 1 durability in 5 seconds"), "Skullder's Ire");
+        assert!(has_line(281, "Replenishes quantity"), "Titan's Revenge");
+        assert!(has_line(13, "Hit Causes Monster to Flee +50%"), "Ume's Lament");
+        assert!(has_line(87, "Freezes target"), "Iceblink");
+        assert!(has_line(198, "Freezes target +3"), "Buriza-Do Kyanon");
+        assert!(has_line(1, "Hit Blinds Target"), "Deathspade");
+        assert!(has_line(3, "Hit Blinds Target +2"), "Mindrend");
+        assert!(has_line(157, "Socketed (2)"), "Blade of Ali Baba");
+        assert!(has_line(371, "Socketed (ÿcU(1-2)ÿc3)"), "Heaven's Light");
+        assert!(has_line(298, "Socketed (ÿcU(1-3)ÿc3)"), "Tomb Reaver");
+        assert!(has_line(324, "Ethereal (Cannot be Repaired)"), "Ethereal Edge");
     }
 }

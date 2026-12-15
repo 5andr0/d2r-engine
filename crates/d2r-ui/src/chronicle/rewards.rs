@@ -62,6 +62,15 @@ fn bounds(ui: &Ui<'_>, parent: Rect, fields: &Value) -> Rect {
     )
 }
 
+fn title_bounds(ui: &Ui<'_>, parent: Rect, fields: &Value) -> Rect {
+    let mut r = bounds(ui, parent, fields);
+    // An x-centered anchor with a fixed box centers the box on the anchor line.
+    if jsonc::xy_of(fields.get("anchor"))[0] == 0.5 && r.w > 0. {
+        r.x -= r.w * 0.5;
+    }
+    r
+}
+
 fn image(ui: &mut Ui<'_>, parent: Rect, fields: &Value) -> Rect {
     let r = bounds(ui, parent, fields);
     ui.image(filename(fields), 0, [r.x, r.y], [1.; 4])
@@ -99,7 +108,7 @@ pub(super) fn draw(
     let bg = ui.image(filename(&fields("RewardsBg")), 0, origin.map(|v| ui.px(v)), [1.; 4]);
     let title = fields("TitleText");
     let title_text = assets.text(title["text"].as_str().unwrap_or_default());
-    ui.text(&title_text, &style::style_of(&title["style"]), bounds(ui, bg, &title));
+    ui.text(&title_text, &style::style_of(&title["style"]), title_bounds(ui, bg, &title));
     // Both rows fit the scroll view. Only the track is visible.
     image(ui, bg, &fields("RewardScrollBarBackground"));
     let view = bounds(ui, bg, &fields("RewardScrollView"));
@@ -171,6 +180,19 @@ mod tests {
     use crate::draw::Tex;
     use crate::text::Fonts;
     use crate::ui::{Input, UiState};
+
+    #[test]
+    fn centered_rewards_title_aligns_to_panel_center() {
+        let assets = Assets::load(Box::new(GameReader::new().expect("installed files"))).unwrap();
+        let mut fonts = Fonts::new(&assets).unwrap();
+        let mut state = UiState::default();
+        let input = Input::default();
+        let ui = Ui::new(&assets, &mut fonts, &input, &mut state, 1920, 1080);
+        let bg = Rect::new(100., 60., 400., 800.);
+        let title = assets.fields(LAYOUT, "TitleText");
+        let rect = title_bounds(&ui, bg, &title);
+        assert_eq!(rect.x + rect.w * 0.5, bg.x + bg.w * 0.5);
+    }
 
     #[test]
     fn tooltips_share_table_center_but_follow_the_hovered_row() {
