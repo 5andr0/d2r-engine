@@ -1311,6 +1311,12 @@ struct Cow {
     awaits_skin4: bool,
     /// mesh_layers: the unit's mesh layer state from its clips' timeline events.
     layers: crate::mesh_layers::UnitLayers,
+    /// True when the last uploaded GPU pose came from the presentation ragdoll/recoil physics solver.
+    physics_driven: bool,
+    /// True when the sleeping ragdoll's settled pose has already been uploaded to GPU buffers.
+    physics_sleeping_uploaded: bool,
+    /// Previous frame's GetHit flag so newly entered hit-recovery frames trigger recoil once.
+    physics_was_gethit: bool,
 }
 
 /// One drawn kind: its shared actor set and attachments, and its units' per-unit state.
@@ -2651,6 +2657,122 @@ impl KindActors {
                         cow.pose_skin = None;
                     }
                 }
+                if let Some(g) = &cow.gpu {
+                    if crate::ragdoll::is_enabled() {
+                        let is_dying = matches!(requested_mode, UnitMode::Death | UnitMode::Dead);
+                        if is_dying {
+                            let skip_upload = cow.physics_driven
+                                && cow.physics_sleeping_uploaded
+                                && crate::ragdoll::with_global_world(|pw| {
+                                    pw.ragdoll(id).is_some_and(|r| r.is_sleeping())
+                                });
+                            if !skip_upload {
+                                let init_pose = match staged_pose.take() {
+                                    Some(p) => p,
+                                    None => pose_now(&self.set)?,
+                                };
+                                let (ragdoll_pose, is_sleeping) = crate::ragdoll::with_global_world_mut(|pw| {
+                                    let p = pw.sample_death_ragdoll(
+                                        id,
+                                        self.set.skeleton(),
+                                        &init_pose,
+                                        &world,
+                                        pos,
+                                        facing,
+                                    );
+                                    let slp = pw.ragdoll(id).is_some_and(|r| r.is_sleeping());
+                                    (p, slp)
+                                });
+                                if g.is_skin4() {
+                                    g.write_palettes(up, &self.set, &ragdoll_pose.skin)?;
+                                } else {
+                                    let mut raw = Vec::new();
+                                    self.set.skin_from_matrices(&ragdoll_pose.skin, &mut raw)?;
+                                    g.write_vertices_via(up, &raw)?;
+                                }
+                                staged_pose = Some(ragdoll_pose);
+                                cow.skinned = None;
+                                cow.pose_world = None;
+                                cow.pose_skin = None;
+                                cow.physics_driven = true;
+                                cow.physics_sleeping_uploaded = is_sleeping;
+                            }
+                        } else {
+                            cow.physics_sleeping_uploaded = false;
+                            let in_gethit = requested_mode == UnitMode::GetHit;
+                            if in_gethit && !cow.physics_was_gethit {
+                                crate::ragdoll::with_global_world_mut(|pw| {
+                                    if !pw.has_active_recoil(id) {
+                                        pw.record_unit_hit(id, pos, facing, None, 0.9);
+                                    }
+                                });
+                            }
+                            cow.physics_was_gethit = in_gethit;
+                            let has_recoil = crate::ragdoll::with_global_world_mut(|pw| {
+                                if cow.physics_driven {
+                                    pw.remove_ragdoll(id);
+                                }
+                                pw.has_active_recoil(id)
+                            });
+                            if has_recoil {
+                                let base_pose = match staged_pose.take() {
+                                    Some(p) => p,
+                                    None => pose_now(&self.set)?,
+                                };
+                                let recoiled = crate::ragdoll::with_global_world(|pw| {
+                                    pw.sample_living_recoil(id, self.set.skeleton(), &base_pose, &world)
+                                });
+                                if let Some(rp) = recoiled {
+                                    if g.is_skin4() {
+                                        g.write_palettes(up, &self.set, &rp.skin)?;
+                                    } else {
+                                        let mut raw = Vec::new();
+                                        self.set.skin_from_matrices(&rp.skin, &mut raw)?;
+                                        g.write_vertices_via(up, &raw)?;
+                                    }
+                                    staged_pose = Some(rp);
+                                    cow.skinned = None;
+                                    cow.pose_world = None;
+                                    cow.pose_skin = None;
+                                    cow.physics_driven = true;
+                                } else {
+                                    staged_pose = Some(base_pose);
+                                }
+                            } else if cow.physics_driven {
+                                cow.physics_driven = false;
+                                let normal_pose = pose_now(&self.set)?;
+                                if g.is_skin4() {
+                                    g.write_palettes(up, &self.set, &normal_pose.skin)?;
+                                } else {
+                                    let mut raw = Vec::new();
+                                    self.set.skin_from_matrices(&normal_pose.skin, &mut raw)?;
+                                    g.write_vertices_via(up, &raw)?;
+                                }
+                                staged_pose = Some(normal_pose);
+                                cow.skinned = Some((clip, t.to_bits()));
+                                cow.pose_world = None;
+                                cow.pose_skin = None;
+                            }
+                        }
+                    } else if cow.physics_driven {
+                        // Physics was just toggled off: immediately restore the animated pose.
+                        cow.physics_driven = false;
+                        cow.physics_sleeping_uploaded = false;
+                        cow.physics_was_gethit = false;
+                        let normal_pose = pose_now(&self.set)?;
+                        if g.is_skin4() {
+                            g.write_palettes(up, &self.set, &normal_pose.skin)?;
+                        } else {
+                            let mut raw = Vec::new();
+                            self.set.skin_from_matrices(&normal_pose.skin, &mut raw)?;
+                            g.write_vertices_via(up, &raw)?;
+                        }
+                        staged_pose = Some(normal_pose);
+                        cow.skinned = Some((clip, t.to_bits()));
+                        cow.pose_world = None;
+                        cow.pose_skin = None;
+                    }
+                }
                 tc = crate::crowd::add(crate::crowd::Part::Pose, tc); // Crowd split (timing only)
                 let fur = self.hair_note.is_empty() && !self.set.hair.is_empty();
                 let monfx = crate::map_monfx_bones::wants(&self.monstats); // Clip effect bones need the pose worlds
@@ -2933,7 +3055,8 @@ impl KindActors {
                             sample.staged(renderer_frame, &self.monstats, id);
                         }
                         if let Some(inventory) = inventory.as_deref_mut()
-                            && cow.skinned.is_some()
+                            && (cow.skinned.is_some() || cow.physics_driven)
+                            && !crate::ragdoll::is_corpse_airborne(id)
                             && let Some(key) = crate::map_external_units::external_key(id)
                             && let Some((uid, generation)) = crate::world_frame::server_unit(key)
                         {

@@ -1782,6 +1782,15 @@ impl ActorSet {
     pub fn skin_into(&self, clip: &str, seconds: f32, out: &mut Vec<Vec<u8>>) -> Result<()> {
         self.skin_into_with(clip, seconds, out, skin_threads())
     }
+    /// CPU-skin every drawn mesh from an explicit skin matrix palette into `out` (one raw20 buffer per mesh).
+    pub fn skin_from_matrices(&self, skin: &[d2r_animation::Matrix], out: &mut Vec<Vec<u8>>) -> Result<()> {
+        out.resize_with(self.meshes.len(), Vec::new);
+        let mut posed = Vec::new();
+        for (m, raw20) in self.meshes.iter().zip(out.iter_mut()) {
+            let _ = skin_mesh(m, skin, &mut posed, raw20)?;
+        }
+        Ok(())
+    }
     fn skin_into_with(&self, clip: &str, seconds: f32, out: &mut Vec<Vec<u8>>, threads: usize) -> Result<()> {
         skin_parts_into(&self.skeleton, &self.meshes, self.clips_now(), &PoseKey::plain(clip, seconds), out, threads)?; // Clips_now
         Ok(())
@@ -2713,6 +2722,10 @@ impl ModelInstances {
     /// Material groups and final vertex rows used by a particular instance model.
     pub fn drawable_meshes(&self, index: usize) -> &[ActorMesh] {
         &self.models[index].pose.meshes
+    }
+    /// Source asset path of a loaded model by index (used for presentation prop classification).
+    pub fn model_path(&self, index: usize) -> Option<&str> {
+        self.models.get(index).map(|m| m.path.as_str())
     }
     /// CPU bounds of a particular mode must exclude meshes loaded only for other modes.
     pub fn drawable_meshes_on_layers(&self, index: usize, layers: u32) -> impl Iterator<Item = &ActorMesh> {

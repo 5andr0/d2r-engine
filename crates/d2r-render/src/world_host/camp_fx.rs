@@ -1402,6 +1402,28 @@ impl CampModels {
             2 => cull_idx.iter().copied().enumerate().map(&mut mask_of).collect(),
             _ => (0..self.owners.len()).enumerate().map(mask_of).collect(),
         };
+        let physics_worlds: Option<Vec<(usize, [f32; 16])>> = if crate::ragdoll::is_enabled() {
+            let mut perturbed = Vec::with_capacity(worlds.len());
+            crate::ragdoll::with_global_world_mut(|pw| {
+                for (entry_i, &(model_idx, mat)) in worlds.iter().enumerate() {
+                    let orig_j = match mask_src {
+                        1 => self.vis_idx_scratch.get(entry_i).copied().unwrap_or(entry_i),
+                        2 => cull_idx.get(entry_i).copied().unwrap_or(entry_i),
+                        _ => entry_i,
+                    };
+                    let owner = self.owners.get(orig_j).copied().unwrap_or(orig_j);
+                    let is_animated = self.animated_parts.get(orig_j).is_some_and(Option::is_some);
+                    let path = self.models.model_path(model_idx).unwrap_or("");
+                    let prop_id = ((owner as u64) << 16) ^ (orig_j as u64);
+                    let next_mat = pw.sample_prop_world(prop_id, path, is_animated, &mat);
+                    perturbed.push((model_idx, next_mat));
+                }
+            });
+            Some(perturbed)
+        } else {
+            None
+        };
+        let stage_worlds = physics_worlds.as_deref().unwrap_or(worlds);
         let stage_res = if own_ring_on() {
             if self.ring.is_none() {
                 let windows = (self.worlds.len() as u32).max(1);
@@ -1412,7 +1434,7 @@ impl CampModels {
             ring.begin_frame(frame);
             let models = &mut self.models;
             let res = crate::object_pick::actors::door_anim::with_layer_masks(masks, || crate::object_pick::actors::door_anim::with_highlight(entry_highlights, || {
-                models.stage_terrain(device, queue, pipeline, ring, bank, windows, terrain, worlds)
+                models.stage_terrain(device, queue, pipeline, ring, bank, windows, terrain, stage_worlds)
             })); // clientportal HOOK + drharro Batch 24
             if res.is_ok() {
                 ring.flush(queue);
@@ -1421,7 +1443,7 @@ impl CampModels {
         } else {
             let models = &mut self.models;
             crate::object_pick::actors::door_anim::with_layer_masks(masks, || crate::object_pick::actors::door_anim::with_highlight(entry_highlights, || {
-                models.stage_terrain(device, queue, pipeline, shared, bank, windows, terrain, worlds)
+                models.stage_terrain(device, queue, pipeline, shared, bank, windows, terrain, stage_worlds)
             })) // clientportal HOOK + drharro Batch 24
         };
         // Keep the staged subset with its owners. `ModelInstances::drawn_last_frame`

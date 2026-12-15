@@ -1007,6 +1007,7 @@ impl WorldScene {
         let mut lap = |name: &str, laps: &mut Vec<String>| laps.push(format!("{name} {:.2} s", t.elapsed().as_secs_f64()));
         self.scene.stop_worker_ingress();
         crate::map_external_units::with_external_units(|u| u.clear());
+        crate::ragdoll::reset_global();
         let shut = self.src.take().map_or(Ok(()), |s| s.shutdown().map_err(|e| e.to_string()));
         let workers = self.scene.finish_workers_with(|| lap("producers stopped", &mut laps));
         lap("drain", &mut laps);
@@ -1362,6 +1363,9 @@ impl WorldFrameHost for WorldScene {
         for command in &mut commands {
             if matches!(command, WorldUnitCommand::Reset) {
                 self.warlock_draw.clear_openings(&mut self.scene);
+                if crate::ragdoll::is_enabled() {
+                    crate::ragdoll::reset_global();
+                }
             }
             self.warlock_targets.observe(command, warlock::drawn_target);
             if let WorldUnitCommand::Spawn(unit) | WorldUnitCommand::Update(unit) = command {
@@ -1375,8 +1379,13 @@ impl WorldFrameHost for WorldScene {
         // death_fx selector and programs; drawn by `Scene::frame` -> `death_effects_frame`).
         for h in &feed.hits {
             let y = self.src.as_ref().and_then(|s| s.floor.unit_height(h.ground_xz[0], h.ground_xz[1])).unwrap_or(0.);
-            let queued = crate::map_cows::companions::death_fx::queue_at(h.hit_class, crate::unit_ray::feet(h.ground_xz, y), h.facing.unwrap_or(0.), &h.monstats);
+            let feet = crate::unit_ray::feet(h.ground_xz, y);
+            let queued = crate::map_cows::companions::death_fx::queue_at(h.hit_class, feet, h.facing.unwrap_or(0.), &h.monstats);
             enchant::hit(h.key); // The damaged column of the unit's umods (lightning enchanted)
+            if crate::ragdoll::is_enabled() {
+                let unit_id = h.key | crate::map_external_units::EXTERNAL_BIT;
+                crate::ragdoll::record_global_unit_hit(unit_id, feet, h.facing.unwrap_or(0.), None, 1.0);
+            }
             // The first 40 per process, for the live cast runs.
             static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
@@ -1749,6 +1758,36 @@ impl WorldFrameHost for WorldScene {
             crate::map_external_units::with_external_units(|store| {
                 ambient_critters.frame(*focus, dt, &|x, z| floor.unit_height(x, z), &critter_walkable, cows_mut, store);
             });
+            if crate::ragdoll::is_enabled() {
+                let hero_pos = if let Some(h) = *local_hero {
+                    let hy = floor.unit_height(h.ground_hd[0], h.ground_hd[1]).unwrap_or(anchor[1]);
+                    crate::unit_ray::feet(h.ground_hd, hy)
+                } else {
+                    anchor
+                };
+                crate::ragdoll::with_global_world_mut(|pw| {
+                    pw.update_hero_motion(hero_pos, dt);
+                    if let Some(h) = *local_hero {
+                        pw.update_caster_position(h.player, hero_pos);
+                    }
+                    for p in others.iter() {
+                        let py = floor.unit_height(p.ground_hd[0], p.ground_hd[1]).unwrap_or(hero_pos[1]);
+                        let ppos = crate::unit_ray::feet(p.ground_hd, py);
+                        pw.update_caster_position(p.id, ppos);
+                        if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
+                            let tgt_xz = target_hd.unwrap_or(p.ground_hd);
+                            let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
+                            let tpos = crate::unit_ray::feet(tgt_xz, ty);
+                            pw.emit_peer_skill_cast(p.id, serial, skill, ppos, tpos);
+                        }
+                    }
+                    let terrain = crate::ragdoll::ClosureTerrain {
+                        height_fn: |x, z| floor.unit_height(x, z).unwrap_or(hero_pos[1]),
+                        walkable_fn: |x, z| critter_walkable(x, z),
+                    };
+                    pw.step(dt, &terrain);
+                });
+            }
             // The item-granted state overlays (full-set glow, Trang-Oul cast) on the drawn players: the
             // shaped form units just written, the others actors, the set_player hero. D2R_CLIENT_ITEMSTATE=0 off.
             let players = crate::shapeshift::player_states();
@@ -2326,6 +2365,19 @@ impl WorldFrameHost for WorldScene {
         let target_xz = act_to_plan_hd(cast.target_xz, self.plan_origin_tiles);
         // A hero drawn by the other player path plays the skill's clip of its weapon family.
         let floor = |x: f32, z: f32| self.terrain_frame.unit_ground(x, z);
+        if crate::ragdoll::is_enabled() {
+            let caster_xz = self.local_hero.map(|h| h.ground_hd).unwrap_or(self.focus);
+            let cy = floor(caster_xz[0], caster_xz[1]).unwrap_or(0.0);
+            let ty = floor(target_xz[0], target_xz[1]).unwrap_or(cy);
+            let caster_pos = crate::unit_ray::feet(caster_xz, cy);
+            let target_pos = crate::unit_ray::feet(target_xz, ty);
+            crate::ragdoll::emit_global_skill_cast(
+                cast.skill,
+                caster_pos,
+                target_pos,
+                self.local_hero.map(|h| h.player),
+            );
+        }
         // When the local hero is drawn in a shape-shifted form (shapeshift removed it from others),
         // play the form's attack/cast clip via shapeshift and attach its cast effects (Shock Wave 243, Armageddon
         // 249, Werewolf/Werebear revert undo overlays, etc.) via other_casts::local_shaped.

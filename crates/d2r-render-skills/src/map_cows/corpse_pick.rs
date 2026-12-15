@@ -21,6 +21,9 @@ impl Cows {
         size: [f32; 2],
     ) -> Option<CorpseHandle> {
         self.pick_displayed(vp, pixel, size, BodyPick::Corpse, |id| {
+            if crate::ragdoll::is_corpse_airborne(id) {
+                return None;
+            }
             drawn_handle(skill, id)
         })
     }
@@ -37,6 +40,9 @@ impl Cows {
     /// Select the foremost living monster or settled corpse independently of the current skill.
     pub fn monster_title_at(&self, vp: &M4, pixel: [i32; 2], size: [f32; 2]) -> Option<(u64, u64)> {
         self.pick_displayed(vp, pixel, size, BodyPick::MonsterTitle, |id| {
+            if crate::ragdoll::is_corpse_airborne(id) {
+                return None;
+            }
             Some((id, crate::corpse::displayed_identity(id)?))
         })
     }
@@ -59,8 +65,19 @@ impl Cows {
     /// selection flags, lifecycle and object priority to these hits.
     pub fn external_hits(&self, vp: &M4, pixel: [i32; 2], size: [f32; 2]) -> Vec<u64> {
         let mut keys = Vec::new();
-        self.pick_displayed_with(vp, pixel, size, BodyPick::External,
-            crate::map_external_units::external_key, |key| keys.push(key));
+        self.pick_displayed_with(
+            vp,
+            pixel,
+            size,
+            BodyPick::External,
+            |id| {
+                if crate::ragdoll::is_corpse_airborne(id) {
+                    return None;
+                }
+                crate::map_external_units::external_key(id)
+            },
+            |key| keys.push(key),
+        );
         keys
     }
 

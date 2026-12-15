@@ -59,6 +59,7 @@ pub mod map_player;
 pub mod locomotion;
 pub mod heading64; // The 64-step drawn facing
 pub mod equipment_layer;
+pub mod ragdoll;
 pub mod spell_pose;
 #[cfg(feature = "map-particles")]
 pub mod map_particles {
