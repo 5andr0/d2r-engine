@@ -2861,4 +2861,113 @@ mod tests {
         assert_eq!(fill_format("100% %0", &["x"]).as_deref(), Some("100% x"));
         assert_eq!(fill_format("%0 %3", &["x"]), None);
     }
+
+    #[test]
+    fn warlock_grimoire_dagger_and_sunder_charm_icons_resolve() {
+        let mut f = fixture();
+        f.files.insert(
+            WEAPONS,
+            "name\ttype\ttype2\tcode\tnamestr\tnormcode\tubercode\tultracode\tinvwidth\tinvheight\tinvfile\tuniqueinvfile\tsetinvfile\n\
+             Dagger\tknif\t\tdgr\tdgr\tdgr\t9dg\t7dg\t1\t2\tinvdgr\t\t\n"
+                .to_string(),
+        );
+        f.files.insert(
+            ARMOR,
+            "name\ttype\ttype2\tcode\tnamestr\tnormcode\tubercode\tultracode\tinvwidth\tinvheight\tinvfile\tuniqueinvfile\tsetinvfile\n\
+             Old Book\tgrim\t\twa1\twa1\twa1\twa6\twab\t2\t2\tinvbbb\t\t\n\
+             Blasphemous Grimoire\tgrim\t\twaf\twaf\twa5\twaa\twaf\t2\t2\tinvbbb\t\t\n"
+                .to_string(),
+        );
+        f.files.insert(
+            MISC,
+            "type\tname\tcode\tnamestr\tinvwidth\tinvheight\tinvfile\tuniqueinvfile\tsetinvfile\n\
+             lcha\tGrand Charm\tcm3\tcm3\t1\t3\tinvch7\t\t\n\
+             lcha\tRenewed Sunder\tcs2\tcs2\t1\t3\tinvch7\t\t\n"
+                .to_string(),
+        );
+        f.files.insert(
+            ITEMTYPES,
+            "Code\tEquiv1\tEquiv2\tVarInvGfx\tInvGfx1\tInvGfx2\tInvGfx3\n\
+             knif\tweap\t\t0\t\t\t\n\
+             grim\tarmo\t\t0\t\t\t\n\
+             lcha\tchar\t\t3\tinvch7\tinvch8\tinvch9\n"
+                .to_string(),
+        );
+        f.files.insert(
+            UNIQUEITEMS,
+            "index\t*ID\tcode\tinvfile\n\
+             Ars Al'Diablolos\t408\twaf\tinvbbb\n\
+             PreCrafted Cold Rupture\t426\tcm3\t\n\
+             Crafted Cold Rupture\t427\tcs2\t\n"
+                .to_string(),
+        );
+        f.files.insert(
+            ITEMS_JSON,
+            r#"[
+                {"dgr": {"asset": "knife/dagger"}},
+                {"wa1": {"asset": "grimoires/oldbook"}},
+                {"waf": {"asset": "grimoires/grimoire"}},
+                {"cm3": {"asset": "charm/charm_large"}},
+                {"cs2": {"asset": "charm/charm_large"}}
+            ]"#
+            .to_string(),
+        );
+        f.files.insert(
+            UNIQUES_JSON,
+            r#"[{"ars_aldiablolos": {"normal": "grimoires/ars_aldiablolos", "uber": "grimoires/ars_aldiablolos", "ultra": "grimoires/ars_aldiablolos"}}]"#
+                .to_string(),
+        );
+        for p in [
+            "data/hd/global/ui/items/weapon/knife/dagger.sprite",
+            "data/hd/global/ui/items/armor/grimoires/oldbook.sprite",
+            "data/hd/global/ui/items/armor/grimoires/grimoire.sprite",
+            "data/hd/global/ui/items/armor/grimoires/ars_aldiablolos.sprite",
+            "data/hd/global/ui/items/misc/charm/charm_large.sprite",
+            "data/hd/global/ui/items/misc/charm/charm_large1.sprite",
+            "data/hd/global/ui/items/misc/charm/charm_large2.sprite",
+            "data/hd/global/ui/items/misc/charm/charm_large3.sprite",
+        ] {
+            f.stored.insert(p.to_string());
+        }
+        assert_eq!(hd_quality_key("Ars Al'Diablolos"), "ars_aldiablolos");
+        assert_eq!(hd_quality_key("Ars Tor'Baalos"), "ars_torbaalos");
+        assert_eq!(hd_quality_key("Ars Dul'Mephistos"), "ars_dulmephistos");
+
+        let cat = ItemCatalog::load(&f, DEFAULT_LANGUAGE);
+        assert_eq!(
+            cat.resolve(&code("dgr")).unwrap().base_icon.hd.path(),
+            Some("data/hd/global/ui/items/weapon/knife/dagger.sprite")
+        );
+        assert_eq!(
+            cat.resolve(&code("wa1")).unwrap().base_icon.hd.path(),
+            Some("data/hd/global/ui/items/armor/grimoires/oldbook.sprite")
+        );
+        let waf = cat.resolve(&code("waf")).unwrap();
+        let unique_grim = cat.packet_icon(
+            waf,
+            &ItemWire { id: None, code: Some(code("waf")), quality: Some(7), gfx_index: None, row: WireRow::Row(408) },
+        );
+        assert_eq!(
+            unique_grim.icon.hd.path(),
+            Some("data/hd/global/ui/items/armor/grimoires/ars_aldiablolos.sprite")
+        );
+        let cm3 = cat.resolve(&code("cm3")).unwrap();
+        let latent = cat.packet_icon(
+            cm3,
+            &ItemWire { id: None, code: Some(code("cm3")), quality: Some(7), gfx_index: Some(1), row: WireRow::Row(426) },
+        );
+        assert_eq!(
+            latent.icon.hd.path(),
+            Some("data/hd/global/ui/items/misc/charm/charm_large2.sprite")
+        );
+        let cs2 = cat.resolve(&code("cs2")).unwrap();
+        let renewed = cat.packet_icon(
+            cs2,
+            &ItemWire { id: None, code: Some(code("cs2")), quality: Some(7), gfx_index: Some(2), row: WireRow::Row(427) },
+        );
+        assert_eq!(
+            renewed.icon.hd.path(),
+            Some("data/hd/global/ui/items/misc/charm/charm_large3.sprite")
+        );
+    }
 }

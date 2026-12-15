@@ -210,6 +210,41 @@ pub fn durability_frame(part: DurabilityPart, band: DurabilityBand) -> u32 {
     (band as u32) * 11 + (part as u32)
 }
 
+/// Classifies one equipped item's durability state into a [`DurabilityBand`].
+///
+/// Indestructible items always stay `Undamaged`. Otherwise:
+/// - `Broken` (red) when `broken_flag` is set, `current <= 0`, or damaged fraction `>= high_frac`.
+/// - `Damaged` (yellow) when remaining durability is at or below 25% (`damaged >= medium_frac.min(0.75)`).
+/// - `Undamaged` (grey) otherwise, or when `max <= 0`.
+pub fn durability_band(
+    current: i64,
+    max: i64,
+    broken_flag: bool,
+    indestructible: bool,
+    medium_frac: f32,
+    high_frac: f32,
+) -> DurabilityBand {
+    if indestructible {
+        return DurabilityBand::Undamaged;
+    }
+    if broken_flag {
+        return DurabilityBand::Broken;
+    }
+    if max <= 0 {
+        return DurabilityBand::Undamaged;
+    }
+    let warn_frac = f64::from(medium_frac.min(0.75));
+    let high_frac = f64::from(high_frac);
+    let damaged = (max - current).max(0) as f64 / max as f64;
+    if current <= 0 || damaged >= high_frac {
+        DurabilityBand::Broken
+    } else if damaged >= warn_frac {
+        DurabilityBand::Damaged
+    } else {
+        DurabilityBand::Undamaged
+    }
+}
+
 /// Clean horizontal sub-rect `[x0, x1]` (in sprite pixels) inside a `frame_w`-wide frame of `panel/duroicon.sprite`.
 ///
 /// The installed `duroicon.sprite` (`236x268`, 33 frames, stride `236`, zero gutter) has slight neighbor-frame bleed
@@ -345,6 +380,43 @@ mod tests {
         assert_eq!(durability_top_offset(2), 186.0);
         assert_eq!(durability_top_offset_with_minimap(2, false), 186.0);
         assert_eq!(durability_top_offset_with_minimap(2, true), 820.0);
+    }
+
+    #[test]
+    fn durability_band_thresholds_exclude_indestructible_and_flag_low_and_broken() {
+        // <= 25% remaining triggers yellow (Damaged), > 25% stays grey (Undamaged), 0 triggers red (Broken).
+        assert_eq!(durability_band(20, 20, false, false, 0.8, 1.0), DurabilityBand::Undamaged);
+        assert_eq!(durability_band(6, 20, false, false, 0.8, 1.0), DurabilityBand::Undamaged);
+        assert_eq!(durability_band(5, 20, false, false, 0.8, 1.0), DurabilityBand::Damaged);
+        assert_eq!(durability_band(1, 20, false, false, 0.8, 1.0), DurabilityBand::Damaged);
+        assert_eq!(durability_band(0, 20, false, false, 0.8, 1.0), DurabilityBand::Broken);
+        assert_eq!(durability_band(10, 20, true, false, 0.8, 1.0), DurabilityBand::Broken);
+        // Exact 25% boundary across common maxima.
+        assert_eq!(durability_band(25, 100, false, false, 0.8, 1.0), DurabilityBand::Damaged);
+        assert_eq!(durability_band(26, 100, false, false, 0.8, 1.0), DurabilityBand::Undamaged);
+        assert_eq!(durability_band(1, 4, false, false, 0.8, 1.0), DurabilityBand::Damaged);
+        assert_eq!(durability_band(2, 4, false, false, 0.8, 1.0), DurabilityBand::Undamaged);
+        // Indestructible items never trigger yellow or red warnings, even with 0 durability or broken bit set.
+        assert_eq!(durability_band(0, 20, false, true, 0.8, 1.0), DurabilityBand::Undamaged);
+        assert_eq!(durability_band(0, 20, true, true, 0.8, 1.0), DurabilityBand::Undamaged);
+        assert_eq!(durability_band(1, 20, false, true, 0.8, 1.0), DurabilityBand::Undamaged);
+        // Items without durability (max == 0) stay Undamaged.
+        assert_eq!(durability_band(0, 0, false, false, 0.8, 1.0), DurabilityBand::Undamaged);
+    }
+
+    #[test]
+    fn durability_top_offset_clears_info_lines_and_right_minimap() {
+        // InfoText starts at y=74 (12 + 50 + 12) with 50 layout-unit pitch; duroicon top is 12 + offset.
+        for lines in 0..=6 {
+            let offset = durability_top_offset(lines);
+            let icon_top = 12.0 + offset;
+            let info_bottom = if lines == 0 { 0.0 } else { 74.0 + (lines as f32) * 50.0 };
+            assert!(icon_top > info_bottom, "lines={lines}: icon_top={icon_top} must clear info_bottom={info_bottom}");
+            // Right minimap occupies y = 78..798 in 2160p layout units.
+            let with_map = durability_top_offset_with_minimap(lines, true);
+            assert!(12.0 + with_map > 798.0, "lines={lines}: icon must clear right minimap bottom 798");
+            assert!(12.0 + with_map > info_bottom, "lines={lines}: icon must clear info_bottom with minimap open");
+        }
     }
 
     #[test]

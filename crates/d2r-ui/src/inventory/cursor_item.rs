@@ -32,7 +32,7 @@ use crate::jsonc;
 use crate::ui::Ui;
 use serde_json::Value;
 
-use super::{draw_item, Item, Location};
+use super::{draw_item_styled, Item, ItemVisual, Location};
 
 /// Profile key of one item cell (`$ItemCellSize`).
 pub const CELL_KEY: &str = "$ItemCellSize";
@@ -55,15 +55,21 @@ pub fn cell_size(assets: &Assets) -> Option<[f32; 2]> {
     (cell[0] > 0. && cell[1] > 0.).then_some(cell)
 }
 
-/// The picture box of a `size` item centred on `pointer` (pixels), `cell` in layout units.
-pub fn area(ui: &Ui<'_>, pointer: [f32; 2], size: [u8; 2], cell: [f32; 2]) -> Rect {
-    let (w, h) = (ui.px(cell[0]) * f32::from(size[0]), ui.px(cell[1]) * f32::from(size[1]));
+/// The picture box of a `size` item centred on `pointer` (pixels) at layout `scale`, `cell` in layout units.
+pub fn area_at(pointer: [f32; 2], size: [u8; 2], cell: [f32; 2], scale: f32) -> Rect {
+    let (w, h) = (cell[0] * scale * f32::from(size[0]), cell[1] * scale * f32::from(size[1]));
     Rect::new(pointer[0] - w * 0.5, pointer[1] - h * 0.5, w, h)
 }
 
-/// Draws the cursor item at the pointer (call it last in the frame so it is above every panel). Returns the box
-/// drawn, `None` when nothing is drawn (no item, unknown size or cell, pointer outside the window).
-pub fn draw(ui: &mut Ui<'_>, item: Option<&CursorItem<'_>>) -> Option<Rect> {
+/// The picture box of a `size` item centred on `pointer` (pixels), `cell` in layout units.
+pub fn area(ui: &Ui<'_>, pointer: [f32; 2], size: [u8; 2], cell: [f32; 2]) -> Rect {
+    area_at(pointer, size, cell, ui.scale)
+}
+
+/// Draws the cursor item at the pointer (call it last in the frame so it is above every panel), applying
+/// ethereal translucency and quantity badge visuals. Returns the box drawn, `None` when nothing is drawn
+/// (no item, unknown size or cell, pointer outside the window).
+pub fn draw_styled(ui: &mut Ui<'_>, item: Option<&CursorItem<'_>>, visual: ItemVisual) -> Option<Rect> {
     let item = item?;
     let size = item.size.filter(|s| s[0] > 0 && s[1] > 0)?;
     let cell = cell_size(ui.assets)?;
@@ -74,8 +80,13 @@ pub fn draw(ui: &mut Ui<'_>, item: Option<&CursorItem<'_>>) -> Option<Rect> {
     let r = area(ui, p, size, cell);
     // The panels' item drawing; the location is unused for a centred picture.
     let shown = Item { id: item.id, label: item.label, size, location: Location::Bag { column: 0, row: 0 }, icon: item.icon };
-    draw_item(ui, &shown, r, true);
+    draw_item_styled(ui, &shown, r, true, visual);
     Some(r)
+}
+
+/// Draws the cursor item at the pointer with default visuals.
+pub fn draw(ui: &mut Ui<'_>, item: Option<&CursorItem<'_>>) -> Option<Rect> {
+    draw_styled(ui, item, ItemVisual::default())
 }
 
 /// O(1) `hud_covers` lookup via precomputed per-column top-opaque row table
@@ -221,5 +232,20 @@ mod tests {
         let outside = Input { cursor: [-1., -1.], ..Default::default() };
         let mut ui = Ui::new(&assets, &mut fonts, &outside, &mut st, 1920, 1080);
         assert_eq!(draw(&mut ui, Some(&item)), None, "pointer outside the window");
+    }
+
+    #[test]
+    fn styled_cursor_item_centers_on_hotspot_and_applies_ethereal_alpha() {
+        use crate::jsonc::Profile;
+
+        let profile = Profile::from_value(serde_json::json!({ "ItemCellSize": { "x": 98, "y": 98 } }));
+        let assets = Assets::synthetic(profile, vec![], Default::default());
+        let cell = cell_size(&assets).expect("profile ItemCellSize");
+        assert_eq!(cell, [98., 98.]);
+        // Scale 0.5 (1080p): 2x3 cells = 98x147 px, centered on pointer (600, 400).
+        let drawn = area_at([600., 400.], [2, 3], cell, 0.5);
+        assert_eq!(drawn, Rect::new(600. - 49., 400. - 73.5, 98., 147.));
+        let tint = super::item_icon_tint(&assets, ItemVisual { ethereal: true, quantity: Some(10) });
+        assert!((tint[3] - 0.5).abs() < 1e-4, "ethereal cursor item uses 0.5 alpha");
     }
 }

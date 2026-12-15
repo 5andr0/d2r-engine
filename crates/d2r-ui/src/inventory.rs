@@ -419,6 +419,33 @@ pub fn icon_sheet(path: &str) -> Option<&str> {
     path.strip_prefix("data/hd/global/ui/")?.strip_suffix(".sprite").filter(|s| s.starts_with("items/"))
 }
 
+/// Default ethereal item icon alpha matching `globaldatahd.json` `etherealIconTransparency`.
+pub const DEFAULT_ETHEREAL_ICON_ALPHA: f32 = 0.5;
+
+/// Point size and bottom-right inset (layout units) of an item icon's stack/quantity badge.
+pub const QUANTITY_POINTS: f32 = 26.;
+pub const QUANTITY_INSET: [f32; 2] = [2., -1.];
+
+/// Reads `etherealIconTransparency` from `globaldatahd.json` (defaults to `0.5`, clamped to `0.0..=1.0`).
+pub fn ethereal_icon_alpha(assets: &crate::assets::Assets) -> f32 {
+    let global = assets.layout("globaldatahd.json");
+    let raw = global
+        .get("fields")
+        .and_then(|f| f.get("etherealIconTransparency"))
+        .and_then(|v| crate::jsonc::num(Some(&assets.profile.resolve(v))));
+    raw.filter(|v| v.is_finite()).map_or(DEFAULT_ETHEREAL_ICON_ALPHA, |v| v.clamp(0.0, 1.0))
+}
+
+/// Per-item icon presentation overlays (ethereal translucency and stack/tome/key quantity badge).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ItemVisual {
+    pub ethereal: bool,
+    pub quantity: Option<u32>,
+}
+
+/// Map from server item unit id to its icon presentation state.
+pub type ItemVisuals = std::collections::HashMap<u32, ItemVisual>;
+
 /// The panel's screen rect for `layout` (for world click routing; the panel's click catcher covers it).
 pub fn panel_rect(ui: &Ui<'_>, layout: &InventoryLayout) -> Rect {
     layout.transform([ui.w, ui.h]).bounds(layout.rect, layout.click_catcher)
@@ -482,6 +509,8 @@ pub struct InventoryPanel {
     palette_act: Option<Option<u8>>,
     /// Bag and slot cell fills ([`CellFills`]); `None` draws none.
     fills: Option<CellFills>,
+    /// Per-item ethereal translucency and quantity badges for drawn bag, equipped and carried items.
+    item_visuals: ItemVisuals,
 }
 
 impl InventoryPanel {
@@ -539,6 +568,15 @@ impl InventoryPanel {
     /// paint in an empty/lifted opposite arm slot this frame.
     pub fn set_ghost_slot(&mut self, ghost: Option<(u8, String)>) {
         self.ghost_slot = ghost;
+    }
+
+    /// Per-item ethereal alpha and quantity badges for this frame.
+    pub fn set_item_visuals(&mut self, visuals: ItemVisuals) {
+        self.item_visuals = visuals;
+    }
+
+    fn item_visual(&self, id: u32) -> ItemVisual {
+        self.item_visuals.get(&id).copied().unwrap_or_default()
     }
 
     /// The bag item a Shift + left click asked to move into the belt (server unit id), once.
@@ -868,7 +906,7 @@ impl InventoryPanel {
                 };
                 ui.fill(area, fill);
             }
-            draw_item(ui, item, area, false);
+            draw_item_styled(ui, item, area, false, self.item_visual(item.id));
             if pointed {
                 self.hovered = Some(item.id);
             }
@@ -941,7 +979,7 @@ impl InventoryPanel {
             }
             match visible {
                 Some(item) => {
-                    draw_item(ui, item, area, true);
+                    draw_item_styled(ui, item, area, true, self.item_visual(item.id));
                     if hit.hovered {
                         self.hovered = Some(item.id);
                     }
@@ -1023,7 +1061,7 @@ impl InventoryPanel {
         // The selected item on the cursor.
         if let Some(item) = selection {
             let area = cursor_item::area(ui, cursor, item.size, grid.cell);
-            draw_item(ui, &item, area, true);
+            draw_item_styled(ui, &item, area, true, self.item_visual(item.id));
         }
 
         if let Some(request) = target.and_then(|target| self.activate(inventory, target)) {
@@ -1210,19 +1248,50 @@ pub(crate) fn button_enabled(ui: &mut Ui<'_>, wid: &str, b: &ButtonLayout, at: [
     resp.clicked
 }
 
-/// An item picture at its native size: centred in `area` (`centred`) or from its top-left corner. Without a
-/// picture the label is written in the area, so the gap stays visible.
-pub(crate) fn draw_item(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, centred: bool) {
+/// Tint colour for an item icon (`[1, 1, 1, ethereal_icon_alpha]` when ethereal, `[1, 1, 1, 1]` otherwise).
+pub fn item_icon_tint(assets: &crate::assets::Assets, visual: ItemVisual) -> [f32; 4] {
+    let alpha = if visual.ethereal { ethereal_icon_alpha(assets) } else { 1.0 };
+    [1., 1., 1., alpha]
+}
+
+/// Bottom-right text rectangle for an item's quantity badge inside `area` at layout scale `scale`.
+pub fn quantity_badge_rect(area: Rect, scale: f32) -> Rect {
+    let inset = [QUANTITY_INSET[0] * scale, QUANTITY_INSET[1] * scale];
+    Rect::new(area.x, area.y, (area.w - inset[0]).max(0.), (area.h - inset[1]).max(0.))
+}
+
+/// Draws an item's stack/tome/key quantity badge at the bottom-right corner of `area`.
+pub(crate) fn draw_quantity_badge(ui: &mut Ui<'_>, area: Rect, quantity: u32) {
+    let mut style = crate::text::Style::new(crate::assets::Face::Exocet, QUANTITY_POINTS, crate::style::WHITE)
+        .align(crate::text::HAlign::Right, crate::text::VAlign::Bottom);
+    style.shadow = Some(([0., 0., 0., 220. / 255.], [2., 2.]));
+    let rect = quantity_badge_rect(area, ui.scale);
+    ui.push_clip(area);
+    ui.text(&quantity.to_string(), &style, rect);
+    ui.pop_clip();
+}
+
+/// An item picture at its native size: centred in `area` (`centred`) or from its top-left corner, applying
+/// ethereal alpha translucency and a bottom-right quantity badge when present. Without a picture the label
+/// is written in the area, so the gap stays visible.
+pub(crate) fn draw_item_styled(ui: &mut Ui<'_>, item: &Item<'_>, area: Rect, centred: bool, visual: ItemVisual) {
+    let tint = item_icon_tint(ui.assets, visual);
     if let Some(sheet) = item.icon.and_then(|name| ui.sheet(name)) {
         let size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
         let at = if centred { [area.x + (area.w - size[0]) * 0.5, area.y + (area.h - size[1]) * 0.5] } else { [area.x, area.y] };
-        ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), [1.; 4]);
-        return;
+        ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), tint);
+    } else {
+        let mut color = crate::style::WHITE;
+        color[3] *= tint[3];
+        let style = crate::text::Style::new(crate::assets::Face::Formal, 20., color)
+            .align(crate::text::HAlign::Center, crate::text::VAlign::Center);
+        ui.push_clip(area);
+        ui.text(item.label, &style, area);
+        ui.pop_clip();
     }
-    let style = crate::text::Style::new(crate::assets::Face::Formal, 20., crate::style::WHITE).align(crate::text::HAlign::Center, crate::text::VAlign::Center);
-    ui.push_clip(area);
-    ui.text(item.label, &style, area);
-    ui.pop_clip();
+    if let Some(quantity) = visual.quantity {
+        draw_quantity_badge(ui, area, quantity);
+    }
 }
 
 #[cfg(test)]
@@ -2332,5 +2401,80 @@ mod tests {
         assert_eq!(run(&mut panel, &classic, centre(close_rect), None, false).0, Some(PanelEvent::Close));
         assert!(!panel.is_open());
         assert!(assets.missing.borrow().iter().all(|m| !m.to_ascii_lowercase().contains("inventory")), "{:?}", assets.missing.borrow());
+    }
+
+    #[test]
+    fn socket_geometry_centers_one_through_six_sockets_inside_item_footprint() {
+        let cell = 98.0;
+        let sock = [cell, cell];
+        let valid_cases: &[([u8; 2], usize)] = &[
+            ([1, 1], 1),
+            ([1, 2], 1), ([1, 2], 2),
+            ([1, 3], 1), ([1, 3], 2), ([1, 3], 3),
+            ([1, 4], 1), ([1, 4], 2), ([1, 4], 3), ([1, 4], 4),
+            ([2, 1], 1), ([2, 1], 2),
+            ([2, 2], 1), ([2, 2], 2), ([2, 2], 3), ([2, 2], 4),
+            ([2, 3], 1), ([2, 3], 2), ([2, 3], 3), ([2, 3], 4), ([2, 3], 5), ([2, 3], 6),
+            ([2, 4], 1), ([2, 4], 2), ([2, 4], 3), ([2, 4], 4), ([2, 4], 5), ([2, 4], 6),
+        ];
+        for &(size, count) in valid_cases {
+            let area = LRect { x: 100.0, y: 200.0, w: f32::from(size[0]) * cell, h: f32::from(size[1]) * cell };
+            let rects = socket_rects(area, size, count, sock)
+                .unwrap_or_else(|| panic!("expected layout for size={size:?} count={count}"));
+            assert_eq!(rects.len(), count);
+            // Every socket stays inside the item footprint and has distinct center coordinates.
+            for (i, r) in rects.iter().enumerate() {
+                assert!(r.x >= area.x - 1e-3 && r.x + r.w <= area.x + area.w + 1e-3, "{size:?} {count} [{i}]: {r:?} in {area:?}");
+                assert!(r.y >= area.y - 1e-3 && r.y + r.h <= area.y + area.h + 1e-3, "{size:?} {count} [{i}]: {r:?} in {area:?}");
+                for (j, other) in rects.iter().enumerate().skip(i + 1) {
+                    let dx = (r.x - other.x).abs();
+                    let dy = (r.y - other.y).abs();
+                    assert!(dx >= cell * 0.49 || dy >= cell * 0.49, "overlapping sockets {i}/{j} for {size:?} {count}");
+                }
+            }
+            // Average X is always centered horizontally on the footprint.
+            let mean_x = rects.iter().map(|r| r.x + r.w * 0.5).sum::<f32>() / rects.len() as f32;
+            assert!((mean_x - (area.x + area.w * 0.5)).abs() < 1e-3, "{size:?} {count}: mean_x={mean_x}");
+        }
+        // Invalid socket counts return None.
+        assert!(socket_rects(LRect { x: 0., y: 0., w: 98., h: 98. }, [1, 1], 0, sock).is_none());
+        assert!(socket_rects(LRect { x: 0., y: 0., w: 98., h: 98. }, [1, 1], 2, sock).is_none());
+        assert!(socket_rects(LRect { x: 0., y: 0., w: 196., h: 392. }, [2, 4], 7, sock).is_none());
+    }
+
+    #[test]
+    fn ethereal_alpha_and_quantity_badge_rect_follow_configured_transparency() {
+        use crate::assets::Assets;
+        use crate::jsonc::Profile;
+
+        let assets = Assets::synthetic(Profile::default(), vec![], Default::default());
+        assert_eq!(ethereal_icon_alpha(&assets), 0.5, "default ethereal alpha matches globaldatahd.json");
+        assert_eq!(item_icon_tint(&assets, ItemVisual { ethereal: false, quantity: None }), [1., 1., 1., 1.]);
+        assert_eq!(item_icon_tint(&assets, ItemVisual { ethereal: true, quantity: Some(12) }), [1., 1., 1., 0.5]);
+
+        assets.insert_layout(
+            "globaldatahd.json",
+            serde_json::json!({ "type": "GlobalData", "fields": { "etherealIconTransparency": 0.45 } }),
+        );
+        assert_eq!(ethereal_icon_alpha(&assets), 0.45);
+        assert_eq!(item_icon_tint(&assets, ItemVisual { ethereal: true, quantity: None }), [1., 1., 1., 0.45]);
+
+        let area = Rect::new(100., 200., 49., 98.);
+        let badge = quantity_badge_rect(area, 0.5);
+        assert_eq!(badge, Rect::new(100., 200., 48., 98.5));
+    }
+
+    #[test]
+    fn cell_fills_choose_unusable_red_and_stored_blue_and_hover_green() {
+        let mut pal = vec![0u8; 256 * 4];
+        pal[0..4].copy_from_slice(&[0, 128, 0, 0]);
+        pal[4..8].copy_from_slice(&[128, 128, 0, 0]);
+        pal[8..12].copy_from_slice(&[128, 0, 0, 0]);
+        pal[12..16].copy_from_slice(&[0, 0, 128, 0]);
+        let fills = CellFills::from_palette(&pal).unwrap();
+        assert!((fills.hover[1] - 128. / 255.).abs() < 1e-4 && fills.hover[0] == 0.);
+        assert!((fills.unusable[0] - 128. / 255.).abs() < 1e-4 && fills.unusable[1] == 0.);
+        assert!((fills.stored[2] - 128. / 255.).abs() < 1e-4 && fills.stored[0] == 0.);
+        assert!((fills.unusable[3] - 63. / 255.).abs() < 1e-4);
     }
 }

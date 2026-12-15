@@ -432,6 +432,10 @@ pub struct VendorPanel {
     blocked: bool,
     /// the item whose request the product sent and has not answered yet ([`transaction`] module HYPOTHESIS)
     pending: Option<u32>,
+    palette_act: Option<Option<u8>>,
+    fills: Option<inventory::CellFills>,
+    red_items: Vec<u32>,
+    item_visuals: inventory::ItemVisuals,
 }
 
 impl VendorPanel {
@@ -453,6 +457,29 @@ impl VendorPanel {
     /// While an item is pending the panel reports no second request for it.
     pub fn set_pending(&mut self, item_id: Option<u32>) {
         self.pending = item_id;
+    }
+
+    /// Follow the confirmed act palette for stored/unusable/hover vendor cell fills.
+    pub fn follow_act_palette(&mut self, assets: &Assets, act: Option<u8>) {
+        let act = act.filter(|act| *act < 5);
+        if self.palette_act != Some(act) {
+            self.palette_act = Some(act);
+            self.fills = inventory::CellFills::of_act(assets, act.unwrap_or(0));
+        }
+    }
+
+    /// Store items drawn with the unusable crimson backdrop this frame.
+    pub fn set_red_items(&mut self, ids: Vec<u32>) {
+        self.red_items = ids;
+    }
+
+    /// Per-item ethereal alpha and quantity badges for store items this frame.
+    pub fn set_item_visuals(&mut self, visuals: inventory::ItemVisuals) {
+        self.item_visuals = visuals;
+    }
+
+    fn item_visual(&self, id: u32) -> inventory::ItemVisual {
+        self.item_visuals.get(&id).copied().unwrap_or_default()
     }
 
     pub fn pending(&self) -> Option<u32> {
@@ -644,8 +671,19 @@ impl VendorPanel {
                     continue;
                 }
                 let area = screen_grid.area(column, row, s.item.size);
-                inventory::draw_item(ui, &s.item, area, false);
-                if live && area.contains(ui.input.cursor) {
+                let pointed = live && area.contains(ui.input.cursor);
+                if let Some(fills) = self.fills {
+                    let fill = if pointed {
+                        fills.hover
+                    } else if self.red_items.contains(&s.item.id) {
+                        fills.unusable
+                    } else {
+                        fills.stored
+                    };
+                    ui.fill(area, fill);
+                }
+                inventory::draw_item_styled(ui, &s.item, area, false, self.item_visual(s.item.id));
+                if pointed {
                     self.hovered = Some(VendorHover::Store { item_id: s.item.id, tab: s.tab });
                     self.hovered_anchor = Some((s.item.id, area));
                 }

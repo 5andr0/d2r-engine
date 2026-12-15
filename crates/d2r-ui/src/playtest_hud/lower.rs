@@ -525,6 +525,8 @@ pub struct LowerHud<'a> {
     /// bottom belt row, left to right (item inventory sprite and frame)
     pub belt: [Option<Icon<'a>>; 4],
     pub belt_hotkeys: [Option<&'a str>; 4],
+    /// Stacked potion counts per belt column when > 1 (drawn bottom-right on the closed belt row).
+    pub belt_counts: [Option<u8>; 4],
     pub status: MenuStatus,
     pub stat_points: bool,
     pub skill_points: bool,
@@ -1246,6 +1248,9 @@ fn draw_lower_cached(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
                 label_spec.draw(ui, key, cell);
                 ui.pop_clip();
             }
+            if let Some(count) = hud_state.belt_counts[i].filter(|&n| n > 1) {
+                crate::inventory::draw_quantity_badge(ui, cell, u32::from(count));
+            }
         }
     }
 
@@ -1435,6 +1440,9 @@ pub fn draw_lower(ui: &mut Ui<'_>, hud_state: &LowerHud<'_>) -> HudEvents {
                 // The installed belt template starts the label near the bottom-left of the cell.
                 hotkey_at(ui, key, &label, cell, 1.);
                 ui.pop_clip();
+            }
+            if let Some(count) = hud_state.belt_counts[i].filter(|&n| n > 1) {
+                crate::inventory::draw_quantity_badge(ui, cell, u32::from(count));
             }
         }
     }

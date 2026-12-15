@@ -546,6 +546,8 @@ pub struct StashPanel {
     palette_fills: Option<inventory::CellFills>,
     /// Stash items drawn with the unusable fill (unmet requirements or broken), set by the host each frame.
     red_items: Vec<u32>,
+    /// Per-item ethereal translucency and quantity badges for drawn and carried stash items.
+    item_visuals: inventory::ItemVisuals,
     /// The Shared / Gems / Materials / Runes tabs behind a server capability (`stash_tabs`).
     pub tabs: crate::stash_tabs::StashTabs,
 }
@@ -639,6 +641,15 @@ impl StashPanel {
     /// Stash items to draw with the unusable fill this frame (unmet requirements or broken).
     pub fn set_red_items(&mut self, ids: Vec<u32>) {
         self.red_items = ids;
+    }
+
+    /// Per-item ethereal alpha and quantity badges for this frame.
+    pub fn set_item_visuals(&mut self, visuals: inventory::ItemVisuals) {
+        self.item_visuals = visuals;
+    }
+
+    fn item_visual(&self, id: u32) -> inventory::ItemVisual {
+        self.item_visuals.get(&id).copied().unwrap_or_default()
     }
 
     /// Override the grid colours. A panel without a palette or override draws no highlight.
@@ -1021,7 +1032,7 @@ impl StashPanel {
             } else if let Some(fills) = self.palette_fills {
                 ui.fill(area, if self.red_items.contains(&item.id) { fills.unusable } else { fills.stored });
             }
-            inventory::draw_item(ui, item, area, false);
+            inventory::draw_item_styled(ui, item, area, false, self.item_visual(item.id));
         }
         if let Some((hit, area)) = hovered_cell {
             let (column, row) = carried_size.map_or(hit, |size| inventory::footprint_from_hit(ui.input.cursor, hit, area, size, count));
@@ -1106,7 +1117,7 @@ impl StashPanel {
             let area = inventory::cursor_item::area(ui, ui.input.cursor, item.size, grid.cell);
             // Inventory draws after Stash. Keep the held sprite above its art unless a modal blocks input.
             let start = ui.mark();
-            inventory::draw_item(ui, item, area, true);
+            inventory::draw_item_styled(ui, item, area, true, self.item_visual(item.id));
             if !ui.blocked {
                 ui.top.quads.extend(ui.list.quads.drain(start..));
             }

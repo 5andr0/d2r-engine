@@ -345,6 +345,8 @@ pub struct HirelingPanel {
     red_items: Vec<u32>,
     /// The act palette's unusable fill ([`crate::inventory::CellFills`]); `None` draws none.
     unusable_fill: Option<[f32; 4]>,
+    /// Per-item ethereal translucency and quantity badges for hireling equipment.
+    item_visuals: crate::inventory::ItemVisuals,
 }
 
 impl HirelingPanel {
@@ -354,6 +356,10 @@ impl HirelingPanel {
     /// The fill behind an unusable or broken equipped item (the inventory's act palette fill).
     pub fn set_unusable_fill(&mut self, fill: Option<[f32; 4]>) {
         self.unusable_fill = fill;
+    }
+    /// Per-item ethereal alpha and quantity badges for hireling equipment this frame.
+    pub fn set_item_visuals(&mut self, visuals: crate::inventory::ItemVisuals) {
+        self.item_visuals = visuals;
     }
     pub fn is_open(&self) -> bool {
         self.open
@@ -448,7 +454,8 @@ impl HirelingPanel {
                             {
                                 ui.fill(r, fill);
                             }
-                            crate::inventory::draw_item(ui, item, r, true);
+                            let visual = self.item_visuals.get(&item.id).copied().unwrap_or_default();
+                            crate::inventory::draw_item_styled(ui, item, r, true, visual);
                             if r.contains(ui.input.cursor) && !ui.blocked {
                                 self.hovered = Some((item.id, r));
                             }

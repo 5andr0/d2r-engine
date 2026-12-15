@@ -290,6 +290,10 @@ pub struct CubePanel {
     cursor_place: Option<CubeCursorPlace>,
     feedback: Option<CubeFeedback>,
     feedback_style: Option<FeedbackStyle>,
+    palette_act: Option<Option<u8>>,
+    fills: Option<inventory::CellFills>,
+    red_items: Vec<u32>,
+    item_visuals: inventory::ItemVisuals,
 }
 
 impl CubePanel {
@@ -366,6 +370,29 @@ impl CubePanel {
     /// Colours for drawing the placement feedback; `None` (the default) draws nothing.
     pub fn set_feedback_style(&mut self, style: Option<FeedbackStyle>) {
         self.feedback_style = style;
+    }
+
+    /// Follow the confirmed act palette for stored/unusable/hover cube cell fills.
+    pub fn follow_act_palette(&mut self, assets: &Assets, act: Option<u8>) {
+        let act = act.filter(|act| *act < 5);
+        if self.palette_act != Some(act) {
+            self.palette_act = Some(act);
+            self.fills = inventory::CellFills::of_act(assets, act.unwrap_or(0));
+        }
+    }
+
+    /// Cube items drawn with the unusable crimson backdrop this frame.
+    pub fn set_red_items(&mut self, ids: Vec<u32>) {
+        self.red_items = ids;
+    }
+
+    /// Per-item ethereal alpha and quantity badges for this frame.
+    pub fn set_item_visuals(&mut self, visuals: inventory::ItemVisuals) {
+        self.item_visuals = visuals;
+    }
+
+    fn item_visual(&self, id: u32) -> inventory::ItemVisual {
+        self.item_visuals.get(&id).copied().unwrap_or_default()
     }
 
     /// Blocks clicks and hover. A grid press stays cancelled even if the host unblocks before the next draw.
@@ -594,6 +621,7 @@ impl CubePanel {
         if ui.input.released {
             self.grid_pressed = false;
         }
+        let carrying_any = selected.is_some() || self.server_cursor.is_some() || frame.carried.is_some();
         for item in cube.items {
             let Location::Bag { column, row } = item.location else { continue };
             if Some(item.id) == selected || !screen_grid.fits(column, row, item.size)
@@ -602,8 +630,19 @@ impl CubePanel {
                 continue;
             }
             let area = screen_grid.area(column, row, item.size);
-            inventory::draw_item(ui, item, area, false);
-            if area.contains(ui.input.cursor) {
+            let pointed = area.contains(ui.input.cursor);
+            if let Some(fills) = self.fills {
+                let fill = if pointed && !carrying_any && !ui.blocked {
+                    fills.hover
+                } else if self.red_items.contains(&item.id) {
+                    fills.unusable
+                } else {
+                    fills.stored
+                };
+                ui.fill(area, fill);
+            }
+            inventory::draw_item_styled(ui, item, area, false, self.item_visual(item.id));
+            if pointed {
                 self.hovered = Some((item.id, area));
             }
         }
@@ -687,7 +726,7 @@ impl CubePanel {
         if let Some(item) = self.selection(cube) {
             let area = inventory::cursor_item::area(ui, ui.input.cursor, item.size, grid.cell);
             let start = ui.mark();
-            inventory::draw_item(ui, item, area, true);
+            inventory::draw_item_styled(ui, item, area, true, self.item_visual(item.id));
             if !ui.blocked {
                 ui.top.quads.extend(ui.list.quads.drain(start..));
             }
