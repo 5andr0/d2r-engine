@@ -34,11 +34,12 @@ mod vine_death;
 pub use vine_death::VineDeathAhead;
 
 /// The routed programs (installed paths, compared without case).
-pub const PROGRAMS: [&str; 4] = [
+pub const PROGRAMS: [&str; 5] = [
     "data/hd/vfx/particles/missiles/expansion_molten_boulder_roll/vfx_expansion_molten_boulder_roll.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_base/vfx_expansion_volcano_base.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_rock/vfx_expansion_volcano_rock.particles",
     "data/hd/vfx/particles/missiles/expansion_armageddon_rock/fx_armageddon_rock.particles",
+    "data/hd/vfx/particles/character/enemy/nihlathakboss/vfx_nihlathakboss_death_eruption_crack.particles",
 ];
 const STANDARD: &str = "Diablo_Standard_Mesh.pkma";
 
@@ -54,7 +55,7 @@ pub fn routed(source: &str) -> bool {
 
 /// Cache-key token of the cast entry.
 pub fn params() -> &'static str {
-    if on() { " standard-body-b" } else { "" } // b: + the vine pod fade programs (druid-skills2)
+    if on() { " standard-body-stencil" } else { "" }
 }
 
 fn intern(path: String) -> &'static str {

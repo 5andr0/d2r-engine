@@ -1747,6 +1747,14 @@ impl StencilMeshGpu {
                 draws.len(),
                 self.logged_draws
             );
+            if self.logged_draws <= 5 {
+                for s in samples {
+                    println!(
+                        "906 stencil sample {}: L{}/R{} alpha={:?} clip_t={:?} pos=[{:.2},{:.2},{:.2}]",
+                        s.program_key, s.layer, s.renderer, s.alpha, s.clip_time, s.world[12], s.world[13], s.world[14]
+                    );
+                }
+            }
         }
         Ok(true)
     }
@@ -1948,14 +1956,28 @@ mod tests {
             let mut inst = EffectInstance::new(program.clone(), cfg).unwrap();
             let mut samples = Vec::new();
             let mut max_live = 0usize;
+            let mut first_alpha: Option<AlphaSample> = None;
             for _ in 0..120 {
                 inst.tick_frame(1.0 / 60.0).unwrap();
                 samples.clear();
                 bound.sample(&inst, super::super::ident(), &mut samples);
+                if first_alpha.is_none() {
+                    first_alpha = samples.iter().find_map(|s| s.alpha);
+                }
                 max_live = max_live.max(samples.len());
             }
+            let std_bodies = crate::map_particles::standard_body::Bodies::find(
+                &program,
+                |_, _| false,
+                exists,
+            );
+            let std_summary = match std_bodies {
+                Ok(Some(b)) => format!("{} standard_body", b.bodies.len()),
+                Ok(None) => "0 standard_body".to_string(),
+                Err(e) => format!("standard_body err({e})"),
+            };
             println!(
-                "STENCIL BOUND {f}: {} renderers, max_live={max_live} over 120 frames",
+                "STENCIL BOUND {f}: {} renderers, max_live={max_live} over 120 frames, {std_summary}, alpha={first_alpha:?}",
                 bound.renderers.len()
             );
             total_renderers += bound.renderers.len();
