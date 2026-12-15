@@ -760,3 +760,63 @@ fn clear_local_selection_drops_stash_carry() {
     assert_eq!(panel.selected_item(&stash), None);
     assert!(!panel.has_selection());
 }
+
+#[test]
+fn edition_grid_bounds_and_gold_transfer_refusals() {
+    // Edition 1 Classic stays 6x4 even if an extended flag is supplied; Edition 2 uses 6x8 or 10x10; Edition 3 uses 10x10.
+    assert_eq!(edition_server_grid(Variant::Classic, false), [6, 4]);
+    assert_eq!(edition_server_grid(Variant::Classic, true), [6, 4]);
+    assert_eq!(edition_server_grid(Variant::Expansion, false), [6, 8]);
+    assert_eq!(edition_server_grid(Variant::Expansion, true), [10, 10]);
+
+    let classic_inv = Inventory { size: edition_server_grid(Variant::Classic, true), equipment: &[], items: &[] };
+    let rotw_inv = Inventory { size: edition_server_grid(Variant::Expansion, true), equipment: &[], items: &[] };
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    let one = item(1, [1, 1], Location::Bag { column: 0, row: 0 });
+    assert_eq!(panel.placement_stash(&classic_inv, Some(&one), (5, 3)), Some(Verdict::Accepted));
+    assert_eq!(panel.placement_stash(&classic_inv, Some(&one), (6, 3)), None);
+    assert_eq!(panel.placement_stash(&classic_inv, Some(&one), (5, 4)), None);
+    assert_eq!(panel.placement_stash(&rotw_inv, Some(&one), (9, 9)), Some(Verdict::Accepted));
+    assert_eq!(panel.placement_stash(&rotw_inv, Some(&one), (10, 9)), None);
+    assert_eq!(panel.placement_stash(&rotw_inv, Some(&one), (9, 10)), None);
+
+    // Gold transfer refusals across personal & shared stash caps, carried caps, zero gold, and withdraw-only tabs.
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Deposit, Some(1_000), Some(0), Some(10), true),
+        Some(GoldTransferRefusal::WithdrawOnly)
+    );
+    assert_eq!(GoldTransferRefusal::WithdrawOnly.message(), "This stash tab is withdraw-only.");
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Deposit, Some(0), Some(0), Some(10), false),
+        Some(GoldTransferRefusal::NoCarriedGold)
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Deposit, Some(5_000), Some(2_500_000), Some(99), false),
+        Some(GoldTransferRefusal::StashFull)
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Deposit, Some(5_000), Some(2_499_999), Some(1), false),
+        None
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Withdraw, Some(0), Some(0), Some(10), false),
+        Some(GoldTransferRefusal::NoStashGold)
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Withdraw, Some(100_000), Some(50_000), Some(10), false),
+        Some(GoldTransferRefusal::CarriedGoldFull)
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Withdraw, Some(99_999), Some(50_000), Some(10), true),
+        None
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Deposit, None, Some(100), Some(10), false),
+        None
+    );
+    assert_eq!(
+        gold_transfer_refusal(GoldTransfer::Withdraw, Some(10), None, Some(10), false),
+        None
+    );
+}

@@ -356,3 +356,21 @@ fn installed_cube_carry_and_feedback_stay_above_both_inventory_variants() {
         assert!(item_quads[0].dst[0] < target.x, "only the Cube cell item remains");
     }
 }
+
+#[test]
+fn clear_local_selection_and_transmute_guards_when_carrying() {
+    let cube_items = [item(10, [1, 1], Location::Bag { column: 0, row: 0 })];
+    let cube = Inventory { size: SERVER_GRID, equipment: &[], items: &cube_items };
+    let mut panel = CubePanel::default();
+    panel.set_open(true);
+    panel.set_transmute_ready(true);
+    assert_eq!(panel.activate_cube(&cube, None, (0, 0)), None);
+    assert_eq!(panel.selected_item(&cube), Some(10));
+    panel.clear_local_selection();
+    assert_eq!(panel.selected_item(&cube), None);
+    assert!(panel.is_open() && panel.transmute_ready(), "clearing selection keeps cube open and armed");
+    panel.set_server_cursor(Some(ServerCursor { id: 50, size: Some([1, 1]) }));
+    panel.activate_cube(&cube, None, (1, 1));
+    panel.clear_local_selection();
+    assert_eq!(panel.take_cursor_place(), None);
+}

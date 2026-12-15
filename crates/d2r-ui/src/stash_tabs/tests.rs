@@ -124,3 +124,67 @@ fn shared_stash_pages_and_cube_unique_charm_rules() {
     );
     assert_eq!(shared_stash_item_allowed(Some("cm1"), false, &["cm1"]), Ok(()), "non-unique small charms stack freely");
 }
+
+#[test]
+fn stack_count_formatting_and_advanced_tab_filtering() {
+    assert_eq!(format_stack_count(0), None);
+    assert_eq!(format_stack_count(1), Some("1".into()));
+    assert_eq!(format_stack_count(99), Some("99".into()));
+    assert_eq!(format_stack_count(9_999), Some("9999".into()));
+    assert_eq!(format_stack_count(10_000), Some("10k".into()));
+    assert_eq!(format_stack_count(70_500), Some("70k".into()));
+    assert_eq!(format_stack_count(1_500_000), Some("1M".into()));
+    assert!(!is_advanced_tab(PERSONAL) && !is_advanced_tab(SHARED));
+    assert!(is_advanced_tab(2) && is_advanced_tab(3) && is_advanced_tab(4) && !is_advanced_tab(5));
+
+    let tree = serde_json::json!({
+        "fields": { "backgroundFile": ["p", "s", "g", "m", "r"] },
+        "children": [
+            { "name": "advancedstash_gems", "children": [
+                { "type": "AdvancedStashSlotWidget", "fields": { "itemCode": "gcv", "rect": { "x": 0, "y": 0, "width": 98, "height": 98 } } },
+                { "type": "AdvancedStashSlotWidget", "fields": { "itemCode": "gcr", "rect": { "x": 98, "y": 0, "width": 98, "height": 98 } } }
+            ] },
+            { "name": "advancedstash_materials", "children": [
+                { "type": "AdvancedStashSlotWidget", "fields": { "itemCode": "pk1", "rect": { "x": 0, "y": 0, "width": 98, "height": 98 } } }
+            ] },
+            { "name": "advancedstash_runes", "children": [
+                { "type": "AdvancedStashSlotWidget", "fields": { "itemCode": "r01", "rect": { "x": 0, "y": 0, "width": 98, "height": 98 } } },
+                { "type": "AdvancedStashSlotWidget", "fields": { "itemCode": "r33", "rect": { "x": 98, "y": 0, "width": 98, "height": 98 } } }
+            ] }
+        ]
+    });
+    let layout = StashTabsLayout::from_tree(&tree, &Profile::default()).unwrap();
+    assert_eq!(layout.tab_for_code("GCV "), Some(2));
+    assert_eq!(layout.tab_for_code("pk1"), Some(3));
+    assert_eq!(layout.tab_for_code(" R33"), Some(4));
+    assert_eq!(layout.tab_for_code("box"), None);
+    assert_eq!(layout.tab_for_code("  "), None);
+
+    let mut tabs = StashTabs::default();
+    tabs.load(|| tree.clone(), &Profile::default());
+    // Edition 2 (Shared only, no RotW stackables): advanced tabs remain disabled and return no filtered slots.
+    tabs.set_caps(StashCaps { shared_pages: 3, advanced: None, shared_gold: Some(100), cube: true });
+    assert!(tabs.select(SHARED));
+    assert!(!tabs.select(2) && !tabs.select(3) && !tabs.select(4));
+    assert!(tabs.filter_slots(2, "", false).is_empty());
+
+    // Edition 3 (RotW stackables active): case-insensitive counts, code query and non-empty filtering.
+    tabs.set_caps(StashCaps {
+        shared_pages: 5,
+        advanced: Some(vec![
+            AdvancedCount { code: " GCV ".into(), count: 12, icon: None },
+            AdvancedCount { code: "R33".into(), count: 3, icon: None },
+        ]),
+        shared_gold: Some(2_500_000),
+        cube: true,
+    });
+    assert_eq!(tabs.slot_count("gcv"), 12);
+    assert_eq!(tabs.slot_count("GCR"), 0);
+    assert_eq!(tabs.slot_count("r33 "), 3);
+    assert_eq!(tabs.filter_slots(2, "", false), vec![("gcv".into(), 12), ("gcr".into(), 0)]);
+    assert_eq!(tabs.filter_slots(2, "", true), vec![("gcv".into(), 12)]);
+    assert_eq!(tabs.filter_slots(4, "33", false), vec![("r33".into(), 3)]);
+    assert_eq!(tabs.filter_slots(4, "01", true), vec![]);
+    assert!(tabs.filter_slots(PERSONAL, "", false).is_empty());
+    assert!(tabs.filter_slots(SHARED, "", false).is_empty());
+}

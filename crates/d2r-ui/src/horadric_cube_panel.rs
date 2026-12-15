@@ -408,6 +408,15 @@ impl CubePanel {
         self.blocked = blocked;
     }
 
+    /// Drop any locally carried cube item and pending grid press without closing the panel.
+    pub fn clear_local_selection(&mut self) {
+        self.grid_pressed = false;
+        self.picked_on_press = false;
+        self.selected = None;
+        self.cursor_place = None;
+        self.feedback = None;
+    }
+
     pub fn hovered_item(&self) -> Option<u32> {
         self.hovered.map(|(id, _)| id)
     }
@@ -583,7 +592,8 @@ impl CubePanel {
         }
         if let Some(b) = &layout.transmute {
             let p = transform.point(b.at);
-            let enabled = !cube_belt_polish_on() || self.transmute_ready;
+            let carry_active = self.server_cursor.is_some() || frame.carried.is_some() || self.carrying(cube);
+            let enabled = (!cube_belt_polish_on() || self.transmute_ready) && !carry_active;
             if inventory::button_enabled(ui, "cube.convert", b, p, enabled) {
                 event = self.activate_transmute();
             }

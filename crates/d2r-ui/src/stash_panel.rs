@@ -126,11 +126,23 @@ pub const EXPANSION_FILE: &str = "bankexpansionlayouthd.json";
 pub const SERVER_GRID_CLASSIC: [u8; 2] = [6, 4];
 /// 1.14d "Big Bank Page 1": the server's stash in an Expansion game (module SOURCE).
 pub const SERVER_GRID_EXPANSION: [u8; 2] = [6, 8];
+/// Native D2R Expansion / RotW personal and shared stash grid: 10 x 10.
+pub const SERVER_GRID_EXTENDED: [u8; 2] = [10, 10];
 
 /// The 1.14d server's stash grid for a game of `variant` (an Expansion character plays an Expansion game).
 pub fn server_grid(variant: Variant) -> [u8; 2] {
     match variant {
         Variant::Classic => SERVER_GRID_CLASSIC,
+        Variant::Expansion => SERVER_GRID_EXPANSION,
+    }
+}
+
+/// Edition-aware stash grid: Classic always keeps the 6 x 4 grid even when extended stash capabilities are
+/// negotiated; Expansion uses 10 x 10 when extended stash is active and 6 x 8 on legacy 1.14d servers.
+pub fn edition_server_grid(variant: Variant, extended_stash: bool) -> [u8; 2] {
+    match variant {
+        Variant::Classic => SERVER_GRID_CLASSIC,
+        Variant::Expansion if extended_stash => SERVER_GRID_EXTENDED,
         Variant::Expansion => SERVER_GRID_EXPANSION,
     }
 }
@@ -426,6 +438,61 @@ pub fn max_withdraw(gold: Option<u32>, gold_bank: Option<u32>, level: Option<u32
 pub fn max_deposit(gold: Option<u32>, gold_bank: Option<u32>, level: Option<u32>) -> Option<u32> {
     let room = stash_gold_limit(level.unwrap_or(0)).saturating_sub(u64::from(gold_bank?));
     Some(u64::from(gold?).min(room) as u32)
+}
+
+/// Why a stash gold transfer cannot move any gold right now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GoldTransferRefusal {
+    NoCarriedGold,
+    StashFull,
+    WithdrawOnly,
+    NoStashGold,
+    CarriedGoldFull,
+}
+
+impl GoldTransferRefusal {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoCarriedGold => "No carried gold to deposit.",
+            Self::StashFull => "Stash gold limit reached.",
+            Self::WithdrawOnly => "This stash tab is withdraw-only.",
+            Self::NoStashGold => "No gold in stash to withdraw.",
+            Self::CarriedGoldFull => "Carried gold limit reached.",
+        }
+    }
+}
+
+/// Classifies why a stash deposit or withdraw is blocked (`None` when a positive amount can move or limits are unknown).
+pub fn gold_transfer_refusal(
+    direction: GoldTransfer,
+    carried: Option<u32>,
+    bank: Option<u32>,
+    level: Option<u32>,
+    withdraw_only: bool,
+) -> Option<GoldTransferRefusal> {
+    match direction {
+        GoldTransfer::Deposit => {
+            if withdraw_only {
+                return Some(GoldTransferRefusal::WithdrawOnly);
+            }
+            if carried == Some(0) {
+                return Some(GoldTransferRefusal::NoCarriedGold);
+            }
+            if max_deposit(carried, bank, level) == Some(0) {
+                return Some(GoldTransferRefusal::StashFull);
+            }
+            None
+        }
+        GoldTransfer::Withdraw => {
+            if bank == Some(0) {
+                return Some(GoldTransferRefusal::NoStashGold);
+            }
+            if max_withdraw(carried, bank, level) == Some(0) {
+                return Some(GoldTransferRefusal::CarriedGoldFull);
+            }
+            None
+        }
+    }
 }
 
 fn cells(column: u8, row: u8, size: [u8; 2]) -> Rect {

@@ -150,6 +150,33 @@ impl StashTabsLayout {
     pub fn slots(&self, tab: usize) -> &[Slot] {
         ADVANCED.iter().position(|(t, _)| *t == tab).map_or(&[], |i| &self.slots[i])
     }
+
+    /// Returns the advanced tab index (Gems 2, Materials 3, Runes 4) owning `code`, ignoring ASCII case and padding.
+    pub fn tab_for_code(&self, code: &str) -> Option<usize> {
+        let code = code.trim();
+        if code.is_empty() {
+            return None;
+        }
+        ADVANCED.iter().enumerate().find_map(|(i, &(tab, _))| {
+            self.slots[i].iter().any(|slot| slot.code.trim().eq_ignore_ascii_case(code)).then_some(tab)
+        })
+    }
+}
+
+/// True when `tab` is one of the stackable Gems / Materials / Runes tabs.
+pub fn is_advanced_tab(tab: usize) -> bool {
+    matches!(tab, 2..=4)
+}
+
+/// Compact stack count label for an advanced stash slot (`0` draws nothing; `1..=9_999` draws exact digits;
+/// larger stacks abbreviate to `Nk` / `NM` so digits fit inside the 98-unit slot cell).
+pub fn format_stack_count(count: u32) -> Option<String> {
+    match count {
+        0 => None,
+        1..=9_999 => Some(count.to_string()),
+        10_000..=999_999 => Some(format!("{}k", count / 1_000)),
+        _ => Some(format!("{}M", count / 1_000_000)),
+    }
 }
 
 /// One advanced stash entry the host confirmed.
@@ -228,8 +255,46 @@ impl StashTabs {
         let code = code.trim();
         self.caps.advanced.is_some()
             && !code.is_empty()
-            && matches!(&self.layout, Some(Ok(layout)) if layout.slots.iter().flatten()
-                .any(|slot| slot.code.eq_ignore_ascii_case(code)))
+            && matches!(&self.layout, Some(Ok(layout)) if layout.tab_for_code(code).is_some())
+    }
+
+    /// Confirmed count stored in an advanced stash slot for `code` (case-insensitive, trimmed).
+    pub fn slot_count(&self, code: &str) -> u32 {
+        let code = code.trim();
+        if code.is_empty() {
+            return 0;
+        }
+        self.caps
+            .advanced
+            .as_deref()
+            .and_then(|counts| counts.iter().find(|c| c.code.trim().eq_ignore_ascii_case(code)))
+            .map_or(0, |entry| entry.count)
+    }
+
+    /// Filters slots of an advanced tab (`2..=4`) by optional substring `query` and `non_empty_only`.
+    /// Returns `(item_code, count)` pairs in layout order; empty outside enabled advanced tabs.
+    pub fn filter_slots(&self, tab: usize, query: &str, non_empty_only: bool) -> Vec<(String, u32)> {
+        if !self.caps.tab_enabled(tab) || !is_advanced_tab(tab) {
+            return Vec::new();
+        }
+        let Some(Ok(layout)) = self.layout.as_ref() else {
+            return Vec::new();
+        };
+        let needle = query.trim().to_ascii_lowercase();
+        layout
+            .slots(tab)
+            .iter()
+            .filter_map(|slot| {
+                let count = self.slot_count(&slot.code);
+                if non_empty_only && count == 0 {
+                    return None;
+                }
+                if !needle.is_empty() && !slot.code.to_ascii_lowercase().contains(&needle) {
+                    return None;
+                }
+                Some((slot.code.clone(), count))
+            })
+            .collect()
     }
 
     pub fn tab(&self) -> usize {
@@ -355,7 +420,7 @@ impl StashTabs {
                     click = Some(AdvancedClick { tab: self.tab, code: slot.code.clone(), ctrl, shift });
                 }
             }
-            let entry = counts.iter().find(|c| c.code == slot.code);
+            let entry = counts.iter().find(|c| c.code.trim().eq_ignore_ascii_case(slot.code.trim()));
             let count = entry.map_or(0, |e| e.count);
             if let Some(sheet) = entry.and_then(|e| e.icon.as_deref()).and_then(|name| ui.sheet(name)) {
                 let size = [ui.px(sheet.frame_w as f32), ui.px(sheet.h as f32)];
@@ -363,9 +428,9 @@ impl StashTabs {
                 let tint = if count == 0 { [0.35, 0.35, 0.35, 0.6] } else { [1.; 4] };
                 ui.image_in(&sheet, 0, Rect::new(at[0], at[1], size[0], size[1]), tint);
             }
-            if count > 0 {
+            if let Some(label) = format_stack_count(count) {
                 let inset = [ui.px(COUNT_INSET[0]), ui.px(COUNT_INSET[1])];
-                ui.text(&count.to_string(), &count_style, Rect::new(area.x, area.y, area.w - inset[0], area.h - inset[1]));
+                ui.text(&label, &count_style, Rect::new(area.x, area.y, area.w - inset[0], area.h - inset[1]));
             }
         }
         // The cube area on every advanced tab (captures 21 and 22).
