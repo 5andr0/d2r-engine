@@ -1275,14 +1275,28 @@ pub fn voice_matrix_hd(emitter_hd: [f32; 3], listener_hd: [f32; 3], f: &Falloffs
 
 /// Apply the row's spatial settings to coordinates already in the audio plane.
 pub fn voice_matrix_relative(rel: [f32; 3], f: &Falloffs, falloff: i64, spread: i64, channels: usize) -> Result<([f32; 4], [f32; 3], f32), String> {
-    use crate::spatial::{attenuation, Profile};
+    use crate::spatial::{attenuation, mode2_matrix, Profile};
+    if !rel.iter().all(|v| v.is_finite()) {
+        return Err("matrix: nonfinite relative position".into());
+    }
     let minimum = f.min_for(falloff).ok_or(format!("Falloff class {falloff} not in {SOUNDSETTINGS_HD}"))?;
-    let p = Profile { layout_mode: 2, blend: 1.0, listener_offset: f.listener, minimum, rolloff: f.rolloff, spread_degrees: spread.clamp(0, 360) as f32, ieee_nearest_host: true };
-    let m = p.matrix(rel, channels.clamp(1, 2)).map_err(|e| format!("matrix: {e:?}"))?;
-    let dy = rel[1] - f.listener[1];
-    let pan_att = attenuation((rel[0] * rel[0] + dy * dy + rel[2] * rel[2]).sqrt(), minimum, f.rolloff).map_err(|e| format!("{e:?}"))?;
+    let spread_deg = spread.clamp(0, 360) as f32;
+    let ch = channels.clamp(1, 2);
     let gain = attenuation((rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]).sqrt(), minimum, f.rolloff).map_err(|e| format!("{e:?}"))?;
-    let m = m.map(|v| v / pan_att * gain);
+    let dy = rel[1] - f.listener[1];
+    let pan_dist = (rel[0] * rel[0] + dy * dy + rel[2] * rel[2]).sqrt();
+    if !pan_dist.is_finite() || pan_dist == 0.0 {
+        // Emitter sits directly at the listener offset (e.g. [0, 280, 0]): fall back to centred
+        // forward pan scaled by the player-distance attenuation instead of dropping the voice.
+        let m = mode2_matrix([0.0, 1.0], spread_deg, ch)
+            .map_err(|e| format!("matrix: {e:?}"))?
+            .map(|v| v * gain);
+        return Ok((m, rel, gain));
+    }
+    let p = Profile { layout_mode: 2, blend: 1.0, listener_offset: f.listener, minimum, rolloff: f.rolloff, spread_degrees: spread_deg, ieee_nearest_host: true };
+    let m = p.matrix(rel, ch).map_err(|e| format!("matrix: {e:?}"))?;
+    let pan_att = attenuation(pan_dist, minimum, f.rolloff).map_err(|e| format!("{e:?}"))?;
+    let m = if pan_att > 0.0 { m.map(|v| v / pan_att * gain) } else { [0.0; 4] };
     Ok((m, rel, gain))
 }
 

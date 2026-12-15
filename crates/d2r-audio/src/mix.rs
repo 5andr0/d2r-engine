@@ -371,7 +371,7 @@ impl CompressorParams {
         ] {
             if let Some(v) = get(name) {
                 let v = v as f32;
-                if v < lo || v > hi {
+                if !v.is_finite() || v < lo || v > hi {
                     skipped.push(format!("{name} {v}"));
                 } else {
                     *slot = v;
@@ -799,7 +799,10 @@ impl Mixer {
     /// The options sliders as gains (Sound, Music); Ui follows Sound. Applied as a
     /// linear ramp over the next rendered block (no click), live for playing voices.
     pub fn set_class_gains(&mut self, sound: f32, music: f32) {
-        self.class_target = [sound.max(0.0), music.max(0.0), sound.max(0.0)];
+        let clean = |v: f32| if v.is_finite() { v.max(0.0) } else { 0.0 };
+        let sound = clean(sound);
+        let music = clean(music);
+        self.class_target = [sound, music, sound];
     }
     /// Update the two Bestiary voice scopes. Live voices ramp over the next mix
     /// block, while a scope without a playing voice starts at its saved level.
@@ -905,6 +908,7 @@ impl Mixer {
     /// bus DSP nodes are not applied. Sound On off (`mute`) silences and drops the cues.
     pub fn monitor_cue(&mut self, clip: Arc<Clip>, gain: f32, pitch_percent: u32, bus: Option<usize>) {
         let step = clip.rate as f64 / self.rate.max(1) as f64 * pitch_percent.max(1) as f64 / 100.0;
+        let gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
         if self.monitor.len() >= MONITOR_CUES_MAX {
             self.monitor.remove(0);
         }
@@ -940,6 +944,10 @@ impl Mixer {
                 let b = c.clip.frames.get(i + 1).copied().unwrap_or([0.0; 2]);
                 let t = (c.pos - i as f64) as f32;
                 let s = [(a[0] + (b[0] - a[0]) * t) * g, (a[1] + (b[1] - a[1]) * t) * g];
+                let s = [
+                    if s[0].is_finite() { s[0] } else { 0.0 },
+                    if s[1].is_finite() { s[1] } else { 0.0 },
+                ];
                 if channels >= 2 {
                     out[f * channels] = (out[f * channels] + s[0]).clamp(-1.0, 1.0);
                     out[f * channels + 1] = (out[f * channels + 1] + s[1]).clamp(-1.0, 1.0);
@@ -1017,18 +1025,22 @@ impl Mixer {
             // 200-slot order is not modelled here): refused, HYPOTHESIS. The D2R order of its general voices is
             // not read; D2R parity of this order is a HYPOTHESIS (pool covers the map emitters only).
             let victim = if self.steal {
+                let fading = |v: &Voice| v.env_step < 0.0;
                 self.voices
                     .iter()
                     .filter(counted)
                     // audio-voice-stealing HOST POLICY: a UI start never takes a looping non-UI voice.
                     .filter(|v| !(new_is_ui && v.spec.looped && self.class_of(v.spec.bus) != Class::Ui))
+                    // Prefer already fading-out tails before stealing live active voices, then lowest
+                    // priority, farthest distance, and oldest voice.
                     .min_by(|a, b| {
-                        a.priority
-                            .cmp(&b.priority)
+                        (!fading(a))
+                            .cmp(&!fading(b))
+                            .then(a.priority.cmp(&b.priority))
                             .then(b.dist2.total_cmp(&a.dist2))
                             .then(a.id.cmp(&b.id))
                     })
-                    .filter(|v| v.priority < priority)
+                    .filter(|v| v.priority < priority || (fading(v) && v.priority <= priority))
                     .map(|v| (v.id, v.priority))
             } else {
                 None
@@ -1054,7 +1066,8 @@ impl Mixer {
     pub fn fill(&mut self, id: u64, src: Source, loop_start: u64, matrix: Option<[f32; 4]>) -> bool {
         let rate = self.rate as f64;
         let Some(v) = self.voices.iter_mut().find(|v| v.id == id && !v.done && matches!(v.src, Source::Pending)) else { return false };
-        v.step = src.rate() as f64 / rate * v.spec.pitch_percent as f64 / 100.0;
+        v.spec.gain = if v.spec.gain.is_finite() { v.spec.gain.max(0.0) } else { 0.0 };
+        v.step = src.rate() as f64 / rate.max(1.0) * v.spec.pitch_percent.max(1) as f64 / 100.0;
         let fade_frames = v.spec.fade_in_ticks as f64 / COUNTER_HZ * rate;
         (v.env, v.env_step) = if fade_frames >= 1.0 { (0.0, (1.0 / fade_frames) as f32) } else { (1.0, 0.0) };
         v.spec.loop_start = loop_start;
@@ -1165,7 +1178,7 @@ impl Mixer {
     pub fn set_gain(&mut self, id: u64, gain: f32) -> bool {
         match self.voices.iter_mut().find(|v| v.id == id) {
             Some(v) => {
-                v.spec.gain = gain.max(0.0);
+                v.spec.gain = if gain.is_finite() { gain.max(0.0) } else { 0.0 };
                 true
             }
             None => false,
@@ -1232,6 +1245,14 @@ impl Mixer {
             _ => None,
         })
     }
+    /// Elapsed playback time of a streamed voice in milliseconds (source clock). None when absent,
+    /// not a stream, or still loading.
+    pub fn stream_time_ms(&self, id: u64) -> Option<f64> {
+        self.voices.iter().find(|v| v.id == id && !v.done).and_then(|v| match &v.src {
+            Source::Stream(s) if s.rate > 0 => Some(s.file_frame(v.pos as u64) as f64 * 1000.0 / s.rate as f64),
+            _ => None,
+        })
+    }
     /// oneshot: the voice's row loops (None: no such voice, or it ended).
     pub fn looped(&self, id: u64) -> Option<bool> {
         self.voices.iter().find(|v| v.id == id && !v.done).map(|v| v.spec.looped)
@@ -1289,7 +1310,10 @@ impl Mixer {
             }
         }
         for s in out.iter_mut() {
-            if s.abs() > 1.0 {
+            if !s.is_finite() {
+                self.stats.clipped_samples += 1;
+                *s = 0.0;
+            } else if s.abs() > 1.0 {
                 self.stats.clipped_samples += 1;
                 *s = s.clamp(-1.0, 1.0);
             }

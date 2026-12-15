@@ -40,6 +40,33 @@ use movie::{Frame, Movie};
 
 /// The longest wait for the sound before a movie starts silent (AUTHORED).
 pub const SOUND_WAIT_S: f32 = 5.;
+/// Maximum per-frame step applied to the real-time movie clock so a window drag or hitch never leaps ahead.
+pub const MAX_REALTIME_DT_S: f32 = 0.25;
+/// A/V drift inside this deadband (ms) is left untouched to avoid frame jitter.
+pub const AV_DEADBAND_MS: f64 = 20.0;
+/// A/V drift at or above this threshold (ms) snaps video directly to the audio clock.
+pub const AV_SNAP_MS: f64 = 250.0;
+/// Gentle convergence factor (per second) used between [`AV_DEADBAND_MS`] and [`AV_SNAP_MS`].
+pub const AV_SLEW_PER_S: f64 = 4.0;
+
+/// Advance the video presentation clock by `dt_s` seconds and guard against drift relative to the
+/// live audio clock `audio_ms`. Never rewinds backwards and ignores non-finite inputs.
+pub fn sync_video_clock_ms(clock_ms: f64, audio_ms: f64, dt_s: f64) -> f64 {
+    let dt_s = if dt_s.is_finite() && dt_s > 0.0 { dt_s } else { 0.0 };
+    let next = clock_ms + dt_s * 1000.0;
+    if !audio_ms.is_finite() || audio_ms < 0.0 {
+        return next;
+    }
+    let drift = audio_ms - next;
+    if drift.abs() >= AV_SNAP_MS {
+        audio_ms.max(clock_ms)
+    } else if drift.abs() > AV_DEADBAND_MS {
+        let blend = (dt_s * AV_SLEW_PER_S).clamp(0.0, 1.0);
+        (next + drift * blend).max(clock_ms)
+    } else {
+        next
+    }
+}
 /// The UI language of the credits file (English for now).
 pub const LANGUAGE: &str = "enus";
 /// The string tables' column of [`LANGUAGE`].
@@ -98,6 +125,11 @@ impl Player {
 
     /// Advances by `dt` seconds; returns false once the movie has ended.
     pub fn step(&mut self, dt: f32) -> bool {
+        let dt = if dt.is_finite() && dt > 0.0 {
+            if self.wait { dt } else { dt.min(MAX_REALTIME_DT_S) }
+        } else {
+            0.0
+        };
         if !self.started {
             self.waited += dt;
             let sound_settled = self.sound.settled() || self.waited >= SOUND_WAIT_S;
@@ -109,13 +141,22 @@ impl Player {
             } else if !self.wait {
                 return true;
             }
+        } else if !self.wait
+            && let Some(audio_ms) = self.sound.position_ms()
+        {
+            self.clock_ms = sync_video_clock_ms(self.clock_ms, audio_ms, f64::from(dt));
         } else {
             self.clock_ms += f64::from(dt) * 1000.;
         }
         self.sound.pump();
-        let t = self.clock_ms as u64;
+        let t = self.clock_ms.max(0.0) as u64;
         self.movie.poll(t, self.wait);
         !self.movie.finished(t)
+    }
+
+    /// Immediately stop the movie's audio stream (used on skip or screen close).
+    pub fn stop(&mut self) {
+        self.sound.stop();
     }
 
     pub fn view(&self, w: u32, h: u32) -> Option<MovieView<'_>> {
@@ -236,13 +277,19 @@ impl CinemaScreen {
                 }
             }
             Kind::Playing(p) => {
-                let running = p.step(dt);
                 let skip = keys.escape || keys.enter || keys.space || ui.input.pressed;
                 if ui.input.pressed {
                     ui.consumed = true;
                 }
+                if skip {
+                    p.stop();
+                    self.kind = Kind::Menu;
+                    return None;
+                }
+                let running = p.step(dt);
                 let error = p.movie.error();
-                if !running || skip || error.is_some() {
+                if !running || error.is_some() {
+                    p.stop();
                     self.kind = Kind::Menu;
                     if let Some(e) = error {
                         return Some(CinemaEvent::Error(e));
@@ -262,7 +309,8 @@ impl CinemaScreen {
                 if ui.input.pressed {
                     ui.consumed = true;
                 }
-                let screen_h = ui.h / ui.px(1.);
+                let px1 = ui.px(1.);
+                let screen_h = if px1 > 0. { ui.h / px1 } else { 2160. };
                 if exit || keys.escape || roll.finished(screen_h) {
                     return Some(CinemaEvent::Closed);
                 }
@@ -283,4 +331,33 @@ pub fn save_png(path: &std::path::Path, rgba: &[u8], w: u32, h: u32) -> Result<(
     enc.set_depth(png::BitDepth::Eight);
     let mut wr = enc.write_header().map_err(|e| e.to_string())?;
     wr.write_image_data(rgba).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_video_clock_guards_drift_hitches_and_invalid_inputs() {
+        // Inside the 20 ms deadband: advances purely by dt without jitter.
+        let t = sync_video_clock_ms(1000.0, 1010.0, 0.016);
+        assert!((t - 1016.0).abs() < 1e-6);
+
+        // Moderate drift (audio 80 ms ahead): slews forward smoothly toward audio.
+        let slewed = sync_video_clock_ms(1000.0, 1096.0, 0.016);
+        assert!(slewed > 1016.0 && slewed < 1096.0, "got {slewed}");
+
+        // Large hitch (audio 500 ms ahead): snaps directly to audio clock.
+        let snapped = sync_video_clock_ms(1000.0, 1500.0, 0.016);
+        assert!((snapped - 1500.0).abs() < 1e-6, "got {snapped}");
+
+        // Video slightly ahead of audio: slows down without rewinding backwards.
+        let ahead = sync_video_clock_ms(1000.0, 950.0, 0.016);
+        assert!(ahead >= 1000.0 && ahead < 1016.0, "must not rewind: {ahead}");
+
+        // Non-finite or negative inputs never corrupt the clock.
+        assert_eq!(sync_video_clock_ms(500.0, f64::NAN, 0.016), 516.0);
+        assert_eq!(sync_video_clock_ms(500.0, 500.0, -1.0), 500.0);
+        assert_eq!(sync_video_clock_ms(500.0, 500.0, f64::NAN), 500.0);
+    }
 }

@@ -480,6 +480,10 @@ impl Director {
     pub fn tick(&mut self, now: u64, level: Option<i64>, want: Option<Option<&str>>, v: &dyn Voices) -> Change {
         let mut c = Change::default();
         self.fading.retain(|&id| v.playing(id));
+        if level.is_some() && level != self.level {
+            self.level = level;
+            self.level_at = now;
+        }
         if let Some(a) = &mut self.stinger {
             if !a.started && now >= a.start_at {
                 a.started = true;
@@ -492,10 +496,6 @@ impl Director {
                 retire(&mut c, &mut self.fading, a.spec.sound.unwrap_or_default(), id);
             }
             self.stinger = None;
-        }
-        if level.is_some() && level != self.level {
-            self.level = level;
-            self.level_at = now;
         }
         if let Some(w) = want {
             if w != self.song.as_deref() && (self.song.is_none() || now.saturating_sub(self.level_at) >= DEBOUNCE_TICKS) {
@@ -576,13 +576,20 @@ impl Director {
             a.voice = voice;
         }
     }
-    /// The caller stops any stinger voice before clearing. Cancel its timer too,
-    /// so a previous session or a music toggle cannot block the next song.
+    /// The caller stops any stinger voice before clearing. Cancel its timer and reset
+    /// session state (level debounce, stored Block offsets, fading list) so a departing
+    /// game or a music toggle starts cleanly from the beginning in the next area.
     pub fn clear(&mut self) -> Option<(String, u64)> {
         self.stinger = None;
         let s = self.song.take();
         self.failed = false;
         self.pending = false;
+        self.level = None;
+        self.level_at = 0;
+        self.t_set = 0;
+        self.blocks = [-1; 3];
+        self.resume.clear();
+        self.fading.clear();
         self.voice.take().zip(s).map(|(v, s)| (s, v))
     }
 }
@@ -681,6 +688,13 @@ pub fn music_enabled() -> bool {
 static SOUND: AtomicU8 = AtomicU8::new(DEFAULT_VOLUME);
 static MUSIC: AtomicU8 = AtomicU8::new(DEFAULT_VOLUME);
 static PAUSED: AtomicBool = AtomicBool::new(false);
+static SOUND_MUTED: AtomicBool = AtomicBool::new(false);
+static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
+/// 0: unset (reads `D2R_MUTE_IN_BACKGROUND`), 1: off, 2: on.
+static MUTE_IN_BG: AtomicU8 = AtomicU8::new(0);
+
+/// Environment variable for muting audio while the window is unfocused (`1`, `on`, `true`, `yes`).
+pub const MUTE_IN_BACKGROUND_ENV: &str = "D2R_MUTE_IN_BACKGROUND";
 
 /// Slider default (AUTHORED: the gains before this change; the game's defaults are UNRESOLVED).
 pub const DEFAULT_VOLUME: u8 = 100;
@@ -696,6 +710,42 @@ pub fn set_music_volume(v: u8) {
 /// Options / pause menu open: music keeps playing, other voices hold (HYPOTHESIS).
 pub fn set_paused(p: bool) {
     PAUSED.store(p, Ordering::Relaxed);
+}
+/// Master sound mute (`Sound On` off in options). Shared with cinema and front-end jukebox mixers.
+pub fn set_sound_muted(muted: bool) {
+    SOUND_MUTED.store(muted, Ordering::Relaxed);
+}
+pub fn sound_muted() -> bool {
+    SOUND_MUTED.load(Ordering::Relaxed)
+}
+/// Whether unfocused windows mute audio output. Overrides [`MUTE_IN_BACKGROUND_ENV`] from now on.
+pub fn set_mute_in_background(on: bool) {
+    MUTE_IN_BG.store(if on { 2 } else { 1 }, Ordering::Relaxed);
+}
+pub fn mute_in_background() -> bool {
+    match MUTE_IN_BG.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let on = matches!(
+                std::env::var(MUTE_IN_BACKGROUND_ENV).map(|v| v.to_ascii_lowercase()).as_deref(),
+                Ok("1" | "on" | "true" | "yes")
+            );
+            let _ = MUTE_IN_BG.compare_exchange(0, if on { 2 } else { 1 }, Ordering::Relaxed, Ordering::Relaxed);
+            MUTE_IN_BG.load(Ordering::Relaxed) == 2
+        }
+    }
+}
+/// Host window focus state for [`mute_in_background`].
+pub fn set_window_focused(focused: bool) {
+    WINDOW_FOCUSED.store(focused, Ordering::Relaxed);
+}
+pub fn window_focused() -> bool {
+    WINDOW_FOCUSED.load(Ordering::Relaxed)
+}
+/// Whether audio output should currently be muted (explicit mute or unfocused under `mute_in_background`).
+pub fn effectively_muted() -> bool {
+    sound_muted() || (mute_in_background() && !window_focused())
 }
 pub fn sound_volume() -> u8 {
     SOUND.load(Ordering::Relaxed)

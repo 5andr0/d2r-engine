@@ -761,3 +761,79 @@ fn duration_looped_row_ends_after_its_duration_through_fade_out() {
     m.pull(rate as usize / 25 + 2).unwrap();
     assert!(!m.playing(c), "Duration without Fade Out: ended at once");
 }
+
+#[test]
+fn nonfinite_samples_gains_and_zero_pitch_are_sanitized() {
+    // NaN compressor params keep defaults rather than poisoning the bus.
+    let (p, skipped) = CompressorParams::from_node(node_of(&[("threshold", f64::NAN), ("attack", f64::INFINITY)]));
+    assert_eq!(p, CompressorParams::default());
+    assert_eq!(skipped.len(), 2);
+
+    let mut m = Mixer::new(48_000, [4, 4]);
+    let poison = Arc::new(Clip {
+        path: "poison".into(),
+        rate: 48_000,
+        source_channels: 2,
+        frames: vec![[f32::NAN, f32::INFINITY], [f32::NEG_INFINITY, 2.5], [0.25, -0.25]].into_boxed_slice(),
+    });
+    let id = m.start(Source::Clip(poison), spec(1.0, 0)).expect("pitch 0 clamped to 1%");
+    let mut out = vec![0.0f32; 2 * 400];
+    m.render(&mut out, 2);
+    assert!(out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)), "output must stay finite and bounded");
+    assert!(m.stats.clipped_samples > 0);
+    // Voice advances despite pitch_percent == 0 and completes cleanly instead of starving a slot.
+    assert!(!m.playing(id));
+
+    // Non-finite class and voice gains clamp cleanly to 0 instead of propagating NaN/inf.
+    m.set_class_gains(f32::NAN, f32::INFINITY);
+    let clean = Arc::new(Clip { path: "dc".into(), rate: 48_000, source_channels: 2, frames: vec![[0.5, 0.5]; 64].into_boxed_slice() });
+    let v = m.start(Source::Clip(clean), spec(f32::NAN, 100)).unwrap();
+    assert!(m.set_gain(v, f32::INFINITY));
+    let mut out = vec![0.0f32; 64];
+    m.render(&mut out, 2);
+    assert!(out.iter().all(|&s| s == 0.0));
+}
+
+#[test]
+fn steal_prefers_fading_out_tails_before_live_voices() {
+    let mut m = Mixer::new(48_000, [1, 2]);
+    let clip = Arc::new(Clip { path: "hit".into(), rate: 48_000, source_channels: 2, frames: vec![[0.3, 0.3]; 48_000].into_boxed_slice() });
+    let s = || VoiceSpec { fade_out_ticks: 25, ..spec(0.5, 100) };
+    let live_low = m.start_at_prio(Source::Clip(clip.clone()), s(), None, 80).unwrap();
+    let fading_high = m.start_at_prio(Source::Clip(clip.clone()), s(), None, 90).unwrap();
+    // Stop the priority-90 voice so it enters its 1 s fade-out tail.
+    m.stop(fading_high);
+    assert!(m.playing(fading_high) && !m.joinable(fading_high));
+    // A new equal-priority-90 voice steals the fading-out tail rather than starving or stealing the live voice.
+    let newcomer = m.start_at_prio(Source::Clip(clip.clone()), s(), None, 90).expect("fading tail yields to equal priority");
+    assert_eq!(m.last_stolen, Some((fading_high, 90)));
+    assert!(m.playing(live_low) && m.playing(newcomer) && !m.playing(fading_high));
+    // With two live voices (80, 90), a live tie at 80 is still refused.
+    assert!(m.start_at_prio(Source::Clip(clip), s(), None, 80).is_none());
+}
+
+#[test]
+fn stream_time_ms_reports_streamed_voice_clock() {
+    let n = 48_000u32;
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36 + n * 2).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes());
+    wav.extend_from_slice(&48_000u32.to_le_bytes());
+    wav.extend_from_slice(&96_000u32.to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes());
+    wav.extend_from_slice(&16u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(n * 2).to_le_bytes());
+    wav.resize(44 + (n * 2) as usize, 0);
+    let stream = Stream::open("clock.wav", wav, false).unwrap();
+    let mut m = Mixer::new(48_000, [2, 2]);
+    let id = m.start(Source::Stream(Box::new(stream)), VoiceSpec { is_2d: true, ..spec(1.0, 100) }).unwrap();
+    assert_eq!(m.stream_time_ms(id), Some(0.0));
+    m.pull(24_000).unwrap();
+    let ms = m.stream_time_ms(id).unwrap();
+    assert!((ms - 500.0).abs() < 1e-3, "expected 500 ms, got {ms}");
+}

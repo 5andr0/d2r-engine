@@ -152,6 +152,8 @@ impl MoviePass {
     pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, v: Option<&MovieView<'_>>, tw: u32, th: u32) {
         if let Some(v) = v {
             self.upload(device, queue, v);
+        } else {
+            self.serial = None;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("cinema movie"),
@@ -167,14 +169,24 @@ impl MoviePass {
             multiview_mask: None,
         });
         let (Some(v), Some(p)) = (v, self.planes.as_ref()) else { return };
+        if tw == 0 || th == 0 {
+            return;
+        }
         let [x, y, w, h] = v.dst;
         let (x0, y0) = (x.max(0.), y.max(0.));
         let (x1, y1) = ((x + w).min(tw as f32), (y + h).min(th as f32));
         if x1 <= x0 || y1 <= y0 {
             return;
         }
-        pass.set_viewport(x, y, w, h, 0., 1.);
-        pass.set_scissor_rect(x0 as u32, y0 as u32, (x1 - x0).ceil() as u32, (y1 - y0).ceil() as u32);
+        let sx = (x0.floor() as u32).min(tw);
+        let sy = (y0.floor() as u32).min(th);
+        let sw = (x1.ceil() as u32).min(tw).saturating_sub(sx);
+        let sh = (y1.ceil() as u32).min(th).saturating_sub(sy);
+        if sw == 0 || sh == 0 {
+            return;
+        }
+        pass.set_viewport(x0, y0, (x1 - x0).max(1e-3), (y1 - y0).max(1e-3), 0., 1.);
+        pass.set_scissor_rect(sx, sy, sw, sh);
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &p.bind, &[]);
         pass.draw(0..3, 0..1);

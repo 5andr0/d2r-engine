@@ -75,6 +75,18 @@ impl MovieSound {
         }
     }
 
+    /// Elapsed audio playback position in milliseconds while the sound stream is active.
+    pub fn position_ms(&self) -> Option<f64> {
+        #[cfg(feature = "device")]
+        {
+            self.out.as_ref().and_then(|(out, id)| out.position_ms(*id))
+        }
+        #[cfg(not(feature = "device"))]
+        {
+            None
+        }
+    }
+
     /// Every frame while playing: the options volumes and the stream refill.
     pub fn pump(&mut self) {
         #[cfg(feature = "device")]
@@ -83,11 +95,13 @@ impl MovieSound {
         }
     }
 
-    /// Stops the sound (skip, close).
+    /// Stops the sound immediately and discards any pending async load (skip, close).
     pub fn stop(&mut self) {
+        self.rx = None;
+        self.loaded = None;
         #[cfg(feature = "device")]
         if let Some((out, id)) = self.out.take() {
-            out.stop(id);
+            out.stop_immediate(id);
         }
     }
 }

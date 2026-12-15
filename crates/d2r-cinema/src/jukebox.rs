@@ -176,13 +176,18 @@ impl Jukebox {
         self.note = Some(e);
     }
 
-    /// Stops the song now (its fade).
+    /// Stops the song now (its fade) and drops any pending async load.
     pub fn stop(&mut self) {
         #[cfg(feature = "device")]
-        if let Some((out, id)) = &self.playing {
-            if !self.stopping {
-                out.stop(*id);
-                self.stopping = true;
+        {
+            self.loading = None;
+            if let Some((out, id)) = &self.playing {
+                if !self.stopping {
+                    out.stop(*id);
+                    self.stopping = true;
+                }
+            } else {
+                self.song = None;
             }
         }
     }

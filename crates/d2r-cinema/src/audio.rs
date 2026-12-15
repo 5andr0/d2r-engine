@@ -61,7 +61,12 @@ mod device {
         pub fn open() -> Result<Self, String> {
             let (device, config, name) = Output::probe()?;
             let mixer: Shared = Arc::new(Mutex::new(Mixer::new(config.sample_rate, [4, 4])));
-            mixer.lock().map_err(|_| "mixer lock")?.set_class_gains(class_gains().0, class_gains().1);
+            {
+                let mut m = mixer.lock().map_err(|_| "mixer lock")?;
+                let (s, g) = class_gains();
+                m.set_class_gains(s, g);
+                m.mute = d2r_audio::music::effectively_muted();
+            }
             let out = Output::open(device, config, name, mixer.clone())?;
             Ok(Self { _out: out, mixer })
         }
@@ -81,18 +86,32 @@ mod device {
             m.start(src, spec).ok_or_else(|| "no free voice".to_string())
         }
 
-        /// Every frame: the options volumes, and the streams refilled. False once `id` stopped playing.
+        /// Every frame: the options volumes, background mute, and the streams refilled. False once `id` stopped playing.
         pub fn pump(&self, id: u64) -> bool {
             let Ok(mut m) = self.mixer.lock() else { return false };
             let (s, g) = class_gains();
             m.set_class_gains(s, g);
+            m.mute = d2r_audio::music::effectively_muted();
             let _ = m.pump();
             m.playing(id)
+        }
+
+        /// Elapsed audio position of streamed voice `id` in milliseconds (for A/V sync).
+        pub fn position_ms(&self, id: u64) -> Option<f64> {
+            self.mixer.lock().ok()?.stream_time_ms(id)
         }
 
         pub fn stop(&self, id: u64) {
             if let Ok(mut m) = self.mixer.lock() {
                 m.stop(id);
+            }
+        }
+
+        /// Immediately silence and cancel `id` so skipping a movie never leaks trailing audio frames.
+        pub fn stop_immediate(&self, id: u64) {
+            if let Ok(mut m) = self.mixer.lock() {
+                m.cancel(id);
+                m.mute = true;
             }
         }
     }

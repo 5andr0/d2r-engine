@@ -149,6 +149,7 @@ impl Roll {
     }
     /// Advances by `dt` seconds; `fast` while the fast input is held.
     pub fn step(&mut self, dt: f32, fast: bool) {
+        let dt = if dt.is_finite() && dt > 0. { dt } else { 0. };
         self.speed = if fast { (self.speed.max(self.m.fast) * (1. + self.m.accel * dt)).min(self.m.max) } else { self.m.speed };
         self.scrolled += self.speed * dt;
     }
@@ -201,7 +202,11 @@ impl Templates {
 
     /// Draws the visible lines of `roll`.
     pub fn draw(&self, ui: &mut Ui<'_>, roll: &Roll) {
-        let screen_h = ui.h / ui.px(1.);
+        let px1 = ui.px(1.);
+        if px1 <= 0. || ui.h <= 0. {
+            return;
+        }
+        let screen_h = ui.h / px1;
         let top = roll.top(screen_h);
         for l in &roll.lines {
             let slot = top + l.y;
@@ -216,11 +221,12 @@ impl Templates {
                 let r = d2r_ui::draw::Rect::new(ui.px(self.x + t.0), ui.px(y), ui.px(t.2), ui.px(t.3));
                 // a text wider than its template stays centred on it (the template rect is narrower than most names)
                 let w = ui.text_width(text, &t.4).max(r.w);
-                let x = match t.4.h {
+                let raw_x = match t.4.h {
                     d2r_ui::text::HAlign::Center => r.x + r.w * 0.5 - w * 0.5,
                     d2r_ui::text::HAlign::Right => r.x + r.w - w,
                     d2r_ui::text::HAlign::Left => r.x,
                 };
+                let x = if w <= ui.w { raw_x.clamp(0., (ui.w - w).max(0.)) } else { raw_x };
                 ui.text(text, &t.4, d2r_ui::draw::Rect::new(x, r.y, w, r.h));
             };
             match l.kind {
@@ -297,5 +303,10 @@ mod tests {
         assert_eq!(f.speed, 2000.);
         f.step(0.1, false);
         assert_eq!(f.speed, 165.);
+        let before = f.scrolled;
+        f.step(f32::NAN, true);
+        f.step(-2.0, false);
+        f.step(f32::INFINITY, true);
+        assert_eq!(f.scrolled, before, "invalid dt must not corrupt credits scroll");
     }
 }

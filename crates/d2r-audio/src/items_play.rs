@@ -297,7 +297,7 @@ impl ItemPlayer {
         }
         let channels = self.clips.get(path).map_or(1, |c| c.source_channels.clamp(1, 2));
         let Ok((m, rel, _)) = crate::tables::voice_matrix_hd(emitter_hd, listener_hd, falloffs, row.falloff, row.spread, channels) else { return false };
-        let dist2 = rel[0] * rel[0] + rel[1] * rel[1];
+        let dist2 = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
         self.mixer.as_ref().and_then(|x| x.lock().ok()).is_some_and(|mut x| {
             let ok = x.set_matrix(voice, Some(m));
             if ok {
@@ -383,13 +383,14 @@ impl ItemPlayer {
         };
         let channels = match &src {
             Source::Clip(c) => c.source_channels.clamp(1, 2),
-            _ => 1,
+            Source::Stream(s) => s.source_channels.clamp(1, 2),
+            Source::Pending => 1,
         };
         let (matrix, dist2) = if row.is_2d {
             (None, 0.0)
         } else {
             match crate::tables::voice_matrix_hd(emitter_hd, listener_hd, &falloffs, row.falloff, row.spread, channels) {
-                Ok((m, rel, _)) => (Some(m), rel[0] * rel[0] + rel[1] * rel[1]),
+                Ok((m, rel, _)) => (Some(m), rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]),
                 Err(e) => return silent(format!("{}: 3D matrix {e}", row.sound)),
             }
         };

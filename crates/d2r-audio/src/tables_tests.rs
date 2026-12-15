@@ -742,3 +742,34 @@ fn duration_looping_cricket_and_frog_events_have_a_duration() {
     let bed = &t.bank.rows[t.bank.resolve("scene_desert_day").unwrap().base];
     assert!(bed.looped && bed.duration == 0, "{bed:?}");
 }
+
+#[test]
+fn voice_matrix_relative_handles_listener_offset_singularity_and_bounds() {
+    let f = Falloffs {
+        minimum: vec![300.0, 450.0],
+        rolloff: 8.0,
+        listener: [0.0, 280.0, 0.0],
+        max_audible_distance: 2500.0,
+        hd_emitter_fade_in_ticks: 50,
+        hd_emitter_fade_out_ticks: 13,
+    };
+    // Emitter sitting directly at the listener camera offset [0, 280, 0] (distance 280 <= 300):
+    // must produce a centred constant-power matrix at full gain instead of failing with zero direction.
+    let (m, rel, gain) = voice_matrix_relative([0.0, 280.0, 0.0], &f, 0, 0, 1).expect("singularity handled");
+    assert_eq!(rel, [0.0, 280.0, 0.0]);
+    assert!((gain - 1.0).abs() < 1e-6);
+    assert!((m[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-5 && (m[0] - m[1]).abs() < 1e-6, "{m:?}");
+
+    // Stereo source at the same singular point keeps valid channel separation.
+    let (ms, _, _) = voice_matrix_relative([0.0, 280.0, 0.0], &f, 0, 60, 2).expect("stereo singularity handled");
+    assert!(ms.iter().all(|v| v.is_finite()) && (ms[0] - ms[3]).abs() < 1e-6);
+
+    // Symmetry: left and right emitters mirror stereo panning cleanly and monotonically roll off.
+    let (ml, _, gl) = voice_matrix_relative([-600.0, 0.0, 0.0], &f, 0, 0, 1).unwrap();
+    let (mr, _, gr) = voice_matrix_relative([600.0, 0.0, 0.0], &f, 0, 0, 1).unwrap();
+    assert!((gl - gr).abs() < 1e-6 && gl < 1.0 && gl > 0.0);
+    assert!(ml[0] > ml[1] && mr[1] > mr[0] && (ml[0] - mr[1]).abs() < 1e-5);
+
+    // Non-finite relative coordinates are rejected cleanly.
+    assert!(voice_matrix_relative([f32::NAN, 0.0, 0.0], &f, 0, 0, 1).is_err());
+}

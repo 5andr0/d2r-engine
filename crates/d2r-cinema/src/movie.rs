@@ -19,7 +19,12 @@ use crate::source::Bytes;
 use oximedia_codec::traits::{DecoderConfig, VideoDecoder};
 use oximedia_codec::vp8::Vp8Decoder;
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+/// Process-wide frame serial counter so switching between two movies of identical dimensions
+/// never collides on serial 1 in `MoviePass`.
+static NEXT_FRAME_SERIAL: AtomicU64 = AtomicU64::new(1);
 
 /// Decoder threads per movie (AUTHORED: three decoders at about 20 frames per second each keep a 30 fps movie fed with
 /// head room for a busy CPU).
@@ -189,7 +194,7 @@ impl Movie {
                     taken = true;
                 }
                 if taken {
-                    self.serial += 1;
+                    self.serial = NEXT_FRAME_SERIAL.fetch_add(1, Ordering::Relaxed);
                 }
                 if o.done && o.frames.is_empty() {
                     s.out.remove(&head);
@@ -375,12 +380,16 @@ fn decode_segment(shared: &Shared, seg: Segment) -> Result<(), String> {
 /// black bars (AUTHORED, the start-up movie's approved `contain` placement, logo: "the whole 16:9 frame fitted to
 /// the window"). Pixels [x, y, w, h].
 pub fn fit(w: u32, h: u32, tw: u32, th: u32) -> [f32; 4] {
+    if tw == 0 || th == 0 {
+        return [0., 0., 0., 0.];
+    }
     if w == 0 || h == 0 {
         return [0., 0., tw as f32, th as f32];
     }
     let s = (tw as f32 / w as f32).min(th as f32 / h as f32);
-    let (dw, dh) = (w as f32 * s, h as f32 * s);
-    [(tw as f32 - dw) * 0.5, (th as f32 - dh) * 0.5, dw, dh]
+    let dw = (w as f32 * s).min(tw as f32);
+    let dh = (h as f32 * s).min(th as f32);
+    [((tw as f32 - dw) * 0.5).max(0.), ((th as f32 - dh) * 0.5).max(0.), dw, dh]
 }
 
 /// BT.601 limited-range YUV -> RGB (the matrix FFmpeg applies to the untagged installed movies; the game's
@@ -423,6 +432,11 @@ mod tests {
         assert_eq!(fit(1920, 1080, 1920, 1080), [0., 0., 1920., 1080.]);
         assert_eq!(fit(1920, 1080, 2560, 1080), [320., 0., 1920., 1080.]);
         assert_eq!(fit(1920, 1080, 1440, 1080), [0., 135., 1440., 810.]);
+        assert_eq!(fit(1920, 1080, 0, 0), [0., 0., 0., 0.]);
+        for (tw, th) in [(1366u32, 768u32), (1001, 700), (400, 1000), (3440, 1440), (1, 1)] {
+            let [x, y, w, h] = fit(1920, 1080, tw, th);
+            assert!(x >= 0. && y >= 0. && x + w <= tw as f32 + 1e-4 && y + h <= th as f32 + 1e-4, "{tw}x{th}: {x},{y},{w},{h}");
+        }
     }
 
     #[test]

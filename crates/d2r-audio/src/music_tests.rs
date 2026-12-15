@@ -824,3 +824,70 @@ fn installed_flac_seek_to_block_matches_sequential_decode() {
     assert!(err < 1e-6, "seeked frames differ: {err}");
     assert_eq!(m.file_position(id), Some(at as u64 + 2000));
 }
+
+#[test]
+fn director_tracks_level_change_during_stinger_and_clear_resets_session_state() {
+    let town = [6004506, -1, -1];
+    let wild = [6914048, 13510656, -1];
+    let mut v = FakeVoices::default();
+    let mut d = Director::default();
+
+    // Start in Burial Grounds (level 17) with wilderness music.
+    let c0 = d.tick(0, Some(17), Some(Some("music_wilderness")), &v);
+    assert_eq!(c0.start.as_deref(), Some("music_wilderness"));
+    d.started(Some(1), wild);
+    v.playing.insert(1);
+    v.pos.insert(1, 500_000);
+    d.tick(126, Some(17), Some(Some("music_wilderness")), &v);
+    assert_eq!(d.resume("music_wilderness"), 6914048);
+
+    // Blood Raven stinger (delay 475, duration 800) begins at tick 200.
+    let spec = stinger("bloodraven").unwrap();
+    let _ = d.request_stinger(spec, 200, &v);
+    v.playing.remove(&1);
+    // Player portals to Rogue Encampment (level 1) at tick 400 while stinger is still active.
+    assert!(d.tick(400, Some(1), Some(Some("music_town_1")), &v).is_none());
+    // Stinger ends at tick 1000: level 1 has already settled for 600 ticks >= DEBOUNCE_TICKS,
+    // so town music starts immediately without briefly restarting wilderness music in town.
+    let end = d.tick(1000, Some(1), Some(Some("music_town_1")), &v);
+    assert_eq!(end.start.as_deref(), Some("music_town_1"));
+    assert_eq!(end.offset, 0);
+    d.started(Some(2), town);
+    v.playing.insert(2);
+    v.pos.insert(2, 100_000);
+    d.tick(1126, Some(1), Some(Some("music_town_1")), &v);
+    assert_eq!(d.resume("music_town_1"), 6004506);
+
+    // Leaving game back to lobby calls clear(): resume offsets and level debounce reset cleanly.
+    assert_eq!(d.clear(), Some(("music_town_1".to_owned(), 2)));
+    v.playing.remove(&2);
+    assert_eq!(d.resume("music_town_1"), 0);
+    assert_eq!(d.resume("music_wilderness"), 0);
+    let fresh = d.tick(0, Some(1), Some(Some("music_town_1")), &v);
+    assert_eq!((fresh.start.as_deref(), fresh.offset, fresh.fade_in), (Some("music_town_1"), 0, false));
+}
+
+#[test]
+fn background_mute_and_sound_mute_combine_cleanly() {
+    let saved = (sound_muted(), mute_in_background(), window_focused());
+    set_sound_muted(false);
+    set_mute_in_background(false);
+    set_window_focused(true);
+    assert!(!effectively_muted());
+
+    set_window_focused(false);
+    assert!(!effectively_muted(), "mute_in_background off stays audible unfocused");
+
+    set_mute_in_background(true);
+    assert!(effectively_muted(), "mute_in_background on mutes while unfocused");
+
+    set_window_focused(true);
+    assert!(!effectively_muted(), "regaining focus restores audio");
+
+    set_sound_muted(true);
+    assert!(effectively_muted(), "explicit sound mute always mutes even when focused");
+
+    set_sound_muted(saved.0);
+    set_mute_in_background(saved.1);
+    set_window_focused(saved.2);
+}
