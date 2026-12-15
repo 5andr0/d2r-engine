@@ -747,3 +747,16 @@ fn installed_confirmed_stash_routes_only_the_visible_page() {
     assert_eq!(panel.take_pickup(), None);
     assert_eq!(panel.hovered_item(), None);
 }
+
+#[test]
+fn clear_local_selection_drops_stash_carry() {
+    let stash_items = [item(10, [1, 1], Location::Bag { column: 0, row: 0 })];
+    let stash = Inventory { size: [6, 8], equipment: &[], items: &stash_items };
+    let mut panel = StashPanel::default();
+    panel.set_open(true);
+    assert_eq!(panel.activate_stash(&stash, None, (0, 0)), None);
+    assert_eq!(panel.selected_item(&stash), Some(10));
+    panel.clear_local_selection();
+    assert_eq!(panel.selected_item(&stash), None);
+    assert!(!panel.has_selection());
+}

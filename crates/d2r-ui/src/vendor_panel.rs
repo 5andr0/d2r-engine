@@ -677,7 +677,6 @@ impl VendorPanel {
             let bag = &inv_layout.grid;
             let bag_count = [bag.cells[0].min(inv.size[0]), bag.cells[1].min(inv.size[1])];
             let bag = ScreenGrid::new(bag, inv_transform, bag_count);
-            let bag_rect = bag.bounds();
             if live && let Some(cell) = bag.hit(ui.input.cursor) {
                 let item = bag_item_at(inv, cell).filter(|item| {
                     matches!(item.location, Location::Bag { column, row } if bag.fits(column, row, item.size))
@@ -685,14 +684,15 @@ impl VendorPanel {
                 if let Some(item) = item {
                     self.hovered = Some(VendorHover::Inventory { item_id: item.id });
                     if let Location::Bag { column, row } = item.location {
-                        self.hovered_anchor = Some((item.id, bag.area(column, row, item.size)));
+                        let item_rect = bag.area(column, row, item.size);
+                        self.hovered_anchor = Some((item.id, item_rect));
+                        if self.takes_inventory_clicks(input)
+                            && ui.interact(id(&["vendor", "sell", "item"]) ^ u64::from(item.id), item_rect, true).clicked
+                            && let Some(a) = self.sell_at(inv, cell, input)
+                        {
+                            action = Some(a);
+                        }
                     }
-                }
-                if self.takes_inventory_clicks(input) && ui.interact(id(&["vendor", "sell", "bag"]), bag_rect, true).clicked
-                    && item.is_some()
-                    && let Some(a) = self.sell_at(inv, cell, input)
-                {
-                    action = Some(a);
                 }
             }
         }

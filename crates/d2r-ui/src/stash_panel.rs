@@ -705,6 +705,12 @@ impl StashPanel {
         }
     }
 
+    /// Drop any locally carried stash item and pending grid press (e.g. when a host shortcut claims the press).
+    pub fn clear_local_selection(&mut self) {
+        self.selected = None;
+        self.clear_grid_input();
+    }
+
     /// The item under the cursor in the last drawn frame (for the product's item description box).
     pub fn hovered_item(&self) -> Option<u32> {
         self.hovered.map(|(id, _)| id)
