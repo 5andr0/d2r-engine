@@ -1,18 +1,18 @@
-//! lane lobby: the Battle.net sign-in screen of the realm window (`d2r-client realm`), a plain black screen.
+//! The Battle.net sign-in screen of the realm window (`d2r-client realm`), a plain black screen.
 //!
 //! D2R installs no layout for it. The widgets come from installed layouts and sit in a viewer-authored layout
-//! (`layouts/loginhd.json`, AUTHORED placement, the user's order of 2026-11-28):
+//! (`layouts/loginhd.json`):
 //! - the account and password boxes are the Bestiary search box: `FrontEnd_CharNameEntry` art with the text in its
 //!   `InputText` box ([`crate::bestiary::trial::name_text`]) at the Bestiary's text size
 //!   ([`crate::bestiary::trial::SEARCH_TEXT_EM`]). The text is [`TextInput`]: the caret rule, Latin-1 and the
 //!   `*` mask of the password box come from there;
-//! - Log In and Create New Account are the confirmation modal's `ModalButton`;
+//! - Log In and Create Account are the confirmation modal's `ModalButton`;
 //! - Save password is the create-game panel's `CreateGame_AdvancedCheckbox` with its label.
 //!
-//! Strings: `@strBattleNetLogin`, `@strEnterAccount`, `@strAccountName`, `@strPassword`, `@strCreateNewAccount`.
-//! "Log In" and "Save password" have no installed key (English).
+//! Strings: `@strBattleNetLogin`, `@strEnterAccount`, `@strAccountName`, `@strPassword`.
+//! "Log In", "Create Account", "Register in Browser" and "Save password" have no installed key (English).
 //!
-//! Keys (the order): Enter logs in, Tab and Shift+Tab switch the boxes, Esc quits. A click on a box focuses it.
+//! Keys: Enter logs in, Tab and Shift+Tab switch the boxes, Esc quits. A click on a box focuses it.
 //!
 //! The password stays in this widget until the host takes it with [`Login::take_password`]. It is never part of a
 //! `Debug` print ([`Login`] prints the mask).
@@ -49,7 +49,7 @@ pub enum Field {
 pub enum LoginEvent {
     /// Log In (or Enter): sign in with the typed account and password
     LogIn,
-    /// Create New Account: BNCS account creation with the typed account and password
+    /// Create Account: open the Create Account form (Account Name, Password, mandatory Email)
     CreateAccount,
     /// Account Settings (`account`), the 1.14d login menu's button (Redivivus
     /// `MainMenus.cpp`, form 0x26 `gpCtlBNetPasswordChangeButton`)
@@ -156,7 +156,7 @@ impl Login {
         self.password.clear();
     }
 
-    /// Log In and Create New Account need an account name and a password.
+    /// Log In needs an account name and a password.
     pub fn can_submit(&self) -> bool {
         !self.busy && !self.account.is_empty() && !self.password.is_empty()
     }
@@ -217,9 +217,14 @@ impl Login {
                         self.save_password = !self.save_password;
                     }
                 }
-                "LogInButton" | "CreateAccountButton" => {
+                "LogInButton" => {
                     if tree::button(ui, "frontend/login", n, [0., 0.], self.can_submit()) {
-                        out = Some(if n.name == "LogInButton" { LoginEvent::LogIn } else { LoginEvent::CreateAccount });
+                        out = Some(LoginEvent::LogIn);
+                    }
+                }
+                "CreateAccountButton" => {
+                    if tree::button(ui, "frontend/login", n, [0., 0.], !self.busy) {
+                        out = Some(LoginEvent::CreateAccount);
                     }
                 }
                 // Account Settings
@@ -488,28 +493,54 @@ mod tests {
             assert!(events.is_empty(), "busy must ignore RegisterInBrowserButton: {events:?}");
             enabled.busy = false;
 
-            // Verify rendered glyphs inside RegisterInBrowserButton fit within its horizontal bounds.
+            // Verify rendered glyphs inside all four sign-in buttons stay well inside each stone frame's
+            // side rivets (at least 10% horizontal inset from left and right sprite edges).
             let list = testing::frames(&assets, &mut fonts, &mut st, &[testing::idle()], w, h, |ui, _| {
                 enabled.draw(ui, &t, &[]);
             });
-            let mut glyph_count = 0usize;
-            for q in &list.quads {
-                if !matches!(q.tex, Tex::Glyphs) {
-                    continue;
+            for (btn_name, btn_r, min_glyphs) in [
+                ("LogInButton", login_r, 5usize),
+                ("CreateAccountButton", create_r, 12usize),
+                ("AccountSettingsButton", settings_shifted_r, 14usize),
+                ("RegisterInBrowserButton", reg_r, 15usize),
+            ] {
+                let inset = btn_r.w * 0.08;
+                let mut glyph_count = 0usize;
+                for q in &list.quads {
+                    if !matches!(q.tex, Tex::Glyphs) {
+                        continue;
+                    }
+                    let [qx, qy, qw, qh] = q.dst;
+                    let cy = qy + qh * 0.5;
+                    let cx = qx + qw * 0.5;
+                    if cy >= btn_r.y && cy <= btn_r.y + btn_r.h && cx >= btn_r.x - 20.0 && cx <= btn_r.x + btn_r.w + 20.0 {
+                        glyph_count += 1;
+                        assert!(
+                            qx >= btn_r.x + inset && qx + qw <= btn_r.x + btn_r.w - inset,
+                            "{btn_name} glyph [{qx}, {}] encroaches on button rivets [{}, {}] ({btn_r:?}) at {w}x{h}",
+                            qx + qw,
+                            btn_r.x + inset,
+                            btn_r.x + btn_r.w - inset,
+                        );
+                    }
                 }
-                let [qx, qy, qw, qh] = q.dst;
-                let cy = qy + qh * 0.5;
-                let cx = qx + qw * 0.5;
-                if cy >= reg_r.y && cy <= reg_r.y + reg_r.h && cx >= reg_r.x - 20.0 && cx <= reg_r.x + reg_r.w + 20.0 {
-                    glyph_count += 1;
-                    assert!(
-                        qx >= reg_r.x + 2.0 && qx + qw <= reg_r.x + reg_r.w - 2.0,
-                        "RegisterInBrowserButton glyph [{qx}, {}] overflows button {reg_r:?} at {w}x{h}",
-                        qx + qw,
-                    );
-                }
+                assert!(glyph_count >= min_glyphs, "expected at least {min_glyphs} glyphs inside {btn_name}, got {glyph_count}");
             }
-            assert!(glyph_count >= 15, "expected Register in Browser glyphs inside button, got {glyph_count}");
+
+            // CreateAccountButton is clickable even when credentials are empty, and disabled while busy.
+            let create_center = [create_r.x + create_r.w * 0.5, create_r.y + create_r.h * 0.5];
+            testing::frames(&assets, &mut fonts, &mut st, &testing::click(create_center), w, h, |ui, _| {
+                events.extend(enabled.draw(ui, &t, &[]));
+            });
+            assert_eq!(events, [LoginEvent::CreateAccount]);
+            events.clear();
+
+            enabled.busy = true;
+            testing::frames(&assets, &mut fonts, &mut st, &testing::click(create_center), w, h, |ui, _| {
+                events.extend(enabled.draw(ui, &t, &[]));
+            });
+            assert!(events.is_empty(), "busy must ignore CreateAccountButton: {events:?}");
+            enabled.busy = false;
 
             if (w, h) == (1920, 1080) {
                 let _ = testing::dump("login-register-in-browser.png", &list, &fonts, w, h);

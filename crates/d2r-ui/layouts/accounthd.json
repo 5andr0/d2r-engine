@@ -900,6 +900,197 @@
             ]
         },
         {
+            "type": "Widget",
+            "name": "CreateAccount",
+            "fields": {},
+            "children": [
+                {
+                    "type": "TextBoxWidget",
+                    "name": "Title",
+                    "fields": {
+                        "rect": {
+                            "x": -800,
+                            "y": -760,
+                            "width": 1600,
+                            "height": 100
+                        },
+                        "text": "@strCreateNewAccount",
+                        "style": "$StyleModalDialogTitle"
+                    }
+                },
+                {
+                    "type": "TextBoxWidget",
+                    "name": "Description",
+                    "fields": {
+                        "rect": {
+                            "x": -700,
+                            "y": -650,
+                            "width": 1400,
+                            "height": 180
+                        },
+                        "text": "Enter your new account name, password, and a valid e-mail address. A valid e-mail address is required before creating your account.",
+                        "style": "$StyleModalDialogDescription"
+                    }
+                },
+                {
+                    "type": "TextBoxWidget",
+                    "name": "Label0",
+                    "fields": {
+                        "rect": {
+                            "x": -392,
+                            "y": -420,
+                            "width": 784,
+                            "height": 60
+                        },
+                        "text": "@strAccountName",
+                        "style": {
+                            "fontColor": "$FontColorGoldYellow",
+                            "pointSize": "$MediumFontSize",
+                            "dropShadow": "$DefaultDropShadow",
+                            "alignment": {
+                                "v": "center"
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "InputTextBoxWidget",
+                    "name": "Input0",
+                    "fields": {
+                        "rect": {
+                            "x": -441,
+                            "y": -360
+                        },
+                        "filename": "FrontEnd\\HD\\Final\\FrontEnd_CharNameEntry",
+                        "maxStringLength": 15,
+                        "style": {
+                            "fontColor": "$FontColorWhite",
+                            "dropShadow": "$DefaultDropShadow",
+                            "alignment": {
+                                "h": "left",
+                                "v": "center"
+                            }
+                        },
+                        "hintColor": "$FontColorLightGray"
+                    }
+                },
+                {
+                    "type": "TextBoxWidget",
+                    "name": "Label1",
+                    "fields": {
+                        "rect": {
+                            "x": -392,
+                            "y": -190,
+                            "width": 784,
+                            "height": 60
+                        },
+                        "text": "@strPassword",
+                        "style": {
+                            "fontColor": "$FontColorGoldYellow",
+                            "pointSize": "$MediumFontSize",
+                            "dropShadow": "$DefaultDropShadow",
+                            "alignment": {
+                                "v": "center"
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "MaskedInputTextBoxWidget",
+                    "name": "Input1",
+                    "fields": {
+                        "rect": {
+                            "x": -441,
+                            "y": -130
+                        },
+                        "filename": "FrontEnd\\HD\\Final\\FrontEnd_CharNameEntry",
+                        "maxStringLength": 63,
+                        "style": {
+                            "fontColor": "$FontColorWhite",
+                            "dropShadow": "$DefaultDropShadow",
+                            "alignment": {
+                                "h": "left",
+                                "v": "center"
+                            }
+                        },
+                        "hintColor": "$FontColorLightGray"
+                    }
+                },
+                {
+                    "type": "TextBoxWidget",
+                    "name": "Label2",
+                    "fields": {
+                        "rect": {
+                            "x": -392,
+                            "y": 40,
+                            "width": 784,
+                            "height": 60
+                        },
+                        "text": "Email Address (Required)",
+                        "style": {
+                            "fontColor": "$FontColorGoldYellow",
+                            "pointSize": "$MediumFontSize",
+                            "dropShadow": "$DefaultDropShadow",
+                            "alignment": {
+                                "v": "center"
+                            }
+                        }
+                    }
+                },
+                {
+                    "type": "InputTextBoxWidget",
+                    "name": "Input2",
+                    "fields": {
+                        "rect": {
+                            "x": -441,
+                            "y": 100
+                        },
+                        "filename": "FrontEnd\\HD\\Final\\FrontEnd_CharNameEntry",
+                        "maxStringLength": 255,
+                        "style": {
+                            "fontColor": "$FontColorWhite",
+                            "dropShadow": "$DefaultDropShadow",
+                            "alignment": {
+                                "h": "left",
+                                "v": "center"
+                            }
+                        },
+                        "hintColor": "$FontColorLightGray"
+                    }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": "Ok",
+                    "fields": {
+                        "rect": {
+                            "x": -539,
+                            "y": 520
+                        },
+                        "filename": "Panel\\Modals\\ModalButton",
+                        "hoveredFrame": 3,
+                        "textString": "Create Account",
+                        "textColor": "$LightButtonTextColor",
+                        "text/style": "$StyleFEMultiLineButtonText"
+                    }
+                },
+                {
+                    "type": "ButtonWidget",
+                    "name": "Cancel",
+                    "fields": {
+                        "rect": {
+                            "x": 8,
+                            "y": 520
+                        },
+                        "filename": "Panel\\Modals\\ModalButton",
+                        "hoveredFrame": 3,
+                        "textString": "@strCancel",
+                        "textColor": "$LightButtonTextColor",
+                        "text/style": "$StyleFEButtonText"
+                    }
+                }
+            ]
+        },
+        {
             "type": "TextBoxWidget",
             "name": "Message",
             "fields": {

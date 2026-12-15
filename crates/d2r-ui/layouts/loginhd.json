@@ -3,7 +3,7 @@
 // - buttons: confirmationmodalhd.json `Confirm` / `Dismiss` (Panel\Modals\ModalButton);
 // - checkbox: creategamepanelhd.json `AllowBnetFriendsJoinCheckbox` (CreateGame_AdvancedCheckbox) and its
 //   `ToggleDescriptionText`;
-// - strings: @strBattleNetLogin, @strEnterAccount, @strAccountName, @strPassword, @strCreateNewAccount. "Log In" and
+// - strings: @strBattleNetLogin, @strEnterAccount, @strAccountName, @strPassword. "Log In", "Create Account" and
 //   "Save password" have no installed key (English).
 {
     "type": "LoginPanel", "name": "LoginPanel",
@@ -104,7 +104,7 @@
                 "rect": { "x": 8, "y": 220 },
                 "filename": "Panel\\Modals\\ModalButton",
                 "hoveredFrame": 3,
-                "textString": "@strCreateNewAccount",
+                "textString": "Create Account",
                 "textColor": "$LightButtonTextColor",
                 "text/style": "$StyleFEMultiLineButtonText",
             },

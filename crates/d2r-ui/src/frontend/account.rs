@@ -53,6 +53,7 @@ pub fn layout(assets: &Assets) -> Result<Tree, String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Form {
     Menu,
+    CreateAccount,
     ChangePassword,
     GetNewPassword,
     ChangeEmail,
@@ -64,6 +65,7 @@ impl Form {
     pub fn group(self) -> &'static str {
         match self {
             Form::Menu => "Menu",
+            Form::CreateAccount => "CreateAccount",
             Form::ChangePassword => "ChangePassword",
             Form::GetNewPassword => "GetNewPassword",
             Form::ChangeEmail => "ChangeEmail",
@@ -75,6 +77,8 @@ impl Form {
 /// What the host sends.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Request {
+    /// SID_CREATEACCOUNT2 (or NLS create) followed by logon and SID_SETEMAIL with the validated email
+    CreateAccount { account: String, password: String, email: String },
     /// SID_CHANGEPASSWORD (or the NLS change) before a logon
     ChangePassword { account: String, old_password: String, new_password: String },
     /// SID_RESETPASSWORD
@@ -90,6 +94,7 @@ pub enum Request {
 impl std::fmt::Debug for Request {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Request::CreateAccount { account, email, .. } => write!(f, "CreateAccount {{ account: {account:?}, password: masked, email: {email:?} }}"),
             Request::ChangePassword { account, .. } => write!(f, "ChangePassword {{ account: {account:?}, passwords: masked }}"),
             Request::GetNewPassword { account, email } => write!(f, "GetNewPassword {{ account: {account:?}, email: {email:?} }}"),
             Request::ChangeEmail { account, old_email, new_email } => write!(f, "ChangeEmail {{ account: {account:?}, old_email: {old_email:?}, new_email: {new_email:?} }}"),
@@ -117,13 +122,17 @@ enum Then {
     Skip,
 }
 
-/// The 1.14d address rule (`MAINMENU_IsValidEmailAddress`): an `@` that is not the first character, a `.` after it
-/// that is not right after it, and at least one character after that `.`.
+/// Client-side e-mail address check: non-empty, no whitespace, exactly one `@` with a non-empty local part
+/// and a dot-separated domain whose labels are all non-empty (stricter superset of the 1.14d rule).
 pub fn valid_email(s: &str) -> bool {
-    let b = s.as_bytes();
-    let Some(at) = b.iter().position(|&c| c == b'@') else { return false };
-    let Some(dot) = b[at..].iter().position(|&c| c == b'.').map(|d| at + d) else { return false };
-    at > 0 && dot > at + 1 && b.len() > dot + 1
+    if s.is_empty() || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else { return false };
+    if local.is_empty() || domain.contains('@') || !domain.contains('.') {
+        return false;
+    }
+    domain.split('.').all(|label| !label.is_empty())
 }
 
 pub struct Account {
@@ -181,16 +190,40 @@ impl Account {
         self.message = None;
         self.popup = None;
         self.inputs.clear();
-        let Some(g) = self.tree.index(form.group()) else { return };
-        for i in 0..4 {
-            let Some(n) = self.tree.index_in(g, &format!("Input{i}")).map(|x| &self.tree.nodes[x]) else { break };
-            let max = n.num("maxStringLength").unwrap_or(15.) as usize;
-            self.inputs.push(TextInput::new(max, n.kind == "MaskedInputTextBoxWidget"));
+        if let Some(g) = self.tree.index(form.group()) {
+            for i in 0..4 {
+                let Some(n) = self.tree.index_in(g, &format!("Input{i}")).map(|x| &self.tree.nodes[x]) else { break };
+                let max = n.num("maxStringLength").unwrap_or(15.) as usize;
+                self.inputs.push(TextInput::new(max, n.kind == "MaskedInputTextBoxWidget"));
+            }
+        } else {
+            // Fallback input definitions when constructed with `Account::empty()` in asset-free unit tests.
+            match form {
+                Form::CreateAccount => {
+                    self.inputs.push(TextInput::new(15, false));
+                    self.inputs.push(TextInput::new(63, true));
+                    self.inputs.push(TextInput::new(255, false));
+                }
+                Form::BindEmail => {
+                    self.inputs.push(TextInput::new(255, false));
+                    self.inputs.push(TextInput::new(255, false));
+                }
+                _ => {}
+            }
         }
         if form != Form::BindEmail {
             if let Some(b) = self.inputs.first_mut() {
                 b.set_text(account);
             }
+        }
+        self.focus = self.inputs.iter().position(TextInput::is_empty).unwrap_or(0);
+    }
+
+    /// Opens `Form::CreateAccount`, optionally carrying over any account name and password already typed on sign-in.
+    pub fn open_create_account(&mut self, account: &str, password: &str) {
+        self.open(Form::CreateAccount, account);
+        if !password.is_empty() {
+            self.set_text(1, password);
         }
         self.focus = self.inputs.iter().position(TextInput::is_empty).unwrap_or(0);
     }
@@ -218,6 +251,7 @@ impl Account {
         let t = |i| self.text(i);
         match self.form {
             Form::Menu => false,
+            Form::CreateAccount => true,
             Form::ChangePassword => true,
             Form::GetNewPassword => !t(0).is_empty() && valid_email(t(1)),
             Form::ChangeEmail => t(0).chars().count() > 2 && valid_email(t(1)) && valid_email(t(2)) && valid_email(t(3)),
@@ -233,6 +267,32 @@ impl Account {
         let t = |i: usize| self.text(i).to_string();
         let checked: Result<Request, &str> = match self.form {
             Form::Menu => return None,
+            Form::CreateAccount => {
+                let (account, password, email) = (t(0), t(1), t(2));
+                let n = account.chars().count();
+                if n < 2 {
+                    self.message = Some(Message::Error("@stratleasttwochars".into()));
+                    return None;
+                }
+                if n > 15 {
+                    self.message = Some(Message::Error("@strnomorethantwenty".into()));
+                    return None;
+                }
+                if password.is_empty() {
+                    self.message = Some(Message::Error("Please enter a password.".into()));
+                    return None;
+                }
+                if email.is_empty() {
+                    self.message = Some(Message::Error("An e-mail address is required to create an account.".into()));
+                    return None;
+                }
+                if !valid_email(&email) {
+                    self.message = Some(Message::Error("Please enter a valid e-mail address (for example, name@example.com).".into()));
+                    return None;
+                }
+                self.message = None;
+                Ok(Request::CreateAccount { account, password, email })
+            }
             Form::ChangePassword => {
                 let (account, new, verify) = (t(0), t(2), t(3));
                 let (n, p) = (account.chars().count(), new.chars().count());
@@ -285,7 +345,7 @@ impl Account {
             return None;
         }
         match self.form {
-            Form::Menu => Some(AccountEvent::Close),
+            Form::Menu | Form::CreateAccount => Some(AccountEvent::Close),
             Form::BindEmail if self.require_email => Some(AccountEvent::Close),
             Form::BindEmail => {
                 self.popup = Some((Modal::new("@strAccountBindAreYouSureDontBind", "@strContinue", Some("@strCancel")), Then::Skip));
@@ -382,8 +442,13 @@ impl Account {
                     self.inputs[b].draw(ui, trial::name_text(entry), &style, focused, hint, &[]);
                 }
                 "Ok" | "Register" => {
-                    // 1.14d hides OK until the form may be sent (module note); Change Password always shows it
-                    if self.can_submit() && tree::button(ui, "frontend/account", n, [0., 0.], open) {
+                    // 1.14d hides OK until the form may be sent (module note); Create Account keeps its button visible
+                    // (disabled while busy) so missing or invalid inputs show an inline error on click.
+                    if self.form == Form::CreateAccount {
+                        if tree::button(ui, "frontend/account", n, [0., 0.], open && !self.busy) {
+                            out = self.submit().or(out);
+                        }
+                    } else if self.can_submit() && tree::button(ui, "frontend/account", n, [0., 0.], open) {
                         out = self.submit().or(out);
                     }
                 }
@@ -471,7 +536,22 @@ mod tests {
         for ok in ["a@b.c", "me@mail.example.org", "x.y@d.co"] {
             assert!(valid_email(ok), "{ok}");
         }
-        for bad in ["", "abc", "@b.c", "a@.c", "a@b.", "a@bc", "a.b@c"] {
+        for bad in [
+            "",
+            "abc",
+            "@b.c",
+            "a@.c",
+            "a@b.",
+            "a@bc",
+            "a.b@c",
+            "a b@c.d",
+            " a@b.c",
+            "a@b.c ",
+            "a@b .c",
+            "a@b@c.d",
+            "a@b..c",
+            "a@b.c.",
+        ] {
             assert!(!valid_email(bad), "{bad}");
         }
     }
@@ -566,7 +646,7 @@ mod tests {
         }
         let (w, h) = (1920, 1080);
         let mut st = UiState::default();
-        for f in [Form::Menu, Form::ChangePassword, Form::GetNewPassword, Form::ChangeEmail, Form::BindEmail] {
+        for f in [Form::Menu, Form::CreateAccount, Form::ChangePassword, Form::GetNewPassword, Form::ChangeEmail, Form::BindEmail] {
             let mut a = Account::new(&assets, f, "acc").expect("account layout");
             if f == Form::BindEmail {
                 a.set_text(0, "me@mail.com");
@@ -652,5 +732,125 @@ mod tests {
         assert_eq!(required.popup_prompt(), None);
 
         let _ = testing::dump("account-bind-email-required.png", &list, &fonts, w, h);
+    }
+
+    #[test]
+    fn create_account_requires_valid_email_before_submitting() {
+        use crate::draw::{Rect, Tex};
+        use crate::frontend::testing;
+        use crate::ui::UiState;
+
+        fn overlaps(a: Rect, b: Rect) -> bool {
+            a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
+        }
+
+        let (assets, mut fonts) = testing::installed();
+        let mut a = Account::new(&assets, Form::Menu, "").expect("account layout");
+        a.open_create_account("newplayer", "s3cretPW");
+        assert_eq!(a.form, Form::CreateAccount);
+        assert_eq!(a.text(0), "newplayer");
+        assert_eq!(a.text(1), "s3cretPW");
+        assert_eq!(a.text(2), "");
+        assert_eq!(a.focus, 2, "focus lands on mandatory Email box when account and password are prefilled");
+
+        // Missing email is rejected locally with an inline error and emits zero submit events.
+        assert_eq!(a.submit(), None);
+        assert_eq!(a.popup_prompt(), None, "create-account validation uses inline errors, not a blocking modal");
+        assert_eq!(
+            a.message,
+            Some(Message::Error("An e-mail address is required to create an account.".into())),
+        );
+
+        // Invalid email formats (no @, no domain dot, whitespace, multiple @) are all rejected locally.
+        for bad_email in ["notanemail", "@example.com", "user@domain", "user @example.com", "user@example .com", "a@b@c.com", "user@example."] {
+            a.set_text(2, bad_email);
+            assert_eq!(a.submit(), None, "must reject invalid email {bad_email:?}");
+            assert!(
+                matches!(a.message, Some(Message::Error(_))),
+                "expected inline error for invalid email {bad_email:?}, got {:?}",
+                a.message,
+            );
+        }
+
+        // Short account name and empty password are also rejected locally.
+        a.set_text(2, "player@example.com");
+        a.set_text(0, "a");
+        assert_eq!(a.submit(), None);
+        assert_eq!(a.message, Some(Message::Error("@stratleasttwochars".into())));
+
+        a.set_text(0, "newplayer");
+        a.set_text(1, "");
+        assert_eq!(a.submit(), None);
+        assert_eq!(a.message, Some(Message::Error("Please enter a password.".into())));
+
+        // Valid account + password + email clears inline error and emits Request::CreateAccount.
+        a.set_text(1, "s3cretPW");
+        let ev = a.submit();
+        assert_eq!(a.message, None);
+        assert_eq!(
+            ev,
+            Some(AccountEvent::Submit(Request::CreateAccount {
+                account: "newplayer".into(),
+                password: "s3cretPW".into(),
+                email: "player@example.com".into(),
+            })),
+        );
+        let dbg = format!("{ev:?} {a:?}");
+        assert!(!dbg.contains("s3cretPW"), "password must stay masked in Debug: {dbg}");
+
+        // Cancel and Escape return directly to Sign-In (AccountEvent::Close).
+        assert_eq!(a.cancel(), Some(AccountEvent::Close));
+        assert_eq!(a.key(TextKey::Escape), Some(AccountEvent::Close));
+
+        // Verify CreateAccount layout widgets have no overlap and button labels stay inside rivets.
+        let t = layout(&assets).expect("account layout");
+        let g = t.index("CreateAccount").expect("CreateAccount");
+        let ok_node = &t.nodes[t.index_in(g, "Ok").expect("Ok")];
+        let cancel_node = &t.nodes[t.index_in(g, "Cancel").expect("Cancel")];
+        let msg_node = t.get("Message").expect("Message");
+        let input2_node = &t.nodes[t.index_in(g, "Input2").expect("Input2")];
+
+        a.set_text(2, "");
+        assert_eq!(a.submit(), None);
+        let (w, h) = (1920, 1080);
+        let mut st = UiState::default();
+        let (mut ok_r, mut cancel_r, mut msg_r, mut in2_r) = (
+            Rect::new(0., 0., 0., 0.),
+            Rect::new(0., 0., 0., 0.),
+            Rect::new(0., 0., 0., 0.),
+            Rect::new(0., 0., 0., 0.),
+        );
+        let list = testing::frames(&assets, &mut fonts, &mut st, &[testing::idle()], w, h, |ui, _| {
+            ok_r = tree::rect(ui, ok_node, [0., 0.]);
+            cancel_r = tree::rect(ui, cancel_node, [0., 0.]);
+            msg_r = tree::rect(ui, msg_node, [0., 0.]);
+            in2_r = tree::rect(ui, input2_node, [0., 0.]);
+            a.draw(ui, &[]);
+        });
+        assert!(!overlaps(ok_r, cancel_r));
+        assert!(!overlaps(ok_r, msg_r));
+        assert!(!overlaps(cancel_r, msg_r));
+        assert!(!overlaps(in2_r, ok_r));
+
+        let inset = ok_r.w * 0.08;
+        let mut ok_glyphs = 0usize;
+        for q in &list.quads {
+            if !matches!(q.tex, Tex::Glyphs) {
+                continue;
+            }
+            let [qx, qy, qw, qh] = q.dst;
+            let cy = qy + qh * 0.5;
+            let cx = qx + qw * 0.5;
+            if cy >= ok_r.y && cy <= ok_r.y + ok_r.h && cx >= ok_r.x - 20.0 && cx <= ok_r.x + ok_r.w + 20.0 {
+                ok_glyphs += 1;
+                assert!(
+                    qx >= ok_r.x + inset && qx + qw <= ok_r.x + ok_r.w - inset,
+                    "CreateAccount Ok button glyph [{qx}, {}] encroaches on rivets ({ok_r:?})",
+                    qx + qw,
+                );
+            }
+        }
+        assert!(ok_glyphs >= 12, "expected Create Account button glyphs, got {ok_glyphs}");
+        let _ = testing::dump("account-create-missing-email.png", &list, &fonts, w, h);
     }
 }
