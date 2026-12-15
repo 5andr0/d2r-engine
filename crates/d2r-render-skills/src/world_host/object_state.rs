@@ -219,16 +219,27 @@ pub struct State {
     pub light_only_sims: BTreeMap<u64, Vec<LightOnlyObject>>,
     /// Active Cairn Stones portal-opening lightning storm (`S2C 0x89` event 1, `missiles.txt` 288).
     pub cairn_storm: Option<CairnStorm>,
-    /// Active scripted quest one-shot VFX bursts (`S2C 0x89` event 3 Horadric Staff, event 14 Hellforge).
+    /// Active scripted quest one-shot VFX bursts (`S2C 0x89` quest events).
     pub quest_bursts: Vec<QuestBurst>,
+    /// Latest local hero ground position in plan-local HD coordinates (for player-anchored quest bursts).
+    pub hero_ground_hd: Option<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct QuestBurstItem {
+    pub file: &'static str,
+    pub local: [f64; 3],
 }
 
 pub struct QuestBurst {
     pub tag: &'static str,
     pub anchor_substr: &'static str,
     pub anchor_pos: Option<[f32; 2]>,
-    pub files: &'static [&'static str],
+    pub use_hero_anchor: bool,
+    pub items: &'static [QuestBurstItem],
+    pub delay_s: f64,
     pub duration_s: f64,
+    pub armed_at: Option<f64>,
     pub started: Option<f64>,
     pub serials: Vec<u64>,
     pub key_seed: u64,

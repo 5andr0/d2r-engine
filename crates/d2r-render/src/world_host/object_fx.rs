@@ -59,7 +59,7 @@ const CHRONICLE_PORTAL_FX: &str = "data/hd/vfx/particles/objects/vfx_only/town_p
 /// variant), packed at Opened (2) like the town portal. `holy_shrine_act_1` packs at Operating (1): under the
 /// round 1319h host its layers live only there (`probe_host_programs`; round 1319c could not simulate it). Their keys (`*portal_h`) do not start with `1319`,
 /// so `D2R_SHRINE_FX=0` keeps them; `D2R_RED_PORTAL_FX=0` leaves them out.
-pub const PROGRAMS: [(&str, &str, i32); 153] = [
+pub const PROGRAMS: [(&str, &str, i32); 161] = [
     (BASE_PORTAL_FX, "1314townportal", 2),
     (CHRONICLE_PORTAL_FX, "chronicleportal", 2),
     ("data/hd/vfx/particles/objects/vfx_only/town_portal/vfx_town_portal_newstuff_newred.particles", "redportal_h", 2),
@@ -235,6 +235,15 @@ pub const PROGRAMS: [(&str, &str, i32); 153] = [
     ("data/hd/vfx/particles/objects/env_pillars/ancients_altar/vfx_ancient_altar.particles", "1204ancientaltar", 0),
     ("data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_spawn.particles", "1204anyafrozen", 0),
     ("data/hd/vfx/particles/objects/env_organic/gid_b_inn_decoy/vfx_gid_b_inn_decoy.particles", "1204gidbinn", 0),
+    // Act I-V scripted quest setpiece event missiles (`missiles.txt` / `missiles.json`).
+    ("data/hd/vfx/particles/missiles/light_beams/FX_light_beams_missiles.particles", "evdenlight", 0),
+    ("data/hd/vfx/particles/missiles/yellow_ball_glow_intro/vfx_yellowBall_glow_light.particles", "evtaintedsunlight", 0),
+    ("data/hd/vfx/particles/missiles/lightning_strike/LightningStrike.particles", "evhoradriclightning", 0),
+    ("data/hd/vfx/particles/missiles/soul_forge_shard/vfx_soul_forge_shard.particles", "evhellforgeshard", 0),
+    ("data/hd/vfx/particles/missiles/soul_forge_rising_soul/soul_forge_rising_soul.particles", "evhellforgesoul", 0),
+    ("data/hd/vfx/particles/missiles/expansion_icecavequest_magic/vfx_expansion_icecavequest_magic.particles", "evanyamagic", 0),
+    ("data/hd/vfx/particles/missiles/anyasteam_1/vfx_anyasteam_1.particles", "evanyasteam", 0),
+    ("data/hd/vfx/particles/character/enemy/ancientbarb1/vfx_ancientbarb_ancientCore.particles", "evancientcore", 0),
 ];
 /// Owner rotation the pack records with (`town_portal.json` `rotationOverride`, the camp objects' value).
 const PACK_Q: [f32; 4] = [0.0, 0.3826834, 0.0, 0.9238795];
@@ -390,7 +399,9 @@ impl Preparer for ObjectFxPrep {
         //     liquid StartingPosition / LiquidStartingScale instead of the shared template values; the off switch
         //     `D2R_PVM_DECL_FIRST=0` packs under its own key).
         // objfx 28: include the Chronicle town portal alongside the base program.
-        if self.shrines { 11 } else { 28 }
+        // objfx 29: include Act I-V scripted quest setpiece missile effects (Den light shaft, Tainted Sun light,
+        //     Horadric Staff lightning, Hellforge Soulstone shards & rising souls, Anya thaw magic/steam, Ancients core).
+        if self.shrines { 11 } else { 29 }
     }
     fn label(&self) -> String {
         if self.shrines { "server shrine particles".into() } else { "server object particles".into() }
@@ -1294,71 +1305,225 @@ fn is_light_only_object_fx(filename: &str) -> bool {
     LIGHT_ONLY_OBJECT_FX.iter().any(|p| *p == norm)
 }
 
-/// Trigger `S2C 0x89` event 3 (`PlaceHoradricStaff`, `missiles.txt` 338)
+/// Update the current local hero position in plan-local HD coordinates for player-anchored quest bursts.
+pub fn set_hero_ground(ground_hd: [f32; 2]) {
+    with(|s| s.hero_ground_hd = Some(ground_hd));
+}
+
+/// Trigger `S2C 0x89` event 0 (`DenOfEvilLightReset`, `missiles.txt` 287 `denofevillight` ->
+/// `light_beams.json` `FX_light_beams_missiles.particles`, Range 300 = 12 s) at the local hero.
+/// Off switch: `D2R_QUEST_BURST=0`.
+pub fn trigger_den_of_evil_light() {
+    if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    const ITEMS: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/missiles/light_beams/FX_light_beams_missiles.particles",
+        local: [0., 0., 0.],
+    }];
+    with(|s| {
+        s.quest_bursts.push(QuestBurst {
+            tag: "den_of_evil_light",
+            anchor_substr: "",
+            anchor_pos: None,
+            use_hero_anchor: true,
+            items: ITEMS,
+            delay_s: 0.0,
+            duration_s: 12.0,
+            armed_at: None,
+            started: None,
+            serials: Vec::new(),
+            key_seed: 0x00A1_1204_0000_0001,
+        });
+    });
+}
+
+/// Trigger `S2C 0x89` event 3 (`PlaceHoradricStaff`, `missiles.txt` 338 `horadricstaff` + 339 `horadriclightning`)
 /// at the supplied `seven_tombs_receptacle` orifice. Off switch: `D2R_QUEST_BURST=0`.
 pub fn trigger_horadric_staff() {
     if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
         return;
     }
-    const FILES: &[&str] = &["data/hd/vfx/particles/missiles/horadric_staff/fx_horadric_staff.particles"];
+    const STAFF: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/missiles/horadric_staff/fx_horadric_staff.particles",
+        local: [0., 0., 0.],
+    }];
+    const LIGHTNING: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/missiles/lightning_strike/LightningStrike.particles",
+        local: [0., 3.0, 0.], // lightning_strike.json TransformDefinitionComponent position.y = 3.0
+    }];
     with(|s| {
         s.quest_bursts.push(QuestBurst {
             tag: "horadric_staff",
             anchor_substr: "seven_tombs_receptacle",
             anchor_pos: None,
-            files: FILES,
-            duration_s: 5.0,
+            use_hero_anchor: false,
+            items: STAFF,
+            delay_s: 0.0,
+            duration_s: 11.0,
+            armed_at: None,
             started: None,
             serials: Vec::new(),
             key_seed: 0x00A2_1204_0000_0001,
         });
-    });
-}
-
-/// Trigger `S2C 0x89` event 14 (`HoradricForge`, `missiles.txt` 359/360)
-/// at the supplied `soul_stone_forge` Hellforge. Off switch: `D2R_QUEST_BURST=0`.
-pub fn trigger_hellforge_smash() {
-    if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
-        return;
-    }
-    const FILES: &[&str] = &[
-        "data/hd/vfx/particles/missiles/smithholebirth/vfx_smithholebirth.particles",
-        "data/hd/vfx/particles/missiles/smithholeneutral/vfx_smithholeneutral.particles",
-    ];
-    with(|s| {
         s.quest_bursts.push(QuestBurst {
-            tag: "hellforge_smash",
-            anchor_substr: "soul_stone_forge",
+            tag: "horadric_staff_lightning",
+            anchor_substr: "seven_tombs_receptacle",
             anchor_pos: None,
-            files: FILES,
-            duration_s: 6.0,
+            use_hero_anchor: false,
+            items: LIGHTNING,
+            delay_s: 3.5,
+            duration_s: 3.0,
+            armed_at: None,
             started: None,
             serials: Vec::new(),
-            key_seed: 0x00A4_1204_0000_0001,
+            key_seed: 0x00A2_1204_0000_0003,
         });
     });
 }
 
-/// Trigger `S2C 0x89` event 6 (`RestoreTaintedSun`, `taintedsunflash` /
+/// Trigger `S2C 0x89` event 14 (`HoradricForge`, `missiles.txt` 373 `hfcontrol` -> 374..376 `hffragment1..3`
+/// `vfx_soul_forge_shard.particles` + 377 `hfspirit1` `soul_forge_rising_soul.particles`) at the supplied
+/// `soul_stone_forge` Hellforge anvil. Off switch: `D2R_QUEST_BURST=0`.
+pub fn trigger_hellforge_smash() {
+    if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    const SHARDS: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/missiles/soul_forge_shard/vfx_soul_forge_shard.particles",
+        local: [0., 0.25, 0.], // soul_forge_shard.json TransformDefinitionComponent position.y = 0.25
+    }];
+    const SOUL: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/missiles/soul_forge_rising_soul/soul_forge_rising_soul.particles",
+        local: [0., 0., 0.],
+    }];
+    with(|s| {
+        s.quest_bursts.push(QuestBurst {
+            tag: "hellforge_shards",
+            anchor_substr: "soul_stone_forge",
+            anchor_pos: None,
+            use_hero_anchor: false,
+            items: SHARDS,
+            delay_s: 0.0,
+            duration_s: 4.0,
+            armed_at: None,
+            started: None,
+            serials: Vec::new(),
+            key_seed: 0x00A4_1204_0000_0001,
+        });
+        for (i, delay_s) in [0.8_f64, 1.8, 2.8].into_iter().enumerate() {
+            s.quest_bursts.push(QuestBurst {
+                tag: "hellforge_soul",
+                anchor_substr: "soul_stone_forge",
+                anchor_pos: None,
+                use_hero_anchor: false,
+                items: SOUL,
+                delay_s,
+                duration_s: 5.0,
+                armed_at: None,
+                started: None,
+                serials: Vec::new(),
+                key_seed: 0x00A4_1204_0000_0010 + i as u64,
+            });
+        }
+    });
+}
+
+/// Trigger `S2C 0x89` event 6 (`RestoreTaintedSun`, `taintedsuncontrol` / `taintedsunflash` /
 /// `taintedsunball`) at the supplied `tainted_sun_shrine` altar. Off switch: `D2R_QUEST_BURST=0`.
 pub fn trigger_tainted_sun() {
     if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
         return;
     }
-    const FILES: &[&str] = &[
-        "data/hd/vfx/particles/missiles/yellow_ball_glow_intro/vfx_yellowBall_glow_intro.particles",
-        "data/hd/vfx/particles/missiles/yellow_ball_glow_2/vfx_yellowBall_glow_2.particles",
+    const ITEMS: &[QuestBurstItem] = &[
+        QuestBurstItem {
+            file: "data/hd/vfx/particles/missiles/yellow_ball_glow_intro/vfx_yellowBall_glow_light.particles",
+            local: [0., 0., 0.],
+        },
+        QuestBurstItem {
+            file: "data/hd/vfx/particles/missiles/yellow_ball_glow_intro/vfx_yellowBall_glow_intro.particles",
+            local: [0., 3.0, 0.], // yellow_ball_glow_intro.json TransformDefinitionComponent position.y = 3.0
+        },
+        QuestBurstItem {
+            file: "data/hd/vfx/particles/missiles/yellow_ball_glow_2/vfx_yellowBall_glow_2.particles",
+            local: [0., 3.0, 0.], // yellow_ball_glow_2.json TransformDefinitionComponent position.y = 3.0
+        },
     ];
     with(|s| {
         s.quest_bursts.push(QuestBurst {
             tag: "tainted_sun",
             anchor_substr: "tainted_sun_shrine",
             anchor_pos: None,
-            files: FILES,
-            duration_s: 5.0,
+            use_hero_anchor: false,
+            items: ITEMS,
+            delay_s: 0.0,
+            duration_s: 6.0,
+            armed_at: None,
             started: None,
             serials: Vec::new(),
             key_seed: 0x00A2_1204_0000_0006,
+        });
+    });
+}
+
+/// Trigger `S2C 0x89` event 16 (`FreeAnya`, `missiles.txt` 528 `anya center` -> 532 `anya icemagic`
+/// `vfx_expansion_icecavequest_magic.particles` + 597 `anyasteam1` `vfx_anyasteam_1.particles`) at
+/// the supplied `anya_yet_again` ice prison. Off switch: `D2R_QUEST_BURST=0`.
+pub fn trigger_free_anya() {
+    if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    const ITEMS: &[QuestBurstItem] = &[
+        QuestBurstItem {
+            file: "data/hd/vfx/particles/missiles/expansion_icecavequest_magic/vfx_expansion_icecavequest_magic.particles",
+            local: [0., 0., 0.],
+        },
+        QuestBurstItem {
+            file: "data/hd/vfx/particles/missiles/anyasteam_1/vfx_anyasteam_1.particles",
+            local: [0., 0., 0.],
+        },
+    ];
+    with(|s| {
+        s.quest_bursts.push(QuestBurst {
+            tag: "free_anya",
+            anchor_substr: "anya_yet_again",
+            anchor_pos: None,
+            use_hero_anchor: true,
+            items: ITEMS,
+            delay_s: 0.0,
+            duration_s: 8.0,
+            armed_at: None,
+            started: None,
+            serials: Vec::new(),
+            key_seed: 0x00A5_1204_0000_0010,
+        });
+    });
+}
+
+/// Trigger `S2C 0x89` event 19 (`WorldstoneShake`, `missiles.txt` 541 `ancient death center` ->
+/// `ancient_death_center.json` `vfx_ancientbarb_ancientCore.particles`) at the supplied `ancients_altar`.
+/// Off switch: `D2R_QUEST_BURST=0`.
+pub fn trigger_worldstone_shake() {
+    if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
+        return;
+    }
+    const ITEMS: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/character/enemy/ancientbarb1/vfx_ancientbarb_ancientCore.particles",
+        local: [0., 0., 0.],
+    }];
+    with(|s| {
+        s.quest_bursts.push(QuestBurst {
+            tag: "worldstone_shake",
+            anchor_substr: "ancients_altar",
+            anchor_pos: None,
+            use_hero_anchor: true,
+            items: ITEMS,
+            delay_s: 0.0,
+            duration_s: 10.0,
+            armed_at: None,
+            started: None,
+            serials: Vec::new(),
+            key_seed: 0x00A5_1204_0000_0013,
         });
     });
 }
@@ -1369,14 +1534,20 @@ pub fn trigger_radament_death(ground_hd: [f32; 2]) {
     if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
         return;
     }
-    const FILES: &[&str] = &["data/hd/vfx/particles/overlays/common/handofgod/HandofGodMissile.particles"];
+    const ITEMS: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/overlays/common/handofgod/HandofGodMissile.particles",
+        local: [0., 0., 0.],
+    }];
     with(|s| {
         s.quest_bursts.push(QuestBurst {
             tag: "radament_death",
             anchor_substr: "",
             anchor_pos: Some(ground_hd),
-            files: FILES,
+            use_hero_anchor: false,
+            items: ITEMS,
+            delay_s: 0.0,
             duration_s: 5.0,
+            armed_at: None,
             started: None,
             serials: Vec::new(),
             key_seed: 0x00A2_1204_0000_0002,
@@ -1967,15 +2138,17 @@ fn quest_bursts_frame(
     }
     let mut bursts = std::mem::take(&mut s.quest_bursts);
     bursts.retain_mut(|b| {
+        let armed = *b.armed_at.get_or_insert(now);
         if b.started.is_none() {
-            let ground_hd = match b.anchor_pos {
+            if now - armed < b.delay_s {
+                return true;
+            }
+            let by_obj = (!b.anchor_substr.is_empty())
+                .then(|| s.supplied.values().find(|sup| sup.definition.to_ascii_lowercase().contains(b.anchor_substr)).map(|sup| sup.ground_hd))
+                .flatten();
+            let ground_hd = match by_obj.or(b.anchor_pos).or_else(|| b.use_hero_anchor.then_some(s.hero_ground_hd).flatten()) {
                 Some(p) => p,
-                None => {
-                    let Some(sup) = s.supplied.values().find(|sup| sup.definition.to_ascii_lowercase().contains(b.anchor_substr)) else {
-                        return false;
-                    };
-                    sup.ground_hd
-                }
+                None => return false,
             };
             let Some(gy) = ground(ground_hd[0], ground_hd[1]) else {
                 return true;
@@ -1983,13 +2156,13 @@ fn quest_bursts_frame(
             let [fx, y, fz] = crate::unit_ray::feet(ground_hd, gy);
             let owner = ParticleOwner { q: [0., 0., 0., 1.], state: 0 };
             let vfx: Vec<Vfx> = b
-                .files
+                .items
                 .iter()
                 .enumerate()
-                .map(|(i, f)| Vfx {
+                .map(|(i, item)| Vfx {
                     entity: format!("{}_{i}", b.tag),
-                    filename: f.to_ascii_lowercase(),
-                    local: [0., 0., 0.],
+                    filename: item.file.to_ascii_lowercase(),
+                    local: item.local,
                     hard_kill: false,
                 })
                 .collect();
@@ -2512,10 +2685,10 @@ mod tests {
             let s = PROGRAMS.iter().filter(|p| shrines.wants(p.1)).count();
             // Shrine icons, forest_altar, wells/fountains, Cairn Stones, quest VFX.
             assert_eq!(b[..5], ["1314townportal", "chronicleportal", "redportal_h", "redversionportal_h", "1314shrinecave1"]);
-            assert_eq!(b.len(), 73);
+            assert_eq!(b.len(), 81);
             assert!(b[5..15].iter().all(|k| k.starts_with("1204icon")), "{b:?}");
             assert_eq!(b[15], "1204forestaltar");
-            assert!(b[16..].iter().all(|k| k.starts_with("1204")), "{b:?}");
+            assert!(b[16..].iter().all(|k| k.starts_with("1204") || k.starts_with("ev")), "{b:?}");
             assert_eq!(b.len() + s, PROGRAMS.len());
             assert_ne!(base.kind(), shrines.kind());
         }

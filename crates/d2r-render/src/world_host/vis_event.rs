@@ -30,6 +30,8 @@ struct Host {
     /// Plan steps already applied (the plan is sorted by frame).
     next: usize,
     started: bool,
+    /// Live gameplay requests (`(start, event, instant)`) queued from connected quest/environment updates.
+    live: Vec<(bool, VisEvent, bool)>,
 }
 fn host() -> &'static Mutex<Host> {
     static H: OnceLock<Mutex<Host>> = OnceLock::new();
@@ -42,8 +44,29 @@ fn host() -> &'static Mutex<Host> {
             _ => vec![],
         };
         plan.sort_by_key(|(f, _)| *f);
-        Mutex::new(Host { start: None, plan, next: 0, started: false })
+        Mutex::new(Host { start: None, plan, next: 0, started: false, live: Vec::new() })
     })
+}
+
+/// Queue a live gameplay visual event start (`DenOfEvil`, `TaintedSun`, `DiabloAppeared`, `Desecrated`).
+pub fn request_start(event: VisEvent, instant: bool) {
+    if let Ok(mut h) = host().lock() {
+        h.live.push((true, event, instant));
+    }
+}
+
+/// Queue a live gameplay visual event stop (smooth fade out unless `instant`).
+pub fn request_stop(event: VisEvent, instant: bool) {
+    if let Ok(mut h) = host().lock() {
+        h.live.push((false, event, instant));
+    }
+}
+
+/// Discard queued live visual event requests (e.g. on act reload).
+pub fn clear_live() {
+    if let Ok(mut h) = host().lock() {
+        h.live.clear();
+    }
 }
 fn event(s: &str) -> Result<VisEvent, String> {
     VisEvent::parse(s).ok_or_else(|| format!("visual event {s}: one of DenOfEvil, DiabloAppeared, TaintedSun, Desecrated"))
@@ -87,6 +110,18 @@ pub fn before_update(env: &mut MapEnvironment, clock: Option<u64>) {
         } else if let Some(e) = h.start {
             let ok = env.vis_event.start(e, true);
             println!("906 night: --vis-event {}: {} (HOST POLICY trigger; the profile replaces the day/night blend)", e.key(), if ok { "started, faded in" } else { "NOT started (event map or profile missing)" });
+        }
+    }
+    if !h.live.is_empty() {
+        let requests = std::mem::take(&mut h.live);
+        if !env.vis_event.disabled() {
+            for (start, e, instant) in requests {
+                if start {
+                    env.vis_event.start(e, instant);
+                } else {
+                    env.vis_event.stop(e, instant);
+                }
+            }
         }
     }
     let Some(clock) = clock else { return };

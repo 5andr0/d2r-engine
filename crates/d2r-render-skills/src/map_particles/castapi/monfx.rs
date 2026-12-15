@@ -154,6 +154,7 @@ pub const EXTERNAL_CLIP_KINDS: &[(&str, &str)] = &[
     ("mephisto", "mephisto"),
     ("diablo", "diablo"),
     ("baalcrab", "baalcrab"),
+    ("baalthrone", "baalthrone"),
     ("overseer1", "overseer1"),
     ("ancientbarb1", "ancientbarb1"),
     ("ancientbarb2", "ancientbarb2"),
@@ -255,6 +256,8 @@ pub const OBJECT_CLIP_KINDS: &[(&str, &str)] = &[
     ("object:curly", "data/hd/objects/characters/curly.json"),
     ("object:larry", "data/hd/objects/characters/larry.json"),
     ("object:moe", "data/hd/objects/characters/moe.json"),
+    ("object:mephisto_bridge", "data/hd/objects/env_skeletons/mephisto_bridge.json"),
+    ("object:anya_yet_again", "data/hd/objects/characters/anya_yet_again.json"),
 ];
 /// Off switch of [`OBJECT_CLIP_KINDS`].
 pub const OFF_ENV_OBJECT_CLIP: &str = "D2R_OBJECT_CLIP_FX";

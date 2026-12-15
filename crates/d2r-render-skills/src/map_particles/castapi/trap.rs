@@ -120,6 +120,7 @@ pub const MONSTER_PACK_MISSILES: &[&str] = &[
     "baal cold maker",
     "baal cold trail",
     "baal spawn monsters",
+    "baal spawn monsters exp",
     "baalcorpseexplodeexpl",
     "baalclonedeath",
     "baalteleport",
@@ -1478,9 +1479,15 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 0.0
                             };
                             units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
-                            // Mephisto Skull Missile (334): emit its `ExplosionMissile` (`mephistoexplosion`) at impact.
-                            if skill == 334 && plan.speed_world_per_s > 0.0 {
-                                if let Some(exp_name) = plan.explosion.as_deref()
+                            // Mephisto Skull Missile (334) and Baal Monster Spawn (286): emit their landing impact burst
+                            // (`mephistoexplosion` / `baal spawn monsters exp`) on arrival.
+                            if matches!(skill, 286 | 334) && plan.speed_world_per_s > 0.0 {
+                                let exp_row = if skill == 286 {
+                                    Some("baal spawn monsters exp")
+                                } else {
+                                    plan.explosion.as_deref()
+                                };
+                                if let Some(exp_name) = exp_row
                                     && let Some(MonsterMissileSpec::Particle(ep)) = resolve_monster_missile(read, &tables, exp_name, &sk.name, 1.0)
                                 {
                                     let max_dist = plan.speed_world_per_s * (plan.range_frames / CLASSIC_HZ);

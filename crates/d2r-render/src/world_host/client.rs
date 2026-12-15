@@ -1815,6 +1815,7 @@ impl WorldFrameHost for WorldScene {
                     println!("{l}");
                 }
             }
+            super::object_fx::set_hero_ground(local_hero.map(|h| h.ground_hd).unwrap_or([focus[0], focus[1]]));
             for l in super::object_fx::frame(&mut scene.p_streamer, &|k| bound.contains(&k), &|x, z| src.floor.unit_height(x, z), now_s) {
                 println!("{l}");
             }
