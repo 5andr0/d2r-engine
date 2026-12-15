@@ -69,7 +69,9 @@ pub fn routed(scope: Scope, key: &str) -> bool {
             ) {
                 return true;
             }
-            k.contains("/corpse_explode_guts") || is_vine_pod(&k)
+            k.contains("/corpse_explode_guts")
+                || is_vine_pod(&k)
+                || super::castapi::monfx::decal_clip_program(&k)
         }
     }
 }
@@ -172,6 +174,15 @@ mod tests {
         assert!(routed(Scope::Compared, apoc) && routed(Scope::Compared, boil));
         assert!(routed(Scope::Compared, blood1) && routed(Scope::Compared, blood2));
         assert!(routed(Scope::Compared, engorge_corpse) && routed(Scope::Compared, miasma_chain) && routed(Scope::Compared, abyss_hole));
+        for mon_decal in [
+            crate::map_particles::castapi::monfx::ARACH_SLIME_POOL,
+            crate::map_particles::castapi::monfx::FALLEN_BLOODARC,
+            crate::map_particles::castapi::monfx::FALLEN_BLOODSPRAY,
+            crate::map_particles::castapi::monfx::MAGGOTBABY_ATTACK2,
+        ] {
+            assert!(routed(Scope::Compared, mon_decal), "{mon_decal}");
+            assert!(!routed(Scope::Off, mon_decal), "{mon_decal}");
+        }
         assert!(!routed(Scope::Compared, other) && !routed(Scope::Compared, fire) && routed(Scope::All, fire));
         assert!(!routed(Scope::Off, guts));
     }

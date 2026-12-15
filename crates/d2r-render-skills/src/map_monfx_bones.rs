@@ -59,6 +59,11 @@ pub fn put(id: u64, monstats: &str, index: &dyn Fn(&str) -> Option<usize>, pose:
             }
         }
     };
+    if wants(monstats)
+        && let Ok(mut u) = UNITS.lock()
+    {
+        u.insert(id, *unit_world);
+    }
     if resolved.is_empty() {
         return;
     }
@@ -70,9 +75,6 @@ pub fn put(id: u64, monstats: &str, index: &dyn Fn(&str) -> Option<usize>, pose:
                 models.insert((id, name), *b);
             }
         }
-    }
-    if let Ok(mut u) = UNITS.lock() {
-        u.insert(id, *unit_world);
     }
 }
 

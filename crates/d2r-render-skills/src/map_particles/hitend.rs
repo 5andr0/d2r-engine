@@ -88,6 +88,9 @@ pub fn impact_host_pack(program: &str, cfg: &mut InstanceConfig) {
         cfg.no_scene_hit |= h.no_scene_hit;
     }
     super::castapi::state::ice_impact_host(program, cfg); // Ice Bolt impact no-hit scene (D2R_ICEBOLT_NOHIT=0 off)
+    if super::castapi::monfx::no_scene_hit_clip_program(program) {
+        cfg.no_scene_hit = true;
+    }
 }
 
 /// What a missile can hit (the viewer's monsters; a test list in the CPU tests).

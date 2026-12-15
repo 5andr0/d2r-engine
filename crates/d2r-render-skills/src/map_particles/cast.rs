@@ -1155,6 +1155,7 @@ fn pack_specs(plans: &[MissilePlan]) -> Vec<crate::prepared::packaging::EffectSp
                 || { #[cfg(feature = "map-viewer")] let sa = crate::footprint::screen_aligned(p.skill); #[cfg(not(feature = "map-viewer"))] let sa = false; sa },
             lit: p.program.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
                 || super::castapi::state::dust::dust_program(&p.program)
+                || super::castapi::monfx::fastlit_clip_program(&p.program)
                 || { #[cfg(feature = "map-viewer")] let lit = crate::footprint::lit(p.skill, &p.program); #[cfg(not(feature = "map-viewer"))] let lit = false; lit },
             // BillboardingMode 4 capsules pack with the 6-vertex template under
             // axial_quads and draw from the current eye; UV0 = HYPOTHESIS (UV flag producer UNRESOLVED, as camp);
@@ -1203,7 +1204,12 @@ pub fn missile_pack_options(spec: &crate::prepared::packaging::EffectSpec, p: &M
     let default_billboard_mode0 = opt.default_billboard_mode0 || super::shrinepair::pair(&spec.source)
         // ancients-bloom 1212: the depetrify Glow takes the original soft default pair (VS37 / PS).
         || crate::prepared::packaging::default_soft_pair(&spec.source, crate::prepared::packaging::default_soft_glow_on());
-    crate::prepared::packaging::PackOptions { host: Some(host), omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, ..opt }
+    let cinematic_fastlit_billboards = opt.cinematic_fastlit_billboards
+        || super::castapi::monfx::fastlit_clip_program(&spec.source);
+    let decal_receiver = opt.decal_receiver
+        || (super::cast_decals::scope() != super::cast_decals::Scope::Off
+            && super::cast_decals::routed(super::cast_decals::scope(), &spec.source));
+    crate::prepared::packaging::PackOptions { host: Some(host), omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, ..opt }
 }
 
 // Old reports can contain a bind refusal for a cached scalar boolean

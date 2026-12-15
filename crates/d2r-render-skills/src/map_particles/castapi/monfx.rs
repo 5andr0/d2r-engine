@@ -185,7 +185,60 @@ pub const EXTERNAL_CLIP_KINDS: &[(&str, &str)] = &[
     ("chargeboltsentry", "chargeboltsentry"),
     ("wakeofdestruction", "wakeofdestruction"),
     ("bladecreeper", "bladecreeper"),
+    ("arach1", "arach1"),
+    ("vampire1", "vampire1"),
 ];
+
+/// Installed Arachnid death slime spurt (mode 1 FastLit billboard + liquid layers, attached to `belly_rip_pivot_inner`).
+pub const ARACH_SLIME_SPURT: &str = crate::prepared::packaging::ARACH_SLIME_SPURT;
+/// Installed Arachnid death slime pool (decal-only layer 3, detached at unit origin, `__a_MonsterState` = DT).
+pub const ARACH_SLIME_POOL: &str = "data/hd/vfx/particles/character/enemy/arach1/vfx_arach1_death_slime_pool.particles";
+/// Installed Fallen death blood spray (attached to `neck_bind_jnt`; liquid spray + collision-gated blood decal).
+pub const FALLEN_BLOODSPRAY: &str = "data/hd/vfx/particles/character/enemy/fallen1/death/vfx_fallen_bloodspray.particles";
+/// Installed Fallen death detached blood arc (decal-only layer 2, detached at unit origin).
+pub const FALLEN_BLOODARC: &str = "data/hd/vfx/particles/character/enemy/fallen1/death/vfx_fallen_bloodarc.particles";
+/// Installed Vampire cast wrist fire (attached to `L_Wrist`, with admitted point light).
+pub const VAMPIRE_CAST: &str = "data/hd/vfx/particles/character/enemy/vampire1/vfx_vampire1_cast.particles";
+/// Installed Maggot Baby Attack 2 head spray (FastLit billboard layer 2 + collision-gated slime decal layer 4).
+pub const MAGGOTBABY_ATTACK2: &str = "data/hd/vfx/particles/character/enemy/maggotbaby1/vfx_maggotbaby1_attack2.particles";
+
+/// Monster clip programs whose plain `Diablo_Uber.pkma` `FastLit` billboards require `spec.lit` and
+/// `PackOptions::cinematic_fastlit_billboards` so the original lit VS/PS and normal sidecars bind.
+pub fn fastlit_clip_program(program: &str) -> bool {
+    program.eq_ignore_ascii_case(ARACH_SLIME_SPURT) || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
+}
+
+/// Monster clip programs whose `Diablo_Decal.pkma` renderers route to the world terrain decal receiver (`cast_decals`).
+pub fn decal_clip_program(program: &str) -> bool {
+    program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
+        || program.eq_ignore_ascii_case(FALLEN_BLOODARC)
+        || program.eq_ignore_ascii_case(FALLEN_BLOODSPRAY)
+        || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
+}
+
+/// Monster clip programs that must run with `no_scene_hit = true` until a real world `scene.intersect` filter-0
+/// collision provider exists; without this, the zero-distance stub manufactures fake mid-air contacts at the bone.
+pub fn no_scene_hit_clip_program(program: &str) -> bool {
+    program.eq_ignore_ascii_case(FALLEN_BLOODSPRAY)
+        || program.eq_ignore_ascii_case(FALLEN_BLOODARC)
+        || program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
+        || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
+}
+
+/// Monster clip programs whose authored point light layer is admitted to the world light grid.
+pub fn clip_light_enabled(program: &str) -> bool {
+    program.eq_ignore_ascii_case(VAMPIRE_CAST)
+}
+
+/// Host integer attributes supplied to a monster clip effect at spawn time.
+/// Arachnid's detached slime pool selects its death decal branch from `__a_MonsterState == 0` (`DT` in `monmode.txt`).
+pub fn clip_host_ints(clip: &str, program: &str) -> Vec<(String, f32, i32)> {
+    if clip.eq_ignore_ascii_case("death") && program.eq_ignore_ascii_case(ARACH_SLIME_POOL) {
+        vec![("__a_MonsterState".into(), 0.0, 0)]
+    } else {
+        Vec::new()
+    }
+}
 /// Off switch of [`EXTERNAL_CLIP_KINDS`] and of the HD-dir kind match of the external units.
 pub const OFF_ENV_EXTERNAL: &str = "D2R_MONFX_EXTERNAL";
 /// ancients-fx 1211: server objects whose mode timelines carry `SpawnVFX` (kind key, object definition): the Arreat
@@ -576,17 +629,31 @@ pub struct BoneFollow {
     /// The spawn transform local to the socket and the start displacement the unit carries as its `offset`.
     local: Option<([f32; 16], [f32; 3])>,
     last: Mutex<[f32; 16]>,
+    ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 impl BoneFollow {
     pub fn new(unit: u64, bone: &str, anchor: [f32; 3], dir: [f32; 3]) -> Self {
         let mut last = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         last[12..15].copy_from_slice(&anchor);
-        Self { unit, bone: bone.to_string(), anchor, dir, local: None, last: Mutex::new(last) }
+        Self {
+            unit,
+            bone: bone.to_string(),
+            anchor,
+            dir,
+            local: None,
+            last: Mutex::new(last),
+            ended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
     }
     /// Rides `local` (the spawn transform local to the socket, [`event_local`]); `start` is its displacement from
     /// the bone at the spawn (the unit's offset).
     pub fn with_local(mut self, local: [f32; 16], start: [f32; 3]) -> Self {
         self.local = Some((local, start));
+        self
+    }
+    /// Shares an external soft-stop flag so clip exit or cast restart ends emission via [`EffectMotion::range_end`].
+    pub fn with_stop(mut self, ended: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        self.ended = ended;
         self
     }
     /// The effect world now: local x bone world (the bone world alone without a local transform).
@@ -651,6 +718,9 @@ impl super::EffectMotion for BoneFollow {
     fn rotation_at(&self, _t: f32) -> Option<[f32; 4]> {
         self.local.as_ref().map(|_| super::spawn_offset::matrix_heading(&self.world()))
     }
+    fn range_end(&self) -> Option<f32> {
+        self.ended.load(std::sync::atomic::Ordering::Acquire).then_some(0.0)
+    }
 }
 
 /// Owner motion of a detached clip effect: at rest, heading the rotation of its spawn transform.
@@ -682,6 +752,9 @@ static CLIP_PRINTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static CLIP_SPAWNS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 /// The crossed events still waiting for their bone's first drawn pose.
 static POSE_WAITS: Mutex<Vec<PoseWait>> = Mutex::new(Vec::new());
+/// Active attached non-death clip soft-stop handles keyed by `(unit, clip, event_index)`.
+static ACTIVE_ATTACH: Mutex<BTreeMap<(u64, String, usize), std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+    Mutex::new(BTreeMap::new());
 /// (queued, started late, lost) of [`POSE_WAITS`].
 static POSE_WAIT_COUNTS: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 /// Off switch of the pose wait: `0` skips an event without a drawn pose, as before.
@@ -736,20 +809,78 @@ pub fn take_pose_waits(waits: &mut Vec<PoseWait>, clips: &BTreeMap<u64, String>,
     (ready, lost)
 }
 
+/// Resolves the spawn pose matrix for event `e` on `unit`: the event bone's drawn world, or the drawn unit world
+/// when the event is detached and has no orientation bone (e.g. Arachnid's detached empty-bone slime pool).
+pub fn event_pose_world(unit: u64, e: &ClipEvent) -> Option<[f32; 16]> {
+    crate::map_monfx_bones::bone_world(unit, &e.bone).or_else(|| {
+        (!e.attach && e.orient_bone.is_empty())
+            .then(|| crate::map_monfx_bones::unit_world(unit))
+            .flatten()
+    })
+}
+
+/// Soft-stops any active attached non-death clip emitter whose unit left that clip or departed the scene.
+pub fn retire_inactive_attach(
+    active: &mut BTreeMap<(u64, String, usize), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    drawn: &BTreeMap<u64, String>,
+) {
+    active.retain(|(unit, clip, _), stop| {
+        if drawn.get(unit).is_some_and(|c| c == clip) {
+            true
+        } else {
+            stop.store(true, std::sync::atomic::Ordering::Release);
+            false
+        }
+    });
+}
+
+/// Records `stop` as the active attached handle for `key`, soft-stopping any prior handle for the same key so
+/// restarted casts never overlap two active emitters on the same socket.
+pub fn replace_active_attach(
+    active: &mut BTreeMap<(u64, String, usize), std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    key: (u64, String, usize),
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    if let Some(prev) = active.insert(key, stop) {
+        prev.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// The start of clip event `e` on unit `unit` (`bw`: the event bone's drawn world, `dir`: the unit facing or the
 /// connected heading): (anchor, offset, owner motion). Attached: anchored at the bone, riding the socket with the spawn
 /// transform; detached: anchored at the unit origin, at rest with the spawn transform's heading. A connected event
 /// keeps the bone and heads along `dir`.
 pub fn clip_placement(unit: u64, e: &ClipEvent, bw: &[f32; 16], dir: [f32; 3]) -> ([f32; 3], [f32; 3], std::sync::Arc<dyn super::EffectMotion>) {
+    clip_placement_with_stop(unit, e, bw, dir, None)
+}
+
+fn clip_placement_with_stop(
+    unit: u64,
+    e: &ClipEvent,
+    bw: &[f32; 16],
+    dir: [f32; 3],
+    stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> ([f32; 3], [f32; 3], std::sync::Arc<dyn super::EffectMotion>) {
     let bone_at = [bw[12], bw[13], bw[14]];
     if e.target_bone.is_some() {
-        let motion: std::sync::Arc<dyn super::EffectMotion> = if e.attach { std::sync::Arc::new(BoneFollow::new(unit, &e.bone, bone_at, dir)) } else { std::sync::Arc::new(super::Fixed { dir }) };
+        let motion: std::sync::Arc<dyn super::EffectMotion> = if e.attach {
+            let mut follow = BoneFollow::new(unit, &e.bone, bone_at, dir);
+            if let Some(stop) = stop {
+                follow = follow.with_stop(stop);
+            }
+            std::sync::Arc::new(follow)
+        } else {
+            std::sync::Arc::new(super::Fixed { dir })
+        };
         return (bone_at, [0.0; 3], motion);
     }
     let world = event_world(unit, e, bw);
     if e.attach {
         let offset = std::array::from_fn(|c| world[12 + c] - bone_at[c]);
-        let follow = BoneFollow::new(unit, &e.bone, bone_at, dir).with_local(event_local(unit, e), offset);
+        let mut follow = BoneFollow::new(unit, &e.bone, bone_at, dir).with_local(event_local(unit, e), offset);
+        if let Some(stop) = stop {
+            follow = follow.with_stop(stop);
+        }
         return (bone_at, offset, std::sync::Arc::new(follow));
     }
     let base = crate::map_monfx_bones::unit_world(unit).unwrap_or(*bw);
@@ -800,9 +931,23 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
     let wait_on = pose_wait_on();
     let mut waits = POSE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
     let mut wait_counts = POSE_WAIT_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
-    // The waiting events whose bone is drawn now start this frame, late, at this frame's pose.
+    // The waiting events whose bone (or unit origin for detached unit-origin events) is drawn now start this frame.
     let drawn: BTreeMap<u64, String> = units.iter().map(|(uc, _)| (uc.id, uc.clip.clone())).collect();
-    let (ready, lost) = take_pose_waits(&mut waits, &drawn, &|u, b| crate::map_monfx_bones::bone_world(u, b).is_some());
+    let unit_kinds: BTreeMap<u64, &str> = units.iter().map(|(uc, _)| (uc.id, uc.monstats.as_str())).collect();
+    let mut active_attach = ACTIVE_ATTACH.lock().unwrap_or_else(|e| e.into_inner());
+    retire_inactive_attach(&mut active_attach, &drawn);
+    let (ready, lost) = take_pose_waits(&mut waits, &drawn, &|u, b| {
+        if crate::map_monfx_bones::bone_world(u, b).is_some() {
+            return true;
+        }
+        let Some(kind) = unit_kinds.get(&u) else { return false };
+        let Some(clip) = drawn.get(&u) else { return false };
+        let is_detached_unit = kinds
+            .get(*kind)
+            .and_then(|c| c.get(clip))
+            .is_some_and(|(evs, _)| evs.iter().any(|e| !e.attach && e.orient_bone.is_empty() && e.bone == b));
+        is_detached_unit && crate::map_monfx_bones::unit_world(u).is_some()
+    });
     if lost > 0 && wait_counts.2 == 0 {
         println!("906 monfx pose wait: {lost} event(s) lost (the unit left the clip before its first drawn pose)");
     }
@@ -816,7 +961,7 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
         let due: Vec<(usize, bool)> = late.iter().filter(|(u, _)| *u == uc.id).map(|(_, k)| (*k, true)).chain(crossed).collect();
         for (k, is_late) in due {
             let Some(e) = evs.get(k) else { continue };
-            let Some(bw) = crate::map_monfx_bones::bone_world(uc.id, &e.bone) else {
+            let Some(bw) = event_pose_world(uc.id, e) else {
                 if counts.1 == 0 {
                     println!("906 monfx {} {} {} on {}: no drawn pose of the bone ({}; counted in the report)", uc.monstats, uc.clip, e.program, e.bone,
                         if wait_on { "waits for the first drawn pose" } else { "skipped" });
@@ -848,7 +993,9 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
             }
             // A late start keeps the event's end: duration 0 runs to the clip end from the drawn time (HYPOTHESIS as above).
             let life = if e.duration > 0.0 { e.duration } else { (dur - if is_late { uc.t.max(e.time) } else { e.time }).max(0.0) };
-            let (at, offset, motion) = clip_placement(uc.id, e, &bw, dir);
+            let attach_stop = (e.attach && !uc.clip.eq_ignore_ascii_case("death"))
+                .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let (at, offset, motion) = clip_placement_with_stop(uc.id, e, &bw, dir, attach_stop.clone());
             let first = CLIP_PRINTED.lock().map(|mut v| if v.contains(&e.program) { false } else { v.push(e.program.clone()); true }).unwrap_or(false);
             let u = super::EffectUnit {
                 program: e.program.clone(),
@@ -861,9 +1008,9 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
                 motion,
                 running_for_life: true,
                 hide_at_end: e.hard_kill,
-                light: sentry_light_program(&e.program),
+                light: sentry_light_program(&e.program) || clip_light_enabled(&e.program),
                 label: format!("{} {} fx {} (monfx, unit {})", uc.monstats, uc.clip, e.bone, uc.id),
-                host_ints: Vec::new(),
+                host_ints: clip_host_ints(&uc.clip, &e.program),
                 seed: None,
                 policies: if first { vec![CLIP_POLICY.into()] } else { Vec::new() },
             };
@@ -871,6 +1018,9 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
                 Ok(mut fx) => {
                     if let Some((skill, _)) = barrier {
                         fx.report.class_skill = Some(*skill);
+                    }
+                    if let Some(stop) = attach_stop {
+                        replace_active_attach(&mut active_attach, (uc.id, uc.clip.clone(), k), stop);
                     }
                     if first {
                         println!("906 monfx {} {} {} at {at:?} t {:.3} life {life:.3} s (unit {}); {CLIP_POLICY}", uc.monstats, uc.clip, e.program, uc.t, uc.id);
@@ -1877,5 +2027,77 @@ mod tests {
             println!("  fired {kind} {skill} {clip}: {:?}", fired.iter().map(|((_, _, p), n)| (p.as_str(), *n)).collect::<Vec<_>>());
         }
         println!("{} SQ state clips with events fire them; {fixed} of them are not the mode's own `sequence` clip", cases.len());
+    }
+
+    #[test]
+    fn monster_death_and_cast_world_routing_rules() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        // Arachnid and Vampire are registered for external world clip effects alongside Maggot Baby and Fallen.
+        assert!(EXTERNAL_CLIP_KINDS.iter().any(|&(k, h)| k == "arach1" && h == "arach1"));
+        assert!(EXTERNAL_CLIP_KINDS.iter().any(|&(k, h)| k == "vampire1" && h == "vampire1"));
+        assert!(EXTERNAL_CLIP_KINDS.iter().any(|&(k, h)| k == "maggotbaby1" && h == "maggotbaby1"));
+        assert!(CLIP_KINDS.iter().any(|&(k, h)| k == "fallen1" && h == "fallen1"));
+
+        // Program-level routing predicates.
+        assert!(fastlit_clip_program(ARACH_SLIME_SPURT));
+        assert!(fastlit_clip_program(MAGGOTBABY_ATTACK2));
+        assert!(!fastlit_clip_program(VAMPIRE_CAST));
+        assert!(decal_clip_program(ARACH_SLIME_POOL));
+        assert!(decal_clip_program(FALLEN_BLOODARC));
+        assert!(decal_clip_program(FALLEN_BLOODSPRAY));
+        assert!(decal_clip_program(MAGGOTBABY_ATTACK2));
+        assert!(!decal_clip_program(VAMPIRE_CAST));
+        assert!(no_scene_hit_clip_program(FALLEN_BLOODSPRAY));
+        assert!(no_scene_hit_clip_program(FALLEN_BLOODARC));
+        assert!(no_scene_hit_clip_program(ARACH_SLIME_POOL));
+        assert!(no_scene_hit_clip_program(MAGGOTBABY_ATTACK2));
+        assert!(!no_scene_hit_clip_program(VAMPIRE_CAST));
+        assert!(clip_light_enabled(VAMPIRE_CAST));
+        assert!(!clip_light_enabled(ARACH_SLIME_SPURT));
+        assert_eq!(clip_host_ints("death", ARACH_SLIME_POOL), vec![("__a_MonsterState".into(), 0.0, 0)]);
+        assert!(clip_host_ints("neutral", ARACH_SLIME_POOL).is_empty());
+        assert!(clip_host_ints("death", FALLEN_BLOODARC).is_empty());
+
+        // Detached empty-bone events fall back to the drawn unit world even when the skeleton lacks a `root` bone.
+        let unit = 0x5050_0001u64;
+        let uw = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 14.0, 0.5, -8.0, 1.0];
+        crate::map_monfx_bones::set_wanted("monfx-detached-unit-test", vec!["root".into()]);
+        crate::map_monfx_bones::put(unit, "monfx-detached-unit-test", &|_| None, &[], &uw);
+        let pool_ev = ClipEvent {
+            program: ARACH_SLIME_POOL.into(),
+            time: 0.633_333_45,
+            duration: 0.0,
+            bone: "root".into(),
+            target_bone: None,
+            attach: false,
+            hard_kill: false,
+            offset: [0.0; 3],
+            orient_bone: String::new(),
+            rotation: [0.0; 3],
+        };
+        assert_eq!(event_pose_world(unit, &pool_ev), Some(uw));
+        let (at, offset, _) = clip_placement(unit, &pool_ev, &uw, [1.0, 0.0, 0.0]);
+        assert_eq!((at, offset), ([14.0, 0.5, -8.0], [0.0; 3]));
+        crate::map_monfx_bones::retain(&|u| u != unit);
+
+        // Attached non-death cast effects (e.g. Vampire wrist fire) soft-stop on cast restart and clip exit.
+        let mut active = BTreeMap::new();
+        let stop1 = Arc::new(AtomicBool::new(false));
+        let follow1 = BoneFollow::new(unit, "L_Wrist", [0.0; 3], [1.0, 0.0, 0.0]).with_stop(stop1.clone());
+        replace_active_attach(&mut active, (unit, "cast".into(), 0), stop1);
+        assert_eq!(crate::map_particles::castapi::EffectMotion::range_end(&follow1), None);
+
+        // Restarting the same cast clip soft-stops the first wrist emitter so two do not overlap.
+        let stop2 = Arc::new(AtomicBool::new(false));
+        let follow2 = BoneFollow::new(unit, "L_Wrist", [0.0; 3], [1.0, 0.0, 0.0]).with_stop(stop2.clone());
+        replace_active_attach(&mut active, (unit, "cast".into(), 0), stop2);
+        assert_eq!(crate::map_particles::castapi::EffectMotion::range_end(&follow1), Some(0.0));
+        assert_eq!(crate::map_particles::castapi::EffectMotion::range_end(&follow2), None);
+
+        // Leaving the cast clip (interrupted by neutral/gethit/walk) soft-stops the active wrist emitter.
+        let drawn: BTreeMap<u64, String> = [(unit, "neutral".into())].into();
+        retire_inactive_attach(&mut active, &drawn);
+        assert_eq!(crate::map_particles::castapi::EffectMotion::range_end(&follow2), Some(0.0));
+        assert!(active.is_empty());
     }
 }

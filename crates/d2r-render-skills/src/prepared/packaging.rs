@@ -703,9 +703,12 @@ pub struct PackOptions {
     /// liquid with white base, mask and speckle slots, which shows as opaque white quads. Same reason as the
     /// Bestiary detonation of this program.
     pub omit_liquid: bool,
-    /// paladin liquid: with `omit_liquid`, a program whose only renderers are liquid still packs (zero
+    /// With `omit_liquid`, a program whose only renderers are liquid still packs (zero
     /// records): the cast liquid receiver draws it from the live instance (cast entry only).
     pub liquid_receiver: bool,
+    /// When set, a program whose only renderers are `Diablo_Decal.pkma` still binds directly with
+    /// zero template records so the world terrain decal receiver (`cast_decals`) draws its live samples.
+    pub decal_receiver: bool,
     /// Reserve whole storage classes for camera-dependent ribbon joins. The
     /// recorded and live source rows still decide which slots draw.
     pub ribbon_slots_power_of_two: bool,
@@ -772,6 +775,7 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
         capacity_hosts,
         // The liquid-only admission below (`|| omitted_liquid`) already covers the receiver.
         liquid_receiver: _,
+        decal_receiver: _,
     } = opt;
     if host.as_ref().is_some_and(|h| !h.0.complete_label()) {
         return None;

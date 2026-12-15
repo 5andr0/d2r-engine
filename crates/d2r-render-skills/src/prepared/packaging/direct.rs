@@ -644,8 +644,13 @@ pub fn bind_direct_effect_in(
 
     let mut omitted_liquid = false;
     let mut omitted_standard = false;
+    let mut omitted_decal = false;
     for li in 0..program.layers.len() {
         for Source { ri, rid: _, class, feature_set, props } in renderer_props(&program, li)? {
+            if opt.decal_receiver && feature_set.eq_ignore_ascii_case("vfx/materials/Diablo_Decal.pkma") {
+                omitted_decal = true;
+                continue;
+            }
             if arach_spurt && feature_set == "vfx/materials/Diablo_Liquid.pkma" {
                 omitted_liquid = true;
                 continue;
@@ -1402,7 +1407,7 @@ pub fn bind_direct_effect_in(
         }
     }
 
-    need(!records.is_empty() || total_parts > 0 || omitted_standard || omitted_liquid, "no renderable mesh/billboard samples")?;
+    need(!records.is_empty() || total_parts > 0 || omitted_standard || omitted_liquid || omitted_decal, "no renderable mesh/billboard samples")?;
 
     let bounds = direct_bounds(namespace, &spec.source);
     Ok(Arc::new(ParticleEffect {
