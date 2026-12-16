@@ -34,7 +34,7 @@ mod vine_death;
 pub use vine_death::VineDeathAhead;
 
 /// The routed programs (installed paths, compared without case).
-pub const PROGRAMS: [&str; 9] = [
+pub const PROGRAMS: [&str; 13] = [
     "data/hd/vfx/particles/missiles/expansion_molten_boulder_roll/vfx_expansion_molten_boulder_roll.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_base/vfx_expansion_volcano_base.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_rock/vfx_expansion_volcano_rock.particles",
@@ -44,6 +44,10 @@ pub const PROGRAMS: [&str; 9] = [
     "data/hd/vfx/particles/missiles/korlic_coldfissure/vfx_korlic_coldfissure.particles",
     "data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_ice_cracks.particles",
     "data/hd/vfx/particles/overlays/warlock/apocalypse/vfx_chaos_apocalypse.particles",
+    "data/hd/vfx/particles/missiles/smithholebirth/vfx_smithholebirth.particles",
+    "data/hd/vfx/particles/missiles/smithholeneutral/vfx_smithholeneutral.particles",
+    "data/hd/vfx/particles/missiles/smithholedeath/vfx_smithholedeath.particles",
+    "data/hd/vfx/particles/missiles/smithholedead/vfx_smithholedead.particles",
 ];
 const STANDARD: &str = "Diablo_Standard_Mesh.pkma";
 
@@ -388,6 +392,18 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn smithhole_programs_route_through_standard_body() {
+        for program in [
+            "data/hd/vfx/particles/missiles/smithholebirth/vfx_smithholebirth.particles",
+            "data/hd/vfx/particles/missiles/smithholeneutral/vfx_smithholeneutral.particles",
+            "data/hd/vfx/particles/missiles/smithholedeath/vfx_smithholedeath.particles",
+            "data/hd/vfx/particles/missiles/smithholedead/vfx_smithholedead.particles",
+        ] {
+            assert!(routed(program), "{program} must route through PBR standard_body");
         }
     }
 }

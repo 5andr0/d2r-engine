@@ -896,6 +896,9 @@ pub fn bind_direct_effect_in(
             }
             if let Some(albedo) = &standard_albedo {
                 textures[0] = albedo.clone();
+                if s.tex_meta(albedo).ok().is_some_and(|m| m.byte4 == Some(62)) {
+                    tex_modes[0] = DirectTexMode::NativeSourceView;
+                }
             }
             let displacement = props.num("VertexDisplacement") != 0;
             let withheld = quad && mode == 4 && (spec.withhold_capsule_quads || atlas_capsule);

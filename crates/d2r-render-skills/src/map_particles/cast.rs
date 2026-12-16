@@ -7986,7 +7986,7 @@ mod shape_frame_tests {
     }
 
     #[test]
-    fn smithhole_missile_pack_enables_standard_mesh_albedo() {
+    fn smithhole_missile_pack_routes_to_standard_body_with_albedo_fallback() {
         for prog in [
             "data/hd/vfx/particles/missiles/smithholebirth/vfx_smithholebirth.particles",
             "data/hd/vfx/particles/missiles/smithholeneutral/vfx_smithholeneutral.particles",
@@ -7994,6 +7994,7 @@ mod shape_frame_tests {
             "data/hd/vfx/particles/missiles/smithholedead/vfx_smithholedead.particles",
         ] {
             assert!(super::is_smithhole_program(prog), "{prog}");
+            assert!(crate::map_particles::standard_body::routed(prog), "{prog} routes through PBR standard_body");
         }
         assert!(!super::is_smithhole_program("data/hd/vfx/particles/missiles/fire_ball/fire_ball.particles"));
     }
