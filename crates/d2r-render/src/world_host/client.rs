@@ -1801,9 +1801,15 @@ impl WorldFrameHost for WorldScene {
                         sustained_vortices.push((h.player, SKILL_WHIRLWIND, hero_pos));
                     }
                 }
+                let local_caster_id = local_hero.map_or(0, |h| h.player);
                 let live_missile_vortices =
-                    crate::map_particles::cast::active_vortex_missiles(&scene.p_streamer);
+                    crate::map_particles::cast::active_vortex_missiles_with_caster(
+                        &scene.p_streamer,
+                        local_caster_id,
+                    );
+                let [neg_ox, neg_oz] = act_to_plan_hd([0.0, 0.0], *plan_origin_tiles);
                 crate::ragdoll::with_global_world_mut(|pw| {
+                    pw.set_plan_origin_hd([-neg_ox, -neg_oz]);
                     pw.update_hero_motion(hero_pos, dt);
                     if let Some(h) = *local_hero {
                         pw.update_caster_position_with_dt(h.player, hero_pos, dt);
@@ -1831,7 +1837,7 @@ impl WorldFrameHost for WorldScene {
                         }
                         if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
                             // Tornado (245) & Twister (240) vortices track their real live `CastFx`
-                            // missile trajectories via `sync_active_missile_vortices`.
+                            // missile trajectories via `sync_active_missile_vortices_with_caster`.
                             if !matches!(skill, 240 | 245) {
                                 let tgt_xz = target_hd.unwrap_or(p.ground_hd);
                                 let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
@@ -1841,7 +1847,7 @@ impl WorldFrameHost for WorldScene {
                         }
                     }
                     pw.sync_active_sustained_vortices(&sustained_vortices);
-                    pw.sync_active_missile_vortices(&live_missile_vortices, dt);
+                    pw.sync_active_missile_vortices_with_caster(&live_missile_vortices, dt);
                     let terrain = crate::ragdoll::ClosureTerrain {
                         height_fn: |x, z| floor.unit_height(x, z).unwrap_or(hero_pos[1]),
                         walkable_fn: |x, z| critter_walkable(x, z),

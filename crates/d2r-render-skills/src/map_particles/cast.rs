@@ -2840,6 +2840,19 @@ pub fn class_casts_live(streamer: &ParticleStreamer) -> usize {
 /// missile (`245` Tornado, `240` Twister) so client presentation ragdoll physics tracks each
 /// funnel's exact curving world trajectory frame-for-frame.
 pub fn active_vortex_missiles(streamer: &ParticleStreamer) -> Vec<(u64, u32, [f32; 3])> {
+    active_vortex_missiles_with_caster(streamer, 0)
+        .into_iter()
+        .map(|(serial, _caster, skill, pos)| (serial, skill, pos))
+        .collect()
+}
+
+/// Returns `(serial, caster_id, skill_id, live_world_pos)` for every currently active travelling
+/// vortex missile (`245` Tornado, `240` Twister), attributing local missiles to `local_caster_id`
+/// and peer missiles to their owning unit ID so each missile carries an exclusive `GrabOwner`.
+pub fn active_vortex_missiles_with_caster(
+    streamer: &ParticleStreamer,
+    local_caster_id: u32,
+) -> Vec<(u64, u32, u32, [f32; 3])> {
     let mut out = Vec::new();
     for fx in &streamer.casts {
         if fx.overlay || fx.report.finished || fx.report.life_ended || fx.report.live_ticks == 0 {
@@ -2865,7 +2878,8 @@ pub fn active_vortex_missiles(streamer: &ParticleStreamer) -> Vec<(u64, u32, [f3
         if let Some(skill_id) = skill
             && fx.position.iter().all(|v| v.is_finite())
         {
-            out.push((fx.serial, skill_id, fx.position));
+            let caster_id = fx.other.unwrap_or(local_caster_id);
+            out.push((fx.serial, caster_id, skill_id, fx.position));
         }
     }
     out
