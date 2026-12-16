@@ -910,6 +910,15 @@ pub fn actor_ambient_fx_on() -> bool {
     std::env::var("D2R_ACTOR_AMBIENT_FX").map_or(true, |v| v.trim() != "0")
 }
 
+/// Matches a loaded part entity name against an `ActorAmbientFxSpec::part_entity`, accounting for
+/// `tyrael3.json` using singular `"entity_wing"` / `"entity_wing_shell"` while `tyrael1/2.json`
+/// use plural `"entity_wings"` / `"entity_wings_shell"`.
+pub fn ambient_part_matches(part_entity: &str, spec_part: &str) -> bool {
+    part_entity == spec_part
+        || (spec_part == "entity_wings" && part_entity == "entity_wing")
+        || (spec_part == "entity_wings_shell" && part_entity == "entity_wing_shell")
+}
+
 /// Matching ambient actor effects for a loaded entity definition path.
 pub fn actor_ambient_specs(entity_path: &str) -> Vec<&'static ActorAmbientFxSpec> {
     let norm = entity_path.replace('\\', "/").to_ascii_lowercase();
@@ -1005,6 +1014,23 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
         }
         for (idx, fr) in frames.iter_mut().enumerate() {
             if self.mesh_records.get(idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
+                fr.side.insert(
+                    crate::map_particles::castapi::diabclip::OBJFX_SIDE,
+                    crate::map_particles::castapi::diabclip::objfx_side(&posed, &fr.sample, self.anchor),
+                );
+            }
+        }
+    }
+    fn frames_indexed(&self, _t: f32, frames: &mut [(usize, crate::map_particles::ParticleFrame)]) {
+        if !self.object_context || !self.mesh_records.iter().any(|&b| b) {
+            return;
+        }
+        let Some(posed) = self.now().2 else { return };
+        if posed.is_empty() {
+            return;
+        }
+        for (idx, fr) in frames.iter_mut() {
+            if self.mesh_records.get(*idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
                 fr.side.insert(
                     crate::map_particles::castapi::diabclip::OBJFX_SIDE,
                     crate::map_particles::castapi::diabclip::objfx_side(&posed, &fr.sample, self.anchor),
@@ -3206,7 +3232,7 @@ impl KindActors {
                                     let posed = if spec.context_model.is_some() {
                                         cow.pose_skin.as_ref().map(|skin| {
                                             let meshes: Vec<Vec<([f32; 3], [f32; 3])>> = self.set.parts().iter()
-                                                .filter(|p| p.entity == spec.part_entity)
+                                                .filter(|p| ambient_part_matches(&p.entity, spec.part_entity))
                                                 .map(|p| {
                                                     let mut out = Vec::new();
                                                     p.posed(skin, &cw, &mut out);
@@ -5741,5 +5767,75 @@ mod tests {
             assert!(row.program.eq_ignore_ascii_case(prog), "{entity}: {} vs {prog}", row.program);
             assert_eq!(row.context_model, model.as_deref(), "{entity}: model mismatch");
         }
+    }
+
+    #[test]
+    fn tyrael3_ambient_part_names_and_indexed_wing_follow() {
+        use crate::map_particles::castapi::EffectMotion;
+        use crate::map_particles::castapi::diabclip::OBJFX_SIDE;
+
+        assert!(ambient_part_matches("entity_wings", "entity_wings"));
+        assert!(ambient_part_matches("entity_wing", "entity_wings"));
+        assert!(ambient_part_matches("entity_wings_shell", "entity_wings_shell"));
+        assert!(ambient_part_matches("entity_wing_shell", "entity_wings_shell"));
+        assert!(!ambient_part_matches("entity_torso", "entity_wings"));
+
+        let specs = actor_ambient_specs("data/hd/character/npc/tyrael3.json");
+        assert_eq!(specs.len(), 2);
+
+        let unit_id: UnitId = 0x5459_5233;
+        let program = "data/hd/vfx/particles/character/npc/tyrael1/vfx_tyrael_wings.particles";
+        let initial_world = [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            10.0, 32.0, 20.0, 1.0,
+        ];
+        let initial_pose = ActorAmbientFxPose {
+            world: initial_world,
+            object_context: true,
+            posed: Some(Arc::new(vec![vec![([10.0, 32.0, 20.0], [0.0, 1.0, 0.0])]])),
+            frame: 1,
+        };
+        let follow = ActorAmbientFxFollow::new(unit_id, program, &initial_pose, vec![false, true]);
+
+        // Update Tyrael's live descending pose to floor Y=2.0.
+        let mut descended = initial_world;
+        descended[13] = 2.0;
+        {
+            let mut m = ACTOR_AMBIENT_FX_POSES.lock().unwrap();
+            m.insert(
+                (unit_id, program.to_string()),
+                ActorAmbientFxPose {
+                    world: descended,
+                    object_context: true,
+                    posed: Some(Arc::new(vec![vec![([10.0, 2.0, 20.0], [0.0, 1.0, 0.0])]])),
+                    frame: 2,
+                },
+            );
+        }
+
+        let (disp, _) = follow.path(1.0);
+        assert!((disp[1] + 30.0).abs() < 1e-4, "follow path should track vertical descent, got {disp:?}");
+
+        let mut sample = [0u8; 308];
+        sample[304..308].copy_from_slice(&1u32.to_le_bytes()); // live particle count
+        sample[16..20].copy_from_slice(&1.0f32.to_le_bytes());
+        sample[20..24].copy_from_slice(&1.0f32.to_le_bytes());
+        sample[24..28].copy_from_slice(&1.0f32.to_le_bytes());
+        sample[44..48].copy_from_slice(&1.0f32.to_le_bytes());
+        let mut frames = vec![
+            (0usize, crate::map_particles::ParticleFrame { sample, side: Default::default() }),
+            (1usize, crate::map_particles::ParticleFrame { sample, side: Default::default() }),
+        ];
+        follow.frames_indexed(1.0, &mut frames);
+        assert!(!frames[0].1.side.contains_key(OBJFX_SIDE), "non-mesh record must not receive OBJFX_SIDE");
+        let side = frames[1].1.side.get(OBJFX_SIDE).expect("matching wing mesh record must receive OBJFX_SIDE");
+        // Header: 1 mesh (4B), 1 vertex (4B), then vertex xyz (12B): local_y = 2.0 - anchor(32.0) = -30.0.
+        let local_y = f32::from_le_bytes(side[12..16].try_into().unwrap());
+        assert!((local_y + 30.0).abs() < 1e-4, "OBJFX_SIDE vertex Y must track descended Tyrael, got {local_y}");
+
+        let mut m = ACTOR_AMBIENT_FX_POSES.lock().unwrap();
+        m.remove(&(unit_id, program.to_string()));
     }
 }
