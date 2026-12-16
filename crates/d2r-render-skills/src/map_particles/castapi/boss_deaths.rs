@@ -973,7 +973,7 @@ mod tests {
                 sim: sim.clone(),
                 soft_ps: true,
                 atlas_screen_aligned: false,
-                lit: true,
+                lit: false,
                 withhold_capsule_quads: false,
             };
             let opt = missile_pack_options(&spec, plan, base_opt.clone());
