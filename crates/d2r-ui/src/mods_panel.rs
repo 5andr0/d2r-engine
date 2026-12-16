@@ -432,8 +432,8 @@ impl ModsPanelLayout {
 
         let list_pane = rect(100.0, 306.0, 916.0, 1212.0);
         let list_header = rect(100.0, 306.0, 916.0, 56.0);
-        let move_up_rect = rect(536.0, 313.0, 114.0, 42.0);
-        let move_down_rect = rect(658.0, 313.0, 114.0, 42.0);
+        let move_up_rect = rect(536.0, 310.0, 114.0, 48.0);
+        let move_down_rect = rect(658.0, 310.0, 114.0, 48.0);
         let list_view = rect(102.0, 366.0, 864.0, 1148.0);
         let list_scrollbar = rect(970.0, 366.0, SCROLLBAR_W_LU, 1148.0);
 
@@ -862,7 +862,8 @@ impl ModsPanel {
             ui,
             "mods/order-up",
             layout.move_up_rect,
-            "^ UP",
+            true,
+            "UP",
             can_move_up,
             layout.scale,
         ) {
@@ -877,7 +878,8 @@ impl ModsPanel {
             ui,
             "mods/order-down",
             layout.move_down_rect,
-            "v DN",
+            false,
+            "DN",
             can_move_down,
             layout.scale,
         ) {
@@ -1190,31 +1192,34 @@ impl ModsPanel {
         let mut body_style = label_style(Face::Formal, 23.0, TEXT_PARCHMENT).align(HAlign::Left, VAlign::Top);
         body_style.wrap = true;
         body_style.leading = 1.15;
-        let desc_h = measure_wrapped_height(ui, desc_text, &body_style, w);
+        let (desc_wrapped, desc_h) = wrap_text_for_ui(ui, desc_text, &body_style, w);
 
         let mut banner_text_style = label_style(Face::Formal, 21.0, TEXT_LIGHT_GOLD).align(HAlign::Left, VAlign::Top);
         banner_text_style.wrap = true;
         banner_text_style.leading = 1.14;
 
-        let status_detail = entry.status.detail_message();
-        let status_banner_box_h = status_detail.as_ref().map_or(0.0, |msg| {
-            let text_h = measure_wrapped_height(ui, msg, &banner_text_style, (w - 28.0 * s).max(60.0));
-            (text_h + 24.0 * s).max(60.0 * s)
-        });
+        let banner_inner_w = (w - 28.0 * s).max(60.0);
+        let status_detail_wrapped = entry
+            .status
+            .detail_message()
+            .map(|msg| wrap_text_for_ui(ui, &msg, &banner_text_style, banner_inner_w));
+        let status_banner_box_h = status_detail_wrapped
+            .as_ref()
+            .map_or(0.0, |(_, text_h)| (*text_h + 24.0 * s).max(60.0 * s));
         let status_banner_h = if status_banner_box_h > 0.0 {
             status_banner_box_h + 14.0 * s
         } else {
             0.0
         };
 
-        let mut runtime_err_heights: Vec<f32> = Vec::with_capacity(entry.runtime_errors.len());
+        let mut runtime_err_wrapped: Vec<(String, f32)> = Vec::with_capacity(entry.runtime_errors.len());
         let mut runtime_err_block_h = 0.0;
         if !entry.runtime_errors.is_empty() {
             runtime_err_block_h += 38.0 * s;
             for err in &entry.runtime_errors {
-                let h = measure_wrapped_height(ui, err, &banner_text_style, (w - 28.0 * s).max(60.0));
+                let (wrapped, h) = wrap_text_for_ui(ui, err, &banner_text_style, banner_inner_w);
                 let card_h = (h + 20.0 * s).max(52.0 * s);
-                runtime_err_heights.push(card_h);
+                runtime_err_wrapped.push((wrapped, card_h));
                 runtime_err_block_h += card_h + 10.0 * s;
             }
             runtime_err_block_h += 8.0 * s;
@@ -1227,12 +1232,12 @@ impl ModsPanel {
             .iter()
             .map(|ov| {
                 let target_fmt = format_patch_target(&ov.target);
-                let winner_fmt = format_patch_winner_summary(
+                let winner_raw = format_patch_winner_summary(
                     ov,
                     data.mod_load_order(&ov.previous_mod),
                     data.mod_load_order(&ov.current_mod),
                 );
-                let flow_h = measure_wrapped_height(ui, &winner_fmt, &flow_st, (w - 32.0 * s).max(80.0));
+                let (winner_fmt, flow_h) = wrap_text_for_ui(ui, &winner_raw, &flow_st, (w - 32.0 * s).max(80.0));
                 let card_h = (58.0 * s + flow_h + 16.0 * s).max(122.0 * s);
                 (target_fmt, winner_fmt, card_h)
             })
@@ -1309,7 +1314,7 @@ impl ModsPanel {
         y += 44.0 * s;
 
         // 2. Status warning/error callout banner if applicable (wrapped for long Wasm/TOML errors).
-        if let Some(detail_msg) = &status_detail {
+        if let Some((detail_msg, _)) = &status_detail_wrapped {
             let accent = entry.status.color();
             let banner = Rect::new(x, y, w, status_banner_box_h);
             ui.fill(banner, [accent[0] * 0.22, accent[1] * 0.14, accent[2] * 0.12, 0.92]);
@@ -1329,11 +1334,11 @@ impl ModsPanel {
         }
 
         // 2b. Captured Wasm / runtime hook errors (fuel exhaustion, traps, error logs).
-        if !entry.runtime_errors.is_empty() {
+        if !runtime_err_wrapped.is_empty() {
             let err_hdr = if entry.kinds.wasm {
-                format!("WASM / RUNTIME ERRORS ({})", entry.runtime_errors.len())
+                format!("WASM / RUNTIME ERRORS ({})", runtime_err_wrapped.len())
             } else {
-                format!("RUNTIME ERRORS ({})", entry.runtime_errors.len())
+                format!("RUNTIME ERRORS ({})", runtime_err_wrapped.len())
             };
             ui.text(
                 &err_hdr,
@@ -1341,8 +1346,8 @@ impl ModsPanel {
                 Rect::new(x, y, w, 34.0 * s),
             );
             y += 38.0 * s;
-            for (err, &card_h) in entry.runtime_errors.iter().zip(runtime_err_heights.iter()) {
-                let card = Rect::new(x, y, w, card_h);
+            for (err, card_h) in &runtime_err_wrapped {
+                let card = Rect::new(x, y, w, *card_h);
                 ui.fill(card, [0.24, 0.08, 0.08, 0.92]);
                 ui.fill(Rect::new(card.x, card.y, (6.0 * s).max(2.0), card.h), STATUS_ERROR);
                 draw_rect_outline(ui, card, [STATUS_ERROR[0], STATUS_ERROR[1], STATUS_ERROR[2], 0.78], (1.5 * s).max(1.0));
@@ -1356,14 +1361,14 @@ impl ModsPanel {
                         (card.h - 16.0 * s).max(24.0),
                     ),
                 );
-                y += card_h + 10.0 * s;
+                y += *card_h + 10.0 * s;
             }
             y += 8.0 * s;
         }
 
         // 3. Description.
         y += 8.0 * s;
-        ui.text(desc_text, &body_style, Rect::new(x, y, w, desc_h));
+        ui.text(&desc_wrapped, &body_style, Rect::new(x, y, w, desc_h));
         y += desc_h + 22.0 * s;
 
         // 4. Author / Layers / Source metadata rows.
@@ -1723,6 +1728,7 @@ fn draw_header_reorder_button(
     ui: &mut Ui<'_>,
     widget_id: &str,
     r: Rect,
+    is_up: bool,
     label: &str,
     enabled: bool,
     scale: f32,
@@ -1739,11 +1745,44 @@ fn draw_header_reorder_button(
     };
     ui.fill(r, bg);
     draw_rect_outline(ui, r, border, (1.5 * scale).max(1.0));
-    ui.text(
-        label,
-        &label_style(Face::Exocet, 18.0, fg).align(HAlign::Center, VAlign::Center),
-        r,
-    );
+
+    // Render a crisp centered geometric arrow alongside Exocet text (Exocet's ASCII '^' is a tiny
+    // high diacritic accent) and optically center the all-caps label vertically inside the box.
+    let st = label_style(Face::Exocet, 18.0, fg).align(HAlign::Left, VAlign::Center);
+    let text_w = ui.text_width(label, &st);
+    let icon_w = (14.0 * scale).max(6.0);
+    let icon_h = (10.0 * scale).max(5.0);
+    let gap = 8.0 * scale;
+    let total_w = icon_w + gap + text_w;
+    let start_x = r.x + (r.w - total_w) * 0.5;
+
+    let icon_cx = start_x + icon_w * 0.5;
+    let icon_top = r.y + (r.h - icon_h) * 0.5;
+    let rows = (icon_h.round() as i32).max(4);
+    let row_h = icon_h / rows as f32;
+    let shadow = [0.0, 0.0, 0.0, 0.85 * fg[3]];
+    let shadow_off = (1.5 * scale).max(1.0);
+    for row in 0..rows {
+        let t = if rows <= 1 {
+            1.0
+        } else if is_up {
+            row as f32 / (rows - 1) as f32
+        } else {
+            (rows - 1 - row) as f32 / (rows - 1) as f32
+        };
+        let bar_w = (1.5 * scale + t * (icon_w - 1.5 * scale)).max(1.5);
+        let bx = icon_cx - bar_w * 0.5;
+        let by = icon_top + row as f32 * row_h;
+        ui.fill(
+            Rect::new(bx + shadow_off, by + shadow_off, bar_w, row_h + 0.35),
+            shadow,
+        );
+        ui.fill(Rect::new(bx, by, bar_w, row_h + 0.35), fg);
+    }
+
+    let text_x = start_x + icon_w + gap;
+    let text_rect = Rect::new(text_x, r.y + 2.0 * scale, text_w + 4.0 * scale, (r.h - 2.0 * scale).max(1.0));
+    ui.text(label, &st, text_rect);
     resp.clicked
 }
 
@@ -1832,12 +1871,87 @@ fn label_style(face: Face, size: f32, color: [f32; 4]) -> Style {
     s
 }
 
-fn measure_wrapped_height(ui: &Ui<'_>, text: &str, style: &Style, max_w: f32) -> f32 {
-    let line_h = ui.line_h(style) * style.leading;
-    let lines = ui
-        .wrap_lines(text, style, max_w)
-        .map_or(1, |v| v.len().max(1));
-    line_h * lines as f32
+/// Wraps `text` to `max_w` using `measure`, breaking oversized unbreakable tokens (such as URLs
+/// or file paths) after natural delimiters (`/`, `?`, `&`, `=`, `-`, `_`, `.`, `:`) or character
+/// boundaries so no characters are dropped or clipped at the right pane edge.
+pub fn wrap_text_with_measure(
+    text: &str,
+    max_w: f32,
+    mut measure: impl FnMut(&str) -> f32,
+) -> Vec<String> {
+    if max_w <= 0.0 {
+        return text.split('\n').map(str::to_owned).collect();
+    }
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        if paragraph.trim().is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for word in paragraph.split_whitespace() {
+            if !cur.is_empty() {
+                let mut candidate = String::with_capacity(cur.len() + 1 + word.len());
+                candidate.push_str(&cur);
+                candidate.push(' ');
+                candidate.push_str(word);
+                if measure(&candidate) <= max_w {
+                    cur = candidate;
+                    continue;
+                }
+                lines.push(std::mem::take(&mut cur));
+            }
+            if measure(word) <= max_w {
+                cur.push_str(word);
+                continue;
+            }
+            let mut rem = word;
+            while !rem.is_empty() {
+                if measure(rem) <= max_w {
+                    cur = rem.to_owned();
+                    break;
+                }
+                let mut fit_end = 0usize;
+                for (idx, ch) in rem.char_indices() {
+                    let next_end = idx + ch.len_utf8();
+                    if measure(&rem[..next_end]) <= max_w {
+                        fit_end = next_end;
+                    } else {
+                        break;
+                    }
+                }
+                if fit_end == 0 {
+                    fit_end = rem.chars().next().map_or(rem.len(), char::len_utf8);
+                }
+                let min_delim_pos = fit_end / 3;
+                let mut split_at = fit_end;
+                for (idx, ch) in rem[..fit_end].char_indices().rev() {
+                    let after = idx + ch.len_utf8();
+                    if after >= min_delim_pos
+                        && after < rem.len()
+                        && matches!(ch, '/' | '?' | '&' | '=' | '-' | '_' | '.' | ':')
+                    {
+                        split_at = after;
+                        break;
+                    }
+                }
+                lines.push(rem[..split_at].to_owned());
+                rem = &rem[split_at..];
+            }
+        }
+        lines.push(cur);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+fn wrap_text_for_ui(ui: &Ui<'_>, text: &str, style: &Style, max_w: f32) -> (String, f32) {
+    let lines = wrap_text_with_measure(text, max_w, |s| ui.text_width(s, style));
+    let line_h = (ui.line_h(style) * style.leading * 64.0).trunc() / 64.0;
+    let total_h = line_h * lines.len().max(1) as f32;
+    (lines.join("\n"), total_h)
 }
 
 fn truncate_text(ui: &Ui<'_>, text: &str, style: &Style, max_w: f32) -> String {
@@ -2296,6 +2410,27 @@ mod tests {
         assert!(is_err);
         assert!(err_banner.contains("arcane-loot-wasm"));
         assert!(err_banner.contains("Wasm fuel exhausted"));
+    }
+
+    #[test]
+    fn wraps_long_unbreakable_urls_without_dropping_characters() {
+        let desc = "Inspired by 4Spartah's original D2R Ragdoll Physics Mod (https://www.nexusmods.com/diablo2resurrected/mods/1402).";
+        let max_chars = 36.0;
+        let lines = wrap_text_with_measure(desc, max_chars, |s| s.chars().count() as f32);
+        assert!(lines.len() >= 4, "expected wrapped URL lines, got {lines:?}");
+        for line in &lines {
+            assert!(
+                line.chars().count() as f32 <= max_chars,
+                "wrapped line exceeds max width: {line:?}"
+            );
+        }
+        let rejoined_no_ws: String = lines.concat().chars().filter(|c| !c.is_whitespace()).collect();
+        let orig_no_ws: String = desc.chars().filter(|c| !c.is_whitespace()).collect();
+        assert_eq!(rejoined_no_ws, orig_no_ws, "URL wrapping must preserve every character");
+        assert!(
+            lines.iter().any(|l| l.contains("nexusmods.com/")),
+            "expected natural slash break in URL: {lines:?}"
+        );
     }
 
     #[cfg(feature = "gpu")]
