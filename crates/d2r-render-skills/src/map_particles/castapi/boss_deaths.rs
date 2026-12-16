@@ -18,15 +18,20 @@
 //!   falling `baalfx tyreal debris 1..3` -> `baalfx tyreal debris break`, with `baal_deathhead_2..3`,
 //!   `quest_hellforge_soul_1`, and `andariel_rock_1` audio cues (paired with `WORLDSTONE` shake).
 //! - Shenk the Overseer (`overseercontrol` 602, `pCltDoFunc 61`, Range 500; SuperUnique `Siege Boss`):
-//!   Act V catapult bombardment around Shenk's death point using `catapult meteor ball` ->
-//!   `catapult meteor fire`, `catapult spike ball` -> `catapult spike explosion`,
-//!   `catapult cold ball` -> `catapult cold explosion`, `catapult plague ball` ->
-//!   `catapult plague cloud`, and `catapultchargedball` -> `catapultchargedballbolt`, with
-//!   `catapult_hit_1`, `sorceress_fireball_impact_1`, `sorceress_iceblast_impact_1`, and `amazon_lightning_1`.
+//!   Act V catapult bombardment around Shenk's death point with skyfall trajectories (`skills.txt`
+//!   `cltcalc1 = 16` fall rate, `missiles.txt` `Range = 25` flight frames) and ground impact bursts:
+//!   `catapult meteor ball` -> `meteorexplode` + `fireexplode` + `moltenboulder-flyingrocks` +
+//!   `catapult meteor fire`, `catapult spike ball` -> `fireexplode` + `catapult spike explosion` +
+//!   `catapult spike in air` -> `catapult spike on ground`, `catapult cold ball` ->
+//!   `catapult cold explosion`, `catapult plague ball` -> `poisonpuff` + `catapult plague cloud`,
+//!   and `catapultchargedball` -> `catapultchargedballbolt`, with `catapult_attack`,
+//!   `sorceress_meteor_impact`, `sorceress_fireball_impact_1`, `sorceress_firebolt_impact_1`,
+//!   `sorceress_iceblast_impact_1`, `sandmaggotmama_goo_hit_1`, and `amazon_lightning_1`.
 //!
 //! Off switch: `D2R_BOSS_DEATH_FX=0`.
 
 use super::andariel::{fixed_unit, row_plan, seed_of, server_pose, Cue, Seed};
+use super::meteor::MeteorFall;
 use super::{EffectUnit, Straight};
 use crate::map_particles::cast::{json_of, tsv_rows, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT};
 use crate::map_particles::diablo::CLASSIC_HZ;
@@ -40,9 +45,60 @@ pub fn on() -> bool {
     std::env::var(OFF_ENV).map_or(true, |v| v.trim() != "0")
 }
 
-/// Prepared-cache parameter tag so new boss death missile bundles repack cleanly.
+/// Prepared-cache parameter tag so boss death missile bundles repack cleanly.
 pub fn params() -> &'static str {
-    if on() { " boss-death-fx" } else { "" }
+    if on() { " boss-death-fx-skyfall" } else { "" }
+}
+
+/// Catapult skyfall flight duration (`missiles.txt` `Range = 25` frames = 1.0 s at 25 Hz)
+/// and fall rate (`skills.txt` `cltcalc1 = 16` "Missile Fall Rate").
+pub const CATAPULT_FALL_FRAMES: u32 = 25;
+pub const CATAPULT_FALL_RATE: i64 = 16;
+/// Default diagonal slide rate (legacy-3D units per 25 Hz frame) matching Meteor/Armageddon skyfall angle.
+pub const CATAPULT_SLIDE_RATE: i64 = 14;
+
+/// Falling catapult projectile programs whose ribbon/trail layers need a moving skyfall capacity host
+/// during packing (`missiles.txt` sets `Vel = 0` on catapult balls because motion comes from legacy-3D Z fall).
+pub const CATAPULT_FALL_PROGRAMS: [&str; 5] = [
+    "data/hd/vfx/particles/missiles/meteor/vfx_meteor_catapult_ball.particles",
+    "data/hd/vfx/particles/missiles/bighead_lightning_missile/bighead_lightning_missile.particles",
+    "data/hd/vfx/particles/missiles/expansion_catapultpoisonbomb/vfx_catapult_poisonBomb.particles",
+    "data/hd/vfx/particles/missiles/ice_IceFrozenOrb/fx_ice_frozen_orb.particles",
+    "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles",
+];
+
+pub fn is_catapult_fall_program(source: &str) -> bool {
+    let norm = source.replace('\\', "/");
+    CATAPULT_FALL_PROGRAMS.iter().any(|p| p.eq_ignore_ascii_case(norm.trim()))
+}
+
+/// Pack options for falling catapult projectiles: reserves ribbon/trail particle capacity on the
+/// skyfall trajectory so distance-driven fire and lightning ribbons render across the full descent.
+pub fn catapult_pack_options(
+    plan: &MissilePlan,
+    spec: &crate::prepared::packaging::EffectSpec,
+    mut opt: crate::prepared::packaging::PackOptions,
+) -> crate::prepared::packaging::PackOptions {
+    if !on() || !is_catapult_fall_program(&plan.program) {
+        return opt;
+    }
+    let sf = Skyfall {
+        frames: CATAPULT_FALL_FRAMES,
+        fall_rate: CATAPULT_FALL_RATE,
+        slide_x: CATAPULT_SLIDE_RATE,
+        slide_z: 0,
+    };
+    let f = sf.into_motion();
+    let flight = crate::prepared::packaging::EffectFlight {
+        sim: spec.sim.clone(),
+        velocity: f.step.map(|v| v * CLASSIC_HZ),
+        q: [0.0, 0.0, 0.0, 1.0],
+        range_s: Some(f.frames as f32 / CLASSIC_HZ),
+    };
+    opt.capacity_hosts.push(crate::prepared::packaging::SimulationHost(Arc::new(flight)));
+    opt.capacity_ribbons = true;
+    opt.uber_fresnel_bools = true;
+    opt
 }
 
 /// Duriel falling rock and shattering debris programs (`Diablo_Standard_Mesh.pkma` with GR2 rock albedo).
@@ -91,12 +147,18 @@ pub const ROWS: &[&str] = &[
     // Shenk the Overseer (overseercontrol 602)
     "catapult meteor ball",
     "catapult meteor fire",
+    "moltenboulder-flyingrocks",
+    "meteorexplode",
+    "fireexplode",
     "catapult spike ball",
     "catapult spike explosion",
+    "catapult spike in air",
+    "catapult spike on ground",
     "catapult cold ball",
     "catapult cold explosion",
     "catapult plague ball",
     "catapult plague cloud",
+    "poisonpuff",
     "catapultchargedball",
     "catapultchargedballbolt",
 ];
@@ -117,6 +179,28 @@ pub struct BossDeath {
     pub seed: u32,
 }
 
+/// Legacy-3D angled skyfall trajectory reaching the target ground offset after `frames` 25 Hz frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Skyfall {
+    pub frames: u32,
+    pub fall_rate: i64,
+    pub slide_x: i64,
+    pub slide_z: i64,
+}
+
+impl Skyfall {
+    pub fn into_motion(self) -> MeteorFall {
+        let frames = self.frames.max(1) as i64;
+        let pos = [
+            -self.slide_x * frames * 2048,
+            -self.slide_z * frames * 2048,
+            self.fall_rate * frames * 2048,
+        ];
+        let vel = [self.slide_x * 2048, self.slide_z * 2048, -self.fall_rate * 2048];
+        MeteorFall::from_payload(pos, vel, self.frames.max(1))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SpawnItem {
     pub frame: u32,
@@ -127,6 +211,17 @@ pub struct SpawnItem {
     pub dir: Option<[f32; 2]>,
     /// Optional override of life duration in frames (None = missile row Range).
     pub life_frames: Option<u32>,
+}
+
+/// A falling projectile spawned high in the sky along a legacy-3D `Skyfall` trajectory and
+/// hidden immediately on ground impact (transforming cleanly into its ground impact explosion).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkyfallSpawn {
+    pub frame: u32,
+    pub row: &'static str,
+    /// Ground impact offset from the boss death point in subtiles.
+    pub offset: [f32; 2],
+    pub skyfall: Skyfall,
 }
 
 /// Optional bounded looping sound played alongside a boss death control.
@@ -140,6 +235,7 @@ pub struct LoopCue {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DeathSchedule {
     pub spawns: Vec<SpawnItem>,
+    pub skyfalls: Vec<SkyfallSpawn>,
     pub cues: Vec<Cue>,
     pub loop_cue: Option<LoopCue>,
 }
@@ -166,6 +262,7 @@ fn rand_dir(seed: &mut Seed) -> [f32; 2] {
 pub fn schedule(kind: BossDeathKind, seed_word: u32) -> DeathSchedule {
     let mut seed = Seed::new(seed_word);
     let mut spawns = Vec::new();
+    let mut skyfalls = Vec::new();
     let mut cues = Vec::new();
     let mut loop_cue = None;
 
@@ -365,42 +462,127 @@ pub fn schedule(kind: BossDeathKind, seed_word: u32) -> DeathSchedule {
             }
         }
         BossDeathKind::Shenk => {
-            // `overseercontrol` (Range 500): Act V Bloody Foothills catapult bombardment around Shenk's death point.
-            let mut f = 18u32;
-            while f <= 420 {
-                let count = if (80..=260).contains(&f) { 2 } else { 1 };
+            // `overseercontrol` (Range 500, `pCltDoFunc 61`): Act V Bloody Foothills catapult
+            // bombardment around Shenk's death point. Each projectile arcs down from high above
+            // the viewport (`skills.txt` `cltcalc1 = 16`, `missiles.txt` `Range = 25`), hides
+            // cleanly on impact, and erupts into its `missiles.txt` ground explosion + debris.
+            let mut f = 10u32;
+            let mut volley = 0u32;
+            while f <= 416 {
+                let count = if (110..=260).contains(&f) {
+                    3
+                } else if (40..=340).contains(&f) {
+                    2
+                } else {
+                    1
+                };
+                if volley % 3 == 0 {
+                    cues.push(Cue { frame: f, sound: "catapult_attack", offset: [0.0; 2] });
+                }
                 for _ in 0..count {
-                    let off = rand_disc(&mut seed, 18);
-                    match seed.rand(5) {
-                        0 => {
-                            spawns.push(SpawnItem { frame: f, row: "catapult meteor ball", offset: off, dir: None, life_frames: Some(16) });
-                            let hit = f + 14;
-                            spawns.push(SpawnItem { frame: hit, row: "catapult meteor fire", offset: off, dir: None, life_frames: Some(75) });
-                            cues.push(Cue { frame: hit, sound: "sorceress_fireball_impact_1", offset: off });
+                    let off = rand_disc(&mut seed, 15);
+                    let slide_x = 12 + seed.rand(7) as i64;
+                    let slide_z = (seed.rand(9) as i64) - 4;
+                    let sf = Skyfall {
+                        frames: CATAPULT_FALL_FRAMES,
+                        fall_rate: CATAPULT_FALL_RATE,
+                        slide_x,
+                        slide_z,
+                    };
+                    let hit = f + sf.frames;
+                    match seed.rand(8) {
+                        0..=2 => {
+                            // `catapult meteor ball` (422) -> `meteorexplode` + `fireexplode` +
+                            // `moltenboulder-flyingrocks` + `catapult meteor fire` patch.
+                            skyfalls.push(SkyfallSpawn { frame: f, row: "catapult meteor ball", offset: off, skyfall: sf });
+                            spawns.push(SpawnItem { frame: hit, row: "meteorexplode", offset: off, dir: None, life_frames: Some(16) });
+                            spawns.push(SpawnItem { frame: hit, row: "fireexplode", offset: off, dir: None, life_frames: Some(14) });
+                            for r in 0..4 {
+                                let a = (r as f32) * std::f32::consts::FRAC_PI_2 + (seed.rand(8) as f32) * 0.2;
+                                spawns.push(SpawnItem {
+                                    frame: hit,
+                                    row: "moltenboulder-flyingrocks",
+                                    offset: off,
+                                    dir: Some([a.cos(), a.sin()]),
+                                    life_frames: Some(16),
+                                });
+                            }
+                            for fo in [[0.0, 0.0], [1.8, -1.2], [-1.6, 1.4]] {
+                                spawns.push(SpawnItem {
+                                    frame: hit + 2,
+                                    row: "catapult meteor fire",
+                                    offset: [off[0] + fo[0], off[1] + fo[1]],
+                                    dir: None,
+                                    life_frames: Some(90),
+                                });
+                            }
+                            cues.push(Cue {
+                                frame: hit,
+                                sound: if seed.rand(2) == 0 { "sorceress_meteor_impact" } else { "sorceress_fireball_impact_1" },
+                                offset: off,
+                            });
                         }
-                        1 => {
-                            spawns.push(SpawnItem { frame: f, row: "catapult spike ball", offset: off, dir: None, life_frames: Some(16) });
-                            let hit = f + 14;
+                        3..=4 => {
+                            // `catapult spike ball` (411) -> `fireexplode` (`CltHitSubMissile2`) +
+                            // `catapult spike explosion` + flying/grounded fire spikes.
+                            skyfalls.push(SkyfallSpawn { frame: f, row: "catapult spike ball", offset: off, skyfall: sf });
+                            spawns.push(SpawnItem { frame: hit, row: "fireexplode", offset: off, dir: None, life_frames: Some(14) });
                             spawns.push(SpawnItem { frame: hit, row: "catapult spike explosion", offset: off, dir: None, life_frames: Some(36) });
-                            cues.push(Cue { frame: hit, sound: "sorceress_firebolt_impact_1", offset: off });
+                            for k in 0..4 {
+                                let a = (k as f32) * std::f32::consts::FRAC_PI_2 + 0.35;
+                                let d = [a.cos(), a.sin()];
+                                spawns.push(SpawnItem {
+                                    frame: hit,
+                                    row: "catapult spike in air",
+                                    offset: off,
+                                    dir: Some(d),
+                                    life_frames: Some(12),
+                                });
+                                let land = [off[0] + d[0] * 3.5, off[1] + d[1] * 3.5];
+                                spawns.push(SpawnItem {
+                                    frame: hit + 12,
+                                    row: "catapult spike on ground",
+                                    offset: land,
+                                    dir: None,
+                                    life_frames: Some(75),
+                                });
+                            }
+                            cues.push(Cue { frame: hit, sound: "sorceress_fireball_impact_1", offset: off });
+                            cues.push(Cue { frame: hit + 6, sound: "sorceress_firebolt_impact_1", offset: off });
                         }
-                        2 => {
-                            spawns.push(SpawnItem { frame: f, row: "catapult cold ball", offset: off, dir: None, life_frames: Some(16) });
-                            let hit = f + 14;
+                        5 => {
+                            // `catapult cold ball` (416) -> shattering `catapult cold explosion` burst.
+                            skyfalls.push(SkyfallSpawn { frame: f, row: "catapult cold ball", offset: off, skyfall: sf });
                             spawns.push(SpawnItem { frame: hit, row: "catapult cold explosion", offset: off, dir: None, life_frames: Some(18) });
+                            for k in 0..3 {
+                                let a = (k as f32) * (std::f32::consts::TAU / 3.0) + 0.5;
+                                spawns.push(SpawnItem {
+                                    frame: hit,
+                                    row: "catapult cold explosion",
+                                    offset: off,
+                                    dir: Some([a.cos(), a.sin()]),
+                                    life_frames: Some(15),
+                                });
+                            }
                             cues.push(Cue { frame: hit, sound: "sorceress_iceblast_impact_1", offset: off });
                         }
-                        3 => {
-                            spawns.push(SpawnItem { frame: f, row: "catapult plague ball", offset: off, dir: None, life_frames: Some(16) });
-                            let hit = f + 14;
-                            spawns.push(SpawnItem { frame: hit, row: "catapult plague cloud", offset: off, dir: None, life_frames: Some(60) });
-                            cues.push(Cue { frame: hit, sound: "sandmaggotmama_goo_1", offset: off });
+                        6 => {
+                            // `catapult plague ball` (419) -> billowing `poisonpuff` + `catapult plague cloud`.
+                            // `sandmaggotmama_goo_1` maps to `none.flac` in installed `sounds.txt`;
+                            // `sandmaggotmama_goo_hit_1` resolves to the installed HD goo-hit audio.
+                            skyfalls.push(SkyfallSpawn { frame: f, row: "catapult plague ball", offset: off, skyfall: sf });
+                            for po in [[0.0, 0.0], [1.8, 0.8], [-1.6, -1.0]] {
+                                let p = [off[0] + po[0], off[1] + po[1]];
+                                spawns.push(SpawnItem { frame: hit, row: "poisonpuff", offset: p, dir: None, life_frames: Some(35) });
+                                spawns.push(SpawnItem { frame: hit, row: "catapult plague cloud", offset: p, dir: None, life_frames: Some(60) });
+                            }
+                            cues.push(Cue { frame: hit, sound: "sandmaggotmama_goo_hit_1", offset: off });
                         }
                         _ => {
-                            spawns.push(SpawnItem { frame: f, row: "catapultchargedball", offset: off, dir: None, life_frames: Some(16) });
-                            let hit = f + 14;
-                            for b in 0..4 {
-                                let a = (b as f32) * std::f32::consts::FRAC_PI_2 + 0.4;
+                            // `catapultchargedball` (407) -> 6 radial `catapultchargedballbolt` (`cHitPar1 4 + cHitPar2 2`).
+                            skyfalls.push(SkyfallSpawn { frame: f, row: "catapultchargedball", offset: off, skyfall: sf });
+                            for b in 0..6 {
+                                let a = (b as f32) * (std::f32::consts::TAU / 6.0) + 0.4;
                                 spawns.push(SpawnItem {
                                     frame: hit,
                                     row: "catapultchargedballbolt",
@@ -413,14 +595,16 @@ pub fn schedule(kind: BossDeathKind, seed_word: u32) -> DeathSchedule {
                         }
                     }
                 }
-                f += 20;
+                f += 14;
+                volley += 1;
             }
         }
     }
 
     spawns.sort_by_key(|s| s.frame);
+    skyfalls.sort_by_key(|s| s.frame);
     cues.sort_by_key(|c| c.frame);
-    DeathSchedule { spawns, cues, loop_cue }
+    DeathSchedule { spawns, skyfalls, cues, loop_cue }
 }
 
 pub fn seed_for(monster: u32) -> u32 {
@@ -477,7 +661,7 @@ pub fn reset() {
 fn units_for(plans: &BTreeMap<String, MissilePlan>, origin: [f32; 3], d: &BossDeath, label: &str) -> Vec<(f32, EffectUnit)> {
     let at = |o: [f32; 2]| [origin[0] + o[0] * 2.0, origin[1], origin[2] + o[1] * 2.0];
     let sched = schedule(d.kind, d.seed);
-    let mut out = Vec::with_capacity(sched.spawns.len());
+    let mut out = Vec::with_capacity(sched.spawns.len() + sched.skyfalls.len());
     for s in &sched.spawns {
         let Some(plan) = plans.get(&s.row.to_ascii_lowercase()) else { continue };
         let mut u = fixed_unit(plan, at(s.offset), format!("{label} {}", s.row));
@@ -491,6 +675,21 @@ fn units_for(plans: &BTreeMap<String, MissilePlan>, origin: [f32; 3], d: &BossDe
             let speed = if plan.speed_world_per_s > 0.0 { plan.speed_world_per_s } else { 16.0 };
             u.motion = Arc::new(Straight { dir: dir3, speed, range_s: u.life_s });
         }
+        out.push((s.frame as f32 / CLASSIC_HZ, u));
+    }
+    for s in &sched.skyfalls {
+        let Some(plan) = plans.get(&s.row.to_ascii_lowercase()) else { continue };
+        let land = at(s.offset);
+        let motion = s.skyfall.into_motion();
+        let start = [land[0] + motion.start[0], land[1] + motion.start[1], land[2] + motion.start[2]];
+        let frames = s.skyfall.frames.max(1) as f32;
+        let mut u = fixed_unit(plan, start, format!("{label} {}", s.row));
+        u.offset = [0.0; 3];
+        u.life_s = frames / CLASSIC_HZ;
+        u.missile_frames = Some((frames, CLASSIC_HZ));
+        u.motion = Arc::new(motion);
+        u.running_for_life = true;
+        u.hide_at_end = true;
         out.push((s.frame as f32 / CLASSIC_HZ, u));
     }
     out.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -554,6 +753,9 @@ mod tests {
             for s in &a.spawns {
                 assert!(ROWS.contains(&s.row), "{kind:?} missing packed row {}", s.row);
             }
+            for s in &a.skyfalls {
+                assert!(ROWS.contains(&s.row), "{kind:?} missing packed skyfall row {}", s.row);
+            }
         }
         let br = schedule(BossDeathKind::BloodRaven, seed_for(1));
         assert!(br.spawns.iter().any(|s| s.row == "brdeathlightningbolt"));
@@ -571,9 +773,58 @@ mod tests {
         assert!(baal.spawns.iter().any(|s| s.row == "baalfx spirit 1"));
 
         let shenk = schedule(BossDeathKind::Shenk, seed_for(4));
-        assert!(shenk.spawns.iter().any(|s| s.row == "catapult meteor ball"));
+        assert!(!shenk.skyfalls.is_empty(), "Shenk catapults must fall from the sky");
+        assert!(shenk.skyfalls.iter().any(|s| s.row == "catapult meteor ball"));
+        assert!(shenk.skyfalls.iter().any(|s| s.row == "catapult spike ball"));
+        assert!(shenk.skyfalls.iter().any(|s| s.row == "catapult cold ball"));
+        assert!(shenk.skyfalls.iter().any(|s| s.row == "catapult plague ball"));
+        assert!(shenk.skyfalls.iter().any(|s| s.row == "catapultchargedball"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "meteorexplode"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "fireexplode"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "catapult spike explosion"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "catapult spike in air"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "catapult spike on ground"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "moltenboulder-flyingrocks"));
+        assert!(shenk.spawns.iter().any(|s| s.row == "poisonpuff"));
         assert!(shenk.cues.iter().any(|c| c.sound == "sorceress_firebolt_impact_1"));
-        assert!(shenk.cues.iter().any(|c| c.sound == "sandmaggotmama_goo_1"));
+        assert!(shenk.cues.iter().any(|c| c.sound == "sandmaggotmama_goo_hit_1"));
+        assert!(
+            !shenk.cues.iter().any(|c| c.sound == "sandmaggotmama_goo_1"),
+            "sandmaggotmama_goo_1 maps to none.flac and must not be scheduled"
+        );
+    }
+
+    #[test]
+    fn shenk_catapult_skyfall_starts_high_and_lands_at_ground_impact() {
+        let sched = schedule(BossDeathKind::Shenk, seed_for(33));
+        assert!(!sched.skyfalls.is_empty());
+        for sf in &sched.skyfalls {
+            let m = sf.skyfall.into_motion();
+            assert!(m.start[1] > 35.0, "{} must start high above viewport: {:?}", sf.row, m.start);
+            assert!(m.step[1] < -1.0, "{} must descend each 25 Hz frame: {:?}", sf.row, m.step);
+            let t_end = sf.skyfall.frames as f32 / CLASSIC_HZ;
+            let end_offset = m.offset(t_end);
+            let final_y = m.start[1] + end_offset[1];
+            let final_x = m.start[0] + end_offset[0];
+            let final_z = m.start[2] + end_offset[2];
+            assert!(final_y.abs() < 1e-3, "{} must land on ground plane, got y={final_y}", sf.row);
+            assert!(final_x.abs() < 1e-3, "{} must land at target X, got x={final_x}", sf.row);
+            assert!(final_z.abs() < 1e-3, "{} must land at target Z, got z={final_z}", sf.row);
+            let hit = sf.frame + sf.skyfall.frames;
+            assert!(
+                sched.spawns.iter().any(|s| s.frame == hit && (s.offset[0] - sf.offset[0]).abs() < 1e-3 && (s.offset[1] - sf.offset[1]).abs() < 1e-3),
+                "{} landing at frame {hit} {:?} must trigger a ground impact burst",
+                sf.row,
+                sf.offset
+            );
+        }
+    }
+
+    #[test]
+    fn catapult_fall_programs_match_case_insensitively() {
+        assert!(is_catapult_fall_program("data/hd/vfx/particles/missiles/meteor/VFX_Meteor_Catapult_Ball.particles"));
+        assert!(is_catapult_fall_program("data/hd/vfx/particles/missiles/bighead_lightning_missile/bighead_lightning_missile.particles"));
+        assert!(!is_catapult_fall_program("data/hd/vfx/particles/missiles/fire_ball/fire_ball.particles"));
     }
 
     #[test]
@@ -662,5 +913,119 @@ mod tests {
             assert!(max_alive > 0, "{row}: expected live particles across 40 ticks");
             assert!(max_poses > 0, "{row}: expected live Standard rock model poses across 40 ticks");
         }
+    }
+
+    #[test]
+    #[ignore = "reads the installed game files (D2R_GAME_FILES)"]
+    fn shenk_catapult_skyfall_and_impacts_bind_and_simulate_cleanly() {
+        use crate::map_particles::cast::{missile_pack_options, new_instance};
+        use crate::map_particles::castapi::EffectMotion;
+        use crate::prepared::packaging::{direct::DirectSession, EffectSpec, PackOptions};
+        use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
+        let game = d2r_assets::gamefiles::require();
+        let read = |rel: &str| game.read(rel).map_err(|e| format!("{rel}: {}", e.0));
+        let plans = build_plans(&read).expect("boss death plans");
+        let session = DirectSession::shared(std::path::Path::new(".")).expect("direct session");
+        let base_opt = PackOptions {
+            soft_all_records: true,
+            painted_meshes: true,
+            axial_quads: true,
+            default_mesh_adapter: true,
+            ..Default::default()
+        };
+        let shenk_rows = [
+            "catapult meteor ball",
+            "catapult meteor fire",
+            "moltenboulder-flyingrocks",
+            "meteorexplode",
+            "fireexplode",
+            "catapult spike ball",
+            "catapult spike explosion",
+            "catapult spike in air",
+            "catapult spike on ground",
+            "catapult cold ball",
+            "catapult cold explosion",
+            "catapult plague ball",
+            "catapult plague cloud",
+            "poisonpuff",
+            "catapultchargedball",
+            "catapultchargedballbolt",
+        ];
+        let sf = Skyfall {
+            frames: CATAPULT_FALL_FRAMES,
+            fall_rate: CATAPULT_FALL_RATE,
+            slide_x: CATAPULT_SLIDE_RATE,
+            slide_z: 0,
+        };
+        let motion = sf.into_motion();
+        for row in shenk_rows {
+            let plan = plans.get(row).unwrap_or_else(|| panic!("missing plan for {row}"));
+            let mut sim = InstanceConfig {
+                seed: SeedPolicy::Native { root_word: 0 },
+                slot_rule: SlotRule::ReferenceAddsSlot,
+                ..Default::default()
+            };
+            crate::map_particles::hitend::impact_host(&plan.program, &mut sim);
+            let spec = EffectSpec {
+                key: format!("test_shenk_{row}"),
+                source: plan.program.clone(),
+                frames: 1,
+                sim: sim.clone(),
+                soft_ps: true,
+                atlas_screen_aligned: false,
+                lit: false,
+                withhold_capsule_quads: false,
+            };
+            let opt = missile_pack_options(&spec, plan, base_opt.clone());
+            let opt = catapult_pack_options(plan, &spec, opt);
+            let eff = crate::prepared::packaging::direct::bind_direct_effect_in(&session, &spec, &opt, None, "cast")
+                .unwrap_or_else(|e| panic!("bind_direct_effect_in failed for {row}: {}", e.0));
+            let direct = eff.direct_pvm.as_ref().expect("direct_pvm");
+            let mut inst = new_instance(direct.program.clone(), sim.clone())
+                .unwrap_or_else(|e| panic!("new_instance failed for {row}: {}", e.0));
+            let falling = is_catapult_fall_program(&plan.program);
+            let mut max_alive = 0usize;
+            for tick in 0..45 {
+                if falling {
+                    let t = tick as f32 / 60.0;
+                    let (pos, _) = motion.path(t);
+                    inst.set_owner_pose(pos, [0.0, 0.0, 0.0, 1.0]);
+                    inst.set_owner_velocity(motion.step.map(|v| v * CLASSIC_HZ));
+                }
+                inst.tick_frame(1.0 / 60.0).unwrap_or_else(|e| panic!("{row} tick {tick} failed: {}", e.0));
+                let alive: usize = (0..inst.layer_count()).map(|l| inst.alive(l)).sum();
+                max_alive = max_alive.max(alive);
+            }
+            // Also probe Overseer host_ints (`__a_MissileSourceType=1`, `__a_MissileSourceClass=479`) for diagnostics.
+            let mut ov_sim = sim.clone();
+            ov_sim.host_ints.push(("__a_MissileSourceType".into(), 1));
+            ov_sim.host_ints.push(("__a_MissileSourceClass".into(), 479));
+            let mut ov_inst = new_instance(direct.program.clone(), ov_sim)
+                .unwrap_or_else(|e| panic!("overseer new_instance failed for {row}: {}", e.0));
+            let mut ov_max_alive = 0usize;
+            for tick in 0..45 {
+                if falling {
+                    let t = tick as f32 / 60.0;
+                    let (pos, _) = motion.path(t);
+                    ov_inst.set_owner_pose(pos, [0.0, 0.0, 0.0, 1.0]);
+                    ov_inst.set_owner_velocity(motion.step.map(|v| v * CLASSIC_HZ));
+                }
+                ov_inst.tick_frame(1.0 / 60.0).unwrap_or_else(|e| panic!("{row} ov tick {tick} failed: {}", e.0));
+                let alive: usize = (0..ov_inst.layer_count()).map(|l| ov_inst.alive(l)).sum();
+                ov_max_alive = ov_max_alive.max(alive);
+            }
+            println!(
+                "shenk {row}: program={} records={} std_routed={} max_alive={max_alive} overseer_max_alive={ov_max_alive}",
+                plan.program,
+                eff.records.len(),
+                crate::map_particles::standard_body::routed(&plan.program),
+            );
+            assert!(max_alive > 0, "{row}: expected live particles across 45 ticks");
+        }
+        // Verify units_for builds skyfall units starting high above ground with hide_at_end=true.
+        let units = units_for(&plans, [100.0, 2.0, 200.0], &BossDeath { kind: BossDeathKind::Shenk, monster: 33, seed: seed_for(33) }, "test Shenk");
+        let falling_units: Vec<_> = units.iter().filter(|(_, u)| u.hide_at_end && u.anchor[1] > 35.0).collect();
+        assert!(!falling_units.is_empty(), "expected high-altitude skyfall EffectUnits for Shenk");
+        assert!(falling_units.iter().all(|(_, u)| u.running_for_life && u.offset == [0.0; 3]));
     }
 }
