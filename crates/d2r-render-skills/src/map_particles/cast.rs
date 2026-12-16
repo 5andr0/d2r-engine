@@ -2836,6 +2836,41 @@ pub fn class_casts_live(streamer: &ParticleStreamer) -> usize {
     streamer.casts.iter().filter(|fx| fx.report.class_skill.is_some() && !fx.report.finished).count()
 }
 
+/// Returns `(serial, skill_id, live_world_pos)` for every currently active travelling vortex
+/// missile (`245` Tornado, `240` Twister) so client presentation ragdoll physics tracks each
+/// funnel's exact curving world trajectory frame-for-frame.
+pub fn active_vortex_missiles(streamer: &ParticleStreamer) -> Vec<(u64, u32, [f32; 3])> {
+    let mut out = Vec::new();
+    for fx in &streamer.casts {
+        if fx.overlay || fx.report.finished || fx.report.life_ended || fx.report.live_ticks == 0 {
+            continue;
+        }
+        let skill = match fx.report.class_skill {
+            Some(245) => Some(245),
+            Some(240) => Some(240),
+            _ => {
+                if fx.report.missile_row.eq_ignore_ascii_case("tornado")
+                    || fx.report.program.to_ascii_lowercase().contains("tornado")
+                {
+                    Some(245)
+                } else if fx.report.missile_row.eq_ignore_ascii_case("twister")
+                    || fx.report.program.to_ascii_lowercase().contains("twister")
+                {
+                    Some(240)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(skill_id) = skill
+            && fx.position.iter().all(|v| v.is_finite())
+        {
+            out.push((fx.serial, skill_id, fx.position));
+        }
+    }
+    out
+}
+
 /// End the previous player's casts when the test changes hero. Map and monster effects have no player owner.
 pub fn clear_class_casts(streamer: &mut ParticleStreamer) {
     holy_bolt_overlay::clear();

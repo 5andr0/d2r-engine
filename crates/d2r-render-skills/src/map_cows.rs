@@ -2992,12 +2992,20 @@ impl KindActors {
                 let hitch_span = d2r_assets::hitch::span("monster cold stage");
                 // A shift above 128 draws the kind's own custom entry (none: no tint); the global
                 // transforms.json selector is 0 there (SOURCE STATIC).
-                cow.cold_on = match look {
-                    Some(shift) if shift > 128 => match self.custom_shifts.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
-                        Some(rows) => cold.stage_cow_rows(device, queue, ring, &self.set, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
-                        None => false,
-                    },
-                    _ => cold.stage_cow(device, queue, ring, &self.set, self.views.as_ref(), look, &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
+                // Physics-driven corpses always draw their live ragdoll-posed body instead of the
+                // un-ragdolled key-8 chilled/poisoned static clip body.
+                let suppress_cold_for_ragdoll =
+                    cow.physics_driven && matches!(requested_mode, UnitMode::Death | UnitMode::Dead);
+                cow.cold_on = if suppress_cold_for_ragdoll {
+                    false
+                } else {
+                    match look {
+                        Some(shift) if shift > 128 => match self.custom_shifts.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
+                            Some(rows) => cold.stage_cow_rows(device, queue, ring, &self.set, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
+                            None => false,
+                        },
+                        _ => cold.stage_cow(device, queue, ring, &self.set, self.views.as_ref(), look, &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
+                    }
                 };
                 drop(hitch_span);
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowColdNs, trace_start); std::time::Instant::now() };

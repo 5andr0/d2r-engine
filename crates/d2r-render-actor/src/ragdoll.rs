@@ -147,6 +147,15 @@ pub fn sync_global_sustained_vortices(active: &[(u32, u32, [f32; 3])]) {
     with_global_world_mut(|w| w.sync_active_sustained_vortices(active));
 }
 
+/// Synchronizes all active live travelling missile vortices (e.g. Tornado `245`, Twister `240`)
+/// keyed by unique missile serial and live world position `[x, y, z]`.
+pub fn sync_global_missile_vortices(active: &[(u64, u32, [f32; 3])], dt: f32) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| w.sync_active_missile_vortices(active, dt));
+}
+
 /// Immediately clears a sustained caster-anchored vortex `(owner_unit, skill_id)` on the global bus.
 pub fn clear_global_sustained_vortex(owner_unit: u32, skill_id: u32) {
     if !is_enabled() {
@@ -289,7 +298,7 @@ impl Default for PhysicsConfig {
             ground_restitution: 0.28,
             ground_friction: 0.72,
             wall_restitution: 0.55,
-            max_corpse_drift_hd: 10.0,
+            max_corpse_drift_hd: 22.0,
             sleep_energy_threshold: 0.35,
             sleep_delay_s: 0.35,
             max_active_ragdolls: 96,
@@ -316,7 +325,7 @@ impl PhysicsConfig {
         self.wall_restitution =
             finite_or(self.wall_restitution, def.wall_restitution).clamp(0.0, 0.9);
         self.max_corpse_drift_hd =
-            finite_or(self.max_corpse_drift_hd, def.max_corpse_drift_hd).clamp(1.0, 32.0);
+            finite_or(self.max_corpse_drift_hd, def.max_corpse_drift_hd).clamp(1.0, 48.0);
         self.sleep_energy_threshold =
             finite_or(self.sleep_energy_threshold, def.sleep_energy_threshold).clamp(0.01, 10.0);
         self.sleep_delay_s = finite_or(self.sleep_delay_s, def.sleep_delay_s).clamp(0.05, 5.0);
@@ -615,99 +624,81 @@ fn safe_normalize_xz(v: Vec3, fallback: Vec3) -> Vec3 {
     }
 }
 
-/// Safe rotation arc from `from` to `to` (handles anti-parallel vectors without NaN).
-fn safe_rotation_arc(from: Vec3, to: Vec3) -> Quat {
-    let a = from.normalize_or_zero();
-    let b = to.normalize_or_zero();
-    if a.length_squared() < 0.5 || b.length_squared() < 0.5 {
-        return Quat::IDENTITY;
-    }
-    let d = a.dot(b).clamp(-1.0, 1.0);
-    if d > 0.9999 {
-        return Quat::IDENTITY;
-    }
-    if d < -0.9999 {
-        let perp = if a.x.abs() < 0.8 {
-            Vec3::X.cross(a)
-        } else {
-            Vec3::Y.cross(a)
-        }
-        .normalize_or_zero();
-        if perp.length_squared() > 0.5 {
-            return Quat::from_axis_angle(perp, std::f32::consts::PI);
-        }
-        return Quat::IDENTITY;
-    }
-    Quat::from_rotation_arc(a, b)
-}
-
 // ---------------------------------------------------------------------------
-// Articulated Skeleton Death Ragdoll Solver
+// Rigid-Core + Articulated-Limb FK Death Ragdoll Solver
 // ---------------------------------------------------------------------------
 
+/// Dynamic 3-DOF angular ragdoll spring on an appendage joint (limbs, head/neck, tail, wings).
+///
+/// Rotating around the exact parent joint pivot via forward kinematics preserves authored
+/// parent-child bone lengths identically (`0.0%` stretching at any impulse intensity).
 #[derive(Clone, Debug)]
-struct VerletBone {
-    parent: i32,
-    /// True when this bone has meaningful length and participates in Verlet integration.
-    simulated: bool,
-    /// Current world-space joint position.
-    pos: Vec3,
-    /// Previous world-space joint position (for Verlet velocity).
-    prev: Vec3,
-    /// Initial bone world rotation captured on the death frame.
-    init_rot: Quat,
-    /// Initial bone world scale captured on the death frame.
-    init_scale: Vec3,
-    /// Initial local offset from parent in parent's initial world rotation frame (for rigid attachments).
-    rigid_local_offset: Vec3,
-    /// Initial local rotation relative to parent's initial world rotation.
-    rigid_local_rot: Quat,
-    /// Primary child bone index used to align bone orientation during reconstruction.
-    primary_child: Option<usize>,
-    /// Unit direction to primary child (or from parent for leaf bones) captured at init.
-    init_dir: Vec3,
-    /// Inverse mass (`0.0` = immovable; lower = heavier torso/pelvis).
-    inv_mass: f32,
-    /// Ground/wall collision sphere radius in HD units.
-    radius: f32,
-}
-
-#[derive(Clone, Debug)]
-struct DistanceConstraint {
-    a: usize,
-    b: usize,
-    rest_len: f32,
+struct ArticulatedJoint {
+    /// Current dynamic local swing rotation around the parent joint pivot (`Quat::IDENTITY` at death).
+    flex_rot: Quat,
+    /// Angular velocity in parent-local radians/s.
+    ang_vel: Vec3,
+    /// Maximum anatomical cone swing angle in radians.
+    max_swing_rad: f32,
+    /// Angular spring stiffness toward the relaxed joint angle.
     stiffness: f32,
+    /// Angular velocity damping.
+    damping: f32,
+    /// Inertial whip coupling from core linear acceleration / blast kicks.
+    inertia_gain: f32,
+    /// Gravity pendulum droop coupling.
+    gravity_gain: f32,
+    /// Unit direction along the limb segment in parent-local rest coordinates.
+    local_limb_dir: Vec3,
 }
 
-/// 6-DOF rigid-body tumble fallback for bosses and skeletons with very few structural bones.
 #[derive(Clone, Debug)]
-struct RigidTumbleState {
+struct RagdollBone {
+    parent: i32,
+    /// True when this bone has no valid parent in `0..n` (root bone).
+    is_root: bool,
+    /// True for physical body bones sampled for COM, ground contact, and wall bounds.
+    is_body_contact: bool,
+    /// Initial offset from body COM in initial world space (anchors every root bone rigidly).
+    core_local_pos: Vec3,
+    /// Initial world rotation (used by root bones).
+    core_local_rot: Quat,
+    /// Exact authored parent-local translation (`init_rot[pi].inv() * (init_pos[i] - init_pos[pi])`).
+    local_rest_offset: Vec3,
+    /// Exact authored parent-local rotation (`(init_rot[pi].inv() * init_rot[i]).normalize()`).
+    local_rest_rot: Quat,
+    /// Initial world scale (preserves any mirrored bone reflection).
+    init_scale: Vec3,
+    /// Exact authored parent-child rest distance (`local_rest_offset.length()`).
+    rest_len: f32,
+    /// Collision sphere radius for ground clearance checks.
+    radius: f32,
+    /// Optional articulated appendage joint spring.
+    joint: Option<ArticulatedJoint>,
+    /// Current world-space joint position computed by strict parent-first FK.
+    world_pos: Vec3,
+    /// Current world-space joint rotation computed by strict parent-first FK.
+    world_rot: Quat,
+}
+
+/// Rigid-core 6-DOF + articulated-limb FK death ragdoll body.
+///
+/// The torso/pelvis/chest core (and any multiple roots or helper sockets) moves as a single
+/// 6-DOF rigid body while articulated appendages (arms, legs, head/neck, tail/wings) swing via
+/// cone-clamped angular springs. Every bone position in the skeleton is reconstructed by strict
+/// forward kinematics from root to leaf, mathematically guaranteeing exact authored bone lengths
+/// (`< 0.01%` strain) on every frame under any impulse intensity.
+#[derive(Clone, Debug)]
+pub struct SkeletonRagdoll {
+    server_anchor: Vec3,
     com: Vec3,
     vel: Vec3,
     rot: Quat,
     ang_vel: Vec3,
-    radius: f32,
-    /// Per-bone initial offset from `com` in initial world space.
-    bone_offsets: Vec<Vec3>,
-    /// Per-bone initial rotation in world space.
-    bone_init_rots: Vec<Quat>,
-    /// Per-bone initial scale.
-    bone_init_scales: Vec<Vec3>,
-    /// Secondary joint flex angle and velocity for 2..3 bone rigs.
-    flex_angle: f32,
-    flex_vel: f32,
-}
-
-/// Articulated skeleton ragdoll or few-bone rigid-tumble corpse body.
-#[derive(Clone, Debug)]
-pub struct SkeletonRagdoll {
-    server_anchor: Vec3,
-    bones: Vec<VerletBone>,
-    constraints: Vec<DistanceConstraint>,
-    /// Indices of primary parent-child bone constraints (`stiffness >= 0.9`) ordered parent-before-child.
-    primary_order: Vec<usize>,
-    rigid_fallback: Option<RigidTumbleState>,
+    core_radius: f32,
+    rigid_fallback: bool,
+    bones: Vec<RagdollBone>,
+    topo_order: Vec<usize>,
     sleeping: bool,
     airborne: bool,
     airborne_hold_s: f32,
@@ -716,6 +707,9 @@ pub struct SkeletonRagdoll {
     age_s: f32,
     last_seen_frame: u64,
     bound_radius: f32,
+    vortex_phase: f32,
+    local_spine_axis: Vec3,
+    just_launched: bool,
 }
 
 impl SkeletonRagdoll {
@@ -754,7 +748,32 @@ impl SkeletonRagdoll {
             }
         }
 
-        // Measure overall skeleton vertical extent to size collision radii proportionally.
+        // Compute parent-before-child topological evaluation order (supports arbitrary GR2 ordering).
+        let mut topo_order = Vec::with_capacity(n);
+        let mut visited = vec![false; n];
+        for i in 0..n {
+            let p = skeleton.bones[i].parent;
+            if p < 0 || (p as usize) >= n {
+                let mut stack = vec![i];
+                while let Some(cur) = stack.pop() {
+                    if visited[cur] {
+                        continue;
+                    }
+                    visited[cur] = true;
+                    topo_order.push(cur);
+                    for &c in children[cur].iter().rev() {
+                        stack.push(c);
+                    }
+                }
+            }
+        }
+        for i in 0..n {
+            if !visited[i] {
+                topo_order.push(i);
+            }
+        }
+
+        // Measure vertical extent to size collision radii proportionally.
         let (mut min_y, mut max_y) = (f32::MAX, f32::MIN);
         for p in &init_pos {
             min_y = min_y.min(p.y);
@@ -765,13 +784,12 @@ impl SkeletonRagdoll {
         } else {
             2.5
         };
-        let base_radius = (height_span * 0.06).clamp(0.12, 0.38);
+        let base_radius = (height_span * 0.065).clamp(0.14, 0.36);
 
-        // Classify structural simulated bones vs tiny helper/socket/finger bones.
+        // Identify physical body contact bones (exclude ground-origin root helpers and detail sockets).
         const MIN_BONE_LEN: f32 = 0.04;
-        let mut bones = Vec::with_capacity(n);
-        let mut simulated_count = 0usize;
-
+        let mut is_body_contact = vec![false; n];
+        let mut structural_count = 0usize;
         for i in 0..n {
             let b = &skeleton.bones[i];
             let p_idx = if b.parent >= 0 && (b.parent as usize) < n {
@@ -783,148 +801,53 @@ impl SkeletonRagdoll {
                 .map(|pi| init_pos[i].distance(init_pos[pi]))
                 .unwrap_or(0.0);
             let is_tiny_detail = is_detail_bone_name(&b.name);
-            let simulated = if p_idx.is_none() {
+            let is_structural = if p_idx.is_none() {
                 true
             } else {
                 dist_to_parent >= MIN_BONE_LEN && !is_tiny_detail
             };
-            if simulated {
-                simulated_count += 1;
+            if is_structural {
+                structural_count += 1;
             }
-
-            let primary_child = children[i]
-                .iter()
-                .copied()
-                .filter(|&c| {
-                    init_pos[c].distance(init_pos[i]) >= MIN_BONE_LEN
-                        && !is_detail_bone_name(&skeleton.bones[c].name)
-                })
-                .max_by(|&a, &b| {
-                    let da = init_pos[a].distance_squared(init_pos[i]);
-                    let db = init_pos[b].distance_squared(init_pos[i]);
-                    da.total_cmp(&db)
-                });
-
-            let init_dir = if let Some(ci) = primary_child {
-                (init_pos[ci] - init_pos[i]).normalize_or_zero()
-            } else if let Some(pi) = p_idx {
-                (init_pos[i] - init_pos[pi]).normalize_or_zero()
-            } else {
-                Vec3::Y
-            };
-
-            let (rigid_local_offset, rigid_local_rot) = if let Some(pi) = p_idx {
-                let parent_inv = init_rot[pi].inverse();
-                let off = parent_inv * (init_pos[i] - init_pos[pi]);
-                let rot = (parent_inv * init_rot[i]).normalize();
-                (off, rot)
-            } else {
-                (Vec3::ZERO, Quat::IDENTITY)
-            };
-
-            let mass = classify_bone_mass(&b.name, p_idx.is_none());
-            let radius = if p_idx.is_none() || is_torso_bone_name(&b.name) {
-                base_radius * 1.25
-            } else {
-                base_radius
-            };
-
-            bones.push(VerletBone {
-                parent: b.parent,
-                simulated,
-                pos: init_pos[i],
-                prev: init_pos[i],
-                init_rot: init_rot[i],
-                init_scale: init_scale[i],
-                rigid_local_offset,
-                rigid_local_rot,
-                primary_child,
-                init_dir,
-                inv_mass: 1.0 / mass,
-                radius,
-            });
+            let is_ground_root_helper = p_idx.is_none()
+                && n >= 4
+                && init_pos[i].y <= floor_y + 0.35
+                && (max_y - init_pos[i].y) > 0.65;
+            if is_structural && !is_ground_root_helper {
+                is_body_contact[i] = true;
+            }
+        }
+        if !is_body_contact.iter().any(|&v| v) {
+            is_body_contact.fill(true);
         }
 
-        // Build primary parent-child bone-length constraints + soft anti-collapse sibling bracing.
-        let mut constraints = Vec::new();
+        // Compute true physical body center of mass so corpses tumble around their torso.
+        let mut com_sum = Vec3::ZERO;
+        let mut com_count = 0u32;
         for i in 0..n {
-            if !bones[i].simulated {
-                continue;
-            }
-            let mut ancestor = bones[i].parent;
-            while ancestor >= 0 && (ancestor as usize) < n && !bones[ancestor as usize].simulated {
-                ancestor = bones[ancestor as usize].parent;
-            }
-            if ancestor >= 0 && (ancestor as usize) < n {
-                let ai = ancestor as usize;
-                let rest = bones[i].pos.distance(bones[ai].pos);
-                if rest >= MIN_BONE_LEN {
-                    constraints.push(DistanceConstraint {
-                        a: ai,
-                        b: i,
-                        rest_len: rest,
-                        stiffness: 1.0,
-                    });
-                }
+            if is_body_contact[i] {
+                com_sum += init_pos[i];
+                com_count += 1;
             }
         }
-        // Order primary parent-child constraints topologically (root -> limbs) by bone depth so
-        // hierarchical length clamping always anchors ancestors before descendants.
-        let mut bone_depth = vec![0u32; n];
-        for i in 0..n {
-            let mut d = 0u32;
-            let mut cur = bones[i].parent;
-            let mut guard = 0usize;
-            while cur >= 0 && (cur as usize) < n && guard < n {
-                d += 1;
-                cur = bones[cur as usize].parent;
-                guard += 1;
-            }
-            bone_depth[i] = d;
-        }
-        let mut primary_order: Vec<usize> = (0..constraints.len()).collect();
-        primary_order.sort_by_key(|&idx| (bone_depth[constraints[idx].a], bone_depth[constraints[idx].b], idx));
-        // Soft structural bracing between children of core torso/pelvis bones so torsos hold volume.
-        for (pi, kids) in children.iter().enumerate() {
-            let sim_kids: Vec<usize> = kids
-                .iter()
-                .copied()
-                .filter(|&c| bones[c].simulated)
-                .take(4)
-                .collect();
-            for a_idx in 0..sim_kids.len() {
-                for b_idx in (a_idx + 1)..sim_kids.len() {
-                    let a = sim_kids[a_idx];
-                    let b = sim_kids[b_idx];
-                    let rest = bones[a].pos.distance(bones[b].pos);
-                    if rest >= MIN_BONE_LEN * 2.0 && (pi == 0 || is_torso_bone_name(&skeleton.bones[pi].name)) {
-                        constraints.push(DistanceConstraint {
-                            a,
-                            b,
-                            rest_len: rest,
-                            stiffness: 0.35,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Compute center of mass for initial angular tumble velocity & few-bone fallback.
-        let com = if n > 0 {
-            let sum: Vec3 = init_pos.iter().copied().sum();
-            sum / (n as f32)
+        let com = if com_count > 0 {
+            com_sum / (com_count as f32)
         } else {
             server_anchor
         };
+
         let mut bound_radius = base_radius * 2.0;
-        for p in &init_pos {
-            bound_radius = bound_radius.max(p.distance(com));
+        for i in 0..n {
+            if is_body_contact[i] {
+                bound_radius = bound_radius.max(init_pos[i].distance(com));
+            }
         }
         bound_radius = bound_radius.clamp(0.5, 8.0);
+        let rigid_fallback = structural_count < 4;
 
         let dir = safe_normalize_xz(launch_dir, Vec3::X);
-        let speed = launch_speed.clamp(0.0, 45.0);
-        let lift = launch_lift.clamp(0.0, 28.0);
+        let speed = launch_speed.clamp(0.0, 48.0);
+        let lift = launch_lift.clamp(0.0, 30.0);
         let base_vel = dir * speed + Vec3::Y * lift;
         let spin_axis = Vec3::Y.cross(dir).normalize_or_zero();
         let spin_vec = if spin_axis.length_squared() > 0.5 {
@@ -933,46 +856,124 @@ impl SkeletonRagdoll {
             Vec3::X * launch_spin.clamp(-14.0, 14.0)
         };
 
-        // Few-bone / rigid boss fallback when skeleton has < 4 structural bones.
-        let rigid_fallback = if simulated_count < 4 {
-            let bone_offsets = init_pos.iter().map(|&p| p - com).collect();
-            Some(RigidTumbleState {
-                com,
-                vel: base_vel,
-                rot: Quat::IDENTITY,
-                ang_vel: spin_vec + Vec3::Y * (launch_spin * 0.25),
-                radius: (height_span * 0.35).clamp(0.35, 2.2),
-                bone_offsets,
-                bone_init_rots: init_rot,
-                bone_init_scales: init_scale,
-                flex_angle: 0.0,
-                flex_vel: launch_spin * 0.6,
-            })
-        } else {
-            // Seed Verlet previous positions using nominal 1/60s step so bone velocities begin
-            // smoothly on the death frame with rotational tumble around the torso COM.
-            let seed_dt = 1.0 / 60.0;
-            for bone in &mut bones {
-                if !bone.simulated {
-                    continue;
-                }
-                let rel = bone.pos - com;
-                // Slightly stronger knockback on upper bones produces realistic backward flip.
-                let height_bias = ((bone.pos.y - floor_y) / height_span).clamp(0.0, 1.5);
-                let bone_vel = base_vel * (0.75 + 0.35 * height_bias) + spin_vec.cross(rel);
-                bone.prev = bone.pos - bone_vel * seed_dt;
-            }
-            None
-        };
+        let mut bones = Vec::with_capacity(n);
+        for i in 0..n {
+            let b = &skeleton.bones[i];
+            let p_idx = if b.parent >= 0 && (b.parent as usize) < n {
+                Some(b.parent as usize)
+            } else {
+                None
+            };
+            let is_root = p_idx.is_none();
+            let (local_rest_offset, local_rest_rot, rest_len) = if let Some(pi) = p_idx {
+                let parent_inv = init_rot[pi].inverse();
+                let off = parent_inv * (init_pos[i] - init_pos[pi]);
+                let rot = (parent_inv * init_rot[i]).normalize();
+                (off, rot, off.length())
+            } else {
+                (Vec3::ZERO, Quat::IDENTITY, 0.0)
+            };
 
+            let radius = if is_root || is_torso_bone_name(&b.name) {
+                base_radius * 1.2
+            } else {
+                base_radius
+            };
+
+            let joint = if !rigid_fallback && !is_root && !is_detail_bone_name(&b.name) {
+                let pi = p_idx.unwrap();
+                let child_dir_world = children[i]
+                    .iter()
+                    .copied()
+                    .filter(|&c| !is_detail_bone_name(&skeleton.bones[c].name))
+                    .max_by(|&a, &b| {
+                        init_pos[a]
+                            .distance_squared(init_pos[i])
+                            .total_cmp(&init_pos[b].distance_squared(init_pos[i]))
+                    })
+                    .map(|c| init_pos[c] - init_pos[i])
+                    .filter(|v| v.length_squared() > 1e-4)
+                    .unwrap_or_else(|| init_pos[i] - init_pos[pi]);
+                let local_limb_dir = (init_rot[pi].inverse() * child_dir_world).normalize_or_zero();
+                let local_limb_dir = if local_limb_dir.length_squared() > 0.5 {
+                    local_limb_dir
+                } else {
+                    Vec3::Y
+                };
+                classify_articulated_joint(&b.name, local_limb_dir).map(|mut j| {
+                    // Seed gentle initial angular whip without altering frame-0 `flex_rot` (zero pop).
+                    let whip_axis = (init_rot[pi].inverse() * spin_axis).normalize_or_zero();
+                    if whip_axis.length_squared() > 0.5 {
+                        j.ang_vel = whip_axis * (launch_spin * 0.35 * j.inertia_gain);
+                    }
+                    j
+                })
+            } else {
+                None
+            };
+
+            bones.push(RagdollBone {
+                parent: b.parent,
+                is_root,
+                is_body_contact: is_body_contact[i],
+                core_local_pos: init_pos[i] - com,
+                core_local_rot: init_rot[i],
+                local_rest_offset,
+                local_rest_rot,
+                init_scale: init_scale[i],
+                rest_len,
+                radius,
+                joint,
+                world_pos: init_pos[i],
+                world_rot: init_rot[i],
+            });
+        }
+
+        let core_radius = if rigid_fallback {
+            (height_span * 0.35).clamp(0.35, 2.2)
+        } else {
+            (height_span * 0.18).clamp(0.24, 0.9)
+        };
         let airborne = speed > 2.5 || lift > 1.5;
+        let phase_hash = (server_anchor.x * 1.73 + server_anchor.z * 2.91).fract().abs();
+        let vortex_phase = phase_hash * std::f32::consts::TAU;
+
+        // Measure the corpse's natural spine axis on frame 0 so upright-dying monsters tip flat
+        // onto the ground while already-prone corpses stay flat rather than rolling upright.
+        let mut lowest_body = com;
+        let mut highest_body = com;
+        let mut low_y = f32::MAX;
+        let mut high_y = f32::MIN;
+        for i in 0..n {
+            if is_body_contact[i] {
+                if init_pos[i].y < low_y {
+                    low_y = init_pos[i].y;
+                    lowest_body = init_pos[i];
+                }
+                if init_pos[i].y > high_y {
+                    high_y = init_pos[i].y;
+                    highest_body = init_pos[i];
+                }
+            }
+        }
+        let span_vec = highest_body - lowest_body;
+        let local_spine_axis = if span_vec.length_squared() > 0.25 && (high_y - low_y) > 0.55 {
+            span_vec.normalize()
+        } else {
+            // Already prone on frame 0: spine runs along horizontal XZ.
+            Vec3::X
+        };
 
         let mut ragdoll = Self {
             server_anchor,
-            bones,
-            constraints,
-            primary_order,
+            com,
+            vel: base_vel,
+            rot: Quat::IDENTITY,
+            ang_vel: spin_vec + Vec3::Y * (launch_spin * 0.25),
+            core_radius,
             rigid_fallback,
+            bones,
+            topo_order,
             sleeping: false,
             airborne,
             airborne_hold_s: 0.0,
@@ -981,16 +982,53 @@ impl SkeletonRagdoll {
             age_s: 0.0,
             last_seen_frame: 0,
             bound_radius,
+            vortex_phase,
+            local_spine_axis,
+            just_launched: lift > 1.0,
         };
-        if ragdoll.rigid_fallback.is_none() {
-            ragdoll.clamp_connected_bone_velocities();
-        }
+        ragdoll.update_fk();
         ragdoll
+    }
+
+    /// Recomputes every bone's world position and orientation via strict parent-first forward
+    /// kinematics, guaranteeing exact authored bone lengths for every bone in the skeleton.
+    fn update_fk(&mut self) {
+        let com = self.com;
+        let core_rot = if self.rot.is_finite() && self.rot.length_squared() > 1e-6 {
+            self.rot.normalize()
+        } else {
+            Quat::IDENTITY
+        };
+        for idx in 0..self.topo_order.len() {
+            let i = self.topo_order[idx];
+            let (pos, rot) = if self.bones[i].is_root {
+                let p = com + core_rot * self.bones[i].core_local_pos;
+                let r = (core_rot * self.bones[i].core_local_rot).normalize();
+                (p, r)
+            } else {
+                let pi = self.bones[i].parent as usize;
+                let parent_pos = self.bones[pi].world_pos;
+                let parent_rot = self.bones[pi].world_rot;
+                let p = parent_pos + parent_rot * self.bones[i].local_rest_offset;
+                let flex = self.bones[i]
+                    .joint
+                    .as_ref()
+                    .map_or(Quat::IDENTITY, |j| j.flex_rot);
+                let r = (parent_rot * flex * self.bones[i].local_rest_rot).normalize();
+                (p, r)
+            };
+            self.bones[i].world_pos = if pos.is_finite() { pos } else { com };
+            self.bones[i].world_rot = if rot.is_finite() && rot.length_squared() > 1e-6 {
+                rot
+            } else {
+                Quat::IDENTITY
+            };
+        }
     }
 
     /// Returns `true` if this ragdoll uses the few-bone rigid-tumble fallback.
     pub fn is_rigid_fallback(&self) -> bool {
-        self.rigid_fallback.is_some()
+        self.rigid_fallback
     }
 
     /// Returns `true` when the ragdoll has settled and is sleeping at near-zero CPU cost.
@@ -1011,31 +1049,17 @@ impl SkeletonRagdoll {
         self.landing_target = None;
         self.sleeping = false;
         self.low_energy_time = 0.0;
+        self.just_launched = true;
 
-        // Give a clean visual lift/swirl kick matching the server impulse kind if currently resting.
         let (lift, spin) = match impulse_kind {
-            1 => (7.5, 9.0),  // Whirlwind swirl
-            2 => (12.0, 11.0), // Tornado lift
-            3 => (9.0, 6.5),  // Radial blast
-            _ => (6.0, 4.0),
+            1 => (8.5, 9.0),   // Whirlwind swirl
+            2 => (13.0, 11.5), // Tornado lift
+            3 => (10.5, 7.0),  // Radial blast
+            _ => (6.5, 4.5),
         };
-        let dt = 1.0 / 60.0;
-        if let Some(rigid) = &mut self.rigid_fallback {
-            rigid.vel.y = rigid.vel.y.max(lift);
-            rigid.ang_vel += Vec3::Y * spin;
-        } else {
-            let com = self.center_of_mass();
-            for b in &mut self.bones {
-                if !b.simulated {
-                    continue;
-                }
-                let rel = b.pos - com;
-                let swirl = Vec3::new(-rel.z, 0.0, rel.x) * (spin * 0.5);
-                let kick = Vec3::Y * lift + swirl;
-                b.prev -= kick * dt;
-            }
-            self.clamp_connected_bone_velocities();
-        }
+        self.vel.y = self.vel.y.max(lift);
+        self.ang_vel += Vec3::Y * spin;
+        self.kick_limb_joints(Vec3::Y * lift, spin);
     }
 
     /// Updates the authoritative corpse landing coordinates `(world_x, world_y)` (XZ ground plane),
@@ -1052,26 +1076,12 @@ impl SkeletonRagdoll {
         self.airborne_hold_s = 0.0;
         self.sleeping = false;
         self.low_energy_time = 0.0;
+        self.just_launched = false;
     }
 
     /// Returns the world-space center of mass of the ragdoll.
     pub fn center_of_mass(&self) -> Vec3 {
-        if let Some(rigid) = &self.rigid_fallback {
-            return rigid.com;
-        }
-        let mut sum = Vec3::ZERO;
-        let mut count = 0u32;
-        for b in &self.bones {
-            if b.simulated {
-                sum += b.pos;
-                count += 1;
-            }
-        }
-        if count > 0 {
-            sum / (count as f32)
-        } else {
-            self.server_anchor
-        }
+        self.com
     }
 
     /// Returns the server-authoritative corpse anchor in world space.
@@ -1081,293 +1091,138 @@ impl SkeletonRagdoll {
 
     /// Returns current world-space positions of all bones (useful for diagnostics and tests).
     pub fn bone_positions(&self) -> Vec<Vec3> {
-        if let Some(rigid) = &self.rigid_fallback {
-            return rigid
-                .bone_offsets
-                .iter()
-                .map(|&off| rigid.com + rigid.rot * off)
-                .collect();
-        }
-        self.bones.iter().map(|b| b.pos).collect()
+        self.bones.iter().map(|b| b.world_pos).collect()
     }
 
-    /// Returns maximum absolute constraint length error across all primary bone constraints.
+    /// Returns maximum absolute parent-child length error across ALL bones in the skeleton.
     pub fn max_bone_length_error(&self) -> f32 {
-        if self.rigid_fallback.is_some() {
-            return 0.0;
-        }
+        let n = self.bones.len();
         let mut max_err = 0.0f32;
-        for &idx in &self.primary_order {
-            let c = &self.constraints[idx];
-            let d = self.bones[c.a].pos.distance(self.bones[c.b].pos);
-            max_err = max_err.max((d - c.rest_len).abs());
+        for b in &self.bones {
+            if b.is_root || b.parent < 0 || (b.parent as usize) >= n {
+                continue;
+            }
+            let d = b.world_pos.distance(self.bones[b.parent as usize].world_pos);
+            max_err = max_err.max((d - b.rest_len).abs());
         }
         max_err
     }
 
-    /// Returns maximum relative strain (`|length - rest_len| / rest_len`) across all primary bones.
+    /// Returns maximum relative strain (`|length - rest_len| / rest_len`) across ALL bones.
     pub fn max_bone_strain_ratio(&self) -> f32 {
-        if self.rigid_fallback.is_some() {
-            return 0.0;
-        }
+        let n = self.bones.len();
         let mut max_strain = 0.0f32;
-        for &idx in &self.primary_order {
-            let c = &self.constraints[idx];
-            if c.rest_len <= 1e-5 {
+        for b in &self.bones {
+            if b.is_root || b.parent < 0 || (b.parent as usize) >= n || b.rest_len <= 1e-4 {
                 continue;
             }
-            let d = self.bones[c.a].pos.distance(self.bones[c.b].pos);
-            max_strain = max_strain.max((d - c.rest_len).abs() / c.rest_len);
+            let d = b.world_pos.distance(self.bones[b.parent as usize].world_pos);
+            max_strain = max_strain.max((d - b.rest_len).abs() / b.rest_len);
         }
         max_strain
     }
 
-    /// Clamps relative Verlet step velocities across every primary connected bone pair while
-    /// conserving linear momentum, preventing extreme impulses or contact bounces from injecting
-    /// divergent per-bone velocities that transiently stretch limbs.
-    fn clamp_connected_bone_velocities(&mut self) {
-        if self.rigid_fallback.is_some() || self.primary_order.is_empty() {
-            return;
-        }
-        const MAX_AXIAL_STRAIN_PER_STEP: f32 = 0.025;
-        const MAX_SHEAR_STRAIN_PER_STEP: f32 = 0.22;
-
-        for _pass in 0..3 {
-            for &idx in &self.primary_order {
-                let c = &self.constraints[idx];
-                let pa = self.bones[c.a].pos;
-                let pb = self.bones[c.b].pos;
-                let wa = self.bones[c.a].inv_mass;
-                let wb = self.bones[c.b].inv_mass;
-                let w_sum = wa + wb;
-                if w_sum <= 0.0 || c.rest_len <= 1e-5 {
-                    continue;
-                }
-                let va = pa - self.bones[c.a].prev;
-                let vb = pb - self.bones[c.b].prev;
-                let rel_v = vb - va;
-                if !rel_v.is_finite() {
-                    continue;
-                }
-                let delta = pb - pa;
-                let dir = delta.normalize_or_zero();
-                let mut clamped_rel = if dir.length_squared() > 0.5 {
-                    let v_axial = rel_v.dot(dir);
-                    let max_axial = c.rest_len * MAX_AXIAL_STRAIN_PER_STEP;
-                    let clamped_axial = v_axial.clamp(-max_axial, max_axial);
-                    let v_perp = rel_v - dir * v_axial;
-                    let max_perp = c.rest_len * MAX_SHEAR_STRAIN_PER_STEP;
-                    let perp_len = v_perp.length();
-                    let clamped_perp = if perp_len > max_perp && perp_len.is_finite() {
-                        v_perp * (max_perp / perp_len)
-                    } else {
-                        v_perp
-                    };
-                    dir * clamped_axial + clamped_perp
-                } else {
-                    let max_total = c.rest_len * MAX_SHEAR_STRAIN_PER_STEP;
-                    let len = rel_v.length();
-                    if len > max_total && len.is_finite() {
-                        rel_v * (max_total / len)
-                    } else {
-                        rel_v
-                    }
-                };
-                if !clamped_rel.is_finite() {
-                    clamped_rel = Vec3::ZERO;
-                }
-                let excess = rel_v - clamped_rel;
-                if excess.length_squared() <= 1e-10 {
-                    continue;
-                }
-                // Shift `va` and `vb` toward their momentum-preserving pair velocity.
-                let va_new = va + excess * (wa / w_sum);
-                let vb_new = vb - excess * (wb / w_sum);
-                self.bones[c.a].prev = pa - va_new;
-                self.bones[c.b].prev = pb - vb_new;
-            }
-        }
-    }
-
-    /// Final primary-only Gauss-Seidel polish plus strict floor-aware parent-to-child bone-length
-    /// clamp so connected bones never visibly over-stretch even under extreme impulses.
-    fn enforce_hard_bone_lengths(&mut self, terrain: &dyn TerrainQuery) {
-        if self.rigid_fallback.is_some() || self.primary_order.is_empty() {
-            return;
-        }
-        // Pass 1: stiff primary-only mass-weighted projection without soft sibling interference.
-        for _ in 0..4 {
-            for &idx in &self.primary_order {
-                let c = &self.constraints[idx];
-                let pa = self.bones[c.a].pos;
-                let pb = self.bones[c.b].pos;
-                let delta = pb - pa;
-                let len = delta.length();
-                if !len.is_finite() || len < 1e-6 {
-                    continue;
-                }
-                let wa = self.bones[c.a].inv_mass;
-                let wb = self.bones[c.b].inv_mass;
-                let w_sum = wa + wb;
-                if w_sum <= 0.0 {
-                    continue;
-                }
-                let corr = delta * (((len - c.rest_len) / len) / w_sum);
-                self.bones[c.a].pos += corr * wa;
-                self.bones[c.b].pos -= corr * wb;
-            }
-            for bone in &mut self.bones {
-                if !bone.simulated {
-                    continue;
-                }
-                let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
-                if bone.pos.y < floor_y {
-                    let dy = floor_y - bone.pos.y;
-                    bone.pos.y = floor_y;
-                    bone.prev.y += dy;
-                }
-            }
-        }
-
-        // Pass 2: exact hierarchical bone-length clamp in parent-before-child order, preserving
-        // ground clearance and wall walkability simultaneously.
-        const MIN_LEN_RATIO: f32 = 0.99;
-        const MAX_LEN_RATIO: f32 = 1.01;
-        for &idx in &self.primary_order {
-            let c = &self.constraints[idx];
-            let pa = self.bones[c.a].pos;
-            let pb = self.bones[c.b].pos;
-            let delta = pb - pa;
-            let len = delta.length();
-            let min_len = c.rest_len * MIN_LEN_RATIO;
-            let max_len = c.rest_len * MAX_LEN_RATIO;
-            if len.is_finite() && len >= min_len && len <= max_len {
+    /// Injects impulsive angular whip into articulated limb joints when a blast or hit lands.
+    fn kick_limb_joints(&mut self, world_dv: Vec3, spin_mag: f32) {
+        let n = self.bones.len();
+        for i in 0..n {
+            if self.bones[i].joint.is_none() || self.bones[i].is_root {
                 continue;
             }
-            let dir = if len.is_finite() && len > 1e-6 {
-                delta / len
-            } else {
-                let fb = self.bones[c.b].init_dir;
-                if fb.length_squared() > 0.5 && fb.is_finite() {
-                    fb.normalize()
-                } else {
-                    Vec3::Y
-                }
-            };
-            let target_len = if len.is_finite() {
-                len.clamp(min_len, max_len)
-            } else {
-                c.rest_len
-            };
-            let mut new_pb = pa + dir * target_len;
-            let floor_y = terrain.ground_y(new_pb.x, new_pb.z) + self.bones[c.b].radius;
-            if new_pb.y < floor_y {
-                let vy = floor_y - pa.y;
-                if vy.abs() <= target_len {
-                    let horiz_len = (target_len * target_len - vy * vy).max(0.0).sqrt();
-                    let hdir = safe_normalize_xz(delta, Vec3::X);
-                    new_pb = Vec3::new(pa.x + hdir.x * horiz_len, floor_y, pa.z + hdir.z * horiz_len);
-                } else {
-                    new_pb.y = floor_y;
-                }
+            let pi = self.bones[i].parent as usize;
+            let parent_rot_inv = self.bones[pi].world_rot.inverse();
+            let local_dv = parent_rot_inv * (-world_dv);
+            if let Some(j) = &mut self.bones[i].joint {
+                let torque = j.local_limb_dir.cross(local_dv) * (0.18 * j.inertia_gain);
+                let twist = Vec3::new(
+                    (i as f32 * 1.7).sin(),
+                    (i as f32 * 2.3).cos(),
+                    (i as f32 * 3.1).sin(),
+                ) * (spin_mag * 0.14 * j.inertia_gain);
+                j.ang_vel = (j.ang_vel + torque + twist).clamp_length_max(14.0);
             }
-            // Avoid pushing a walkable child across an unwalkable wall; pull parent instead if safe.
-            if !terrain.is_walkable(new_pb.x, new_pb.z) && terrain.is_walkable(pb.x, pb.z) {
-                let mut new_pa = pb - dir * target_len;
-                let pa_floor = terrain.ground_y(new_pa.x, new_pa.z) + self.bones[c.a].radius;
-                if new_pa.y < pa_floor {
-                    let vy = pa_floor - pb.y;
-                    if vy.abs() <= target_len {
-                        let horiz_len = (target_len * target_len - vy * vy).max(0.0).sqrt();
-                        let hdir = safe_normalize_xz(-delta, Vec3::X);
-                        new_pa = Vec3::new(pb.x + hdir.x * horiz_len, pa_floor, pb.z + hdir.z * horiz_len);
-                    } else {
-                        new_pa.y = pa_floor;
-                    }
-                }
-                if terrain.is_walkable(new_pa.x, new_pa.z) {
-                    let shift = new_pa - pa;
-                    self.bones[c.a].pos = new_pa;
-                    self.bones[c.a].prev += shift;
-                    continue;
-                }
-            }
-            let shift = new_pb - pb;
-            self.bones[c.b].pos = new_pb;
-            // Carry `prev` with the hard clamp so positional projection never injects rebound velocity.
-            self.bones[c.b].prev += shift;
         }
     }
 
-    /// Wakes the ragdoll immediately and applies an instant velocity/spin kick.
-    pub fn apply_impulse(&mut self, event: &ImpulseEvent, impulse_scale: f32, nominal_dt: f32) {
+    /// Wakes the ragdoll immediately and applies an instant strictly radial (or directional) launch.
+    pub fn apply_impulse(&mut self, event: &ImpulseEvent, impulse_scale: f32, _nominal_dt: f32) {
         if !event.is_valid() || impulse_scale <= 0.0 {
             return;
         }
         let origin = Vec3::from(event.origin);
-        let com = self.center_of_mass();
-        let dist = com.distance(origin);
-        if dist > event.radius + self.bound_radius {
+        let com = self.com;
+        let d_xz = Vec3::new(com.x - origin.x, 0.0, com.z - origin.z);
+        let dist_xz = d_xz.length();
+        let effective_radius = event.radius + self.bound_radius;
+        if dist_xz > effective_radius || !dist_xz.is_finite() {
             return;
         }
 
-        let falloff = (1.0 - (dist / (event.radius + self.bound_radius)).clamp(0.0, 1.0)).powf(1.25);
+        // Smooth, punchy radial falloff: strong across the inner blast core and tapering cleanly to 0 at edge.
+        let t = (dist_xz / effective_radius).clamp(0.0, 1.0);
+        let falloff = (1.0 - 0.55 * t) * (1.0 - t).powf(0.5);
         if falloff <= 1e-3 {
             return;
         }
 
         self.sleeping = false;
         self.low_energy_time = 0.0;
-        if event.upward_lift * falloff * impulse_scale > 1.5
-            || event.strength * falloff * impulse_scale > 4.0
-        {
-            self.airborne = true;
-            self.landing_target = None;
-        }
 
-        let radial_dir = safe_normalize_xz(com - origin, Vec3::X);
+        // Strictly radial outward vector from impact epicenter -> corpse COM (deterministic 360-deg scatter if stacked at epicenter).
+        let radial_dir = if dist_xz > 1e-3 {
+            d_xz / dist_xz
+        } else {
+            let (s, c) = self.vortex_phase.sin_cos();
+            Vec3::new(c, 0.0, s)
+        };
         let push_dir = match event.direction {
             Some(d) => {
                 let dv = safe_normalize_xz(Vec3::from(d), radial_dir);
-                (dv * 0.65 + radial_dir * 0.35).normalize_or_zero()
+                let mixed = (dv * 0.65 + radial_dir * 0.35).normalize_or_zero();
+                if mixed.length_squared() > 0.5 { mixed } else { radial_dir }
             }
             None => radial_dir,
-        };
-        let push_dir = if push_dir.length_squared() > 0.5 {
-            push_dir
-        } else {
-            radial_dir
         };
 
         let mut dv = (push_dir * (event.strength * falloff) + Vec3::Y * (event.upward_lift * falloff))
             * impulse_scale;
         let dv_len = dv.length();
-        const MAX_IMPULSE_DV: f32 = 52.0;
+        const MAX_IMPULSE_DV: f32 = 58.0;
         if dv_len > MAX_IMPULSE_DV && dv_len.is_finite() {
             dv *= MAX_IMPULSE_DV / dv_len;
         }
+
+        if dv.y > 1.2 || dv.x.hypot(dv.z) > 3.5 {
+            self.airborne = true;
+            self.landing_target = None;
+            self.just_launched = true;
+            // Clear ground contact slightly so tangential ground friction never steals frame-0 blast launch speed.
+            self.com.y += 0.14;
+        }
+
         let spin_axis = Vec3::Y.cross(push_dir).normalize_or_zero();
-        let spin_mag = (event.torque * falloff * impulse_scale * 0.45).clamp(-14.0, 14.0);
-        let spin = spin_axis * spin_mag;
+        let spin_mag = (event.torque * falloff * impulse_scale * 0.52).clamp(-16.0, 16.0);
+        let spin = if spin_axis.length_squared() > 0.5 {
+            spin_axis * spin_mag
+        } else {
+            Vec3::X * spin_mag
+        };
+        let yaw_spin = ((self.vortex_phase - std::f32::consts::PI) * 0.5) * falloff * impulse_scale;
 
-        if let Some(rigid) = &mut self.rigid_fallback {
-            rigid.vel += dv;
-            rigid.ang_vel += spin;
-            rigid.flex_vel += event.torque * falloff * 0.4;
-            return;
-        }
-
-        let dt = nominal_dt.clamp(1.0 / 360.0, 1.0 / 30.0);
-        for bone in &mut self.bones {
-            if !bone.simulated {
-                continue;
+        // Replace stale opposite horizontal sliding velocity on direct radial blasts so launch direction is crisp.
+        if event.direction.is_none() && dv.x.hypot(dv.z) > 4.0 {
+            let cur_along = self.vel.x * push_dir.x + self.vel.z * push_dir.z;
+            if cur_along < 0.0 {
+                self.vel.x -= push_dir.x * cur_along * 0.85;
+                self.vel.z -= push_dir.z * cur_along * 0.85;
             }
-            let rel = bone.pos - com;
-            let bone_dv = dv + spin.cross(rel);
-            // Shifting `prev` backward injects exact instantaneous velocity in Verlet form.
-            bone.prev -= bone_dv * dt;
         }
-        self.clamp_connected_bone_velocities();
+
+        self.vel += dv;
+        self.vel.y = self.vel.y.max(dv.y * 0.92);
+        self.ang_vel += spin + Vec3::Y * yaw_spin;
+        self.kick_limb_joints(dv, spin_mag);
+        self.update_fk();
     }
 
     /// Advances the ragdoll by `dt` seconds against terrain, active vortices, and hero footstep push.
@@ -1387,9 +1242,10 @@ impl SkeletonRagdoll {
 
         // Check wake triggers for sleeping ragdolls so idle corpses stay zero-cost.
         if self.sleeping {
-            let com = self.center_of_mass();
+            let com = self.com;
             let vortex_hits = vortices.iter().any(|v| {
-                v.remaining_s > 0.0 && com.distance(Vec3::from(v.origin)) <= v.radius + self.bound_radius
+                let d_xz = (com.x - v.origin[0]).hypot(com.z - v.origin[2]);
+                v.remaining_s > 0.0 && d_xz <= v.radius + self.bound_radius * 0.75
             });
             let hero_hits = hero_push.is_some_and(|(hpos, hvel)| {
                 hvel.length_squared() > 1.0
@@ -1401,293 +1257,41 @@ impl SkeletonRagdoll {
             }
             self.sleeping = false;
             self.low_energy_time = 0.0;
+            if vortex_hits {
+                // Immediate unstick nudge when a Tornado / Whirlwind / Hurricane sweeps over a sleeping corpse.
+                self.com.y += 0.16;
+                self.vel.y = self.vel.y.max(4.5);
+                self.airborne = true;
+                self.just_launched = true;
+            }
         }
 
         let substeps = config.substeps.max(1);
         let sub_dt = dt / (substeps as f32);
 
-        if self.rigid_fallback.is_some() {
-            for _ in 0..substeps {
-                self.step_rigid_substep(sub_dt, terrain, vortices, hero_push, config);
-            }
-            self.update_landing_and_airborne(dt, sub_dt, terrain, vortices);
-            return;
-        }
-
-        let damp = config.air_damping.powf(sub_dt * 60.0);
-        let gravity = Vec3::new(0.0, config.gravity, 0.0);
-        let bone_count = self.bones.len();
-        let mut pre_vel = vec![Vec3::ZERO; bone_count];
-        let mut floor_hit = vec![false; bone_count];
-        let mut wall_hit: Vec<Option<Vec3>> = vec![None; bone_count];
-
         for _ in 0..substeps {
-            let com = self.center_of_mass();
-            // 1. Velocity Verlet integration with gravity, vortices, and hero footstep push.
-            for (idx, bone) in self.bones.iter_mut().enumerate() {
-                floor_hit[idx] = false;
-                wall_hit[idx] = None;
-                if !bone.simulated {
-                    pre_vel[idx] = Vec3::ZERO;
-                    continue;
-                }
-                let mut vel = (bone.pos - bone.prev) * damp;
-                let mut accel = gravity;
-
-                for v in vortices {
-                    accel += eval_vortex_accel(bone.pos, v) * config.impulse_scale;
-                }
-                if let Some((hpos, hvel)) = hero_push {
-                    accel += eval_hero_push_accel(bone.pos, hpos, hvel) * config.impulse_scale;
-                }
-
-                // Clamp runaway speed to keep numerical stability under extreme stacked explosions.
-                let max_step_disp = 60.0 * sub_dt;
-                let disp = vel + accel * (sub_dt * sub_dt);
-                let disp_len = disp.length();
-                let clamped_disp = if disp_len > max_step_disp && disp_len.is_finite() {
-                    disp * (max_step_disp / disp_len)
-                } else if disp.is_finite() {
-                    disp
-                } else {
-                    Vec3::ZERO
-                };
-
-                bone.prev = bone.pos;
-                bone.pos += clamped_disp;
-                vel = bone.pos - bone.prev;
-                if !vel.is_finite() {
-                    bone.pos = com;
-                    bone.prev = com;
-                    vel = Vec3::ZERO;
-                }
-                pre_vel[idx] = vel;
-            }
-
-            // 2. Iterative bone-length distance constraints + positional ground/wall projection.
-            for _iter in 0..config.constraint_iterations.max(1) {
-                for c in &self.constraints {
-                    let pa = self.bones[c.a].pos;
-                    let pb = self.bones[c.b].pos;
-                    let delta = pb - pa;
-                    let len = delta.length();
-                    if !len.is_finite() || len < 1e-6 {
-                        continue;
-                    }
-                    let wa = self.bones[c.a].inv_mass;
-                    let wb = self.bones[c.b].inv_mass;
-                    let w_sum = wa + wb;
-                    if w_sum <= 0.0 {
-                        continue;
-                    }
-                    let corr = delta * (((len - c.rest_len) / len) * c.stiffness / w_sum);
-                    self.bones[c.a].pos += corr * wa;
-                    self.bones[c.b].pos -= corr * wb;
-                }
-
-                for (idx, bone) in self.bones.iter_mut().enumerate() {
-                    if !bone.simulated {
-                        continue;
-                    }
-                    project_bone_terrain_and_walls(bone, terrain, &mut floor_hit[idx], &mut wall_hit[idx]);
-                }
-            }
-
-            // 2a. Final primary bone-length polish and exact hierarchical clamp so limbs never
-            //     visibly over-stretch after terrain/wall projection or high-intensity blasts.
-            self.enforce_hard_bone_lengths(terrain);
-
-            // 2b. Apply floor friction/bounce and wall ricochet once per substep using pre-projection velocity.
-            for (idx, bone) in self.bones.iter_mut().enumerate() {
-                if !bone.simulated {
-                    continue;
-                }
-                apply_bone_contact_response(
-                    bone,
-                    pre_vel[idx],
-                    floor_hit[idx],
-                    wall_hit[idx],
-                    terrain,
-                    config,
-                );
-            }
-            self.clamp_connected_bone_velocities();
-
-            // 3. Clamp maximum horizontal drift from the server-authoritative corpse tile
-            //    uniformly across all bones so bone lengths stay exact.
-            self.clamp_visual_drift(config.max_corpse_drift_hd);
+            self.step_substep(sub_dt, terrain, vortices, hero_push, config);
         }
 
-        // 4. Synchronize rigid helper/socket/finger bones to their simulated parent positions.
-        self.sync_rigid_detail_positions();
-
-        // 4b. Apply smooth authoritative landing convergence (when present) and update airborne flag.
-        self.update_landing_and_airborne(dt, sub_dt, terrain, vortices);
-
-        // 5. Evaluate kinetic energy for sleep settling.
-        let mut ke = 0.0f32;
-        let inv_dt = 1.0 / sub_dt.max(1e-4);
-        for bone in &self.bones {
-            if !bone.simulated {
-                continue;
-            }
-            let v = (bone.pos - bone.prev) * inv_dt;
-            let mass = 1.0 / bone.inv_mass.max(1e-3);
-            ke += 0.5 * mass * v.length_squared();
-        }
-        let avg_ke = ke / (self.bones.len().max(1) as f32);
-        if avg_ke < config.sleep_energy_threshold && self.landing_target.is_none() {
-            self.low_energy_time += dt;
-            if self.low_energy_time >= config.sleep_delay_s {
-                self.sleeping = true;
-                self.airborne = false;
-                for bone in &mut self.bones {
-                    bone.prev = bone.pos;
-                }
-            }
-        } else {
-            self.low_energy_time = 0.0;
-        }
+        self.update_fk();
+        self.update_landing_and_airborne(dt, terrain, vortices);
+        self.update_fk();
     }
 
-    fn update_landing_and_airborne(
-        &mut self,
-        dt: f32,
-        sub_dt: f32,
-        terrain: &dyn TerrainQuery,
-        vortices: &[VortexField],
-    ) {
-        // Smoothly converge onto the server's authoritative landing coordinates (bone-length preserving).
-        if let Some([tx, tz]) = self.landing_target {
-            let com = self.center_of_mass();
-            let alpha = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
-            let h_damp = (1.0 - 8.0 * dt).clamp(0.0, 1.0);
-            let dx = tx - com.x;
-            let dz = tz - com.z;
-            let dist_xz = dx.hypot(dz);
-            let step_x = dx * alpha;
-            let step_z = dz * alpha;
-            let target_floor = terrain.ground_y(tx, tz);
-            let mut settled_h = true;
-
-            if let Some(rigid) = &mut self.rigid_fallback {
-                rigid.com.x += step_x;
-                rigid.com.z += step_z;
-                let rest_y = target_floor + rigid.radius;
-                if rigid.com.y > rest_y {
-                    rigid.com.y += (rest_y - rigid.com.y) * alpha;
-                }
-                rigid.vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
-            } else {
-                let mut min_clear = f32::INFINITY;
-                for bone in &self.bones {
-                    if bone.simulated {
-                        let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
-                        min_clear = min_clear.min((bone.pos.y - floor_y).max(0.0));
-                    }
-                }
-                if !min_clear.is_finite() {
-                    min_clear = 0.0;
-                }
-                let step_y = -min_clear * alpha;
-                let shift = Vec3::new(step_x, step_y, step_z);
-                let inv_sub_dt = 1.0 / sub_dt.max(1e-4);
-                let mut max_h_speed = 0.0f32;
-                let mut max_v_speed = 0.0f32;
-                let mut touched_floor = false;
-                for bone in &mut self.bones {
-                    let vx = (bone.pos.x - bone.prev.x) * h_damp;
-                    let vy = (bone.pos.y - bone.prev.y) * h_damp;
-                    let vz = (bone.pos.z - bone.prev.z) * h_damp;
-                    bone.pos += shift;
-                    bone.prev.x = bone.pos.x - vx;
-                    bone.prev.y = bone.pos.y - vy;
-                    bone.prev.z = bone.pos.z - vz;
-                    if bone.simulated {
-                        max_h_speed = max_h_speed.max(vx.hypot(vz) * inv_sub_dt);
-                        max_v_speed = max_v_speed.max(vy.abs() * inv_sub_dt);
-                    }
-                    let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
-                    if bone.pos.y < floor_y {
-                        bone.pos.y = floor_y;
-                        bone.prev.y = floor_y;
-                        touched_floor = true;
-                    }
-                }
-                if touched_floor {
-                    self.enforce_hard_bone_lengths(terrain);
-                }
-                let post_clear = (min_clear + step_y).max(0.0);
-                settled_h = max_h_speed < 0.8 && max_v_speed < 1.2 && post_clear <= 0.12;
-            }
-            self.airborne = false;
-            if dist_xz < 0.06 && settled_h {
-                // Final snap of tiny sub-millimeter residual once smoothly converged and damped.
-                let final_dx = tx - self.center_of_mass().x;
-                let final_dz = tz - self.center_of_mass().z;
-                if let Some(rigid) = &mut self.rigid_fallback {
-                    rigid.com.x += final_dx;
-                    rigid.com.z += final_dz;
-                    rigid.vel = Vec3::ZERO;
-                } else {
-                    let shift = Vec3::new(final_dx, 0.0, final_dz);
-                    for bone in &mut self.bones {
-                        bone.pos += shift;
-                        bone.prev = bone.pos;
-                    }
-                }
-                self.landing_target = None;
-            }
-            return;
-        }
-
-        // Unmodded / in-flight airborne tracking from vortex overlap, height clearance, and velocity.
-        if self.airborne_hold_s > 0.0 {
-            self.airborne_hold_s = (self.airborne_hold_s - dt).max(0.0);
-            self.airborne = true;
-            return;
-        }
-        let com = self.center_of_mass();
-        let vortex_lifting = vortices.iter().any(|v| {
-            v.remaining_s > 0.0
-                && v.upward_lift > 1.0
-                && com.distance(Vec3::from(v.origin)) <= v.radius + self.bound_radius
-        });
-        if vortex_lifting {
-            self.airborne = true;
-            return;
-        }
-        if let Some(rigid) = &self.rigid_fallback {
-            let floor_y = terrain.ground_y(rigid.com.x, rigid.com.z) + rigid.radius;
-            let clearance = rigid.com.y - floor_y;
-            let speed_h = rigid.vel.x.hypot(rigid.vel.z);
-            if clearance > 0.35 || rigid.vel.y > 1.8 {
-                self.airborne = true;
-            } else if clearance <= 0.2 && rigid.vel.y.abs() < 1.2 && speed_h < 2.2 {
-                self.airborne = false;
-            }
-            return;
-        }
-        let mut min_clearance = f32::MAX;
-        let mut max_speed_sq = 0.0f32;
-        let inv_dt = 1.0 / (dt / 3.0).max(1e-4);
+    /// Returns the lowest vertical clearance above the ground across all physical body bones.
+    fn min_body_clearance(&self, terrain: &dyn TerrainQuery) -> f32 {
+        let mut min_clear = self.com.y - (terrain.ground_y(self.com.x, self.com.z) + self.core_radius);
         for b in &self.bones {
-            if !b.simulated {
+            if !b.is_body_contact {
                 continue;
             }
-            let floor_y = terrain.ground_y(b.pos.x, b.pos.z) + b.radius;
-            min_clearance = min_clearance.min(b.pos.y - floor_y);
-            let v = (b.pos - b.prev) * inv_dt;
-            max_speed_sq = max_speed_sq.max(v.length_squared());
+            let floor_y = terrain.ground_y(b.world_pos.x, b.world_pos.z) + b.radius;
+            min_clear = min_clear.min(b.world_pos.y - floor_y);
         }
-        if min_clearance > 0.45 {
-            self.airborne = true;
-        } else if min_clearance <= 0.2 && max_speed_sq < 6.0 {
-            self.airborne = false;
-        }
+        min_clear
     }
 
-    fn step_rigid_substep(
+    fn step_substep(
         &mut self,
         dt: f32,
         terrain: &dyn TerrainQuery,
@@ -1695,133 +1299,330 @@ impl SkeletonRagdoll {
         hero_push: Option<(Vec3, Vec3)>,
         config: &PhysicsConfig,
     ) {
-        let Some(rigid) = &mut self.rigid_fallback else {
-            return;
-        };
         let damp = config.air_damping.powf(dt * 60.0);
         let mut accel = Vec3::new(0.0, config.gravity, 0.0);
         let mut torque = Vec3::ZERO;
+        let mut in_vortex = false;
+        let mut vortex_lifting = false;
+
         for v in vortices {
-            let va = eval_vortex_accel(rigid.com, v) * config.impulse_scale;
-            accel += va;
-            if va.length_squared() > 1e-4 {
-                torque += Vec3::Y * (v.swirl_strength * 0.06);
+            let (va, vt, captured) = eval_vortex_body_forces(
+                self.com,
+                self.vel,
+                v,
+                config.impulse_scale,
+                self.age_s,
+                self.vortex_phase,
+                self.bound_radius,
+            );
+            if captured {
+                in_vortex = true;
+                if v.upward_lift > 1.0 {
+                    vortex_lifting = true;
+                }
+                accel += va;
+                torque += vt;
             }
         }
         if let Some((hpos, hvel)) = hero_push {
-            accel += eval_hero_push_accel(rigid.com, hpos, hvel) * config.impulse_scale;
+            accel += eval_hero_push_accel(self.com, hpos, hvel) * config.impulse_scale;
         }
 
-        let prev_com = rigid.com;
-        rigid.vel = (rigid.vel + accel * dt) * damp;
-        rigid.com += rigid.vel * dt;
-        rigid.ang_vel = (rigid.ang_vel + torque * dt) * damp;
+        let prev_com = self.com;
+        self.vel = (self.vel + accel * dt) * damp;
+        let speed = self.vel.length();
+        const MAX_SPEED: f32 = 65.0;
+        if speed > MAX_SPEED && speed.is_finite() {
+            self.vel *= MAX_SPEED / speed;
+        } else if !self.vel.is_finite() {
+            self.vel = Vec3::ZERO;
+        }
+        self.com += self.vel * dt;
+        if !self.com.is_finite() {
+            self.com = self.server_anchor;
+            self.vel = Vec3::ZERO;
+        }
 
-        // Ground collision with slope normal bounce and friction.
-        let floor_y = terrain.ground_y(rigid.com.x, rigid.com.z) + rigid.radius;
-        if rigid.com.y < floor_y {
-            let n = terrain.ground_normal(rigid.com.x, rigid.com.z);
-            rigid.com.y = floor_y;
-            let vn = rigid.vel.dot(n);
-            if vn < 0.0 {
-                let vt = rigid.vel - n * vn;
-                let bounce = if -vn > 1.2 {
-                    -vn * config.ground_restitution
+        self.ang_vel = (self.ang_vel + torque * dt) * damp;
+        let ang_speed = self.ang_vel.length();
+        const MAX_ANG_SPEED: f32 = 22.0;
+        if ang_speed > MAX_ANG_SPEED && ang_speed.is_finite() {
+            self.ang_vel *= MAX_ANG_SPEED / ang_speed;
+        } else if !self.ang_vel.is_finite() {
+            self.ang_vel = Vec3::ZERO;
+        }
+        let cur_ang_speed = self.ang_vel.length();
+        if cur_ang_speed > 1e-5 && cur_ang_speed.is_finite() {
+            let dq = Quat::from_axis_angle(self.ang_vel / cur_ang_speed, cur_ang_speed * dt);
+            self.rot = (dq * self.rot).normalize();
+        }
+
+        // Step articulated appendage joints with inertial whip, gravity droop, and strict cone swing limits.
+        self.step_articulated_joints(dt, accel, in_vortex);
+
+        // Wall collision & ricochet before ground contact so corpses never tunnel through walls.
+        let mut wall_hit = false;
+        if !terrain.is_walkable(self.com.x, self.com.z) && terrain.is_walkable(prev_com.x, prev_com.z) {
+            wall_hit = true;
+            let wall_n = estimate_wall_normal(prev_com, self.com, terrain);
+            let mut lo = 0.0f32;
+            let mut hi = 1.0f32;
+            for _ in 0..6 {
+                let mid = 0.5 * (lo + hi);
+                let tx = prev_com.x + (self.com.x - prev_com.x) * mid;
+                let tz = prev_com.z + (self.com.z - prev_com.z) * mid;
+                if terrain.is_walkable(tx, tz) {
+                    lo = mid;
                 } else {
-                    0.0
-                };
-                rigid.vel = vt * (1.0 - config.ground_friction).clamp(0.0, 1.0) + n * bounce;
-                rigid.ang_vel *= (1.0 - config.ground_friction * 0.5).clamp(0.1, 1.0);
-                // Roll torque from tangential ground velocity.
-                let roll = n.cross(vt) * 0.15;
-                rigid.ang_vel += roll * dt * 10.0;
+                    hi = mid;
+                }
             }
-        }
-
-        // Wall collision & ricochet.
-        if !terrain.is_walkable(rigid.com.x, rigid.com.z) && terrain.is_walkable(prev_com.x, prev_com.z) {
-            let wall_n = estimate_wall_normal(prev_com, rigid.com, terrain);
-            rigid.com.x = prev_com.x;
-            rigid.com.z = prev_com.z;
-            let vn = rigid.vel.x * wall_n.x + rigid.vel.z * wall_n.z;
+            self.com.x = prev_com.x + (self.com.x - prev_com.x) * lo;
+            self.com.z = prev_com.z + (self.com.z - prev_com.z) * lo;
+            let vn = self.vel.x * wall_n.x + self.vel.z * wall_n.z;
             if vn < 0.0 {
                 let reflect = (1.0 + config.wall_restitution) * vn;
-                rigid.vel.x -= reflect * wall_n.x;
-                rigid.vel.z -= reflect * wall_n.z;
-                rigid.ang_vel += Vec3::Y * (vn.abs() * 0.35);
+                self.vel.x -= reflect * wall_n.x;
+                self.vel.z -= reflect * wall_n.z;
+                self.ang_vel += Vec3::Y * (vn.abs() * 0.35);
+                self.kick_limb_joints(wall_n * (-vn * 0.5), vn.abs() * 0.4);
             }
         }
+        let _ = wall_hit;
 
-        // Clamp horizontal drift from server anchor.
+        // Recompute exact FK bone positions to test every physical body bone against terrain height.
+        self.update_fk();
+
+        // Ground collision: keep every physical body bone above floor, bounce cleanly, and tip flat to rest.
+        let mut max_pen = 0.0f32;
+        let mut contact_sum = Vec3::ZERO;
+        let mut contact_count = 0u32;
+        for b in &mut self.bones {
+            if !b.is_body_contact {
+                continue;
+            }
+            let floor_y = terrain.ground_y(b.world_pos.x, b.world_pos.z) + b.radius;
+            let pen = floor_y - b.world_pos.y;
+            if pen > 0.0 {
+                if pen > max_pen {
+                    max_pen = pen;
+                }
+                contact_sum += b.world_pos;
+                contact_count += 1;
+                if let Some(j) = &mut b.joint {
+                    j.ang_vel *= 0.72;
+                }
+            }
+        }
+        let com_min_y = terrain.ground_y(self.com.x, self.com.z) + self.core_radius;
+        let com_pen = com_min_y - self.com.y;
+        if com_pen > max_pen {
+            max_pen = com_pen;
+        }
+
+        if max_pen > 0.0 {
+            self.com.y += max_pen;
+            if !self.just_launched {
+                let n = terrain.ground_normal(self.com.x, self.com.z);
+                let vn = self.vel.dot(n);
+                if vn < 0.0 && (!vortex_lifting || vn < -1.5) {
+                    let vt = self.vel - n * vn;
+                    let bounce = if -vn > 1.6 {
+                        -vn * config.ground_restitution
+                    } else {
+                        0.0
+                    };
+                    // Time-step-invariant Coulomb-like sliding friction so blasted corpses visibly skid & roll.
+                    let fric = (-config.ground_friction * 9.0 * dt).exp().clamp(0.0, 1.0);
+                    self.vel = vt * fric + n * bounce;
+                    let ang_fric = (-config.ground_friction * 7.5 * dt).exp().clamp(0.0, 1.0);
+                    self.ang_vel *= ang_fric;
+                    // Roll torque from tangential ground sliding velocity.
+                    let roll = n.cross(vt) * 0.22;
+                    self.ang_vel += roll * (dt * 12.0);
+                    // Contact lever tipping torque so corpses never balance vertically on feet/head.
+                    if contact_count > 0 {
+                        let contact_pt = contact_sum / (contact_count as f32);
+                        let lever = contact_pt - self.com;
+                        let tip = lever.cross(n * (-vn).min(12.0)) * 0.35;
+                        self.ang_vel += tip * dt * 8.0;
+                    }
+                }
+                // Gentle gravity-settling torque when grounded so corpses lie flat horizontally at rest.
+                if !in_vortex && self.vel.y.abs() < 2.0 {
+                    let world_spine = self.rot * self.local_spine_axis;
+                    if world_spine.y.abs() > 0.22 {
+                        let mut tip_axis = world_spine.cross(Vec3::Y);
+                        if tip_axis.length_squared() < 1e-3 {
+                            let (s, c) = self.vortex_phase.sin_cos();
+                            tip_axis = Vec3::new(c, 0.0, s);
+                        } else {
+                            tip_axis = tip_axis.normalize();
+                        }
+                        let sign = if world_spine.y >= 0.0 { 1.0 } else { -1.0 };
+                        self.ang_vel += tip_axis * (sign * world_spine.y.abs() * 14.0 * dt);
+                    }
+                }
+            }
+        }
+        self.just_launched = false;
+
+        // Clamp maximum horizontal drift from the server-authoritative corpse tile cleanly.
         let delta_xz = Vec3::new(
-            rigid.com.x - self.server_anchor.x,
+            self.com.x - self.server_anchor.x,
             0.0,
-            rigid.com.z - self.server_anchor.z,
+            self.com.z - self.server_anchor.z,
         );
         let dist_xz = delta_xz.length();
         if dist_xz > config.max_corpse_drift_hd && dist_xz.is_finite() {
             let clamped = delta_xz * (config.max_corpse_drift_hd / dist_xz);
-            rigid.com.x = self.server_anchor.x + clamped.x;
-            rigid.com.z = self.server_anchor.z + clamped.z;
+            self.com.x = self.server_anchor.x + clamped.x;
+            self.com.z = self.server_anchor.z + clamped.z;
             let out_n = delta_xz / dist_xz;
-            let v_out = rigid.vel.dot(out_n);
+            let v_out = self.vel.dot(out_n);
             if v_out > 0.0 {
-                rigid.vel -= out_n * v_out;
+                self.vel -= out_n * v_out;
             }
         }
 
-        // Integrate rigid rotation & child joint flex spring.
-        let ang_speed = rigid.ang_vel.length();
-        if ang_speed > 1e-5 && ang_speed.is_finite() {
-            let dq = Quat::from_axis_angle(rigid.ang_vel / ang_speed, ang_speed * dt);
-            rigid.rot = (dq * rigid.rot).normalize();
-        }
-        let flex_accel = -140.0 * rigid.flex_angle - 14.0 * rigid.flex_vel;
-        rigid.flex_vel += flex_accel * dt;
-        rigid.flex_angle = (rigid.flex_angle + rigid.flex_vel * dt).clamp(-0.45, 0.45);
-
-        let energy = 0.5 * rigid.vel.length_squared() + 0.25 * rigid.ang_vel.length_squared();
-        if energy < config.sleep_energy_threshold {
+        // Sleep check (only when not captured by an active vortex or converging to a server landing).
+        let limb_energy: f32 = self
+            .bones
+            .iter()
+            .filter_map(|b| b.joint.as_ref().map(|j| j.ang_vel.length_squared()))
+            .sum();
+        let energy =
+            0.5 * self.vel.length_squared() + 0.25 * self.ang_vel.length_squared() + 0.02 * limb_energy;
+        let grounded_near_floor = max_pen > 0.0 || self.min_body_clearance(terrain) < 0.35;
+        if !in_vortex
+            && grounded_near_floor
+            && self.landing_target.is_none()
+            && energy < config.sleep_energy_threshold
+        {
             self.low_energy_time += dt;
             if self.low_energy_time >= config.sleep_delay_s {
                 self.sleeping = true;
-                rigid.vel = Vec3::ZERO;
-                rigid.ang_vel = Vec3::ZERO;
-                rigid.flex_vel = 0.0;
+                self.airborne = false;
+                self.vel = Vec3::ZERO;
+                self.ang_vel = Vec3::ZERO;
+                for b in &mut self.bones {
+                    if let Some(j) = &mut b.joint {
+                        j.ang_vel = Vec3::ZERO;
+                    }
+                }
             }
         } else {
             self.low_energy_time = 0.0;
         }
     }
 
-    fn clamp_visual_drift(&mut self, max_drift: f32) {
-        let com = self.center_of_mass();
-        let dx = com.x - self.server_anchor.x;
-        let dz = com.z - self.server_anchor.z;
-        let dist = dx.hypot(dz);
-        if dist > max_drift && dist.is_finite() {
-            let pull = (dist - max_drift) / dist;
-            let shift = Vec3::new(-dx * pull, 0.0, -dz * pull);
-            for bone in &mut self.bones {
-                bone.pos += shift;
-                bone.prev += shift * 0.5;
+    /// Advances all articulated appendage joint springs with inertial whip, gravity droop,
+    /// and strict cone-angle clamping so limbs flail dynamically without ever stretching.
+    fn step_articulated_joints(&mut self, dt: f32, core_accel: Vec3, in_vortex: bool) {
+        let n = self.bones.len();
+        let gravity_world = Vec3::new(0.0, -34.0, 0.0);
+        let inertial_world = -(core_accel - gravity_world);
+        for i in 0..n {
+            if self.bones[i].joint.is_none() || self.bones[i].is_root {
+                continue;
+            }
+            let pi = self.bones[i].parent as usize;
+            let parent_rot_inv = self.bones[pi].world_rot.inverse();
+            let local_inert = parent_rot_inv * inertial_world;
+            let local_grav = parent_rot_inv * gravity_world;
+            if let Some(j) = &mut self.bones[i].joint {
+                let cur_dir = j.flex_rot * j.local_limb_dir;
+                let inert_torque = cur_dir.cross(local_inert) * (0.045 * j.inertia_gain);
+                let grav_torque = cur_dir.cross(local_grav) * (0.018 * j.gravity_gain);
+                let vortex_flail = if in_vortex {
+                    Vec3::new(
+                        (self.age_s * 9.0 + i as f32).sin(),
+                        (self.age_s * 7.0 + i as f32 * 1.7).cos(),
+                        (self.age_s * 8.0 + i as f32 * 2.3).sin(),
+                    ) * (6.0 * j.inertia_gain)
+                } else {
+                    Vec3::ZERO
+                };
+                // Spring restoring torque from current `flex_rot` toward `Quat::IDENTITY`.
+                let (axis, angle) = quat_axis_angle(j.flex_rot);
+                let spring_torque = -axis * (angle * j.stiffness);
+                let damp_torque = -j.ang_vel * j.damping;
+                let ang_acc = spring_torque + damp_torque + inert_torque + grav_torque + vortex_flail;
+                j.ang_vel = (j.ang_vel + ang_acc * dt).clamp_length_max(14.0);
+                let w = j.ang_vel.length();
+                if w > 1e-5 && w.is_finite() {
+                    let dq = Quat::from_axis_angle(j.ang_vel / w, w * dt);
+                    j.flex_rot = (dq * j.flex_rot).normalize();
+                }
+                // Strict anatomical cone clamp so joints never fold inside-out.
+                let (clamped_axis, clamped_angle) = quat_axis_angle(j.flex_rot);
+                if clamped_angle > j.max_swing_rad {
+                    j.flex_rot = Quat::from_axis_angle(clamped_axis, j.max_swing_rad).normalize();
+                    let out_w = j.ang_vel.dot(clamped_axis);
+                    if out_w > 0.0 {
+                        j.ang_vel -= clamped_axis * (out_w * 1.15);
+                    }
+                }
+                if !j.flex_rot.is_finite() || !j.ang_vel.is_finite() {
+                    j.flex_rot = Quat::IDENTITY;
+                    j.ang_vel = Vec3::ZERO;
+                }
             }
         }
     }
 
-    fn sync_rigid_detail_positions(&mut self) {
-        let n = self.bones.len();
-        for i in 0..n {
-            if self.bones[i].simulated {
-                continue;
+    fn update_landing_and_airborne(
+        &mut self,
+        dt: f32,
+        terrain: &dyn TerrainQuery,
+        vortices: &[VortexField],
+    ) {
+        // Smoothly converge onto the server's authoritative landing coordinates (100% bone-length preserving).
+        if let Some([tx, tz]) = self.landing_target {
+            let alpha = (1.0 - (-12.0 * dt).exp()).clamp(0.0, 1.0);
+            let dx = tx - self.com.x;
+            let dz = tz - self.com.z;
+            let dist_xz = dx.hypot(dz);
+            self.com.x += dx * alpha;
+            self.com.z += dz * alpha;
+            let target_floor = terrain.ground_y(tx, tz) + self.core_radius;
+            if self.com.y > target_floor {
+                self.com.y += (target_floor - self.com.y) * alpha;
             }
-            let p = self.bones[i].parent;
-            if p >= 0 && (p as usize) < n {
-                let pi = p as usize;
-                let parent_pos = self.bones[pi].pos;
-                self.bones[i].pos = parent_pos + self.bones[i].rigid_local_offset;
-                self.bones[i].prev = self.bones[i].pos;
+            self.vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+            self.ang_vel *= (1.0 - 6.0 * dt).clamp(0.0, 1.0);
+            self.airborne = false;
+            if dist_xz < 0.06 && self.vel.length() < 0.8 {
+                self.com.x = tx;
+                self.com.z = tz;
+                self.vel = Vec3::ZERO;
+                self.landing_target = None;
             }
+            return;
+        }
+
+        if self.airborne_hold_s > 0.0 {
+            self.airborne_hold_s = (self.airborne_hold_s - dt).max(0.0);
+            self.airborne = true;
+            return;
+        }
+        let com = self.com;
+        let vortex_lifting = vortices.iter().any(|v| {
+            let d_xz = (com.x - v.origin[0]).hypot(com.z - v.origin[2]);
+            v.remaining_s > 0.0
+                && v.upward_lift > 1.0
+                && d_xz <= v.radius + self.bound_radius * 0.75
+        });
+        if vortex_lifting {
+            self.airborne = true;
+            return;
+        }
+        let clearance = self.min_body_clearance(terrain);
+        let speed_h = self.vel.x.hypot(self.vel.z);
+        if clearance > 0.45 || self.vel.y > 1.8 {
+            self.airborne = true;
+        } else if clearance <= 0.30 && self.vel.y.abs() < 1.2 && speed_h < 2.4 {
+            self.airborne = false;
         }
     }
 
@@ -1837,63 +1638,16 @@ impl SkeletonRagdoll {
         let n = skeleton.bones.len().min(self.bones.len());
         let mut world_mats = Vec::with_capacity(n);
         let mut skin_mats = Vec::with_capacity(n);
-        let mut world_rots = vec![Quat::IDENTITY; n];
-        let mut world_positions = vec![Vec3::ZERO; n];
 
-        if let Some(rigid) = &self.rigid_fallback {
-            for i in 0..n {
-                let flex_q = if i > 0 {
-                    Quat::from_rotation_x(rigid.flex_angle)
-                } else {
-                    Quat::IDENTITY
-                };
-                let bone_rot = (rigid.rot * flex_q * rigid.bone_init_rots[i]).normalize();
-                let bone_pos = rigid.com + rigid.rot * rigid.bone_offsets[i];
-                let bone_world = compose_affine(bone_pos, bone_rot, rigid.bone_init_scales[i]);
-                let local_world = row_from_mat4(actor_inv * bone_world);
-                let skin = multiply(&skeleton.bones[i].inverse, &local_world);
-                world_mats.push(local_world);
-                skin_mats.push(skin);
-            }
-            return Pose {
-                local: world_mats.clone(),
-                world: world_mats,
-                skin: skin_mats,
-            };
-        }
-
-        // Articulated bone orientation reconstruction (parent-first order).
         for i in 0..n {
             let b = &self.bones[i];
-            let (pos, rot) = if b.simulated {
-                let target_rot = if let Some(ci) = b.primary_child {
-                    let cur_dir = (self.bones[ci].pos - b.pos).normalize_or_zero();
-                    let delta = safe_rotation_arc(b.init_dir, cur_dir);
-                    (delta * b.init_rot).normalize()
-                } else if b.parent >= 0 && (b.parent as usize) < n {
-                    let pi = b.parent as usize;
-                    let cur_dir = (b.pos - world_positions[pi]).normalize_or_zero();
-                    let delta = safe_rotation_arc(b.init_dir, cur_dir);
-                    let aligned = (delta * b.init_rot).normalize();
-                    let parent_driven = (world_rots[pi] * b.rigid_local_rot).normalize();
-                    parent_driven.slerp(aligned, 0.7).normalize()
-                } else {
-                    b.init_rot
-                };
-                (b.pos, target_rot)
-            } else if b.parent >= 0 && (b.parent as usize) < n {
-                let pi = b.parent as usize;
-                let rot = (world_rots[pi] * b.rigid_local_rot).normalize();
-                let pos = world_positions[pi] + world_rots[pi] * b.rigid_local_offset;
-                (pos, rot)
+            let pos = if b.world_pos.is_finite() { b.world_pos } else { self.server_anchor };
+            let rot = if b.world_rot.is_finite() && b.world_rot.length_squared() > 1e-6 {
+                b.world_rot.normalize()
             } else {
-                (b.pos, b.init_rot)
+                Quat::IDENTITY
             };
-
-            world_positions[i] = if pos.is_finite() { pos } else { self.server_anchor };
-            world_rots[i] = if rot.is_finite() { rot } else { Quat::IDENTITY };
-
-            let bone_world = compose_affine(world_positions[i], world_rots[i], b.init_scale);
+            let bone_world = compose_affine(pos, rot, b.init_scale);
             let local_world = row_from_mat4(actor_inv * bone_world);
             let skin = multiply(&skeleton.bones[i].inverse, &local_world);
             world_mats.push(local_world);
@@ -1908,80 +1662,69 @@ impl SkeletonRagdoll {
     }
 }
 
-fn project_bone_terrain_and_walls(
-    bone: &mut VerletBone,
-    terrain: &dyn TerrainQuery,
-    floor_hit: &mut bool,
-    wall_hit: &mut Option<Vec3>,
-) {
-    let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
-    if bone.pos.y < floor_y {
-        // Positional depenetration shifts `prev.y` by the same lift so resting bones
-        // below radius height never receive an artificial upward launch impulse.
-        let dy = floor_y - bone.pos.y;
-        bone.pos.y = floor_y;
-        bone.prev.y += dy;
-        *floor_hit = true;
+/// Extracts `(unit_axis, non_negative_angle_rad)` in `[0, PI]` from a unit quaternion.
+fn quat_axis_angle(q: Quat) -> (Vec3, f32) {
+    let qn = if q.is_finite() && q.length_squared() > 1e-6 {
+        q.normalize()
+    } else {
+        return (Vec3::Y, 0.0);
+    };
+    let q_pos = if qn.w < 0.0 { -qn } else { qn };
+    let v = Vec3::new(q_pos.x, q_pos.y, q_pos.z);
+    let v_len = v.length();
+    if v_len < 1e-5 {
+        return (Vec3::Y, 0.0);
     }
-
-    if !terrain.is_walkable(bone.pos.x, bone.pos.z) && terrain.is_walkable(bone.prev.x, bone.prev.z) {
-        if wall_hit.is_none() {
-            *wall_hit = Some(estimate_wall_normal(bone.prev, bone.pos, terrain));
-        }
-        // Place the bone on the walkable side of the wall boundary without losing the step.
-        let px = bone.prev.x;
-        let pz = bone.prev.z;
-        let cx = bone.pos.x;
-        let cz = bone.pos.z;
-        let mut lo = 0.0f32;
-        let mut hi = 1.0f32;
-        for _ in 0..6 {
-            let mid = 0.5 * (lo + hi);
-            if terrain.is_walkable(px + (cx - px) * mid, pz + (cz - pz) * mid) {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        bone.pos.x = px + (cx - px) * lo;
-        bone.pos.z = pz + (cz - pz) * lo;
-    }
+    let angle = 2.0 * v_len.atan2(q_pos.w);
+    (v / v_len, angle)
 }
 
-fn apply_bone_contact_response(
-    bone: &mut VerletBone,
-    pre_vel: Vec3,
-    floor_hit: bool,
-    wall_hit: Option<Vec3>,
-    terrain: &dyn TerrainQuery,
-    config: &PhysicsConfig,
-) {
-    if floor_hit {
-        let n = terrain.ground_normal(bone.pos.x, bone.pos.z);
-        let vel = bone.pos - bone.prev;
-        let vn = vel.dot(n).min(pre_vel.dot(n));
-        if vn < 0.0 {
-            let vt = vel - n * vel.dot(n);
-            let bounce = if -vn > 0.025 {
-                -vn * config.ground_restitution
-            } else {
-                0.0
-            };
-            let new_vel = vt * (1.0 - config.ground_friction).clamp(0.0, 1.0) + n * bounce;
-            bone.prev = bone.pos - new_vel;
-        }
-    }
+/// Assigns anatomical ragdoll joint spring properties to appendage bones while leaving
+/// torso/pelvis/root bones rigidly locked so the core body never distorts or stretches.
+fn classify_articulated_joint(name: &str, local_limb_dir: Vec3) -> Option<ArticulatedJoint> {
+    let lower = name.to_ascii_lowercase();
+    let (max_swing_rad, stiffness, damping, inertia_gain, gravity_gain) =
+        if lower.contains("head") || lower.contains("neck") {
+            (0.52, 22.0, 5.2, 0.85, 0.7)
+        } else if lower.contains("forearm")
+            || lower.contains("elbow")
+            || lower.contains("lowerarm")
+            || lower.contains("hand")
+            || lower.contains("wrist")
+        {
+            (0.85, 13.0, 3.6, 1.15, 0.9)
+        } else if lower.contains("upperarm")
+            || lower.contains("shoulder")
+            || lower.contains("clavicle")
+            || lower.contains("arm")
+        {
+            (0.92, 11.0, 3.4, 1.2, 1.0)
+        } else if lower.contains("calf")
+            || lower.contains("shin")
+            || lower.contains("knee")
+            || lower.contains("lowerleg")
+            || lower.contains("foot")
+            || lower.contains("ankle")
+        {
+            (0.78, 14.0, 3.8, 1.0, 0.85)
+        } else if lower.contains("thigh") || lower.contains("upperleg") || lower.contains("leg") {
+            (0.82, 12.0, 3.5, 1.05, 0.9)
+        } else if lower.contains("tail") || lower.contains("wing") {
+            (0.82, 10.0, 3.2, 1.25, 0.9)
+        } else {
+            return None;
+        };
 
-    if let Some(wall_n) = wall_hit {
-        let vn = pre_vel.x * wall_n.x + pre_vel.z * wall_n.z;
-        if vn < 0.0 {
-            let reflect = (1.0 + config.wall_restitution) * vn;
-            let new_vx = pre_vel.x - reflect * wall_n.x;
-            let new_vz = pre_vel.z - reflect * wall_n.z;
-            bone.prev.x = bone.pos.x - new_vx;
-            bone.prev.z = bone.pos.z - new_vz;
-        }
-    }
+    Some(ArticulatedJoint {
+        flex_rot: Quat::IDENTITY,
+        ang_vel: Vec3::ZERO,
+        max_swing_rad,
+        stiffness,
+        damping,
+        inertia_gain,
+        gravity_gain,
+        local_limb_dir,
+    })
 }
 
 fn estimate_wall_normal(prev: Vec3, cur: Vec3, terrain: &dyn TerrainQuery) -> Vec3 {
@@ -1999,6 +1742,105 @@ fn estimate_wall_normal(prev: Vec3, cur: Vec3, terrain: &dyn TerrainQuery) -> Ve
     }
 }
 
+/// Evaluates orbital swirl, centripetal funnel confinement, funnel travel entrainment,
+/// vertical suction (`y = 2.0..9.5 HD`), and tumble torque for a 6-DOF ragdoll corpse inside `v`.
+fn eval_vortex_body_forces(
+    com: Vec3,
+    vel: Vec3,
+    v: &VortexField,
+    impulse_scale: f32,
+    age_s: f32,
+    vortex_phase: f32,
+    bound_radius: f32,
+) -> (Vec3, Vec3, bool) {
+    let origin = Vec3::from(v.origin);
+    let offset = com - origin;
+    let horiz = Vec3::new(offset.x, 0.0, offset.z);
+    let dist = horiz.length();
+    let capture_radius = v.radius + bound_radius * 0.65;
+    if dist > capture_radius || !dist.is_finite() || impulse_scale <= 0.0 {
+        return (Vec3::ZERO, Vec3::ZERO, false);
+    }
+
+    let t = (dist / capture_radius).clamp(0.0, 1.0);
+    let core_factor = (1.0 - t).powf(0.5);
+    let radial = if dist > 1e-3 {
+        horiz / dist
+    } else {
+        let (s, c) = (vortex_phase + age_s * 3.0).sin_cos();
+        Vec3::new(c, 0.0, s)
+    };
+    let tangent = Vec3::new(-radial.z, 0.0, radial.x);
+    let funnel_vel = Vec3::new(v.velocity[0], 0.0, v.velocity[2]);
+    let rel_vel_xz = Vec3::new(vel.x - funnel_vel.x, 0.0, vel.z - funnel_vel.z);
+    let v_tan = rel_vel_xz.dot(tangent);
+    let v_rad = rel_vel_xz.dot(radial);
+    let scale_gain = impulse_scale.sqrt().clamp(0.4, 2.2);
+
+    // Outward-swirl vortices (e.g. Blessed Hammer with negative inward_pull) push outward while swirling.
+    if v.inward_pull < 0.0 {
+        let swirl = tangent * (v.swirl_strength * core_factor * impulse_scale);
+        let push = radial * ((-v.inward_pull) * core_factor * impulse_scale);
+        let lift = if v.upward_lift > 0.0 {
+            let target_y = origin.y + 3.0 * core_factor;
+            Vec3::Y * ((34.0 + (target_y - com.y) * 14.0 - vel.y * 3.0) * core_factor)
+        } else {
+            Vec3::ZERO
+        };
+        let torque = Vec3::Y * (v.swirl_strength * 0.14 * core_factor * scale_gain);
+        return (swirl + push + lift, torque, true);
+    }
+
+    // Orbit ring radius: Tornado/Twister tight core funnel vs Hurricane/Whirlwind wider ring.
+    let r_orbit = if v.owner_unit.is_some() {
+        (v.radius * 0.30).clamp(2.0, 3.8)
+    } else {
+        (v.radius * 0.22).clamp(1.3, 2.5)
+    };
+
+    // 1. Tangential swirl velocity tracking (visible high-speed orbiting around the funnel!).
+    let v_tan_target =
+        (v.swirl_strength * 0.42 * scale_gain).clamp(-28.0, 28.0) * (0.55 + 0.45 * core_factor);
+    let a_tan = tangent * ((v_tan_target - v_tan) * 9.0 * (0.45 + 0.55 * core_factor));
+
+    // 2. Centripetal + radial spring confinement so swirling corpses stay captured inside the
+    //    funnel instead of immediately flying out due to centrifugal acceleration (`v_tan^2 / r`).
+    let centripetal = (v_tan * v_tan) / dist.max(1.2);
+    let spring_in = (dist - r_orbit) * (v.inward_pull.max(14.0) * 1.25 * scale_gain);
+    let a_rad = -radial * ((centripetal * 0.95 + spring_in) * (0.5 + 0.5 * core_factor))
+        - radial * (v_rad * 7.0 * (0.45 + 0.55 * core_factor));
+
+    // 3. Funnel travel entrainment so corpses visibly travel along with a moving Tornado or Whirlwind.
+    let a_carry = if funnel_vel.length_squared() > 0.25 {
+        (funnel_vel - Vec3::new(vel.x, 0.0, vel.z)) * (2.6 * core_factor)
+    } else {
+        Vec3::ZERO
+    };
+
+    // 4. Vertical updraft overcoming gravity across the full funnel radius (`y = 2.5..9.2 HD`).
+    let a_up = if v.upward_lift > 0.0 {
+        let wave = (age_s * 3.4 + vortex_phase).sin() * 1.15;
+        let base_alt = (v.upward_lift * 0.145 * scale_gain).clamp(2.4, 6.8);
+        let target_y = origin.y + (base_alt * (0.55 + 0.45 * core_factor) + wave).clamp(2.2, 9.2);
+        let height_err = target_y - com.y;
+        let raw_y = (34.0 + height_err * 18.0 - vel.y * 4.5) * (0.60 + 0.40 * core_factor);
+        Vec3::Y * raw_y.clamp(-18.0, 115.0)
+    } else {
+        Vec3::ZERO
+    };
+
+    // 5. Lively multi-axis aerodynamic tumble spin inside the funnel.
+    let spin_tilt = Vec3::new(
+        (age_s * 4.5 + vortex_phase).cos(),
+        1.6,
+        (age_s * 4.5 + vortex_phase).sin(),
+    );
+    let torque = spin_tilt * (v.swirl_strength * 0.16 * core_factor * scale_gain);
+
+    (a_tan + a_rad + a_carry + a_up, torque, true)
+}
+
+/// Simplified field-point vortex acceleration used by reactive scenery/props (`PropBody`).
 fn eval_vortex_accel(pos: Vec3, v: &VortexField) -> Vec3 {
     let origin = Vec3::from(v.origin);
     let offset = pos - origin;
@@ -2013,14 +1855,10 @@ fn eval_vortex_accel(pos: Vec3, v: &VortexField) -> Vec3 {
     } else {
         Vec3::X
     };
-    // Tangent around +Y (counter-clockwise when swirl_strength > 0).
     let tangent = Vec3::new(-radial.z, 0.0, radial.x);
     let swirl = tangent * (v.swirl_strength * falloff);
-    // Avoid collapsing everything into a singular point at the exact center.
     let pull_factor = if dist > 0.6 { falloff } else { -falloff * 0.25 };
     let pull = -radial * (v.inward_pull * pull_factor);
-    // Updraft overcomes gravity inside the vortex core and tapers off with height
-    // so corpses swirl smoothly inside the funnel instead of staying pinned to the floor.
     let height_above = (pos.y - origin.y).max(0.0);
     let height_taper = (1.0 - height_above / 5.5).clamp(0.0, 1.0);
     let lift = if v.upward_lift > 0.0 {
@@ -2079,22 +1917,6 @@ fn is_torso_bone_name(name: &str) -> bool {
         || lower.contains("chest")
         || lower.contains("torso")
         || lower.contains("rib")
-}
-
-fn classify_bone_mass(name: &str, is_root: bool) -> f32 {
-    if is_root {
-        return 3.0;
-    }
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("pelvis") || lower.contains("hip") || lower.contains("spine") || lower.contains("chest") || lower.contains("torso") {
-        2.5
-    } else if lower.contains("head") || lower.contains("neck") || lower.contains("thigh") || lower.contains("upperarm") || lower.contains("shoulder") {
-        1.4
-    } else if lower.contains("hand") || lower.contains("foot") || lower.contains("tail") || lower.contains("wing") {
-        0.7
-    } else {
-        1.0
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2624,7 +2446,7 @@ pub fn skill_physics_spec(skill_id: u32) -> Option<SkillPhysicsSpec> {
         64 => Some(RadialBlast { radius: 8.0, strength: 13.5, upward_lift: 6.5, at_caster: false }),
 
         // Necromancer: Corpse Explosion, Bone Spear, Poison Nova, Bone Spirit
-        74 => Some(RadialBlast { radius: 12.5, strength: 28.0, upward_lift: 15.0, at_caster: false }),
+        74 => Some(RadialBlast { radius: 16.0, strength: 34.0, upward_lift: 18.0, at_caster: false }),
         84 => Some(DirectionalBlast { radius: 7.0, strength: 12.0, upward_lift: 4.5 }),
         92 => Some(RadialBlast { radius: 10.0, strength: 13.0, upward_lift: 5.5, at_caster: true }),
         93 => Some(RadialBlast { radius: 6.5, strength: 17.0, upward_lift: 9.0, at_caster: false }),
@@ -2647,47 +2469,47 @@ pub fn skill_physics_spec(skill_id: u32) -> Option<SkillPhysicsSpec> {
         130 | 138 | 146 | 149 | 155 => {
             Some(RadialBlast { radius: 9.0, strength: 12.0, upward_lift: 4.5, at_caster: true })
         }
-        132 => Some(RadialBlast { radius: 8.5, strength: 18.0, upward_lift: 9.5, at_caster: false }),
+        132 => Some(RadialBlast { radius: 11.0, strength: 22.0, upward_lift: 12.0, at_caster: false }),
         139 => Some(DirectionalBlast { radius: 5.0, strength: 13.0, upward_lift: 5.0 }),
-        143 => Some(RadialBlast { radius: 10.5, strength: 24.0, upward_lift: 13.0, at_caster: false }),
+        143 => Some(RadialBlast { radius: 13.0, strength: 28.0, upward_lift: 15.0, at_caster: false }),
         151 => Some(Vortex {
-            radius: 7.5,
-            swirl_strength: 42.0,
-            inward_pull: 14.0,
-            upward_lift: 22.0,
+            radius: 9.0,
+            swirl_strength: 46.0,
+            inward_pull: 26.0,
+            upward_lift: 28.0,
             duration_s: 0.85,
             travel_speed: 0.0,
         }),
-        154 => Some(RadialBlast { radius: 10.5, strength: 22.0, upward_lift: 11.0, at_caster: true }),
+        154 => Some(RadialBlast { radius: 12.5, strength: 26.0, upward_lift: 13.0, at_caster: true }),
 
         // Druid: Firestorm, Molten Boulder, Fissure, Twister, Shock Wave, Volcano, Tornado, Armageddon, Hurricane
         225 => Some(DirectionalBlast { radius: 7.0, strength: 13.0, upward_lift: 6.0 }),
         229 => Some(DirectionalBlast { radius: 8.0, strength: 23.0, upward_lift: 11.5 }),
         234 => Some(RadialBlast { radius: 9.5, strength: 17.5, upward_lift: 12.0, at_caster: false }),
         240 => Some(Vortex {
-            radius: 5.5,
-            swirl_strength: 34.0,
-            inward_pull: 12.0,
-            upward_lift: 26.0,
+            radius: 8.0,
+            swirl_strength: 42.0,
+            inward_pull: 26.0,
+            upward_lift: 32.0,
             duration_s: 1.6,
             travel_speed: 13.0,
         }),
         243 => Some(DirectionalBlast { radius: 9.0, strength: 19.0, upward_lift: 8.0 }),
         244 => Some(RadialBlast { radius: 9.5, strength: 21.0, upward_lift: 15.0, at_caster: false }),
         245 => Some(Vortex {
-            radius: 7.0,
-            swirl_strength: 46.0,
-            inward_pull: 18.0,
-            upward_lift: 34.0,
+            radius: 10.5,
+            swirl_strength: 54.0,
+            inward_pull: 34.0,
+            upward_lift: 42.0,
             duration_s: 2.2,
             travel_speed: 15.0,
         }),
         249 => Some(RadialBlast { radius: 10.0, strength: 20.0, upward_lift: 11.0, at_caster: false }),
         250 => Some(Vortex {
-            radius: 10.5,
-            swirl_strength: 32.0,
-            inward_pull: 10.0,
-            upward_lift: 18.0,
+            radius: 12.5,
+            swirl_strength: 38.0,
+            inward_pull: 20.0,
+            upward_lift: 24.0,
             duration_s: 2.5,
             travel_speed: 0.0,
         }),
@@ -2802,7 +2624,12 @@ pub struct PhysicsWorld {
     scheduled_impulses: Vec<ScheduledImpulse>,
     vortices: Vec<VortexField>,
     active_sustained_vortices: HashSet<(u32, u32)>,
+    /// Live travelling missile vortices keyed by unique `CastFx::serial -> VortexField::id`.
+    missile_vortices: HashMap<u64, u64>,
+    /// Set of `VortexField::id`s whose `origin` is directly driven each frame by live missiles.
+    missile_vortex_ids: HashSet<u64>,
     caster_positions: HashMap<u32, Vec3>,
+    caster_velocities: HashMap<u32, Vec3>,
     peer_cast_serials: HashMap<u32, u32>,
     hero_pos: Option<Vec3>,
     hero_vel: Vec3,
@@ -2831,7 +2658,10 @@ impl PhysicsWorld {
             scheduled_impulses: Vec::new(),
             vortices: Vec::new(),
             active_sustained_vortices: HashSet::new(),
+            missile_vortices: HashMap::new(),
+            missile_vortex_ids: HashSet::new(),
             caster_positions: HashMap::new(),
+            caster_velocities: HashMap::new(),
             peer_cast_serials: HashMap::new(),
             hero_pos: None,
             hero_vel: Vec3::ZERO,
@@ -2857,7 +2687,10 @@ impl PhysicsWorld {
         self.scheduled_impulses.clear();
         self.vortices.clear();
         self.active_sustained_vortices.clear();
+        self.missile_vortices.clear();
+        self.missile_vortex_ids.clear();
         self.caster_positions.clear();
+        self.caster_velocities.clear();
         self.peer_cast_serials.clear();
         self.hero_pos = None;
         self.hero_vel = Vec3::ZERO;
@@ -3096,6 +2929,9 @@ impl PhysicsWorld {
             .find(|v| v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id))
         {
             existing.origin = origin;
+            if let Some(&vel) = self.caster_velocities.get(&owner_unit) {
+                existing.velocity = vel.to_array();
+            }
             existing.remaining_s = existing.remaining_s.max(SUSTAINED_VORTEX_KEEPALIVE_S);
             return;
         }
@@ -3113,10 +2949,16 @@ impl PhysicsWorld {
         if travel_speed != 0.0 {
             return;
         }
+        let velocity = self
+            .caster_velocities
+            .get(&owner_unit)
+            .copied()
+            .unwrap_or(Vec3::ZERO)
+            .to_array();
         self.push_vortex(VortexField {
             id: 0,
             origin,
-            velocity: [0.0, 0.0, 0.0],
+            velocity,
             radius,
             swirl_strength,
             inward_pull,
@@ -3167,6 +3009,90 @@ impl PhysicsWorld {
         }
     }
 
+    /// Synchronizes all live travelling missile vortices (`(missile_serial, skill_id, world_pos)`)
+    /// directly from rendered skill missiles (e.g. Tornado `245`, Twister `240`) so corpses are
+    /// captured, orbited, and carried along each Tornado's exact curving trajectory.
+    pub fn sync_active_missile_vortices(&mut self, active: &[(u64, u32, [f32; 3])], dt: f32) {
+        let mut seen_serials = HashSet::with_capacity(active.len());
+        let dt_safe = if dt.is_finite() && dt > 1e-4 {
+            dt.min(0.1)
+        } else {
+            1.0 / 60.0
+        };
+
+        for &(serial, skill_id, pos) in active {
+            if !pos.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let Some(SkillPhysicsSpec::Vortex {
+                radius,
+                swirl_strength,
+                inward_pull,
+                upward_lift,
+                ..
+            }) = skill_physics_spec(skill_id)
+            else {
+                continue;
+            };
+            seen_serials.insert(serial);
+            if let Some(&vortex_id) = self.missile_vortices.get(&serial)
+                && let Some(existing) = self.vortices.iter_mut().find(|v| v.id == vortex_id)
+            {
+                let prev = Vec3::from(existing.origin);
+                let cur = Vec3::from(pos);
+                let raw_vel = (cur - prev) / dt_safe;
+                let prev_vel = Vec3::from(existing.velocity);
+                let smooth_vel = if raw_vel.is_finite() && raw_vel.length() < 80.0 {
+                    if prev_vel.length_squared() > 1e-4 {
+                        prev_vel.lerp(raw_vel, 0.5)
+                    } else {
+                        raw_vel
+                    }
+                } else {
+                    prev_vel
+                };
+                existing.origin = pos;
+                existing.velocity = [smooth_vel.x, 0.0, smooth_vel.z];
+                existing.radius = radius;
+                existing.swirl_strength = swirl_strength;
+                existing.inward_pull = inward_pull;
+                existing.upward_lift = upward_lift;
+                existing.remaining_s = SUSTAINED_VORTEX_KEEPALIVE_S;
+                continue;
+            }
+
+            let id = self.push_vortex(VortexField {
+                id: 0,
+                origin: pos,
+                velocity: [0.0, 0.0, 0.0],
+                radius,
+                swirl_strength,
+                inward_pull,
+                upward_lift,
+                remaining_s: SUSTAINED_VORTEX_KEEPALIVE_S,
+                owner_unit: None,
+                skill_id: Some(skill_id),
+            });
+            if id != 0 {
+                self.missile_vortices.insert(serial, id);
+                self.missile_vortex_ids.insert(id);
+            }
+        }
+
+        // Remove any missile vortex whose live missile finished so carried corpses fling cleanly out.
+        let expired: Vec<(u64, u64)> = self
+            .missile_vortices
+            .iter()
+            .filter(|(serial, _)| !seen_serials.contains(serial))
+            .map(|(&s, &vid)| (s, vid))
+            .collect();
+        for (serial, vid) in expired {
+            self.missile_vortices.remove(&serial);
+            self.missile_vortex_ids.remove(&vid);
+            self.vortices.retain(|v| v.id != vid);
+        }
+    }
+
     /// Immediately removes any caster-anchored vortex matching `(owner_unit, skill_id)`.
     pub fn clear_sustained_vortex(&mut self, owner_unit: u32, skill_id: u32) {
         self.active_sustained_vortices.remove(&(owner_unit, skill_id));
@@ -3199,14 +3125,42 @@ impl PhysicsWorld {
 
     /// Updates a caster's world position so caster-anchored vortices (Whirlwind, Hurricane) follow them.
     pub fn update_caster_position(&mut self, caster_unit: u32, pos: [f32; 3]) {
+        self.update_caster_position_with_dt(caster_unit, pos, 1.0 / 60.0);
+    }
+
+    /// Updates a caster's world position and derived velocity so caster-anchored vortices
+    /// (Whirlwind, Hurricane) follow and carry captured corpses cleanly as the caster moves.
+    pub fn update_caster_position_with_dt(&mut self, caster_unit: u32, pos: [f32; 3], dt: f32) {
         let p = Vec3::from(pos);
         if !p.is_finite() {
             return;
         }
+        let dt_safe = if dt.is_finite() && dt > 1e-4 {
+            dt.min(0.1)
+        } else {
+            1.0 / 60.0
+        };
+        let vel = if let Some(&prev) = self.caster_positions.get(&caster_unit) {
+            let raw = (p - prev) / dt_safe;
+            if raw.is_finite() && raw.length() < 45.0 {
+                let prev_v = self
+                    .caster_velocities
+                    .get(&caster_unit)
+                    .copied()
+                    .unwrap_or(Vec3::ZERO);
+                prev_v.lerp(Vec3::new(raw.x, 0.0, raw.z), 0.55)
+            } else {
+                Vec3::ZERO
+            }
+        } else {
+            Vec3::ZERO
+        };
         self.caster_positions.insert(caster_unit, p);
+        self.caster_velocities.insert(caster_unit, vel);
         for v in &mut self.vortices {
             if v.owner_unit == Some(caster_unit) {
                 v.origin = pos;
+                v.velocity = vel.to_array();
             }
         }
     }
@@ -3333,9 +3287,10 @@ impl PhysicsWorld {
         }
         self.impulses.retain(|imp| imp.ttl_s > 0.0);
 
-        // Advance travelling vortices and retire expired ones.
+        // Advance travelling vortices and retire expired ones (live missile-tracked vortices
+        // receive their exact positions directly from `sync_active_missile_vortices`).
         for v in &mut self.vortices {
-            if v.owner_unit.is_none() {
+            if v.owner_unit.is_none() && !self.missile_vortex_ids.contains(&v.id) {
                 v.origin[0] += v.velocity[0] * dt;
                 v.origin[1] += v.velocity[1] * dt;
                 v.origin[2] += v.velocity[2] * dt;
@@ -3343,6 +3298,9 @@ impl PhysicsWorld {
             v.remaining_s -= dt;
         }
         self.vortices.retain(|v| v.remaining_s > 0.0);
+        let live_ids: HashSet<u64> = self.vortices.iter().map(|v| v.id).collect();
+        self.missile_vortex_ids.retain(|id| live_ids.contains(id));
+        self.missile_vortices.retain(|_, vid| live_ids.contains(vid));
 
         let hero_push = self.hero_pos.map(|p| (p, self.hero_vel));
 
@@ -4229,12 +4187,28 @@ mod tests {
         let _ = world.sample_death_ragdoll(77, &skel, &rest_pose, &actor_world, anchor, 0.0);
 
         // Let the rogue settle onto the ground before the extreme blast.
+        let rest_parent_lens: Vec<f32> = skel
+            .bones
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                if b.parent >= 0 && (b.parent as usize) < skel.bones.len() {
+                    let pi = b.parent as usize;
+                    let p = Vec3::new(rest_pose.world[i][12], rest_pose.world[i][13], rest_pose.world[i][14]);
+                    let pp = Vec3::new(rest_pose.world[pi][12], rest_pose.world[pi][13], rest_pose.world[pi][14]);
+                    p.distance(pp)
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+
         for step in 0..240 {
             world.step(1.0 / 60.0, &terrain);
             let strain = world.ragdoll(77).unwrap().max_bone_strain_ratio();
             assert!(
-                strain <= 0.02,
-                "death launch bone strain exceeded 2% at step {step}: {strain}"
+                strain < 0.005,
+                "death launch bone strain exceeded 0.5% at step {step}: {strain}"
             );
         }
         let settled_com = world.ragdoll(77).unwrap().center_of_mass();
@@ -4242,9 +4216,9 @@ mod tests {
         // Point-blank extreme Corpse Explosion radial blast at intensity = 2.0.
         world.push_impulse(ImpulseEvent::radial(
             [settled_com.x - 0.4, 0.0, settled_com.z],
-            12.5,
-            28.0,
-            15.0,
+            16.0,
+            34.0,
+            18.0,
         ));
 
         let mut max_disp = 0.0f32;
@@ -4254,20 +4228,320 @@ mod tests {
             let strain = r.max_bone_strain_ratio();
             let len_err = r.max_bone_length_error();
             assert!(
-                strain <= 0.02,
-                "bone over-stretched at step {step} under intensity=2.0 blast: strain={strain:.4}, err={len_err:.4}"
+                strain < 0.005,
+                "bone over-stretched at step {step} under intensity=2.0 blast: strain={strain:.6}, err={len_err:.6}"
             );
             assert!(
-                len_err <= 0.03,
-                "absolute bone error exceeded 0.03 HD at step {step}: err={len_err:.4}"
+                len_err < 0.005,
+                "absolute bone error exceeded 0.005 HD at step {step}: err={len_err:.6}"
             );
             let pose = r.build_pose(&skel, &actor_world);
             assert!(pose.skin.iter().flatten().all(|v| v.is_finite()));
+            // Verify EVERY single emitted Pose::world parent-child bone distance stays < 0.5% error.
+            for (i, b) in skel.bones.iter().enumerate() {
+                if b.parent >= 0 && (b.parent as usize) < skel.bones.len() && rest_parent_lens[i] > 1e-4 {
+                    let pi = b.parent as usize;
+                    let p = Vec3::new(pose.world[i][12], pose.world[i][13], pose.world[i][14]);
+                    let pp = Vec3::new(pose.world[pi][12], pose.world[pi][13], pose.world[pi][14]);
+                    let d = p.distance(pp);
+                    let rel = (d - rest_parent_lens[i]).abs() / rest_parent_lens[i];
+                    assert!(
+                        rel < 0.005,
+                        "emitted Pose::world bone {i} ({}) stretched at step {step}: rel={rel:.6}",
+                        b.name
+                    );
+                }
+            }
             max_disp = max_disp.max(r.center_of_mass().distance(settled_com));
         }
         assert!(
-            max_disp > 2.0,
-            "corpse should still launch dramatically under intensity=2.0 blast (disp={max_disp})"
+            max_disp > 4.0,
+            "corpse should launch dramatically under intensity=2.0 blast (disp={max_disp})"
         );
+    }
+
+    #[test]
+    fn moving_tornado_missile_wakes_lifts_orbits_and_carries_corpses() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let mut world = PhysicsWorld::new(PhysicsConfig {
+            impulse_scale: 1.5,
+            max_corpse_drift_hd: 28.0,
+            ..PhysicsConfig::default()
+        });
+
+        // Spawn a corpse at (8, 0, 2) and let it settle completely to sleep.
+        let anchor = [8.0, 0.0, 2.0];
+        let actor_world = translated_world(anchor);
+        let _ = world.sample_death_ragdoll(501, &skel, &rest_pose, &actor_world, anchor, 0.0);
+        for _ in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(world.ragdoll(501).unwrap().is_sleeping());
+        let start_com = world.ragdoll(501).unwrap().center_of_mass();
+
+        // Sweep a live curving Tornado (skill 245, serial 9001) right past the sleeping corpse.
+        let dt = 1.0 / 60.0;
+        let mut peak_y = start_com.y;
+        let mut total_orbit_angle = 0.0f32;
+        let mut prev_angle: Option<f32> = None;
+        let mut carried_x = start_com.x;
+
+        for frame in 0..140 {
+            let t = frame as f32 * dt;
+            // Curved Tornado trajectory sweeping through the corpse's position and continuing +X.
+            let tx = start_com.x - 4.0 + t * 11.0;
+            let tz = start_com.z + (t * 3.5).sin() * 2.2;
+            world.sync_active_missile_vortices(&[(9001, 245, [tx, 0.0, tz])], dt);
+            world.step(dt, &terrain);
+
+            let r = world.ragdoll(501).unwrap();
+            assert!(r.max_bone_strain_ratio() < 0.005, "Tornado must never stretch bones");
+            let com = r.center_of_mass();
+            peak_y = peak_y.max(com.y);
+            carried_x = carried_x.max(com.x);
+
+            let dist = (com.x - tx).hypot(com.z - tz);
+            if dist < 9.5 && com.y > 1.5 {
+                let ang = (com.z - tz).atan2(com.x - tx);
+                if let Some(pa) = prev_angle {
+                    let mut da = ang - pa;
+                    while da > std::f32::consts::PI {
+                        da -= std::f32::consts::TAU;
+                    }
+                    while da < -std::f32::consts::PI {
+                        da += std::f32::consts::TAU;
+                    }
+                    total_orbit_angle += da.abs();
+                }
+                prev_angle = Some(ang);
+            }
+        }
+
+        assert!(
+            peak_y >= 2.5,
+            "Tornado must lift corpse clearly off the ground (start_y={:.2}, peak_y={peak_y:.2})",
+            start_com.y
+        );
+        assert!(
+            total_orbit_angle >= 1.8,
+            "Tornado must visibly orbit corpse around the funnel (swept {total_orbit_angle:.2} rad)"
+        );
+        assert!(
+            carried_x > start_com.x + 3.0,
+            "Moving Tornado must carry corpse along its path (start_x={:.2}, carried_x={carried_x:.2})",
+            start_com.x
+        );
+
+        // When the Tornado missile finishes, its vortex clears and the corpse lands cleanly.
+        world.sync_active_missile_vortices(&[], dt);
+        assert_eq!(world.stats().active_vortices, 0);
+        for _ in 0..240 {
+            world.step(dt, &terrain);
+            assert!(world.ragdoll(501).unwrap().max_bone_strain_ratio() < 0.005);
+        }
+        assert!(world.ragdoll(501).unwrap().is_sleeping());
+    }
+
+    #[test]
+    fn corpse_explosion_and_leap_stomp_launch_ring_strictly_radially_outward() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let mut world = PhysicsWorld::new(PhysicsConfig {
+            impulse_scale: 1.5,
+            max_corpse_drift_hd: 24.0,
+            ..PhysicsConfig::default()
+        });
+
+        let epicenter = Vec3::new(50.0, 0.0, 50.0);
+        let ring_r = 4.5f32;
+        let mut settled_positions = Vec::new();
+
+        for i in 0..8u64 {
+            let theta = (i as f32) * std::f32::consts::TAU / 8.0;
+            let pos = [
+                epicenter.x + theta.cos() * ring_r,
+                0.0,
+                epicenter.z + theta.sin() * ring_r,
+            ];
+            let aw = translated_world(pos);
+            let _ = world.sample_death_ragdoll(1000 + i, &skel, &rest_pose, &aw, pos, 0.0);
+        }
+        for _ in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        for i in 0..8u64 {
+            let r = world.ragdoll(1000 + i).unwrap();
+            assert!(r.is_sleeping());
+            settled_positions.push(r.center_of_mass());
+        }
+
+        // Fire Corpse Explosion (74) at the ring center (detonates at 0.32s action frame).
+        world.emit_skill_cast(
+            74,
+            [epicenter.x - 3.0, 0.0, epicenter.z],
+            epicenter.to_array(),
+            Some(1),
+        );
+        for _ in 0..55 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+
+        for i in 0..8u64 {
+            let r = world.ragdoll(1000 + i).unwrap();
+            assert!(r.max_bone_strain_ratio() < 0.005);
+            let before = settled_positions[i as usize];
+            let after = r.center_of_mass();
+            let expected_dir = safe_normalize_xz(before - epicenter, Vec3::X);
+            let disp_xz = Vec3::new(after.x - before.x, 0.0, after.z - before.z);
+            let dist = disp_xz.length();
+            assert!(
+                dist > 4.0,
+                "Corpse Explosion must launch corpse {i} visibly outward (dist={dist:.2})"
+            );
+            let alignment = (disp_xz / dist).dot(expected_dir);
+            assert!(
+                alignment > 0.95,
+                "Corpse Explosion corpse {i} must fly strictly radially outward (dot={alignment:.3})"
+            );
+        }
+
+        // Let the ring settle, then trigger a Barbarian Leap Attack (143) touchdown stomp at epicenter.
+        for _ in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        let pre_stomp: Vec<Vec3> = (0..8u64)
+            .map(|i| world.ragdoll(1000 + i).unwrap().center_of_mass())
+            .collect();
+        // Place stomp epicenter near corpse 0 to verify radial blast from exact landing point.
+        let stomp_origin = [pre_stomp[0].x - 3.0, 0.0, pre_stomp[0].z - 2.0];
+        world.trigger_leap_landing(143, stomp_origin, Some(2));
+        for _ in 0..35 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        let after_stomp = world.ragdoll(1000).unwrap().center_of_mass();
+        let stomp_disp = Vec3::new(
+            after_stomp.x - pre_stomp[0].x,
+            0.0,
+            after_stomp.z - pre_stomp[0].z,
+        );
+        let stomp_expected = safe_normalize_xz(pre_stomp[0] - Vec3::from(stomp_origin), Vec3::X);
+        assert!(
+            stomp_disp.length() > 3.5,
+            "Leap Attack stomp must launch nearby corpse outward (dist={:.2})",
+            stomp_disp.length()
+        );
+        assert!(
+            stomp_disp.normalize().dot(stomp_expected) > 0.95,
+            "Leap Attack stomp must launch strictly radially away from landing point"
+        );
+    }
+
+    #[test]
+    fn real_installed_monster_gr2_skeletons_maintain_zero_stretch_under_extreme_forces() {
+        if d2r_assets::gamefiles::init_from_env().is_err() {
+            panic!("D2R_GAME_FILES must be available to verify real installed monster GR2 skeletons");
+        }
+        let game = d2r_assets::gamefiles::active().expect("active GameFiles");
+        let terrain = ClosureTerrain {
+            height_fn: |_x, _z| 0.0,
+            walkable_fn: |x, _z| x < 18.0,
+        };
+
+        for monster in ["corruptrogue1", "fallen1", "skeleton1"] {
+            let entity_path = format!("data/hd/character/enemy/{monster}.json");
+            let entity_bytes = game
+                .read(&entity_path)
+                .unwrap_or_else(|e| panic!("read {entity_path}: {}", e.0));
+            let val: serde_json::Value = serde_json::from_slice(&entity_bytes)
+                .unwrap_or_else(|e| panic!("parse {entity_path}: {e}"));
+            let skel_path = val["entities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|e| e["components"].as_array().into_iter().flatten())
+                .find(|c| c["type"] == "SkeletonDefinitionComponent")
+                .and_then(|c| c["filename"].as_str())
+                .unwrap_or_else(|| panic!("{entity_path} missing SkeletonDefinitionComponent"));
+            let skel_bytes = game
+                .read(skel_path)
+                .unwrap_or_else(|e| panic!("read {skel_path}: {}", e.0));
+            let mut reader = d2r_assets::gr2::Reader::new(&skel_bytes)
+                .unwrap_or_else(|e| panic!("GR2 reader {skel_path}: {e:?}"));
+            let skel = d2r_assets::skeleton::read_skeleton(&mut reader)
+                .unwrap_or_else(|e| panic!("read_skeleton {skel_path}: {e:?}"));
+            assert!(
+                skel.bones.len() >= 10,
+                "{monster} skeleton should have >= 10 bones, got {}",
+                skel.bones.len()
+            );
+
+            let rest_pose = build_rest_pose(&skel);
+            let anchor = [10.0, 0.0, 10.0];
+            let actor_world = translated_world(anchor);
+
+            // Compute exact authored parent-child distances in the rest pose.
+            let rest_lens: Vec<f32> = skel
+                .bones
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    if b.parent >= 0 && (b.parent as usize) < skel.bones.len() {
+                        let pi = b.parent as usize;
+                        let p = Vec3::new(rest_pose.world[i][12], rest_pose.world[i][13], rest_pose.world[i][14]);
+                        let pp = Vec3::new(rest_pose.world[pi][12], rest_pose.world[pi][13], rest_pose.world[pi][14]);
+                        p.distance(pp)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+
+            let mut world = PhysicsWorld::new(PhysicsConfig {
+                impulse_scale: 2.0,
+                ..PhysicsConfig::default()
+            });
+            world.record_unit_hit(1, anchor, 0.0, Some([6.0, 0.0, 10.0]), 2.0);
+            let _ = world.sample_death_ragdoll(1, &skel, &rest_pose, &actor_world, anchor, 0.0);
+
+            // Step through killing blow + wall bounce + intensity=2.0 Corpse Explosion + Tornado swirl!
+            for step in 0..240 {
+                if step == 60 {
+                    let c = world.ragdoll(1).unwrap().center_of_mass();
+                    world.push_impulse(ImpulseEvent::radial([c.x - 0.5, 0.0, c.z - 0.3], 16.0, 34.0, 18.0));
+                }
+                if (120..180).contains(&step) {
+                    let c = world.ragdoll(1).unwrap().center_of_mass();
+                    world.sync_active_missile_vortices(&[(42, 245, [c.x + 1.5, 0.0, c.z])], 1.0 / 60.0);
+                } else if step == 180 {
+                    world.sync_active_missile_vortices(&[], 1.0 / 60.0);
+                }
+                world.step(1.0 / 60.0, &terrain);
+                let r = world.ragdoll(1).unwrap();
+                let strain = r.max_bone_strain_ratio();
+                assert!(
+                    strain < 0.005,
+                    "{monster} ragdoll strain exceeded 0.5% at step {step}: {strain:.6}"
+                );
+                let pose = r.build_pose(&skel, &actor_world);
+                assert!(pose.skin.iter().flatten().all(|v| v.is_finite()));
+                for (i, b) in skel.bones.iter().enumerate() {
+                    if b.parent >= 0 && (b.parent as usize) < skel.bones.len() && rest_lens[i] > 1e-3 {
+                        let pi = b.parent as usize;
+                        let p = Vec3::new(pose.world[i][12], pose.world[i][13], pose.world[i][14]);
+                        let pp = Vec3::new(pose.world[pi][12], pose.world[pi][13], pose.world[pi][14]);
+                        let d = p.distance(pp);
+                        let rel = (d - rest_lens[i]).abs() / rest_lens[i];
+                        assert!(
+                            rel < 0.005,
+                            "{monster} Pose::world bone {i} ({}) stretched at step {step}: rest={:.4} got={:.4} rel={rel:.6}",
+                            b.name,
+                            rest_lens[i],
+                            d
+                        );
+                    }
+                }
+            }
+        }
     }
 }

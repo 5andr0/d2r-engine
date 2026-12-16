@@ -1801,15 +1801,17 @@ impl WorldFrameHost for WorldScene {
                         sustained_vortices.push((h.player, SKILL_WHIRLWIND, hero_pos));
                     }
                 }
+                let live_missile_vortices =
+                    crate::map_particles::cast::active_vortex_missiles(&scene.p_streamer);
                 crate::ragdoll::with_global_world_mut(|pw| {
                     pw.update_hero_motion(hero_pos, dt);
                     if let Some(h) = *local_hero {
-                        pw.update_caster_position(h.player, hero_pos);
+                        pw.update_caster_position_with_dt(h.player, hero_pos, dt);
                     }
                     for p in others.iter() {
                         let py = floor.unit_height(p.ground_hd[0], p.ground_hd[1]).unwrap_or(hero_pos[1]);
                         let ppos = crate::unit_ray::feet(p.ground_hd, py);
-                        pw.update_caster_position(p.id, ppos);
+                        pw.update_caster_position_with_dt(p.id, ppos, dt);
                         let alive_peer = p.corpse_of.is_none()
                             && !matches!(
                                 p.pose,
@@ -1828,13 +1830,18 @@ impl WorldFrameHost for WorldScene {
                             }
                         }
                         if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
-                            let tgt_xz = target_hd.unwrap_or(p.ground_hd);
-                            let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
-                            let tpos = crate::unit_ray::feet(tgt_xz, ty);
-                            pw.emit_peer_skill_cast(p.id, serial, skill, ppos, tpos);
+                            // Tornado (245) & Twister (240) vortices track their real live `CastFx`
+                            // missile trajectories via `sync_active_missile_vortices`.
+                            if !matches!(skill, 240 | 245) {
+                                let tgt_xz = target_hd.unwrap_or(p.ground_hd);
+                                let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
+                                let tpos = crate::unit_ray::feet(tgt_xz, ty);
+                                pw.emit_peer_skill_cast(p.id, serial, skill, ppos, tpos);
+                            }
                         }
                     }
                     pw.sync_active_sustained_vortices(&sustained_vortices);
+                    pw.sync_active_missile_vortices(&live_missile_vortices, dt);
                     let terrain = crate::ragdoll::ClosureTerrain {
                         height_fn: |x, z| floor.unit_height(x, z).unwrap_or(hero_pos[1]),
                         walkable_fn: |x, z| critter_walkable(x, z),
@@ -2465,11 +2472,13 @@ impl WorldFrameHost for WorldScene {
             )
         });
         // Non-leap skills emit immediately (or at their FCR-scaled cast action frame for
-        // Corpse Explosion 74). Leap (132) & Leap Attack (143) schedule their stomp for touchdown.
+        // Corpse Explosion 74 and War Cry 154). Leap (132) & Leap Attack (143) schedule their
+        // stomp for touchdown; Tornado (245) & Twister (240) vortices are driven frame-for-frame
+        // by their live `CastFx` missile world positions via `sync_active_missile_vortices`.
         if let Some((caster_pos, target_pos)) = ragdoll_positions
-            && !matches!(cast.skill, 132 | 143)
+            && !matches!(cast.skill, 132 | 143 | 240 | 245)
         {
-            let delay = (cast.skill == 74)
+            let delay = matches!(cast.skill, 74 | 154)
                 .then(|| other_timing.as_ref().map(|t| t.action_s))
                 .flatten()
                 .filter(|s| s.is_finite() && *s > 0.0);
