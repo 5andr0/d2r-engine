@@ -34,7 +34,7 @@ mod vine_death;
 pub use vine_death::VineDeathAhead;
 
 /// The routed programs (installed paths, compared without case).
-pub const PROGRAMS: [&str; 23] = [
+pub const PROGRAMS: [&str; 24] = [
     "data/hd/vfx/particles/missiles/expansion_molten_boulder_roll/vfx_expansion_molten_boulder_roll.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_base/vfx_expansion_volcano_base.particles",
     "data/hd/vfx/particles/missiles/expansion_volcano_rock/vfx_expansion_volcano_rock.particles",
@@ -58,6 +58,7 @@ pub const PROGRAMS: [&str; 23] = [
     "data/hd/vfx/particles/missiles/meteor/vfx_meteor_catapult_ball.particles",
     "data/hd/vfx/particles/missiles/expansion_fire_spikes/vfx_expansion_fire_spikes.particles",
     "data/hd/vfx/particles/missiles/expansion_fire_spikes_ground/vfx_expansion_fire_spikes_ground.particles",
+    "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles",
 ];
 const STANDARD: &str = "Diablo_Standard_Mesh.pkma";
 
@@ -533,6 +534,7 @@ mod tests {
             "data/hd/vfx/particles/missiles/meteor/vfx_meteor_catapult_ball.particles",
             "data/hd/vfx/particles/missiles/expansion_fire_spikes/vfx_expansion_fire_spikes.particles",
             "data/hd/vfx/particles/missiles/expansion_fire_spikes_ground/vfx_expansion_fire_spikes_ground.particles",
+            "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles",
         ] {
             assert!(routed(program), "{program} must route through PBR standard_body");
         }
@@ -560,6 +562,7 @@ mod tests {
             "data/hd/vfx/particles/missiles/meteor/vfx_meteor_catapult_ball.particles",
             "data/hd/vfx/particles/missiles/expansion_fire_spikes/vfx_expansion_fire_spikes.particles",
             "data/hd/vfx/particles/missiles/expansion_fire_spikes_ground/vfx_expansion_fire_spikes_ground.particles",
+            "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles",
         ] {
             assert!(routed(program_path), "{program_path} must be routed");
             let spec = EffectSpec {

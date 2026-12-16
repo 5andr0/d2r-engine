@@ -59,11 +59,12 @@ pub const CATAPULT_SLIDE_RATE: i64 = 14;
 
 /// Falling catapult projectile programs whose ribbon/trail layers need a moving skyfall capacity host
 /// during packing (`missiles.txt` sets `Vel = 0` on catapult balls because motion comes from legacy-3D Z fall).
-pub const CATAPULT_FALL_PROGRAMS: [&str; 4] = [
+pub const CATAPULT_FALL_PROGRAMS: [&str; 5] = [
     "data/hd/vfx/particles/missiles/meteor/vfx_meteor_catapult_ball.particles",
     "data/hd/vfx/particles/missiles/bighead_lightning_missile/bighead_lightning_missile.particles",
     "data/hd/vfx/particles/missiles/expansion_catapultpoisonbomb/vfx_catapult_poisonBomb.particles",
     "data/hd/vfx/particles/missiles/ice_IceFrozenOrb/fx_ice_frozen_orb.particles",
+    "data/hd/vfx/particles/missiles/expansion_molten_fragment_d/vfx_expansion_molten_fragment_d.particles",
 ];
 
 pub fn is_catapult_fall_program(source: &str) -> bool {
@@ -917,8 +918,8 @@ mod tests {
     #[test]
     #[ignore = "reads the installed game files (D2R_GAME_FILES)"]
     fn shenk_catapult_skyfall_and_impacts_bind_and_simulate_cleanly() {
-        use super::EffectMotion;
         use crate::map_particles::cast::{missile_pack_options, new_instance};
+        use crate::map_particles::castapi::EffectMotion;
         use crate::prepared::packaging::{direct::DirectSession, EffectSpec, PackOptions};
         use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
         let game = d2r_assets::gamefiles::require();
