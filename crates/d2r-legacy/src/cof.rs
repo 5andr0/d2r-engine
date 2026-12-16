@@ -432,4 +432,78 @@ impl CompositeActor {
         }
         out
     }
+
+    /// Computes the union pixel bounding box `[min_x, min_y, max_x, max_y]` relative to the actor's
+    /// anchor `(0, 0)` across all attached layers for `(direction, frame)`.
+    pub fn sprite_bounds(&self, direction: usize, frame: usize) -> Option<[i32; 4]> {
+        let layers = self.ordered_layers(direction, frame);
+        if layers.is_empty() {
+            return None;
+        }
+        let mut min_x = i32::MAX;
+        let mut min_y = i32::MAX;
+        let mut max_x = i32::MIN;
+        let mut max_y = i32::MIN;
+        for l in layers {
+            if l.frame.width == 0 || l.frame.height == 0 {
+                continue;
+            }
+            min_x = min_x.min(l.frame.offset_x);
+            min_y = min_y.min(l.frame.offset_y);
+            max_x = max_x.max(l.frame.offset_x + l.frame.width as i32);
+            max_y = max_y.max(l.frame.offset_y + l.frame.height as i32);
+        }
+        (min_x < max_x && min_y < max_y).then_some([min_x, min_y, max_x, max_y])
+    }
+}
+
+/// Converts a world subtile delta `(dx, dy)` into Diablo II's 64-step clockwise compass direction
+/// (`0 = South (+x, +y)`, `8 = SW`, `16 = W`, `24 = NW`, `32 = N`, `40 = NE`, `48 = E`, `56 = SE`).
+#[inline]
+pub fn delta_to_dir64(dx: f32, dy: f32) -> u8 {
+    // Classic isometric screen vector: sx = dx - dy, sy = dx + dy (screen +Y is South).
+    let sx = dx - dy;
+    let sy = dx + dy;
+    if sx * sx + sy * sy < 1e-6 {
+        return 0;
+    }
+    // Angle clockwise from South (sx = 0, sy > 0): West is -sx (+90 deg), North is -sy (+180 deg), East is +sx (+270 deg).
+    let angle = (-sx).atan2(sy);
+    let turns = (angle / std::f32::consts::TAU).rem_euclid(1.0);
+    ((turns * 64.0).round() as i32).rem_euclid(64) as u8
+}
+
+/// Maps a 64-step clockwise Diablo II compass direction (`0 = South`, clockwise) into the
+/// interleaved direction index stored inside classic `.cof` / `.dcc` / `.dc6` sprite files.
+#[inline]
+pub fn classic_dir_to_dcc(dir64: u8, num_dirs: usize) -> usize {
+    const D4: [usize; 4] = [0, 1, 2, 3]; // SW, NW, NE, SE
+    const D8: [usize; 8] = [4, 0, 5, 1, 6, 2, 7, 3];
+    const D16: [usize; 16] = [4, 8, 0, 9, 5, 10, 1, 11, 6, 12, 2, 13, 7, 14, 3, 15];
+    const D32: [usize; 32] = [
+        4, 16, 8, 17, 0, 18, 9, 19, 5, 20, 10, 21, 1, 22, 11, 23, 6, 24, 12, 25, 2, 26, 13, 27, 7,
+        28, 14, 29, 3, 30, 15, 31,
+    ];
+    let d = usize::from(dir64 & 63);
+    match num_dirs {
+        0 | 1 => 0,
+        4 => {
+            // 4-dir sprites store [SW(8), NW(24), NE(40), SE(56)].
+            let q = ((d + 64 - 8 + 8) & 63) >> 4;
+            D4[q & 3]
+        }
+        8 => {
+            let idx = ((d + 4) & 63) >> 3;
+            D8[idx & 7]
+        }
+        16 => {
+            let idx = ((d + 2) & 63) >> 2;
+            D16[idx & 15]
+        }
+        32 => {
+            let idx = ((d + 1) & 63) >> 1;
+            D32[idx & 31]
+        }
+        n => ((d * n) / 64) % n,
+    }
 }

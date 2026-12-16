@@ -154,3 +154,6 @@ pub mod world_extra_materials;
 /// Client-side ambient map critters from installed levels.txt `cmon1..4`/`cpct1..4`.
 #[cfg(feature = "map-viewer")]
 pub mod ambient_critters;
+/// Live classic Diablo II 2D legacy world renderer and GPU presentation host (`G` toggle).
+#[cfg(feature = "map-viewer")]
+pub mod legacy;

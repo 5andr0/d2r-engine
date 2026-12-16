@@ -47,6 +47,7 @@ d2r-shader = { path = "../d2r-shader" }
 # d2r_shader_iridia / d2r_iridia_terrain names (the GPL crates are never linked in process).
 d2r-shader-client = { path = "../d2r-shader-client", optional = true }
 d2r-map = { path = "../d2r-map" }
+d2r-legacy = { path = "../d2r-legacy" }
 # optional DLSS Neural Rendering owner (official NGX SDK supplied at build time via D2R_NGX_SDK).
 d2r-ngx-nr = { path = "../d2r-ngx-nr", optional = true }
 d2r-ngx-sr = { path = "../d2r-ngx-sr", optional = true }

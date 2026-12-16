@@ -4,12 +4,15 @@
 //! directly from decoded DT1 tiles, COF+DCC composite actors, DC6/DCC sprites/missiles,
 //! and `pal.pl2` 32-level lightmaps & blend tables.
 
+use crate::blit::{compute_present_uv, LegacyAspectMode};
 use crate::cof::{CofDrawEffect, CompositeActor, LayerPalShift};
 use crate::dc6::Dc6;
 use crate::dcc::Dcc;
-use crate::dt1::{Ds1Room, Dt1Library, Dt1Tile};
+use crate::dt1::{Ds1Room, Dt1Library, Dt1Tile, Dt1TileRef};
 use crate::palette::{gamma_contrast_lut, Pl2, PL2_LIGHT_LEVELS};
-use d2r_options::display::{LegacyVideoOptions, LEGACY_CONTRAST_DEFAULT, LEGACY_GAMMA_DEFAULT};
+pub use d2r_options::display::LegacyVideoOptions;
+use d2r_options::display::{LEGACY_CONTRAST_DEFAULT, LEGACY_GAMMA_DEFAULT};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Classic Diablo II internal framebuffer resolution (`display.legacy_resolution`).
@@ -142,6 +145,50 @@ pub enum LegacyActorSprite {
         palshift: Option<LayerPalShift>,
         blend: LegacyBlendMode,
     },
+}
+
+impl LegacyActorSprite {
+    /// Returns the sprite's classic-pixel bounding box `[min_x, min_y, max_x, max_y]` relative
+    /// to its ground anchor `(0, 0)`.
+    pub fn sprite_bounds(&self) -> Option<[i32; 4]> {
+        match self {
+            Self::Composite {
+                actor,
+                direction,
+                frame,
+            } => actor.sprite_bounds(*direction, *frame),
+            Self::Dc6 {
+                sprite,
+                direction,
+                frame,
+                ..
+            } => {
+                let f = sprite.frame(*direction, *frame)?;
+                if f.width == 0 || f.height == 0 {
+                    return None;
+                }
+                let (ox, oy) = f.draw_origin();
+                Some([ox, oy, ox + f.width as i32, oy + f.height as i32])
+            }
+            Self::Dcc {
+                sprite,
+                direction,
+                frame,
+                ..
+            } => {
+                let f = sprite.frame(*direction, *frame)?;
+                if f.width == 0 || f.height == 0 {
+                    return None;
+                }
+                Some([
+                    f.offset_x,
+                    f.offset_y,
+                    f.offset_x + f.width as i32,
+                    f.offset_y + f.height as i32,
+                ])
+            }
+        }
+    }
 }
 
 /// An entity (hero, monster, NPC, object, ground item) rendered in the Y-sorted world pass.
@@ -407,11 +454,352 @@ impl SortItem {
     }
 }
 
+/// Zero-copy placed DT1 tile reference used by [`LegacyTileMap`] for large multi-room levels.
+#[derive(Clone, Debug)]
+pub struct PlacedDt1Ref {
+    pub tile_x: i32,
+    pub tile_y: i32,
+    pub tile: Dt1TileRef,
+}
+
+const TILE_CHUNK_SIZE: i32 = 8;
+
+#[derive(Clone, Debug, Default)]
+struct TileChunk {
+    floors: Vec<PlacedDt1Ref>,
+    shadows: Vec<PlacedDt1Ref>,
+    lower_walls: Vec<PlacedDt1Ref>,
+    upper_walls: Vec<PlacedDt1Ref>,
+    roofs: Vec<PlacedDt1Ref>,
+}
+
+/// Spatially-chunked (8×8-tile) zero-copy tile store for live multi-room levels across Acts I–V.
+///
+/// Every tile references its decoded bitmap via `Arc<Dt1>` + tile index with zero pixel cloning,
+/// and viewport culling visits only the chunks intersecting the active `640x480`/`800x600` view.
+#[derive(Clone, Debug, Default)]
+pub struct LegacyTileMap {
+    chunks: HashMap<(i32, i32), TileChunk>,
+    tile_count: usize,
+}
+
+impl LegacyTileMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.chunks.clear();
+        self.tile_count = 0;
+    }
+
+    pub fn tile_count(&self) -> usize {
+        self.tile_count
+    }
+
+    pub fn chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
+
+    #[inline]
+    fn chunk_key(tile_x: i32, tile_y: i32) -> (i32, i32) {
+        (
+            tile_x.div_euclid(TILE_CHUNK_SIZE),
+            tile_y.div_euclid(TILE_CHUNK_SIZE),
+        )
+    }
+
+    /// Computes the inclusive tile coordinate bounds `(min_tx, max_tx, min_ty, max_ty)` visible
+    /// in a classic framebuffer of `(width, height)` centered on `(cam_x, cam_y)` (in subtiles),
+    /// padded by `margin_tiles` on every side so tall walls and trees never clip at screen edges.
+    pub fn visible_tile_bounds(
+        cam_x: f32,
+        cam_y: f32,
+        width: u32,
+        height: u32,
+        margin_tiles: i32,
+    ) -> (i32, i32, i32, i32) {
+        let half_w = (width as f32) * 0.5;
+        let half_h = (height as f32) * 0.5;
+        let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
+        let corners = [
+            (cam_ix - half_w, cam_iy - half_h),
+            (cam_ix + half_w, cam_iy - half_h),
+            (cam_ix - half_w, cam_iy + half_h),
+            (cam_ix + half_w, cam_iy + half_h),
+        ];
+        let mut min_sx = f32::INFINITY;
+        let mut max_sx = f32::NEG_INFINITY;
+        let mut min_sy = f32::INFINITY;
+        let mut max_sy = f32::NEG_INFINITY;
+        for (ix, iy) in corners {
+            let (sx, sy) = iso_unproject(ix, iy);
+            min_sx = min_sx.min(sx);
+            max_sx = max_sx.max(sx);
+            min_sy = min_sy.min(sy);
+            max_sy = max_sy.max(sy);
+        }
+        (
+            (min_sx / 5.0).floor() as i32 - margin_tiles,
+            (max_sx / 5.0).ceil() as i32 + margin_tiles,
+            (min_sy / 5.0).floor() as i32 - margin_tiles,
+            (max_sy / 5.0).ceil() as i32 + margin_tiles,
+        )
+    }
+
+    /// Inserts one packed DS1/wild-room tile word at act tile `(tile_x, tile_y)`.
+    pub fn add_packed_tile(
+        &mut self,
+        tile_x: i32,
+        tile_y: i32,
+        orientation: i32,
+        packed: u32,
+        library: &Dt1Library,
+        seed: u64,
+    ) {
+        let prop1 = (packed & 0xFF) as u8;
+        if prop1 == 0 {
+            return;
+        }
+        // Special warp / invisible map-marker orientations (10, 11) are never drawn in world space.
+        if matches!(orientation, 10 | 11) {
+            return;
+        }
+        let sub_index = ((packed >> 8) & 0xFF) as i32;
+        let main_index = ((packed >> 20) & 0x3F) as i32;
+
+        let orientations: &[i32] = if orientation == 3 {
+            &[3, 4]
+        } else {
+            std::slice::from_ref(&orientation)
+        };
+        let key = Self::chunk_key(tile_x, tile_y);
+        for &ori in orientations {
+            let Some(tile) = library.select_ref(ori, main_index, sub_index, seed, tile_x, tile_y)
+            else {
+                continue;
+            };
+            let placed = PlacedDt1Ref {
+                tile_x,
+                tile_y,
+                tile,
+            };
+            let chunk = self.chunks.entry(key).or_default();
+            match ori {
+                0 => chunk.floors.push(placed),
+                15 => chunk.roofs.push(placed),
+                13 => chunk.shadows.push(placed),
+                o if o >= 16 => chunk.lower_walls.push(placed),
+                _ => chunk.upper_walls.push(placed),
+            }
+            self.tile_count += 1;
+        }
+    }
+
+    /// Populates all visible tiles of a parsed `.ds1` room at `(origin_tile_x, origin_tile_y)`
+    /// into spatial chunks with zero pixel copying.
+    pub fn add_ds1_room(
+        &mut self,
+        room: &Ds1Room,
+        library: &Dt1Library,
+        origin_tile_x: i32,
+        origin_tile_y: i32,
+        seed: u64,
+    ) {
+        for ty in 0..room.height {
+            for tx in 0..room.width {
+                let idx = ty * room.width + tx;
+                let world_tx = origin_tile_x + tx as i32;
+                let world_ty = origin_tile_y + ty as i32;
+
+                for layer in &room.floor_layers {
+                    let cell = layer[idx];
+                    if cell.visible {
+                        self.add_packed_tile(world_tx, world_ty, 0, cell.raw, library, seed);
+                    }
+                }
+
+                let shadow_cell = room.shadow_layer[idx];
+                if shadow_cell.visible {
+                    self.add_packed_tile(world_tx, world_ty, 13, shadow_cell.raw, library, seed);
+                }
+
+                for layer in &room.wall_layers {
+                    let cell = layer[idx];
+                    if cell.visible {
+                        self.add_packed_tile(
+                            world_tx,
+                            world_ty,
+                            cell.orientation,
+                            cell.raw_prop,
+                            library,
+                            seed,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Bidirectional screen <-> classic framebuffer <-> world subtile coordinate mapper matching
+/// [`compute_present_uv`] for both [`LegacyAspectMode::Pillarbox4x3`] and [`LegacyAspectMode::WidescreenFit`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LegacyViewport {
+    pub src_size: (u32, u32),
+    pub dst_size: (u32, u32),
+    pub aspect: LegacyAspectMode,
+    pub camera_world: (f32, f32),
+}
+
+impl LegacyViewport {
+    pub fn new(
+        src_size: (u32, u32),
+        dst_size: (u32, u32),
+        aspect: LegacyAspectMode,
+        camera_world: (f32, f32),
+    ) -> Self {
+        Self {
+            src_size,
+            dst_size,
+            aspect,
+            camera_world,
+        }
+    }
+
+    /// Maps an output swapchain pixel `(dst_x, dst_y)` to classic framebuffer pixels `(src_x, src_y)`.
+    /// Returns `None` if the point lies inside the black pillarbox/letterbox bars.
+    pub fn screen_to_legacy_px(&self, dst_x: f32, dst_y: f32) -> Option<(f32, f32)> {
+        if self.dst_size.0 == 0 || self.dst_size.1 == 0 || self.src_size.0 == 0 || self.src_size.1 == 0 {
+            return None;
+        }
+        let (uv_scale, uv_offset) = compute_present_uv(
+            self.src_size.0,
+            self.src_size.1,
+            self.dst_size.0,
+            self.dst_size.1,
+            self.aspect,
+        );
+        let dst_u = dst_x / (self.dst_size.0 as f32);
+        let dst_v = dst_y / (self.dst_size.1 as f32);
+        let src_u = dst_u * uv_scale[0] + uv_offset[0];
+        let src_v = dst_v * uv_scale[1] + uv_offset[1];
+        if !(0.0..=1.0).contains(&src_u) || !(0.0..=1.0).contains(&src_v) {
+            return None;
+        }
+        Some((src_u * (self.src_size.0 as f32), src_v * (self.src_size.1 as f32)))
+    }
+
+    /// Like [`Self::screen_to_legacy_px`], clamping points inside pillarbox bars to the nearest
+    /// classic viewport edge so held-mouse walking stays smooth near screen borders.
+    pub fn screen_to_legacy_px_clamped(&self, dst_x: f32, dst_y: f32) -> (f32, f32) {
+        if self.dst_size.0 == 0 || self.dst_size.1 == 0 || self.src_size.0 == 0 || self.src_size.1 == 0 {
+            return (0.0, 0.0);
+        }
+        let (uv_scale, uv_offset) = compute_present_uv(
+            self.src_size.0,
+            self.src_size.1,
+            self.dst_size.0,
+            self.dst_size.1,
+            self.aspect,
+        );
+        let dst_u = dst_x / (self.dst_size.0 as f32);
+        let dst_v = dst_y / (self.dst_size.1 as f32);
+        let src_u = (dst_u * uv_scale[0] + uv_offset[0]).clamp(0.0, 1.0);
+        let src_v = (dst_v * uv_scale[1] + uv_offset[1]).clamp(0.0, 1.0);
+        (src_u * (self.src_size.0 as f32), src_v * (self.src_size.1 as f32))
+    }
+
+    /// Maps classic framebuffer pixels `(src_x, src_y)` back to output swapchain pixels `(dst_x, dst_y)`.
+    pub fn legacy_px_to_screen(&self, src_x: f32, src_y: f32) -> (f32, f32) {
+        if self.dst_size.0 == 0 || self.dst_size.1 == 0 || self.src_size.0 == 0 || self.src_size.1 == 0 {
+            return (0.0, 0.0);
+        }
+        let (uv_scale, uv_offset) = compute_present_uv(
+            self.src_size.0,
+            self.src_size.1,
+            self.dst_size.0,
+            self.dst_size.1,
+            self.aspect,
+        );
+        let src_u = src_x / (self.src_size.0 as f32);
+        let src_v = src_y / (self.src_size.1 as f32);
+        let dst_u = if uv_scale[0].abs() > 1e-6 {
+            (src_u - uv_offset[0]) / uv_scale[0]
+        } else {
+            0.5
+        };
+        let dst_v = if uv_scale[1].abs() > 1e-6 {
+            (src_v - uv_offset[1]) / uv_scale[1]
+        } else {
+            0.5
+        };
+        (dst_u * (self.dst_size.0 as f32), dst_v * (self.dst_size.1 as f32))
+    }
+
+    /// Maps an output swapchain cursor `(dst_x, dst_y)` into world subtile coordinates `(wx, wy)`.
+    /// Returns `None` when the cursor lies in a black pillarbox bar.
+    pub fn screen_to_world(&self, dst_x: f32, dst_y: f32) -> Option<(f32, f32)> {
+        let (lx, ly) = self.screen_to_legacy_px(dst_x, dst_y)?;
+        Some(self.legacy_px_to_world(lx, ly))
+    }
+
+    /// Like [`Self::screen_to_world`], clamping pillarbox bar coordinates to the active 4:3 viewport.
+    pub fn screen_to_world_clamped(&self, dst_x: f32, dst_y: f32) -> (f32, f32) {
+        let (lx, ly) = self.screen_to_legacy_px_clamped(dst_x, dst_y);
+        self.legacy_px_to_world(lx, ly)
+    }
+
+    #[inline]
+    pub fn legacy_px_to_world(&self, lx: f32, ly: f32) -> (f32, f32) {
+        let half_w = (self.src_size.0 as f32) * 0.5;
+        let half_h = (self.src_size.1 as f32) * 0.5;
+        let (cam_ix, cam_iy) = iso_project(self.camera_world.0, self.camera_world.1);
+        iso_unproject(cam_ix + (lx - half_w), cam_iy + (ly - half_h))
+    }
+
+    /// Projects a world subtile position `(wx, wy)` into output swapchain pixels `(dst_x, dst_y)`.
+    pub fn world_to_screen(&self, wx: f32, wy: f32) -> (f32, f32) {
+        let half_w = (self.src_size.0 as f32) * 0.5;
+        let half_h = (self.src_size.1 as f32) * 0.5;
+        let (cam_ix, cam_iy) = iso_project(self.camera_world.0, self.camera_world.1);
+        let (ix, iy) = iso_project(wx, wy);
+        let lx = half_w + (ix - cam_ix);
+        let ly = half_h + (iy - cam_iy);
+        self.legacy_px_to_screen(lx, ly)
+    }
+
+    /// Projects a classic-pixel bounding box `[min_x, min_y, max_x, max_y]` anchored at world
+    /// subtile `(wx, wy)` into an output swapchain rectangle `[x, y, w, h]`.
+    pub fn world_box_to_screen(&self, wx: f32, wy: f32, rel_bounds: [i32; 4]) -> [f32; 4] {
+        let half_w = (self.src_size.0 as f32) * 0.5;
+        let half_h = (self.src_size.1 as f32) * 0.5;
+        let (cam_ix, cam_iy) = iso_project(self.camera_world.0, self.camera_world.1);
+        let (ix, iy) = iso_project(wx, wy);
+        let ax = half_w + (ix - cam_ix);
+        let ay = half_h + (iy - cam_iy);
+        let (x0, y0) = self.legacy_px_to_screen(ax + rel_bounds[0] as f32, ay + rel_bounds[1] as f32);
+        let (x1, y1) = self.legacy_px_to_screen(ax + rel_bounds[2] as f32, ay + rel_bounds[3] as f32);
+        [x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0)]
+    }
+}
+
 /// Software classic Diablo II 2D isometric frame compositor.
 pub struct LegacyRenderer {
     config: LegacyRenderConfig,
     frame: LegacyFrame,
     tint_buf: Vec<[f32; 3]>,
+    light_acc: Vec<f32>,
+    tint_weights: Vec<f32>,
+    floor_idx: Vec<usize>,
+    lower_idx: Vec<usize>,
+    roof_idx: Vec<usize>,
+    sort_scratch: Vec<SortItem>,
+    chunk_floors: Vec<PlacedDt1Ref>,
+    chunk_shadows: Vec<PlacedDt1Ref>,
+    chunk_lowers: Vec<PlacedDt1Ref>,
+    chunk_uppers: Vec<PlacedDt1Ref>,
+    chunk_roofs: Vec<PlacedDt1Ref>,
 }
 
 impl LegacyRenderer {
@@ -429,6 +817,17 @@ impl LegacyRenderer {
                 rgba: vec![0; pixels * 4],
             },
             tint_buf: vec![[1.0, 1.0, 1.0]; pixels],
+            light_acc: vec![0.0; pixels],
+            tint_weights: vec![0.0; pixels],
+            floor_idx: Vec::with_capacity(256),
+            lower_idx: Vec::with_capacity(128),
+            roof_idx: Vec::with_capacity(128),
+            sort_scratch: Vec::with_capacity(512),
+            chunk_floors: Vec::with_capacity(256),
+            chunk_shadows: Vec::with_capacity(128),
+            chunk_lowers: Vec::with_capacity(128),
+            chunk_uppers: Vec::with_capacity(256),
+            chunk_roofs: Vec::with_capacity(128),
         }
     }
 
@@ -444,6 +843,8 @@ impl LegacyRenderer {
             self.frame.lightmap.resize(pixels, 31);
             self.frame.rgba.resize(pixels * 4, 0);
             self.tint_buf.resize(pixels, [1.0, 1.0, 1.0]);
+            self.light_acc.resize(pixels, 0.0);
+            self.tint_weights.resize(pixels, 0.0);
         }
     }
 
@@ -473,13 +874,25 @@ impl LegacyRenderer {
         let (cam_iso_x, cam_iso_y) = iso_project(camera_world_x, camera_world_y);
         let cam_ix = cam_iso_x.round() as i32;
         let cam_iy = cam_iso_y.round() as i32;
+        let (min_tx, max_tx, min_ty, max_ty) = LegacyTileMap::visible_tile_bounds(
+            camera_world_x,
+            camera_world_y,
+            self.frame.width,
+            self.frame.height,
+            3,
+        );
+        let in_view = |tx: i32, ty: i32| tx >= min_tx && tx <= max_tx && ty >= min_ty && ty <= max_ty;
 
         self.frame.indexed.fill(0);
 
         // Pass 1: Classic 2D radial lightmap (Low = 8x8, Medium = 4x4, High = per-pixel + tint).
-        self.build_lightmap(scene, camera_world_x, camera_world_y);
+        self.build_lightmap_from_slice(
+            &scene.lights,
+            scene.ambient_light,
+            camera_world_x,
+            camera_world_y,
+        );
 
-        // Helper closure: world subtile -> screen pixel.
         let world_to_screen = |wx: f32, wy: f32| -> (i32, i32) {
             let (ix, iy) = iso_project(wx, wy);
             (
@@ -488,13 +901,18 @@ impl LegacyRenderer {
             )
         };
 
-        // Pass 2: DT1 Floor pass (sorted back-to-front by tile_x + tile_y).
-        let mut floor_order: Vec<usize> = (0..scene.floors.len()).collect();
-        floor_order.sort_by_key(|&i| {
+        // Pass 2: Viewport-culled DT1 Floor pass (sorted back-to-front by tile_x + tile_y).
+        self.floor_idx.clear();
+        for (i, t) in scene.floors.iter().enumerate() {
+            if in_view(t.tile_x, t.tile_y) {
+                self.floor_idx.push(i);
+            }
+        }
+        self.floor_idx.sort_unstable_by_key(|&i| {
             let t = &scene.floors[i];
             (t.tile_x + t.tile_y, t.tile_x)
         });
-        for i in floor_order {
+        for &i in &self.floor_idx {
             let placed = &scene.floors[i];
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
             let (sx, sy) = placed.tile.screen_origin(dx, dy);
@@ -512,8 +930,11 @@ impl LegacyRenderer {
             );
         }
 
-        // Pass 3: Shadow pass (DT1 shadow tiles + projected actor shadows).
+        // Pass 3: Shadow pass (viewport-culled DT1 shadow tiles + projected actor shadows).
         for placed in &scene.shadows {
+            if !in_view(placed.tile_x, placed.tile_y) {
+                continue;
+            }
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
             let (sx, sy) = placed.tile.screen_origin(dx, dy);
             blit_dt1_shadow(
@@ -532,6 +953,9 @@ impl LegacyRenderer {
                 continue;
             }
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
+            if ax < -256 || ax > w + 256 || ay < -256 || ay > h + 256 {
+                continue;
+            }
             draw_actor_shadow(
                 &mut self.frame.indexed,
                 w,
@@ -545,12 +969,17 @@ impl LegacyRenderer {
         }
 
         // Pass 4a: Lower walls (ori >= 16) drawn beneath upper walls and actors.
-        let mut lower_order: Vec<usize> = (0..scene.lower_walls.len()).collect();
-        lower_order.sort_by_key(|&i| {
+        self.lower_idx.clear();
+        for (i, t) in scene.lower_walls.iter().enumerate() {
+            if in_view(t.tile_x, t.tile_y) {
+                self.lower_idx.push(i);
+            }
+        }
+        self.lower_idx.sort_unstable_by_key(|&i| {
             let t = &scene.lower_walls[i];
             (t.tile_x + t.tile_y, t.tile_x)
         });
-        for i in lower_order {
+        for &i in &self.lower_idx {
             let placed = &scene.lower_walls[i];
             let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
             let (sx, sy) = placed.tile.screen_origin(dx, dy);
@@ -569,29 +998,33 @@ impl LegacyRenderer {
         }
 
         // Pass 4b: Y-sorted upper walls, actors (hero/monsters/NPCs/objects), and missiles.
-        let mut sorted = Vec::with_capacity(
-            scene.upper_walls.len() + scene.actors.len() + scene.missiles.len(),
-        );
+        self.sort_scratch.clear();
         for (idx, placed) in scene.upper_walls.iter().enumerate() {
-            // Wall depth sits at the tile diamond center/front scanline.
+            if !in_view(placed.tile_x, placed.tile_y) {
+                continue;
+            }
             let (_, dy) = world_to_screen(
                 (placed.tile_x * 5) as f32 + 2.5,
                 (placed.tile_y * 5) as f32 + 2.5,
             );
-            sorted.push(SortItem::UpperWall { idx, depth_y: dy });
+            self.sort_scratch.push(SortItem::UpperWall { idx, depth_y: dy });
         }
         for (idx, actor) in scene.actors.iter().enumerate() {
-            let (_, ay) = world_to_screen(actor.world_x, actor.world_y);
-            sorted.push(SortItem::Actor { idx, depth_y: ay });
+            let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
+            if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
+                self.sort_scratch.push(SortItem::Actor { idx, depth_y: ay });
+            }
         }
         for (idx, missile) in scene.missiles.iter().enumerate() {
-            let (_, my) = world_to_screen(missile.world_x, missile.world_y);
-            sorted.push(SortItem::Missile { idx, depth_y: my });
+            let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
+            if mx >= -256 && mx <= w + 256 && my >= -256 && my <= h + 256 {
+                self.sort_scratch.push(SortItem::Missile { idx, depth_y: my });
+            }
         }
-        sorted.sort_by_key(|item| item.sort_key());
+        self.sort_scratch.sort_by_key(|item| item.sort_key());
 
-        for item in sorted {
-            match item {
+        for i in 0..self.sort_scratch.len() {
+            match self.sort_scratch[i] {
                 SortItem::UpperWall { idx, .. } => {
                     let placed = &scene.upper_walls[idx];
                     let (dx, dy) =
@@ -658,12 +1091,17 @@ impl LegacyRenderer {
             None
         };
 
-        let mut roof_order: Vec<usize> = (0..scene.roofs.len()).collect();
-        roof_order.sort_by_key(|&i| {
+        self.roof_idx.clear();
+        for (i, t) in scene.roofs.iter().enumerate() {
+            if in_view(t.tile_x, t.tile_y) {
+                self.roof_idx.push(i);
+            }
+        }
+        self.roof_idx.sort_unstable_by_key(|&i| {
             let t = &scene.roofs[i];
             (t.tile_x + t.tile_y, t.tile_x)
         });
-        for i in roof_order {
+        for &i in &self.roof_idx {
             let placed = &scene.roofs[i];
             if let Some((cx, cy)) = cutaway_center {
                 if (placed.tile_x - cx).abs() <= scene.roof_cutaway_radius_tiles
@@ -688,15 +1126,305 @@ impl LegacyRenderer {
             );
         }
 
-        // Pass 6: Resolve palette indices to RGBA8 via `pl2.base_palette` + legacy gamma/contrast LUT.
+        self.resolve_palette_to_rgba(pl2, !scene.lights.is_empty());
+        &self.frame
+    }
+
+    /// High-throughput zero-copy render path over a spatially-chunked [`LegacyTileMap`],
+    /// visiting only the 8×8-tile chunks visible in the active `640x480`/`800x600` viewport.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_with_tile_map(
+        &mut self,
+        tile_map: &LegacyTileMap,
+        actors: &[LegacyActor],
+        missiles: &[LegacyMissile],
+        lights: &[LegacyLight],
+        ambient_light: u8,
+        hero_pos: Option<(f32, f32)>,
+        roof_cutaway_radius_tiles: i32,
+        pl2: &Pl2,
+        camera_world_x: f32,
+        camera_world_y: f32,
+    ) -> &LegacyFrame {
+        let w = self.frame.width as i32;
+        let h = self.frame.height as i32;
+        let half_w = w / 2;
+        let half_h = h / 2;
+        let (cam_iso_x, cam_iso_y) = iso_project(camera_world_x, camera_world_y);
+        let cam_ix = cam_iso_x.round() as i32;
+        let cam_iy = cam_iso_y.round() as i32;
+
+        let (min_tx, max_tx, min_ty, max_ty) = LegacyTileMap::visible_tile_bounds(
+            camera_world_x,
+            camera_world_y,
+            self.frame.width,
+            self.frame.height,
+            3,
+        );
+        let in_view = |tx: i32, ty: i32| tx >= min_tx && tx <= max_tx && ty >= min_ty && ty <= max_ty;
+
+        let min_cx = min_tx.div_euclid(TILE_CHUNK_SIZE);
+        let max_cx = max_tx.div_euclid(TILE_CHUNK_SIZE);
+        let min_cy = min_ty.div_euclid(TILE_CHUNK_SIZE);
+        let max_cy = max_ty.div_euclid(TILE_CHUNK_SIZE);
+
+        self.chunk_floors.clear();
+        self.chunk_shadows.clear();
+        self.chunk_lowers.clear();
+        self.chunk_uppers.clear();
+        self.chunk_roofs.clear();
+
+        for cy in min_cy..=max_cy {
+            for cx in min_cx..=max_cx {
+                let Some(chunk) = tile_map.chunks.get(&(cx, cy)) else {
+                    continue;
+                };
+                for t in &chunk.floors {
+                    if in_view(t.tile_x, t.tile_y) {
+                        self.chunk_floors.push(t.clone());
+                    }
+                }
+                for t in &chunk.shadows {
+                    if in_view(t.tile_x, t.tile_y) {
+                        self.chunk_shadows.push(t.clone());
+                    }
+                }
+                for t in &chunk.lower_walls {
+                    if in_view(t.tile_x, t.tile_y) {
+                        self.chunk_lowers.push(t.clone());
+                    }
+                }
+                for t in &chunk.upper_walls {
+                    if in_view(t.tile_x, t.tile_y) {
+                        self.chunk_uppers.push(t.clone());
+                    }
+                }
+                for t in &chunk.roofs {
+                    if in_view(t.tile_x, t.tile_y) {
+                        self.chunk_roofs.push(t.clone());
+                    }
+                }
+            }
+        }
+
+        self.frame.indexed.fill(0);
+        self.build_lightmap_from_slice(lights, ambient_light, camera_world_x, camera_world_y);
+
+        let world_to_screen = |wx: f32, wy: f32| -> (i32, i32) {
+            let (ix, iy) = iso_project(wx, wy);
+            (
+                half_w + ix.round() as i32 - cam_ix,
+                half_h + iy.round() as i32 - cam_iy,
+            )
+        };
+
+        // Pass 2: Floors
+        self.chunk_floors
+            .sort_unstable_by_key(|t| (t.tile_x + t.tile_y, t.tile_x));
+        for placed in &self.chunk_floors {
+            let tile = placed.tile.tile();
+            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+            let (sx, sy) = tile.screen_origin(dx, dy);
+            blit_dt1_tile(
+                &mut self.frame.indexed,
+                &self.frame.lightmap,
+                w,
+                h,
+                tile,
+                sx,
+                sy,
+                pl2,
+                LegacyBlendMode::Opaque,
+                true,
+            );
+        }
+
+        // Pass 3: Shadows
+        for placed in &self.chunk_shadows {
+            let tile = placed.tile.tile();
+            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+            let (sx, sy) = tile.screen_origin(dx, dy);
+            blit_dt1_shadow(
+                &mut self.frame.indexed,
+                w,
+                h,
+                tile,
+                sx,
+                sy,
+                pl2,
+                self.config.blended_shadows,
+            );
+        }
+        for actor in actors {
+            if !actor.cast_shadow {
+                continue;
+            }
+            let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
+            if ax < -256 || ax > w + 256 || ay < -256 || ay > h + 256 {
+                continue;
+            }
+            draw_actor_shadow(
+                &mut self.frame.indexed,
+                w,
+                h,
+                actor,
+                ax,
+                ay,
+                pl2,
+                self.config.blended_shadows,
+            );
+        }
+
+        // Pass 4a: Lower walls
+        self.chunk_lowers
+            .sort_unstable_by_key(|t| (t.tile_x + t.tile_y, t.tile_x));
+        for placed in &self.chunk_lowers {
+            let tile = placed.tile.tile();
+            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+            let (sx, sy) = tile.screen_origin(dx, dy);
+            blit_dt1_tile(
+                &mut self.frame.indexed,
+                &self.frame.lightmap,
+                w,
+                h,
+                tile,
+                sx,
+                sy,
+                pl2,
+                LegacyBlendMode::Opaque,
+                false,
+            );
+        }
+
+        // Pass 4b: Y-sorted upper walls, actors, and missiles
+        self.sort_scratch.clear();
+        for (idx, placed) in self.chunk_uppers.iter().enumerate() {
+            let (_, dy) = world_to_screen(
+                (placed.tile_x * 5) as f32 + 2.5,
+                (placed.tile_y * 5) as f32 + 2.5,
+            );
+            self.sort_scratch.push(SortItem::UpperWall { idx, depth_y: dy });
+        }
+        for (idx, actor) in actors.iter().enumerate() {
+            let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
+            if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
+                self.sort_scratch.push(SortItem::Actor { idx, depth_y: ay });
+            }
+        }
+        for (idx, missile) in missiles.iter().enumerate() {
+            let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
+            if mx >= -256 && mx <= w + 256 && my >= -256 && my <= h + 256 {
+                self.sort_scratch.push(SortItem::Missile { idx, depth_y: my });
+            }
+        }
+        self.sort_scratch.sort_by_key(|item| item.sort_key());
+
+        for i in 0..self.sort_scratch.len() {
+            match self.sort_scratch[i] {
+                SortItem::UpperWall { idx, .. } => {
+                    let placed = &self.chunk_uppers[idx];
+                    let tile = placed.tile.tile();
+                    let (dx, dy) =
+                        world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+                    let (sx, sy) = tile.screen_origin(dx, dy);
+                    blit_dt1_tile(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        w,
+                        h,
+                        tile,
+                        sx,
+                        sy,
+                        pl2,
+                        LegacyBlendMode::Opaque,
+                        false,
+                    );
+                }
+                SortItem::Actor { idx, .. } => {
+                    let actor = &actors[idx];
+                    let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
+                    draw_actor(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        w,
+                        h,
+                        actor,
+                        ax,
+                        ay,
+                        pl2,
+                    );
+                }
+                SortItem::Missile { idx, .. } => {
+                    let missile = &missiles[idx];
+                    let (mx, my) = world_to_screen(missile.world_x, missile.world_y);
+                    draw_missile(
+                        &mut self.frame.indexed,
+                        &self.frame.lightmap,
+                        w,
+                        h,
+                        missile,
+                        mx,
+                        my - missile.z_px,
+                        pl2,
+                    );
+                }
+            }
+        }
+
+        // Pass 5: Roofs with indoor cutaway
+        let hero_under_roof = hero_pos.is_some_and(|(hx, hy)| {
+            let htx = (hx / 5.0).floor() as i32;
+            let hty = (hy / 5.0).floor() as i32;
+            self.chunk_roofs
+                .iter()
+                .any(|r| (r.tile_x - htx).abs() <= 1 && (r.tile_y - hty).abs() <= 1)
+        });
+        let cutaway_center = if hero_under_roof {
+            hero_pos.map(|(hx, hy)| ((hx / 5.0).floor() as i32, (hy / 5.0).floor() as i32))
+        } else {
+            None
+        };
+
+        self.chunk_roofs
+            .sort_unstable_by_key(|t| (t.tile_x + t.tile_y, t.tile_x));
+        for placed in &self.chunk_roofs {
+            if let Some((cx, cy)) = cutaway_center {
+                if (placed.tile_x - cx).abs() <= roof_cutaway_radius_tiles
+                    && (placed.tile_y - cy).abs() <= roof_cutaway_radius_tiles
+                {
+                    continue;
+                }
+            }
+            let tile = placed.tile.tile();
+            let (dx, dy) = world_to_screen((placed.tile_x * 5) as f32, (placed.tile_y * 5) as f32);
+            let (sx, sy) = tile.screen_origin(dx, dy);
+            blit_dt1_tile(
+                &mut self.frame.indexed,
+                &self.frame.lightmap,
+                w,
+                h,
+                tile,
+                sx,
+                sy,
+                pl2,
+                LegacyBlendMode::Opaque,
+                false,
+            );
+        }
+
+        self.resolve_palette_to_rgba(pl2, !lights.is_empty());
+        &self.frame
+    }
+
+    fn resolve_palette_to_rgba(&mut self, pl2: &Pl2, has_lights: bool) {
         let lut = gamma_contrast_lut(self.config.gamma, self.config.contrast);
         let rgba_table = pl2.base_palette.to_rgba_table(&lut);
-        let apply_tint = self.config.lighting_quality == LegacyLightingQuality::High
-            && !scene.lights.is_empty();
+        let apply_tint =
+            self.config.lighting_quality == LegacyLightingQuality::High && has_lights;
 
         for (i, &color_idx) in self.frame.indexed.iter().enumerate() {
             let [mut r, mut g, mut b, a] = rgba_table[color_idx as usize];
-            if apply_tint && color_idx != 0 {
+            if apply_tint && color_idx != 0 && self.tint_weights[i] > 0.0 {
                 let [tr, tg, tb] = self.tint_buf[i];
                 r = ((r as f32 * tr).round().clamp(0.0, 255.0)) as u8;
                 g = ((g as f32 * tg).round().clamp(0.0, 255.0)) as u8;
@@ -708,20 +1436,25 @@ impl LegacyRenderer {
             self.frame.rgba[off + 2] = b;
             self.frame.rgba[off + 3] = a;
         }
-
-        &self.frame
     }
 
-    fn build_lightmap(&mut self, scene: &LegacyScene, cam_x: f32, cam_y: f32) {
+    fn build_lightmap_from_slice(
+        &mut self,
+        lights: &[LegacyLight],
+        ambient_light: u8,
+        cam_x: f32,
+        cam_y: f32,
+    ) {
         let w = self.frame.width as usize;
         let h = self.frame.height as usize;
-        let max_lvl = (PL2_LIGHT_LEVELS - 1) as f32;
-        let ambient = f32::from(scene.ambient_light.min(31));
+        let max_lvl_u8 = (PL2_LIGHT_LEVELS - 1) as u8;
+        let max_lvl = f32::from(max_lvl_u8);
+        let ambient_u8 = ambient_light.min(max_lvl_u8);
+        let ambient = f32::from(ambient_u8);
 
-        if scene.lights.is_empty() {
-            self.frame
-                .lightmap
-                .fill(scene.ambient_light.min((PL2_LIGHT_LEVELS - 1) as u8));
+        self.frame.lightmap.fill(ambient_u8);
+        self.tint_weights.fill(0.0);
+        if lights.is_empty() {
             self.tint_buf.fill([1.0, 1.0, 1.0]);
             return;
         }
@@ -731,86 +1464,100 @@ impl LegacyRenderer {
             LegacyLightingQuality::Medium => 4usize,
             LegacyLightingQuality::High => 1usize,
         };
+        let compute_tint = self.config.lighting_quality == LegacyLightingQuality::High;
 
         let half_w = (w as f32) * 0.5;
         let half_h = (h as f32) * 0.5;
         let (cam_ix, cam_iy) = iso_project(cam_x, cam_y);
 
-        // Precompute screen-space positions and screen radii of lights.
-        let lights_screen: Vec<(f32, f32, f32, f32, [f32; 3])> = scene
-            .lights
-            .iter()
-            .filter(|l| l.radius_subtiles > 0.0 && l.intensity > 0.0)
-            .map(|l| {
-                let (ix, iy) = iso_project(l.world_x, l.world_y);
-                let sx = half_w + (ix - cam_ix);
-                let sy = half_h + (iy - cam_iy);
-                // In isometric view, 1 subtile is 32px wide horizontally and 16px tall vertically (2:1 ellipse).
-                let rx = l.radius_subtiles * 22.0;
-                (sx, sy, rx, l.intensity.clamp(0.0, 1.0), l.tint_rgb)
-            })
-            .collect();
-
-        let compute_tint = self.config.lighting_quality == LegacyLightingQuality::High;
-
-        let mut y = 0usize;
-        while y < h {
-            let sy = y as f32 + (step as f32) * 0.5;
-            let mut x = 0usize;
-            while x < w {
-                let sx = x as f32 + (step as f32) * 0.5;
-                let mut lvl = ambient;
-                let mut tr = 1.0f32;
-                let mut tg = 1.0f32;
-                let mut tb = 1.0f32;
-                let mut tint_weight = 0.0f32;
-
-                for &(lx, ly, radius, intensity, tint) in &lights_screen {
-                    let dx = sx - lx;
-                    // Scale vertical distance by 2.0 so radial lights form authentic 2:1 isometric ellipses on the ground.
-                    let dy = (sy - ly) * 2.0;
-                    let dist_sq = dx * dx + dy * dy;
-                    let r_sq = radius * radius;
-                    if dist_sq < r_sq {
-                        let t = 1.0 - (dist_sq / r_sq).sqrt();
-                        let falloff = t * t * (3.0 - 2.0 * t);
-                        let contrib = falloff * intensity * max_lvl;
-                        lvl = (lvl + contrib).min(max_lvl);
-                        if compute_tint {
-                            let w_t = falloff * intensity * 0.35;
-                            tr += (tint[0] - 1.0) * w_t;
-                            tg += (tint[1] - 1.0) * w_t;
-                            tb += (tint[2] - 1.0) * w_t;
-                            tint_weight += w_t;
-                        }
-                    }
-                }
-
-                let final_lvl = lvl.round().clamp(0.0, max_lvl) as u8;
-                let final_tint = if compute_tint && tint_weight > 0.0 {
-                    [
-                        tr.clamp(0.75, 1.30),
-                        tg.clamp(0.75, 1.30),
-                        tb.clamp(0.75, 1.30),
-                    ]
-                } else {
-                    [1.0, 1.0, 1.0]
-                };
-
-                let y_end = (y + step).min(h);
-                let x_end = (x + step).min(w);
-                for by in y..y_end {
-                    let row = by * w;
-                    for bx in x..x_end {
-                        self.frame.lightmap[row + bx] = final_lvl;
-                        if compute_tint {
-                            self.tint_buf[row + bx] = final_tint;
-                        }
-                    }
-                }
-                x += step;
+        // Precompute screen-space positions and cull offscreen lights before rasterizing.
+        let mut visible_lights = Vec::with_capacity(lights.len());
+        for l in lights {
+            if l.radius_subtiles <= 0.0 || l.intensity <= 0.0 {
+                continue;
             }
-            y += step;
+            let (ix, iy) = iso_project(l.world_x, l.world_y);
+            let sx = half_w + (ix - cam_ix);
+            let sy = half_h + (iy - cam_iy);
+            let rx = l.radius_subtiles * 22.0;
+            let ry = rx * 0.5;
+            if sx + rx < 0.0 || sx - rx >= w as f32 || sy + ry < 0.0 || sy - ry >= h as f32 {
+                continue;
+            }
+            visible_lights.push((sx, sy, rx, l.intensity.clamp(0.0, 1.0), l.tint_rgb));
+        }
+        if visible_lights.is_empty() {
+            if compute_tint {
+                self.tint_buf.fill([1.0, 1.0, 1.0]);
+            }
+            return;
+        }
+
+        self.light_acc.fill(ambient);
+        if compute_tint {
+            self.tint_buf.fill([1.0, 1.0, 1.0]);
+        }
+
+        // Rasterize each light only over its tight screen-space bounding box.
+        for &(lx, ly, radius, intensity, tint) in &visible_lights {
+            let r_sq = radius * radius;
+            let inv_r = 1.0 / radius;
+            let ry = radius * 0.5;
+            let min_x = (((lx - radius).floor() as isize).max(0) as usize / step) * step;
+            let max_x = (((lx + radius).ceil() as isize).min(w as isize).max(0) as usize).min(w);
+            let min_y = (((ly - ry).floor() as isize).max(0) as usize / step) * step;
+            let max_y = (((ly + ry).ceil() as isize).min(h as isize).max(0) as usize).min(h);
+
+            let has_color_tint = compute_tint
+                && ((tint[0] - 1.0).abs() > 1e-4
+                    || (tint[1] - 1.0).abs() > 1e-4
+                    || (tint[2] - 1.0).abs() > 1e-4);
+
+            let mut y = min_y;
+            while y < max_y {
+                let sy = y as f32 + (step as f32) * 0.5;
+                let dy = (sy - ly) * 2.0;
+                let dy_sq = dy * dy;
+                if dy_sq < r_sq {
+                    let y_end = (y + step).min(h);
+                    let mut x = min_x;
+                    while x < max_x {
+                        let sx = x as f32 + (step as f32) * 0.5;
+                        let dx = sx - lx;
+                        let dist_sq = dx * dx + dy_sq;
+                        if dist_sq < r_sq {
+                            let t = 1.0 - dist_sq.sqrt() * inv_r;
+                            let falloff = t * t * (3.0 - 2.0 * t);
+                            let contrib = falloff * intensity * max_lvl;
+                            let w_t = if has_color_tint {
+                                falloff * intensity * 0.35
+                            } else {
+                                0.0
+                            };
+                            let x_end = (x + step).min(w);
+                            for by in y..y_end {
+                                let row = by * w;
+                                for bx in x..x_end {
+                                    let idx = row + bx;
+                                    let next = (self.light_acc[idx] + contrib).min(max_lvl);
+                                    self.light_acc[idx] = next;
+                                    self.frame.lightmap[idx] =
+                                        next.round().clamp(0.0, max_lvl) as u8;
+                                    if w_t > 0.0 {
+                                        let dst_t = &mut self.tint_buf[idx];
+                                        dst_t[0] = (dst_t[0] + (tint[0] - 1.0) * w_t).clamp(0.75, 1.30);
+                                        dst_t[1] = (dst_t[1] + (tint[1] - 1.0) * w_t).clamp(0.75, 1.30);
+                                        dst_t[2] = (dst_t[2] + (tint[2] - 1.0) * w_t).clamp(0.75, 1.30);
+                                        self.tint_weights[idx] += w_t;
+                                    }
+                                }
+                            }
+                        }
+                        x += step;
+                    }
+                }
+                y += step;
+            }
         }
     }
 }

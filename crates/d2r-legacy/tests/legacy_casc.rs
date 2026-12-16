@@ -433,3 +433,44 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         unique_colors.len()
     );
 }
+
+#[test]
+#[ignore = "requires installed D2R game files"]
+fn casc_hero_classes_npcs_and_all_act_palettes_resolve() {
+    let gf = gamefiles::require();
+    let cache = LegacyAssetCache::new();
+
+    // All 5 acts load valid pal.pl2.
+    for act in 1..=5 {
+        let path = format!("data/global/palette/act{act}/pal.pl2");
+        let pl2 = cache.load_pl2(gf, &path).expect("load act pal.pl2");
+        assert_eq!(pl2.apply_light(100, 31), 100);
+    }
+
+    // All 7 classic hero classes load composite actors cleanly.
+    for tok in ["am", "so", "ne", "pa", "ba", "dz", "ai"] {
+        let hero = CompositeActor::load_from_gamefiles(
+            &cache,
+            gf,
+            "chars",
+            tok,
+            "tn",
+            "hth",
+            &[
+                (Component::Hd, "lit"),
+                (Component::Tr, "lit"),
+                (Component::Lg, "lit"),
+                (Component::Ra, "lit"),
+                (Component::La, "lit"),
+            ],
+            None,
+        )
+        .unwrap_or_else(|e| panic!("failed to load classic hero {tok}: {e}"));
+        assert!(
+            hero.attached_layer_count() >= 4,
+            "hero {tok} attached only {} layers",
+            hero.attached_layer_count()
+        );
+        assert!(hero.sprite_bounds(0, 0).is_some(), "hero {tok} had empty bounds");
+    }
+}

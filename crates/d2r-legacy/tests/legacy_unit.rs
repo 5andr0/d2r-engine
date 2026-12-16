@@ -690,3 +690,108 @@ fn legacy_cache_shares_immutable_arcs() {
     assert!(Arc::ptr_eq(&p1, &p2));
     assert_eq!(cache.stats().hits, 1);
 }
+
+#[test]
+fn legacy_viewport_screen_world_roundtrip_both_aspects_and_resolutions() {
+    use d2r_legacy::renderer::LegacyViewport;
+
+    for src in [(640, 480), (800, 600)] {
+        for aspect in [LegacyAspectMode::Pillarbox4x3, LegacyAspectMode::WidescreenFit] {
+            let vp = LegacyViewport::new(src, (1920, 1080), aspect, (120.0, 80.0));
+            // Camera center always projects to swapchain center (960, 540).
+            let (cx, cy) = vp.world_to_screen(120.0, 80.0);
+            assert!((cx - 960.0).abs() < 1e-3 && (cy - 540.0).abs() < 1e-3);
+
+            // World -> screen -> world roundtrip for multiple offsets.
+            for (wx, wy) in [(120.0, 80.0), (125.5, 76.25), (114.0, 84.5)] {
+                let (sx, sy) = vp.world_to_screen(wx, wy);
+                let (rwx, rwy) = vp.screen_to_world(sx, sy).expect("in-bounds");
+                assert!(
+                    (rwx - wx).abs() < 1e-3 && (rwy - wy).abs() < 1e-3,
+                    "src={src:?} aspect={aspect:?}: ({wx},{wy}) -> ({sx},{sy}) -> ({rwx},{rwy})"
+                );
+            }
+
+            // Pillarbox left bar (x=10) returns None for strict mapping and clamps cleanly for held walk.
+            if aspect == LegacyAspectMode::Pillarbox4x3 {
+                assert!(vp.screen_to_legacy_px(10.0, 540.0).is_none());
+                let (clx, _) = vp.screen_to_legacy_px_clamped(10.0, 540.0);
+                assert!(clx.abs() < 1e-3);
+            } else {
+                assert!(vp.screen_to_legacy_px(10.0, 540.0).is_some());
+            }
+
+            // World sprite box projection preserves positive width/height.
+            let rect = vp.world_box_to_screen(120.0, 80.0, [-20, -60, 20, 4]);
+            assert!(rect[2] > 20.0 && rect[3] > 60.0);
+        }
+    }
+}
+
+#[test]
+fn legacy_tile_map_viewport_culling_and_chunking() {
+    use d2r_legacy::renderer::LegacyTileMap;
+
+    let raw = build_synthetic_dt1();
+    let dt1 = Arc::new(Dt1::parse(&raw).expect("parse synthetic DT1"));
+    let mut lib = Dt1Library::new();
+    lib.add_dt1(dt1);
+
+    // Populate a 120x120 tile grid (14,400 tiles across 225 spatial chunks) with zero bitmap cloning.
+    let mut tile_map = LegacyTileMap::new();
+    // Packed floor word matching (ori=0, main=1, sub=2, prop1=0x02).
+    let packed = (1u32 << 20) | (2u32 << 8) | 0x02;
+    for ty in 0..120 {
+        for tx in 0..120 {
+            tile_map.add_packed_tile(tx, ty, 0, packed, &lib, 0x1234);
+        }
+    }
+    assert_eq!(tile_map.tile_count(), 14_400);
+    assert_eq!(tile_map.chunk_count(), 15 * 15);
+
+    let (min_tx, max_tx, min_ty, max_ty) =
+        LegacyTileMap::visible_tile_bounds(300.0, 300.0, 800, 600, 2);
+    assert!(min_tx > 40 && max_tx < 80, "expected tight X cull bounds, got {min_tx}..{max_tx}");
+    assert!(min_ty > 40 && max_ty < 80, "expected tight Y cull bounds, got {min_ty}..{max_ty}");
+
+    let pl2 = Pl2::synthetic_from_palette(build_test_palette());
+    let mut renderer = LegacyRenderer::new(LegacyRenderConfig::default());
+    let frame = renderer.render_with_tile_map(
+        &tile_map,
+        &[],
+        &[],
+        &[],
+        31,
+        Some((300.0, 300.0)),
+        3,
+        &pl2,
+        300.0,
+        300.0,
+    );
+    assert_eq!((frame.width, frame.height), (800, 600));
+    let lit = frame.indexed.iter().filter(|&&c| c == 20 || c == 30).count();
+    assert!(lit > 1000, "expected culled visible floor tiles to render, got {lit} pixels");
+}
+
+#[test]
+fn classic_direction_mapping_compass_to_dcc() {
+    use d2r_legacy::cof::{classic_dir_to_dcc, delta_to_dir64};
+
+    // South (+1, +1) -> dir64 = 0 -> DCC 8-dir index 4 (S), 16-dir index 4 (S).
+    let south = delta_to_dir64(1.0, 1.0);
+    assert_eq!(south, 0);
+    assert_eq!(classic_dir_to_dcc(south, 8), 4);
+    assert_eq!(classic_dir_to_dcc(south, 16), 4);
+
+    // SW (0, +1) -> dir64 = 8 -> DCC index 0 (SW).
+    let sw = delta_to_dir64(0.0, 1.0);
+    assert_eq!(sw, 8);
+    assert_eq!(classic_dir_to_dcc(sw, 8), 0);
+    assert_eq!(classic_dir_to_dcc(sw, 16), 0);
+
+    // NE (0, -1) -> dir64 = 40 -> DCC index 2 (NE).
+    let ne = delta_to_dir64(0.0, -1.0);
+    assert_eq!(ne, 40);
+    assert_eq!(classic_dir_to_dcc(ne, 8), 2);
+    assert_eq!(classic_dir_to_dcc(ne, 16), 2);
+}

@@ -400,6 +400,21 @@ fn decode_rle_block(
     }
 }
 
+/// Zero-copy handle referencing one decoded [`Dt1Tile`] inside a shared `Arc<Dt1>`.
+#[derive(Clone, Debug)]
+pub struct Dt1TileRef {
+    pub dt1: Arc<Dt1>,
+    pub tile_idx: usize,
+}
+
+impl Dt1TileRef {
+    /// Borrows the underlying decoded [`Dt1Tile`].
+    #[inline]
+    pub fn tile(&self) -> &Dt1Tile {
+        &self.dt1.tiles[self.tile_idx]
+    }
+}
+
 /// Combined indexed library of one or more DT1 archives for a level type,
 /// supporting deterministic rarity-weighted tile selection.
 #[derive(Clone, Debug, Default)]
@@ -459,6 +474,36 @@ impl Dt1Library {
         tile_x: i32,
         tile_y: i32,
     ) -> Option<&Dt1Tile> {
+        let (a, t) = self.select_indices(orientation, main_index, sub_index, seed, tile_x, tile_y)?;
+        Some(&self.archives[a].tiles[t])
+    }
+
+    /// Zero-copy variant of [`Self::select`] returning an `Arc<Dt1>`-backed [`Dt1TileRef`].
+    pub fn select_ref(
+        &self,
+        orientation: i32,
+        main_index: i32,
+        sub_index: i32,
+        seed: u64,
+        tile_x: i32,
+        tile_y: i32,
+    ) -> Option<Dt1TileRef> {
+        let (a, t) = self.select_indices(orientation, main_index, sub_index, seed, tile_x, tile_y)?;
+        Some(Dt1TileRef {
+            dt1: Arc::clone(&self.archives[a]),
+            tile_idx: t,
+        })
+    }
+
+    fn select_indices(
+        &self,
+        orientation: i32,
+        main_index: i32,
+        sub_index: i32,
+        seed: u64,
+        tile_x: i32,
+        tile_y: i32,
+    ) -> Option<(usize, usize)> {
         let key = Dt1TileKey {
             orientation,
             main_index,
@@ -466,8 +511,7 @@ impl Dt1Library {
         };
         let entries = self.index.get(&key)?;
         if entries.len() == 1 {
-            let (a, t) = entries[0];
-            return Some(&self.archives[a].tiles[t]);
+            return Some(entries[0]);
         }
 
         let total_weight: u64 = entries
@@ -476,8 +520,7 @@ impl Dt1Library {
             .sum();
 
         if total_weight == 0 {
-            let (a, t) = entries[0];
-            return Some(&self.archives[a].tiles[t]);
+            return Some(entries[0]);
         }
 
         let hash = splitmix64(
@@ -492,13 +535,12 @@ impl Dt1Library {
                 continue;
             }
             if pick < w {
-                return Some(tile);
+                return Some((a, t));
             }
             pick -= w;
         }
 
-        let (a, t) = entries[0];
-        Some(&self.archives[a].tiles[t])
+        Some(entries[0])
     }
 }
 
@@ -769,4 +811,144 @@ pub fn parse_lvlprest_ds1_paths(lvlprest_bytes: &[u8], def_id: u32) -> Vec<Strin
         return out;
     }
     Vec::new()
+}
+
+/// Parsed `lvlprest.txt` preset entry preserving exact `File1..=File6` slot positions and `Dt1Mask`.
+#[derive(Clone, Debug, Default)]
+pub struct LvlPrestEntry {
+    pub files: [Option<String>; 6],
+    pub dt1_mask: u32,
+    pub size_x: i32,
+    pub size_y: i32,
+}
+
+/// Parses `data/global/excel/lvltypes.txt` into a map of `Id -> [Option<String>; 32]`
+/// preserving exact `File 1`..`File 32` bit positions for `Dt1Mask` selection.
+pub fn parse_lvltypes_table(lvltypes_bytes: &[u8]) -> HashMap<u32, [Option<String>; 32]> {
+    let text = String::from_utf8_lossy(lvltypes_bytes);
+    let mut lines = text.lines();
+    let Some(header_line) = lines.next() else {
+        return HashMap::new();
+    };
+    let headers: Vec<&str> = header_line.split('\t').collect();
+    let Some(id_col) = headers.iter().position(|&h| h.eq_ignore_ascii_case("Id")) else {
+        return HashMap::new();
+    };
+    let file_cols: [Option<usize>; 32] = std::array::from_fn(|i| {
+        let name = format!("File {}", i + 1);
+        headers.iter().position(|&h| h.eq_ignore_ascii_case(&name))
+    });
+
+    let mut map = HashMap::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let Ok(id) = cols.get(id_col).copied().unwrap_or("").trim().parse::<u32>() else {
+            continue;
+        };
+        let files: [Option<String>; 32] = std::array::from_fn(|i| {
+            let col = file_cols[i]?;
+            let raw = cols.get(col).copied().unwrap_or("").trim();
+            if raw.is_empty() || raw == "0" {
+                return None;
+            }
+            let norm = raw.replace('\\', "/").to_ascii_lowercase();
+            Some(if norm.starts_with("data/") {
+                norm
+            } else {
+                format!("data/global/tiles/{norm}")
+            })
+        });
+        map.insert(id, files);
+    }
+    map
+}
+
+/// Selects DT1 CASC paths for `lvl_type_id` using `dt1_mask` (if `dt1_mask == 0`, returns all non-empty files).
+pub fn select_lvltype_dt1s(
+    table: &HashMap<u32, [Option<String>; 32]>,
+    lvl_type_id: u32,
+    dt1_mask: u32,
+) -> Vec<String> {
+    let Some(slots) = table.get(&lvl_type_id) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        if dt1_mask != 0 && ((dt1_mask >> i) & 1) == 0 {
+            continue;
+        }
+        if let Some(path) = slot {
+            out.push(path.clone());
+        }
+    }
+    out
+}
+
+/// Parses `data/global/excel/lvlprest.txt` into a map of `Def -> LvlPrestEntry`.
+pub fn parse_lvlprest_table(lvlprest_bytes: &[u8]) -> HashMap<u32, LvlPrestEntry> {
+    let text = String::from_utf8_lossy(lvlprest_bytes);
+    let mut lines = text.lines();
+    let Some(header_line) = lines.next() else {
+        return HashMap::new();
+    };
+    let headers: Vec<&str> = header_line.split('\t').collect();
+    let Some(def_col) = headers.iter().position(|&h| h.eq_ignore_ascii_case("Def")) else {
+        return HashMap::new();
+    };
+    let dt1_mask_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("Dt1Mask"));
+    let size_x_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("SizeX"));
+    let size_y_col = headers.iter().position(|&h| h.eq_ignore_ascii_case("SizeY"));
+    let file_cols: [Option<usize>; 6] = std::array::from_fn(|i| {
+        let name = format!("File{}", i + 1);
+        headers.iter().position(|&h| h.eq_ignore_ascii_case(&name))
+    });
+
+    let mut map = HashMap::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let Ok(def) = cols.get(def_col).copied().unwrap_or("").trim().parse::<u32>() else {
+            continue;
+        };
+        let files: [Option<String>; 6] = std::array::from_fn(|i| {
+            let col = file_cols[i]?;
+            let raw = cols.get(col).copied().unwrap_or("").trim();
+            if raw.is_empty() || raw == "0" {
+                return None;
+            }
+            let norm = raw.replace('\\', "/").to_ascii_lowercase();
+            Some(if norm.starts_with("data/") {
+                norm
+            } else {
+                format!("data/global/tiles/{norm}")
+            })
+        });
+        let dt1_mask = dt1_mask_col
+            .and_then(|c| cols.get(c))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        let size_x = size_x_col
+            .and_then(|c| cols.get(c))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        let size_y = size_y_col
+            .and_then(|c| cols.get(c))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        map.insert(
+            def,
+            LvlPrestEntry {
+                files,
+                dt1_mask,
+                size_x,
+                size_y,
+            },
+        );
+    }
+    map
 }
