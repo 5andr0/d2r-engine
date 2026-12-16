@@ -45,6 +45,18 @@ pub fn params() -> &'static str {
     if on() { " boss-death-fx" } else { "" }
 }
 
+/// Duriel falling rock and shattering debris programs (`Diablo_Standard_Mesh.pkma` with GR2 rock albedo).
+pub const DURIEL_ROCK_PROGRAMS: [&str; 2] = [
+    "data/hd/vfx/particles/missiles/rock_large/duriel_rock_large.particles",
+    "data/hd/vfx/particles/missiles/rock_small/duriel_rock_small.particles",
+];
+
+/// True when `source` is a Duriel death falling-rock/debris program needing GR2 `StandardMaterial` albedo.
+pub fn is_duriel_rock_program(source: &str) -> bool {
+    let norm = source.replace('\\', "/");
+    DURIEL_ROCK_PROGRAMS.iter().any(|p| p.eq_ignore_ascii_case(norm.trim()))
+}
+
 /// Installed `missiles.txt` rows packed for client-only boss death controls.
 pub const ROWS: &[&str] = &[
     // Blood Raven (brdeathcontrol 284)
@@ -565,6 +577,13 @@ mod tests {
     }
 
     #[test]
+    fn duriel_rock_programs_match_case_insensitively() {
+        assert!(is_duriel_rock_program("data/hd/vfx/particles/missiles/rock_large/Duriel_rock_large.particles"));
+        assert!(is_duriel_rock_program("data/hd/vfx/particles/missiles/rock_small/Duriel_rock_small.particles"));
+        assert!(!is_duriel_rock_program("data/hd/vfx/particles/missiles/fire_ball/fire_ball.particles"));
+    }
+
+    #[test]
     #[ignore = "reads the installed game files (D2R_GAME_FILES)"]
     fn installed_boss_death_rows_resolve_to_particles() {
         let game = d2r_assets::gamefiles::require();
@@ -572,6 +591,76 @@ mod tests {
         let plans = build_plans(&read).expect("boss death plans");
         for &row in ROWS {
             assert!(plans.contains_key(&row.to_ascii_lowercase()), "missing installed boss death row {row}");
+        }
+    }
+
+    #[test]
+    #[ignore = "reads the installed game files (D2R_GAME_FILES)"]
+    fn duriel_death_rocks_bind_albedo_and_simulate_cleanly() {
+        use crate::map_particles::cast::{missile_pack_options, new_instance};
+        use crate::prepared::packaging::{direct::DirectSession, EffectSpec, PackOptions};
+        use d2r_particles::pvm::{InstanceConfig, SeedPolicy, SlotRule};
+        let game = d2r_assets::gamefiles::require();
+        let read = |rel: &str| game.read(rel).map_err(|e| format!("{rel}: {}", e.0));
+        let plans = build_plans(&read).expect("boss death plans");
+        let session = DirectSession::shared(std::path::Path::new(".")).expect("direct session");
+        let base_opt = PackOptions {
+            soft_all_records: true,
+            painted_meshes: true,
+            axial_quads: true,
+            default_mesh_adapter: true,
+            ..Default::default()
+        };
+        for row in ["durieldeathrock", "durieldeathdebris"] {
+            let plan = plans.get(row).unwrap_or_else(|| panic!("missing plan for {row}"));
+            let spec = EffectSpec {
+                key: format!("test_{row}"),
+                source: plan.program.clone(),
+                frames: 1,
+                sim: InstanceConfig {
+                    seed: SeedPolicy::Native { root_word: 0 },
+                    slot_rule: SlotRule::ReferenceAddsSlot,
+                    ..Default::default()
+                },
+                soft_ps: true,
+                atlas_screen_aligned: false,
+                lit: true,
+                withhold_capsule_quads: false,
+            };
+            let opt = missile_pack_options(&spec, plan, base_opt.clone());
+            assert!(
+                crate::map_particles::standard_body::routed(&spec.source),
+                "{row}: must route through standard_body so falling rocks render as PBR StandardMaterial models"
+            );
+            assert!(opt.omit_standard_mesh, "{row}: omit_standard_mesh must be enabled when standard_body is routed");
+            let eff = crate::prepared::packaging::direct::bind_direct_effect_in(&session, &spec, &opt, None, "cast")
+                .unwrap_or_else(|e| panic!("bind_direct_effect_in failed for {row}: {}", e.0));
+            let direct = eff.direct_pvm.as_ref().expect("direct_pvm");
+            let bodies = crate::map_particles::standard_body::Bodies::find(
+                &direct.program,
+                |li, ri| direct.templates.iter().any(|t| t.convert.layer == li && t.convert.renderer == ri as u64),
+                |p| game.contains(p),
+            )
+            .unwrap_or_else(|e| panic!("Bodies::find failed for {row}: {e}"))
+            .unwrap_or_else(|| panic!("Bodies::find returned None for {row}"));
+            assert_eq!(bodies.bodies.len(), 4, "{row}: expected 4 falling rock Standard bodies");
+            let mut inst = new_instance(direct.program.clone(), spec.sim.clone())
+                .unwrap_or_else(|e| panic!("new_instance failed for {row}: {}", e.0));
+            let mut max_alive = 0usize;
+            let mut max_poses = 0usize;
+            for f in 0..40 {
+                inst.tick_frame(1.0 / 60.0).unwrap_or_else(|e| panic!("{row} tick {f} failed: {}", e.0));
+                let alive: usize = (0..inst.layer_count()).map(|l| inst.alive(l)).sum();
+                max_alive = max_alive.max(alive);
+                max_poses = max_poses.max(bodies.poses(&inst).len());
+            }
+            println!(
+                "duriel {row}: particle_records={} bodies={} max_alive={max_alive} max_poses={max_poses}",
+                eff.records.len(),
+                bodies.bodies.len()
+            );
+            assert!(max_alive > 0, "{row}: expected live particles across 40 ticks");
+            assert!(max_poses > 0, "{row}: expected live Standard rock model poses across 40 ticks");
         }
     }
 }

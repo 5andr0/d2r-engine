@@ -1981,8 +1981,11 @@ impl WindowEngine {
                 if scene.floor_model(&d.entity, &d.world) {
                     row["floorModel"] = json!(true);
                 }
-                if let Some((pop_group, vis_on_ev)) = scene.data_event(&d.entity, &d.world) {
+                if let Some((pop_group, event_name, vis_on_ev)) = scene.data_event(&d.entity, &d.world) {
                     row["dataEventPopGroup"] = json!(pop_group);
+                    if let Some(name) = event_name {
+                        row["dataEventName"] = json!(name);
+                    }
                     row["visibleOnEvent"] = json!(vis_on_ev);
                 }
             }

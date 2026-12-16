@@ -41,6 +41,16 @@ pub use super::object_state::*;
 const TOWN_PORTAL: &str = "data/hd/objects/vfx_only/town_portal.json";
 const BASE_PORTAL_FX: &str = "data/hd/vfx/particles/objects/vfx_only/town_portal/vfx_town_portal_newstuff.particles";
 const CHRONICLE_PORTAL_FX: &str = "data/hd/vfx/particles/objects/vfx_only/town_portal/vfx_town_portal_chronicle.particles";
+const HORADRIC_STAFF_FX: &str = "data/hd/vfx/particles/missiles/horadric_staff/fx_horadric_staff.particles";
+const DURIEL_PORTAL_DUST_FX: &str = "data/hd/vfx/particles/objects/destructibles/duriel_portal/fx_durielportaldust.particles";
+
+fn is_horadric_staff_fx(source: &str) -> bool {
+    source.replace('\\', "/").eq_ignore_ascii_case(HORADRIC_STAFF_FX)
+}
+
+fn is_duriel_portal_dust_fx(source: &str) -> bool {
+    source.replace('\\', "/").eq_ignore_ascii_case(DURIEL_PORTAL_DUST_FX)
+}
 
 /// (installed program, bundle key, pack object state): object programs outside the camp set. The pack records
 /// at the given `__a_ObjectState` (the live simulation takes the object's mode): the town portal at Opened (2);
@@ -461,12 +471,14 @@ impl Preparer for ObjectFxPrep {
                 || (key.starts_with("1204") && !key.starts_with("1204icon") && !key.starts_with("1204cairn") && !key.starts_with("1204ev"));
             let states: &[i32] = if key == "1204qhellforge" { &HELLFORGE_OBJECT_STATES } else { &OBJECT_STATES };
             let is_shrine_icon = crate::map_particles::shrinepair::pair(source);
-            let default_mesh_adapter = uses_default_mesh_adapter(source);
+            let is_horadric = is_horadric_staff_fx(source);
+            let is_duriel_dust = is_duriel_portal_dust_fx(source);
+            let default_mesh_adapter = uses_default_mesh_adapter(source) || is_horadric;
             let mana_ctx = source.eq_ignore_ascii_case(crate::world_frame::unit_overlay::MANA_SHRINE_PROGRAM)
                 && crate::world_frame::unit_overlay::mana_shrine_context_on();
             let options = packaging::PackOptions {
                 capacity_hosts: if multi_state { state_hosts_for(&spec.sim, state, false, states) } else { Vec::new() },
-                default_billboard_mode0: is_shrine_icon,
+                default_billboard_mode0: is_shrine_icon || is_horadric || is_duriel_dust,
                 default_mesh_adapter,
                 host: if mana_ctx {
                     Some(packaging::SimulationHost(std::sync::Arc::new(ObjectHost { sim: spec.sim.clone(), update_context: true, transition_to: None })))
@@ -743,10 +755,12 @@ fn bind_one_direct_entry(
         withhold_capsule_quads: false,
     };
     let is_shrine_icon = crate::map_particles::shrinepair::pair(source);
-    let default_mesh_adapter = uses_default_mesh_adapter(source);
+    let is_horadric = is_horadric_staff_fx(source);
+    let is_duriel_dust = is_duriel_portal_dust_fx(source);
+    let default_mesh_adapter = uses_default_mesh_adapter(source) || is_horadric;
     let omit_unported = !is_shrine && omit_unported_env;
     let options = packaging::PackOptions {
-        default_billboard_mode0: is_shrine_icon,
+        default_billboard_mode0: is_shrine_icon || is_horadric || is_duriel_dust,
         default_mesh_adapter,
         omit_standard_mesh: omit_unported,   // Shrines keep GR2 WaterMaterial tinted via water_tint; wells omit unported Standard_Mesh
         omit_liquid: omit_unported_env,          // Omit Diablo_Liquid.pkma on shrines & base objects
@@ -1393,7 +1407,9 @@ pub fn trigger_horadric_staff() {
             use_hero_anchor: false,
             items: STAFF,
             delay_s: 0.0,
-            duration_s: 11.0,
+            // Installed `missiles.txt` 338 `horadricstaff` Range = 440 frames at 25 Hz (17.6 s),
+            // spanning through the server tomb wall opening (`(440 - 75) / 20` quest ticks ~ 14.4-15.2 s).
+            duration_s: 17.6,
             armed_at: None,
             started: None,
             serials: Vec::new(),
@@ -1405,8 +1421,9 @@ pub fn trigger_horadric_staff() {
             anchor_pos: None,
             use_hero_anchor: false,
             items: LIGHTNING,
-            delay_s: 3.5,
-            duration_s: 3.0,
+            // Classic `ProcessHoradricStaff` fires `horadriclightning` at frame 165 remaining (`(440 - 165) * 40 ms = 11.0 s`).
+            delay_s: 11.0,
+            duration_s: 4.5,
             armed_at: None,
             started: None,
             serials: Vec::new(),
@@ -4013,5 +4030,100 @@ mod tests {
             assert!(report.errors.is_empty(), "{source} native errors: {:?}", report.errors);
             streamer.despawn_dynamic(serial);
         }
+    }
+
+    #[test]
+    #[ignore = "reads the installed game files (D2R_GAME_FILES)"]
+    fn horadric_staff_and_duriel_portal_dust_bind_and_simulate_cleanly() {
+        use crate::map_particles::{Catalogue, ParticleOwner, ParticleStreamer};
+        use crate::map_particles::native_particles::NativeConfig;
+        use d2r_particles::pvm::SlotRule;
+        let _ = d2r_assets::gamefiles::require();
+        let root = Path::new(".");
+        let mut streamer = ParticleStreamer::new(
+            std::sync::Arc::new(Catalogue { effects: BTreeMap::new() }),
+            BTreeMap::new(),
+        )
+        .expect("streamer");
+        let cfg = NativeConfig {
+            extracted: root.join(".local/extracted"),
+            slot_rule: SlotRule::ReferenceAddsSlot,
+            camera: [0.0, 40.0, 40.0],
+            catch_up: 16,
+        };
+        streamer.attach_native(cfg).expect("attach native");
+        let mut lines = Vec::new();
+
+        // 1. Horadric Staff ritual VFX: verify Default_Mesh binds horadric_staff albedo and emits live samples.
+        ensure_lazy_program(&mut streamer, Some(root), HORADRIC_STAFF_FX, &mut lines);
+        let eff = streamer
+            .catalogue
+            .effects
+            .get(HORADRIC_STAFF_FX)
+            .expect("FX_horadric_staff must bind in direct objfx");
+        assert!(
+            eff.textures
+                .iter()
+                .any(|t| t.first().is_some_and(|p| p.to_string_lossy().to_ascii_lowercase().contains("weapon_horadric_staff_alb"))),
+            "FX_horadric_staff Default_Mesh must bind weapon_horadric_staff_alb (textures: {:?})",
+            eff.textures.iter().map(|t| t.first()).collect::<Vec<_>>()
+        );
+        let staff_vfx = [Vfx {
+            entity: "horadric_staff".into(),
+            filename: HORADRIC_STAFF_FX.into(),
+            local: [0., 0., 0.],
+            hard_kill: false,
+        }];
+        let p = placements(2, "horadric_staff", [0., 0., 0., 1.], &staff_vfx, [0.0, 0.0], 0.0).pop().unwrap();
+        let serial = streamer
+            .spawn_dynamic(&p, ParticleOwner { q: [0., 0., 0., 1.], state: 0 }, 0.0)
+            .expect("spawn horadric staff");
+        let native = streamer.native.as_mut().expect("native");
+        let mut max_live = 0usize;
+        for f in 0..960usize {
+            if let Some(frames) = native.view_indexed(serial, f) {
+                let count = frames
+                    .iter()
+                    .filter(|(_, s)| matches!(s, crate::map_particles::live_particles::ParticleSource::Live { frame, .. } if frame.sample[304..308] != [0; 4]))
+                    .count();
+                if f % 60 == 0 {
+                    eprintln!("horadric_staff frame {f} ({:.1}s): live_records={count}", f as f64 / 60.0);
+                }
+                max_live = max_live.max(count);
+            }
+        }
+        let report = native.report();
+        assert!(report.errors.is_empty(), "FX_horadric_staff native errors: {:?}", report.errors);
+        assert!(max_live > 0, "FX_horadric_staff must emit live particles/meshes");
+        streamer.despawn_dynamic(serial);
+
+        // 2. Duriel Portal Dust (rec 100): verify Operating (1) emits live dust particles with zero errors.
+        ensure_lazy_program(&mut streamer, Some(root), DURIEL_PORTAL_DUST_FX, &mut lines);
+        let dust_vfx = [Vfx {
+            entity: "duriel_portal_dust".into(),
+            filename: DURIEL_PORTAL_DUST_FX.into(),
+            local: [0., 0., 0.],
+            hard_kill: false,
+        }];
+        let dp = placements(3, "duriel_portal", [0., 0., 0., 1.], &dust_vfx, [0.0, 0.0], 0.0).pop().unwrap();
+        let dserial = streamer
+            .spawn_dynamic(&dp, ParticleOwner { q: [0., 0., 0., 1.], state: 1 }, 0.0)
+            .expect("spawn duriel portal dust");
+        let native = streamer.native.as_mut().expect("native");
+        let mut dust_max = 0usize;
+        for f in 0..90usize {
+            if let Some(frames) = native.view_indexed(dserial, f) {
+                let count = frames
+                    .iter()
+                    .filter(|(_, s)| matches!(s, crate::map_particles::live_particles::ParticleSource::Live { frame, .. } if frame.sample[304..308] != [0; 4]))
+                    .count();
+                dust_max = dust_max.max(count);
+            }
+        }
+        let dreport = native.report();
+        eprintln!("duriel_portal_dust state=1 max_live={dust_max} errors={:?}", dreport.errors);
+        assert!(dreport.errors.is_empty(), "FX_DurielPortalDust native errors: {:?}", dreport.errors);
+        assert!(dust_max > 0, "FX_DurielPortalDust must emit live dust particles in state 1");
+        streamer.despawn_dynamic(dserial);
     }
 }

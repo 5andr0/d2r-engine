@@ -494,10 +494,11 @@ pub fn ghost_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_ROOF_GHOST").map_or(true, |v| v.trim() != "0"))
 }
 
-/// One `ChangeVisibilityOnDataEventComponent` entity (`popGroup > 0`, e.g. River of Flame knight statue heads).
+/// One `ChangeVisibilityOnDataEventComponent` entity (`popGroup > 0` or named event such as `TalRashaDoorCreated`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct DataEventEntity {
     pub pop_group: i64,
+    pub event_name: Option<String>,
     pub visible_on_event: bool,
     pub meshes: Vec<usize>,
     pub pos: [f32; 3],
@@ -586,15 +587,25 @@ pub fn model_bounds(bank_draws: &[Value]) -> Option<[f32; 4]> {
     any.then_some(b)
 }
 
-/// Extracts `ChangeVisibilityOnDataEventComponent` entities (`popGroup > 0`) from `bankDraws`.
+/// Extracts `ChangeVisibilityOnDataEventComponent` entities (`popGroup > 0` or named `dataEventName`) from `bankDraws`.
 pub fn data_events(bank_draws: &[Value]) -> BTreeMap<(String, String), DataEventEntity> {
     let mut out: BTreeMap<(String, String), DataEventEntity> = BTreeMap::new();
     for (i, d) in bank_draws.iter().enumerate() {
-        let Some(pop_group) = d["dataEventPopGroup"].as_i64().filter(|&g| g > 0) else { continue };
+        let pop_group = d["dataEventPopGroup"].as_i64().unwrap_or(-1);
+        let event_name = d["dataEventName"].as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        if pop_group <= 0 && event_name.is_none() {
+            continue;
+        }
         let Some(visible_on_event) = d["visibleOnEvent"].as_bool() else { continue };
         let key = (d["entity"].as_str().unwrap_or_default().to_owned(), d["world"].to_string());
         let pos = world_pos(&d["world"]);
-        let e = out.entry(key).or_insert_with(|| DataEventEntity { pop_group, visible_on_event, meshes: Vec::new(), pos });
+        let e = out.entry(key).or_insert_with(|| DataEventEntity {
+            pop_group,
+            event_name,
+            visible_on_event,
+            meshes: Vec::new(),
+            pos,
+        });
         e.meshes.push(i + 1);
     }
     out
@@ -639,6 +650,8 @@ pub struct RoofFade {
     warp_draws: BTreeMap<String, Vec<WarpDraw>>,
     /// Triggered `popGroup` IDs (latch ON once hero walks between/past the group, e.g. River of Flame statues).
     triggered_groups: BTreeSet<i64>,
+    /// Triggered named data events (e.g. `TalRashaDoorCreated` when `duriel_portal.json` spawns).
+    triggered_events: BTreeSet<String>,
     said: BTreeSet<String>,
     /// fade: per `WallTransparencyComponent` entity, its wall fade.
     wall: BTreeMap<Key, WallFade>,
@@ -676,11 +689,19 @@ impl RoofFade {
         self.extra_subjects.clear();
     }
 
+    /// Trigger a named `ChangeVisibilityOnDataEventComponent` event (e.g. `TalRashaDoorCreated`).
+    pub fn trigger_data_event(&mut self, name: &str) {
+        if !name.is_empty() && self.triggered_events.insert(name.to_owned()) {
+            println!("data_event named {name} triggered");
+        }
+    }
+
     /// Reset transient tracking state (e.g. on level/act transitions).
     pub fn reset_tracking(&mut self) {
         self.last_focus = None;
         self.prev_inside.clear();
         self.extra_subjects.clear();
+        self.triggered_events.clear();
     }
 
     fn standalone_occludes_any(&self, wall_pos: [f32; 3], focus: [f32; 3], eye: [f32; 3]) -> bool {
@@ -899,6 +920,9 @@ impl RoofFade {
         let mut group_sums: BTreeMap<i64, ([f32; 2], usize)> = BTreeMap::new();
         for evs in self.events.values() {
             for e in evs.values() {
+                if e.pop_group <= 0 {
+                    continue;
+                }
                 let entry = group_sums.entry(e.pop_group).or_insert(([0.0, 0.0], 0));
                 entry.0[0] += e.pos[0];
                 entry.0[1] += e.pos[2];
@@ -986,7 +1010,8 @@ impl RoofFade {
             }
             if let Some(evs) = self.events.get(k) {
                 for e in evs.values() {
-                    let triggered = self.triggered_groups.contains(&e.pop_group);
+                    let triggered = (e.pop_group > 0 && self.triggered_groups.contains(&e.pop_group))
+                        || e.event_name.as_deref().is_some_and(|n| self.triggered_events.contains(n));
                     let visible = if triggered { e.visible_on_event } else { !e.visible_on_event };
                     if !visible {
                         hidden.extend(e.meshes.iter().copied());
@@ -1216,6 +1241,41 @@ mod tests {
         // Walk back south past front pair (z=150): both reset cleanly to neutral!
         rf.frame(&rows, &[], [120., 0., 150.], [150., 60., 180.], 0.016, &mut models, &mut alpha, &mut casters);
         assert!(!rf.triggered_groups.contains(&1) && !rf.triggered_groups.contains(&2));
+    }
+
+    #[test]
+    fn named_data_event_hides_tal_rasha_wall_when_triggered() {
+        let mk_world = |x: f32, z: f32| json!([[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [x, 0., z, 1.]]);
+        let draws = vec![
+            json!({
+                "entity": "painted_wall_wide01_01",
+                "world": mk_world(79.66, 30.26),
+                "dataEventPopGroup": -1,
+                "dataEventName": "TalRashaDoorCreated",
+                "visibleOnEvent": false
+            }),
+        ];
+        let parsed = data_events(&draws);
+        assert_eq!(parsed.len(), 1);
+        let ev = parsed.values().next().unwrap();
+        assert_eq!(ev.pop_group, -1);
+        assert_eq!(ev.event_name.as_deref(), Some("TalRashaDoorCreated"));
+        assert!(!ev.visible_on_event);
+        assert_eq!(ev.meshes, vec![1]);
+
+        let mut rf = RoofFade::default();
+        rf.events.insert("w0".to_owned(), parsed);
+        let is_visible = |rf: &RoofFade| {
+            let e = rf.events["w0"].values().next().unwrap();
+            let triggered = (e.pop_group > 0 && rf.triggered_groups.contains(&e.pop_group))
+                || e.event_name.as_deref().is_some_and(|n| rf.triggered_events.contains(n));
+            if triggered { e.visible_on_event } else { !e.visible_on_event }
+        };
+        assert!(is_visible(&rf), "sealed tomb wall must be visible before TalRashaDoorCreated");
+        rf.trigger_data_event("TalRashaDoorCreated");
+        assert!(!is_visible(&rf), "sealed tomb wall must hide once TalRashaDoorCreated fires");
+        rf.reset_tracking();
+        assert!(is_visible(&rf), "reset_tracking clears triggered named events on level change");
     }
 
     #[test]

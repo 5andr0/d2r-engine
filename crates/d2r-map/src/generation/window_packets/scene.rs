@@ -1605,9 +1605,9 @@ pub struct WindowScene {
     /// Batch 16A: placements whose `ModelDefinitionComponent` sets
     /// `floorModel: true` (List-2 floor models such as Act II curb stones and Cave stairs). Runtime only.
     floor_model: HashSet<(String, [u64; 16])>,
-    /// Batch 16A: placements carrying
-    /// `ChangeVisibilityOnDataEventComponent` with `popGroup > 0` (`(popGroup, visibleOnEvent)`). Runtime only.
-    data_event: HashMap<(String, [u64; 16]), (i64, bool)>,
+    /// Placements carrying `ChangeVisibilityOnDataEventComponent` with `popGroup > 0` or a
+    /// supported named event (`(popGroup, eventName, visibleOnEvent)`). Runtime only.
+    data_event: HashMap<(String, [u64; 16]), (i64, Option<Arc<str>>, bool)>,
     /// fade: `WallTransparencyComponent` placements with a `wallTileLocalCoord` link: preset tile origin + link
     /// (plan-local tiles; the original's preset-origin grid). Runtime only.
     wall_link: HashMap<(String, [u64; 16]), [i64; 2]>,
@@ -1733,9 +1733,9 @@ impl WindowScene {
     pub fn floor_model(&self, entity: &str, world: &Mat) -> bool {
         self.floor_model.contains(&fade_key(entity, world))
     }
-    /// Batch 16A: `(popGroup, visibleOnEvent)` for `ChangeVisibilityOnDataEventComponent` (`popGroup > 0`).
-    pub fn data_event(&self, entity: &str, world: &Mat) -> Option<(i64, bool)> {
-        self.data_event.get(&fade_key(entity, world)).copied()
+    /// `(popGroup, eventName, visibleOnEvent)` for `ChangeVisibilityOnDataEventComponent`.
+    pub fn data_event(&self, entity: &str, world: &Mat) -> Option<(i64, Option<&str>, bool)> {
+        self.data_event.get(&fade_key(entity, world)).map(|(pg, ev, vis)| (*pg, ev.as_deref(), *vis))
     }
     /// fade: the linked wall tile of a `WallTransparencyComponent` placement (preset origin + `wallTileLocalCoord`).
     pub fn wall_link(&self, entity: &str, world: &Mat) -> Option<[i64; 2]> {
@@ -1986,7 +1986,7 @@ struct BuiltPlacement {
     place: Place,
     owner: [i64; 2],
     floor_key: Option<(String, [u64; 16])>,
-    data_event: Option<((String, [u64; 16]), (i64, bool))>,
+    data_event: Option<((String, [u64; 16]), (i64, Option<Arc<str>>, bool))>,
     fade: Option<((String, [u64; 16]), (Arc<str>, Option<bool>, bool))>,
     wall_link: Option<((String, [u64; 16]), [i64; 2])>,
 }
@@ -1996,8 +1996,18 @@ struct BuiltPlacements {
     owners: HashMap<[i64; 2], Vec<usize>>,
     fade: HashMap<(String, [u64; 16]), (Arc<str>, Option<bool>, bool)>,
     floor_model: HashSet<(String, [u64; 16])>,
-    data_event: HashMap<(String, [u64; 16]), (i64, bool)>,
+    data_event: HashMap<(String, [u64; 16]), (i64, Option<Arc<str>>, bool)>,
     wall_link: HashMap<(String, [u64; 16]), [i64; 2]>,
+}
+
+fn parse_data_event(ev: &Value) -> Option<(i64, Option<Arc<str>>, bool)> {
+    let vis_on_ev = ev["visibleOnEvent"].as_bool()?;
+    let pop_group = ev["popGroup"].as_i64().unwrap_or(-1);
+    let event_name = ev["eventName"]
+        .as_str()
+        .filter(|name| *name == "TalRashaDoorCreated")
+        .map(Arc::from);
+    (pop_group > 0 || event_name.is_some()).then_some((pop_group, event_name, vis_on_ev))
 }
 
 fn build_placement(
@@ -2052,13 +2062,12 @@ fn build_placement(
     let is_floor = model_comp.and_then(|c| c["floorModel"].as_bool()) == Some(true);
     let ev_val = if data_event_on
         && let Some(ev) = component("ChangeVisibilityOnDataEventComponent")
-        && let Some(pop_group) = ev["popGroup"].as_i64().filter(|&g| g > 0)
-        && let Some(vis_on_ev) = ev["visibleOnEvent"].as_bool()
+        && let Some((pop_group, event_name, vis_on_ev)) = parse_data_event(ev)
     {
         if visible == 0 && vis_on_ev {
             visible = 1;
         }
-        Some((pop_group, vis_on_ev))
+        Some((pop_group, event_name, vis_on_ev))
     } else {
         None
     };
@@ -2127,7 +2136,7 @@ struct CachedModelRow {
     light_mask: Option<u32>,
     model: Arc<str>,
     is_floor: bool,
-    ev_val: Option<(i64, bool)>,
+    ev_val: Option<(i64, Option<Arc<str>>, bool)>,
     fade_target: Option<Arc<str>>,
     fade_ghost: Option<bool>,
     has_wall: bool,
@@ -2156,7 +2165,7 @@ fn build_placement_cached(
             c.light_mask,
             Arc::clone(&c.model),
             c.is_floor,
-            c.ev_val,
+            c.ev_val.clone(),
             c.fade_target.clone(),
             c.fade_ghost,
             c.has_wall,
@@ -2180,13 +2189,12 @@ fn build_placement_cached(
         let is_floor = model_comp.and_then(|c| c["floorModel"].as_bool()) == Some(true);
         let ev_val = if data_event_on
             && let Some(ev) = component("ChangeVisibilityOnDataEventComponent")
-            && let Some(pop_group) = ev["popGroup"].as_i64().filter(|&g| g > 0)
-            && let Some(vis_on_ev) = ev["visibleOnEvent"].as_bool()
+            && let Some((pop_group, event_name, vis_on_ev)) = parse_data_event(ev)
         {
             if visible == 0 && vis_on_ev {
                 visible = 1;
             }
-            Some((pop_group, vis_on_ev))
+            Some((pop_group, event_name, vis_on_ev))
         } else {
             None
         };
@@ -2208,7 +2216,7 @@ fn build_placement_cached(
                 light_mask,
                 model: Arc::clone(&model),
                 is_floor,
-                ev_val,
+                ev_val: ev_val.clone(),
                 fade_target: fade_target.clone(),
                 fade_ghost,
                 has_wall,
@@ -2299,7 +2307,7 @@ fn build_all_placements_with(
     let mut owners: HashMap<[i64; 2], Vec<usize>> = HashMap::new();
     let mut fade: HashMap<(String, [u64; 16]), (Arc<str>, Option<bool>, bool)> = HashMap::new();
     let mut floor_model: HashSet<(String, [u64; 16])> = HashSet::new();
-    let mut data_event: HashMap<(String, [u64; 16]), (i64, bool)> = HashMap::new();
+    let mut data_event: HashMap<(String, [u64; 16]), (i64, Option<Arc<str>>, bool)> = HashMap::new();
     let mut wall_link: HashMap<(String, [u64; 16]), [i64; 2]> = HashMap::new();
     let data_event_on = std::env::var("D2R_DATA_EVENT_VIS").map_or(true, |v| v.trim() != "0");
     let wall_transparency_on = std::env::var_os("D2R_WALL_TRANSPARENCY").map_or(true, |v| v != "0");

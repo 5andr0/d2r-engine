@@ -4701,7 +4701,7 @@ pub fn new_instance(program: Arc<d2r_particles::pvm::EffectProgram>, mut cfg: In
     if !program.reference_stubs.is_empty() {
         cfg.allow_reference_stubs = true;
     }
-    if program.probe_host_functions.is_empty() {
+    if program.probe_host_functions.is_empty() && !crate::world_host::object_state::program_uses_dxformdt_l2w(&program) {
         EffectInstance::new(program, cfg)
     } else {
         let host = d2r_particles::pvm::probe_host::ProbeHost { mask107_history: true, equal_birth: true, source_orientation: false, no_scene_hit: false, native_axis_selector0: false, source_identities: false, rows: None };

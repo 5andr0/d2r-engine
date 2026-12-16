@@ -132,10 +132,14 @@ pub fn is_necro_lit_program(source: &str) -> bool {
         // The Sand Maggot burrow dirt piles (VERTEX_ALPHA meshes with the original Lit.NormalMap and
         // Lit.RoughMetalMap of the sand terrain texture set).
         || source.eq_ignore_ascii_case(SAND_MAGGOT_BURROW)
+        // Horadric Staff orifice ritual mesh (`horadric_staff.model`, Lit.NormalMap + Lit.RoughMetalMap).
+        || source.eq_ignore_ascii_case(HORADRIC_STAFF_FX)
 }
 
 /// The Sand Maggot burrow program (lit dirt-pile meshes, pack token `lit-mesh-maggot`).
 pub const SAND_MAGGOT_BURROW: &str = "data/hd/vfx/particles/character/enemy/sandmaggot1/vfx_sandmaggot_skill1.particles";
+/// The Horadric Staff orifice ritual missile program (`horadric_staff.model` lit Default_Mesh).
+pub const HORADRIC_STAFF_FX: &str = "data/hd/vfx/particles/missiles/horadric_staff/fx_horadric_staff.particles";
 
 pub fn bind_lit_surface(
     binding: &mut Bound, lit: u32, normal: String, rough_metal: String,

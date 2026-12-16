@@ -2890,6 +2890,11 @@ impl WorldScene {
 impl crate::object_pick::actors::ServerObjectHost for WorldScene {
     fn object_command(&mut self, key: u64, object: Option<(i32, &str, [f32; 2])>) {
         self.hidden_door_bounds.retain(|row| row.0 != key);
+        if let Some((_, definition, _)) = object
+            && definition.eq_ignore_ascii_case("data/hd/objects/doors/duriel_portal.json")
+        {
+            self.scene.roof.trigger_data_event("TalRashaDoorCreated");
+        }
         let local = object.map(|(record, definition, xz)| {
             (record, definition, act_to_plan_hd(xz, self.plan_origin_tiles))
         });
