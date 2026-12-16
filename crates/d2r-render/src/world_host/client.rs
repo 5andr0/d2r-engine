@@ -299,6 +299,12 @@ pub struct WorldScene {
     observe_local_body: bool,
     local_ground: equip::LocalGround,
     whirlwind_owner: Option<crate::world_frame::whirlwind::Assignment>,
+    /// Local `(player_id, skill_id)` armed for Leap (`132`) / Leap Attack (`143`) touchdown stomp.
+    pending_local_leap: Option<(u32, u32)>,
+    /// Local player ID while Whirlwind spin is admitted (`Edge::Admit`..`Edge::Release`).
+    local_whirlwind_active: Option<u32>,
+    /// True while the local hero is actively holding Whirlwind (`151`).
+    local_held_whirlwind: bool,
     equip: equip::Equip,
     revealed_missiles: missile_view::MissileViews,
     /// The cast effects of the other players' casts (`other_casts`).
@@ -955,6 +961,9 @@ impl WorldScene {
             observe_local_body,
             local_ground: Default::default(),
             whirlwind_owner: None,
+            pending_local_leap: None,
+            local_whirlwind_active: None,
+            local_held_whirlwind: false,
             equip: Default::default(),
             entry: None,
             host_scope: None,
@@ -1363,6 +1372,9 @@ impl WorldFrameHost for WorldScene {
         for command in &mut commands {
             if matches!(command, WorldUnitCommand::Reset) {
                 self.warlock_draw.clear_openings(&mut self.scene);
+                self.pending_local_leap = None;
+                self.local_whirlwind_active = None;
+                self.local_held_whirlwind = false;
                 if crate::ragdoll::is_enabled() {
                     crate::ragdoll::reset_global();
                 }
@@ -1517,7 +1529,7 @@ impl WorldFrameHost for WorldScene {
         self.stash_root = None;
         self.terrain_frame = TerrainFrame::default();
         self.view_pending = Default::default();
-        let Self { scene, src, rig, frame, started, last, fixed_dt, local_hero, focus, units, ambient_critters, unit_stage, overlay_effects, warcry_recipients, meditation, auras, aura_turns, local_war_cry_owner, cows_waiting, objects_source, object_bounds, ground_bounds, loot_pillars, player, motion, others, equip, local_ground, other_casts, revealed_missiles, walk_collision, walk_grid_evidence, plan_origin_tiles, view_projection, .. } = self;
+        let Self { scene, src, rig, frame, started, last, fixed_dt, local_hero, focus, units, ambient_critters, unit_stage, overlay_effects, warcry_recipients, meditation, auras, aura_turns, local_war_cry_owner, pending_local_leap, local_whirlwind_active, local_held_whirlwind, cows_waiting, objects_source, object_bounds, ground_bounds, loot_pillars, player, motion, others, equip, local_ground, other_casts, revealed_missiles, walk_collision, walk_grid_evidence, plan_origin_tiles, view_projection, .. } = self;
         let src = src.as_mut().ok_or("world: closed")?;
         if let Some(waypoint) = &mut self.harrogath_waypoint {
             waypoint.revalidate(src, scene);
@@ -1758,13 +1770,37 @@ impl WorldFrameHost for WorldScene {
             crate::map_external_units::with_external_units(|store| {
                 ambient_critters.frame(*focus, dt, &|x, z| floor.unit_height(x, z), &critter_walkable, cows_mut, store);
             });
+            let players = crate::shapeshift::player_states();
             if crate::ragdoll::is_enabled() {
+                const STATE_HURRICANE: u8 = 144;
+                const STATE_WHIRLWIND: u8 = 174;
+                const SKILL_WHIRLWIND: u32 = 151;
+                const SKILL_HURRICANE: u32 = 250;
                 let hero_pos = if let Some(h) = *local_hero {
                     let hy = floor.unit_height(h.ground_hd[0], h.ground_hd[1]).unwrap_or(anchor[1]);
                     crate::unit_ray::feet(h.ground_hd, hy)
                 } else {
                     anchor
                 };
+                let druid_hurricane_owners: Vec<u32> = crate::map_particles::castapi::druid_state::owners()
+                    .into_iter()
+                    .filter_map(|(id, skill, _)| (skill == SKILL_HURRICANE).then_some(id))
+                    .collect();
+                let mut sustained_vortices: Vec<(u32, u32, [f32; 3])> = Vec::new();
+                if let Some(h) = *local_hero {
+                    let states = players.get(&h.player);
+                    let has_hurricane = states.is_some_and(|s| s.contains(&STATE_HURRICANE))
+                        || druid_hurricane_owners.contains(&h.player);
+                    if has_hurricane {
+                        sustained_vortices.push((h.player, SKILL_HURRICANE, hero_pos));
+                    }
+                    let has_whirlwind = states.is_some_and(|s| s.contains(&STATE_WHIRLWIND))
+                        || *local_whirlwind_active == Some(h.player)
+                        || *local_held_whirlwind;
+                    if has_whirlwind {
+                        sustained_vortices.push((h.player, SKILL_WHIRLWIND, hero_pos));
+                    }
+                }
                 crate::ragdoll::with_global_world_mut(|pw| {
                     pw.update_hero_motion(hero_pos, dt);
                     if let Some(h) = *local_hero {
@@ -1774,6 +1810,23 @@ impl WorldFrameHost for WorldScene {
                         let py = floor.unit_height(p.ground_hd[0], p.ground_hd[1]).unwrap_or(hero_pos[1]);
                         let ppos = crate::unit_ray::feet(p.ground_hd, py);
                         pw.update_caster_position(p.id, ppos);
+                        let alive_peer = p.corpse_of.is_none()
+                            && !matches!(
+                                p.pose,
+                                crate::world_frame::OtherPlayerPose::Dead
+                                    | crate::world_frame::OtherPlayerPose::Death
+                            );
+                        if alive_peer && local_hero.is_none_or(|h| h.player != p.id) {
+                            let states = players.get(&p.id);
+                            if states.is_some_and(|s| s.contains(&STATE_HURRICANE))
+                                || druid_hurricane_owners.contains(&p.id)
+                            {
+                                sustained_vortices.push((p.id, SKILL_HURRICANE, ppos));
+                            }
+                            if states.is_some_and(|s| s.contains(&STATE_WHIRLWIND)) {
+                                sustained_vortices.push((p.id, SKILL_WHIRLWIND, ppos));
+                            }
+                        }
                         if let crate::world_frame::OtherPlayerPose::Cast { skill, serial, target_hd, .. } = p.pose {
                             let tgt_xz = target_hd.unwrap_or(p.ground_hd);
                             let ty = floor.unit_height(tgt_xz[0], tgt_xz[1]).unwrap_or(py);
@@ -1781,6 +1834,7 @@ impl WorldFrameHost for WorldScene {
                             pw.emit_peer_skill_cast(p.id, serial, skill, ppos, tpos);
                         }
                     }
+                    pw.sync_active_sustained_vortices(&sustained_vortices);
                     let terrain = crate::ragdoll::ClosureTerrain {
                         height_fn: |x, z| floor.unit_height(x, z).unwrap_or(hero_pos[1]),
                         walkable_fn: |x, z| critter_walkable(x, z),
@@ -1790,7 +1844,6 @@ impl WorldFrameHost for WorldScene {
             }
             // The item-granted state overlays (full-set glow, Trang-Oul cast) on the drawn players: the
             // shaped form units just written, the others actors, the set_player hero. D2R_CLIENT_ITEMSTATE=0 off.
-            let players = crate::shapeshift::player_states();
             let local_actor = glow_local.and_then(|id| scene.player_actor.as_ref().map(|a| (id, a.active_actor())));
             let owners = crate::itemstate::owners(scene.others.as_ref(), local_actor, players.keys().copied());
             crate::itemstate::frame(&mut scene.p_streamer, &scene.args.root, &players, &owners, dt);
@@ -1901,6 +1954,26 @@ impl WorldFrameHost for WorldScene {
         let local_war_cry_release = local_war_cry_owner
             .filter(|owner| local_hero.is_some_and(|hero| hero.player == owner.player))
             .and_then(|owner| Some((owner, scene.others.as_mut()?.release_local_war_cry(owner)?)));
+        if let (Some((owner, _)), Some((leap_player, leap_skill))) =
+            (local_war_cry_release.as_ref(), *pending_local_leap)
+            && owner.player == leap_player
+        {
+            *pending_local_leap = None;
+            if crate::ragdoll::is_enabled() {
+                let landing_pos = scene
+                    .others
+                    .as_ref()
+                    .and_then(|o| o.actor(leap_player))
+                    .map(|a| a.at())
+                    .unwrap_or_else(|| {
+                        local_hero.map_or(anchor, |h| {
+                            let hy = src.floor.unit_height(h.ground_hd[0], h.ground_hd[1]).unwrap_or(anchor[1]);
+                            crate::unit_ray::feet(h.ground_hd, hy)
+                        })
+                    });
+                crate::ragdoll::trigger_global_leap_landing(leap_skill, landing_pos, Some(leap_player));
+            }
+        }
         let mut presented = false;
         let mut platform_camera = None;
         let draw_test = |b: &[f32; 4]| v::hit(b, &fp) && v::window_in_frustum(b, &f.view, &f.projection);
@@ -2316,6 +2389,7 @@ impl WorldFrameHost for WorldScene {
             if let (Some(old), Some(actors)) = (self.local_war_cry_owner, self.scene.others.as_mut()) {
                 actors.clear_local_war_cry(old.player);
             }
+            self.pending_local_leap = None;
             self.local_war_cry_owner = owner;
         }
     }
@@ -2327,6 +2401,7 @@ impl WorldFrameHost for WorldScene {
             {
                 actors.revoke_spin(old.player);
             }
+            self.local_whirlwind_active = None;
             self.whirlwind_owner = owner;
         }
     }
@@ -2337,6 +2412,16 @@ impl WorldFrameHost for WorldScene {
     }
 
     fn whirlwind_receipt(&mut self, receipt: crate::world_frame::whirlwind::PoseReceipt) {
+        match receipt.edge {
+            crate::world_frame::whirlwind::Edge::Admit => {
+                self.local_whirlwind_active = Some(receipt.write.owner.player);
+            }
+            crate::world_frame::whirlwind::Edge::Release => {
+                if self.local_whirlwind_active == Some(receipt.write.owner.player) {
+                    self.local_whirlwind_active = None;
+                }
+            }
+        }
         if let Some(actors) = self.scene.others.as_mut() {
             actors.receive_spin(receipt);
         }
@@ -2361,21 +2446,39 @@ impl WorldFrameHost for WorldScene {
                 other_casts::local_on(), self.scene.others.is_some()
             ));
         }
+        self.pending_local_leap = None;
         // The target arrives in act HD like every server position; the host draws in plan HD.
         let target_xz = act_to_plan_hd(cast.target_xz, self.plan_origin_tiles);
         // A hero drawn by the other player path plays the skill's clip of its weapon family.
         let floor = |x: f32, z: f32| self.terrain_frame.unit_ground(x, z);
-        if crate::ragdoll::is_enabled() {
+        let other_timing = self.local_hero.and_then(|h| {
+            let family = self.scene.others.as_ref().and_then(|o| o.look(h.player)).map(|(_, fam, _)| fam).unwrap_or("hth");
+            self.player.spell_timing(h.class, cast.skill, family, fcr)
+        });
+        let ragdoll_positions = crate::ragdoll::is_enabled().then(|| {
             let caster_xz = self.local_hero.map(|h| h.ground_hd).unwrap_or(self.focus);
             let cy = floor(caster_xz[0], caster_xz[1]).unwrap_or(0.0);
             let ty = floor(target_xz[0], target_xz[1]).unwrap_or(cy);
-            let caster_pos = crate::unit_ray::feet(caster_xz, cy);
-            let target_pos = crate::unit_ray::feet(target_xz, ty);
-            crate::ragdoll::emit_global_skill_cast(
+            (
+                crate::unit_ray::feet(caster_xz, cy),
+                crate::unit_ray::feet(target_xz, ty),
+            )
+        });
+        // Non-leap skills emit immediately (or at their FCR-scaled cast action frame for
+        // Corpse Explosion 74). Leap (132) & Leap Attack (143) schedule their stomp for touchdown.
+        if let Some((caster_pos, target_pos)) = ragdoll_positions
+            && !matches!(cast.skill, 132 | 143)
+        {
+            let delay = (cast.skill == 74)
+                .then(|| other_timing.as_ref().map(|t| t.action_s))
+                .flatten()
+                .filter(|s| s.is_finite() && *s > 0.0);
+            crate::ragdoll::emit_global_skill_cast_with_delay(
                 cast.skill,
                 caster_pos,
                 target_pos,
                 self.local_hero.map(|h| h.player),
+                delay,
             );
         }
         // When the local hero is drawn in a shape-shifted form (shapeshift removed it from others),
@@ -2400,10 +2503,6 @@ impl WorldFrameHost for WorldScene {
                 return Ok(());
             }
         }
-        let other_timing = self.local_hero.and_then(|h| {
-            let family = self.scene.others.as_ref().and_then(|o| o.look(h.player)).map(|(_, fam, _)| fam).unwrap_or("hth");
-            self.player.spell_timing(h.class, cast.skill, family, fcr)
-        });
         // melee (Root: A1 / IAS scaling): Attack of a hero drawn by the other player path spans the classic attack
         // cycle of its class and weapon family at the noted attack rate (`ModeTables::attack_timing`). Kept out
         // of `release_delay_s`, which times the cast effects of SC skills. Off: `D2R_ATTACK_SCALE=0`.
@@ -2445,7 +2544,28 @@ impl WorldFrameHost for WorldScene {
                 if landing_ring && h.class == 4 {
                     if let (Some(owner), Some(actors)) = (owner, self.scene.others.as_mut()) {
                         actors.arm_local_leap(owner, cast.skill, trace_cast);
+                        self.pending_local_leap = Some((h.player, cast.skill));
                     }
+                }
+                if let Some((caster_pos, target_pos)) = ragdoll_positions
+                    && matches!(cast.skill, 132 | 143)
+                {
+                    let base_land = crate::ragdoll::leap_flight_land_delay_s(caster_pos, target_pos);
+                    // Give the exact `arm_local_leap` touchdown callback a brief grace window to
+                    // fire first (cancelling this fallback) while still firing cleanly on landing
+                    // if the marker is not reached.
+                    let fallback_delay = if self.pending_local_leap.is_some() {
+                        base_land + 0.08
+                    } else {
+                        base_land
+                    };
+                    crate::ragdoll::emit_global_skill_cast_with_delay(
+                        cast.skill,
+                        caster_pos,
+                        target_pos,
+                        Some(h.player),
+                        Some(fallback_delay),
+                    );
                 }
             }
             // User bug 2310: no clip presents it, so the classic mode length holds the cast gate.
@@ -2453,6 +2573,17 @@ impl WorldFrameHost for WorldScene {
                 self.player.unpresented(cast.skill);
             }
             return r;
+        }
+        if let Some((caster_pos, target_pos)) = ragdoll_positions
+            && matches!(cast.skill, 132 | 143)
+        {
+            crate::ragdoll::emit_global_skill_cast_with_delay(
+                cast.skill,
+                caster_pos,
+                target_pos,
+                self.local_hero.map(|h| h.player),
+                None,
+            );
         }
         war_cry_trace::event(trace_cast, format_args!("equipped_route_unavailable"));
         self.player.cast(crate::world_frame::PlayerCast { target_xz, ..cast }, fcr, held_fire_bolt, &self.scene)
@@ -2663,11 +2794,18 @@ impl WorldFrameHost for WorldScene {
 
     /// `cast::end_state`.
     fn player_state_end(&mut self, skill: u32) -> Option<String> {
+        if crate::ragdoll::is_enabled()
+            && matches!(skill, 151 | 250)
+            && let Some(h) = self.local_hero
+        {
+            crate::ragdoll::clear_global_sustained_vortex(h.player, skill);
+        }
         crate::map_particles::cast::end_state(&mut self.scene.p_streamer, skill)
     }
 
     /// The held cast, reported to the viewer's held channel by `cast::Player::frame`.
     fn player_held(&mut self, held: Option<crate::world_frame::PlayerHeld>) {
+        self.local_held_whirlwind = held.is_some_and(|h| h.skill == 151);
         let origin = self.plan_origin_tiles;
         self.player.held(held.map(|h| crate::world_frame::PlayerHeld { aim_xz: act_to_plan_hd(h.aim_xz, origin), ..h }));
     }

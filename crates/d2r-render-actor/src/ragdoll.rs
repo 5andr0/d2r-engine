@@ -1,5 +1,8 @@
 //! Clean-room client-side presentation ragdoll and world physics solver.
 //!
+//! Inspired by **4Spartah**'s original **D2R Ragdoll Physics Mod**
+//! (<https://www.nexusmods.com/diablo2resurrected/mods/1402>).
+//!
 //! Operates strictly on visual presentation transforms (monster skeleton bone palettes,
 //! living hit-lean recoil, and non-structural world prop matrices) without altering server
 //! simulation, wire traffic, or server-authoritative corpse tiles.
@@ -103,6 +106,53 @@ pub fn emit_global_skill_cast(
         return;
     }
     with_global_world_mut(|w| w.emit_skill_cast(skill_id, caster_pos, target_pos, caster_unit));
+}
+
+/// Emits skill blast/vortex force fields onto the global bus with an optional explicit impact
+/// delay override in seconds (e.g. FCR-scaled cast action frame or leap fallback timer).
+pub fn emit_global_skill_cast_with_delay(
+    skill_id: u32,
+    caster_pos: [f32; 3],
+    target_pos: [f32; 3],
+    caster_unit: Option<u32>,
+    delay_override_s: Option<f32>,
+) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| {
+        w.emit_skill_cast_with_delay(skill_id, caster_pos, target_pos, caster_unit, delay_override_s)
+    });
+}
+
+/// Triggers a Leap (`132`) or Leap Attack (`143`) touchdown stomp radial blast at `landing_pos`
+/// on the global bus and cancels any pending fallback timer for the same caster.
+pub fn trigger_global_leap_landing(
+    skill_id: u32,
+    landing_pos: [f32; 3],
+    caster_unit: Option<u32>,
+) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| w.trigger_leap_landing(skill_id, landing_pos, caster_unit));
+}
+
+/// Synchronizes all active sustained caster-anchored vortices (Hurricane state `144`, Whirlwind
+/// state `174` / active channel) on the global bus for this frame.
+pub fn sync_global_sustained_vortices(active: &[(u32, u32, [f32; 3])]) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| w.sync_active_sustained_vortices(active));
+}
+
+/// Immediately clears a sustained caster-anchored vortex `(owner_unit, skill_id)` on the global bus.
+pub fn clear_global_sustained_vortex(owner_unit: u32, skill_id: u32) {
+    if !is_enabled() {
+        return;
+    }
+    with_global_world_mut(|w| w.clear_sustained_vortex(owner_unit, skill_id));
 }
 
 /// Records a living monster hit event on the global bus (no-op if disabled).
@@ -226,7 +276,7 @@ pub struct PhysicsConfig {
     pub wind_strength: f32,
     /// Integration substeps per frame (`1..=6`).
     pub substeps: u32,
-    /// Bone distance-constraint solver iterations per substep (`1..=12`).
+    /// Bone distance-constraint solver iterations per substep (`1..=24`).
     pub constraint_iterations: u32,
 }
 
@@ -247,7 +297,7 @@ impl Default for PhysicsConfig {
             prop_reaction_scale: 1.0,
             wind_strength: 1.0,
             substeps: 3,
-            constraint_iterations: 5,
+            constraint_iterations: 10,
         }
     }
 }
@@ -277,7 +327,7 @@ impl PhysicsConfig {
             finite_or(self.prop_reaction_scale, def.prop_reaction_scale).clamp(0.0, 3.0);
         self.wind_strength = finite_or(self.wind_strength, def.wind_strength).clamp(0.0, 3.0);
         self.substeps = self.substeps.clamp(1, 6);
-        self.constraint_iterations = self.constraint_iterations.clamp(1, 12);
+        self.constraint_iterations = self.constraint_iterations.clamp(1, 24);
         self
     }
 }
@@ -379,6 +429,9 @@ pub struct VortexField {
     /// Optional owning player/caster unit ID so caster-centered vortices follow the caster.
     #[serde(default)]
     pub owner_unit: Option<u32>,
+    /// Optional originating D2 skill ID (`151` Whirlwind, `250` Hurricane, etc.) for sustained refresh.
+    #[serde(default)]
+    pub skill_id: Option<u32>,
 }
 
 impl VortexField {
@@ -652,6 +705,8 @@ pub struct SkeletonRagdoll {
     server_anchor: Vec3,
     bones: Vec<VerletBone>,
     constraints: Vec<DistanceConstraint>,
+    /// Indices of primary parent-child bone constraints (`stiffness >= 0.9`) ordered parent-before-child.
+    primary_order: Vec<usize>,
     rigid_fallback: Option<RigidTumbleState>,
     sleeping: bool,
     airborne: bool,
@@ -813,6 +868,22 @@ impl SkeletonRagdoll {
                 }
             }
         }
+        // Order primary parent-child constraints topologically (root -> limbs) by bone depth so
+        // hierarchical length clamping always anchors ancestors before descendants.
+        let mut bone_depth = vec![0u32; n];
+        for i in 0..n {
+            let mut d = 0u32;
+            let mut cur = bones[i].parent;
+            let mut guard = 0usize;
+            while cur >= 0 && (cur as usize) < n && guard < n {
+                d += 1;
+                cur = bones[cur as usize].parent;
+                guard += 1;
+            }
+            bone_depth[i] = d;
+        }
+        let mut primary_order: Vec<usize> = (0..constraints.len()).collect();
+        primary_order.sort_by_key(|&idx| (bone_depth[constraints[idx].a], bone_depth[constraints[idx].b], idx));
         // Soft structural bracing between children of core torso/pelvis bones so torsos hold volume.
         for (pi, kids) in children.iter().enumerate() {
             let sim_kids: Vec<usize> = kids
@@ -896,10 +967,11 @@ impl SkeletonRagdoll {
 
         let airborne = speed > 2.5 || lift > 1.5;
 
-        Self {
+        let mut ragdoll = Self {
             server_anchor,
             bones,
             constraints,
+            primary_order,
             rigid_fallback,
             sleeping: false,
             airborne,
@@ -909,7 +981,11 @@ impl SkeletonRagdoll {
             age_s: 0.0,
             last_seen_frame: 0,
             bound_radius,
+        };
+        if ragdoll.rigid_fallback.is_none() {
+            ragdoll.clamp_connected_bone_velocities();
         }
+        ragdoll
     }
 
     /// Returns `true` if this ragdoll uses the few-bone rigid-tumble fallback.
@@ -958,6 +1034,7 @@ impl SkeletonRagdoll {
                 let kick = Vec3::Y * lift + swirl;
                 b.prev -= kick * dt;
             }
+            self.clamp_connected_bone_velocities();
         }
     }
 
@@ -1020,14 +1097,206 @@ impl SkeletonRagdoll {
             return 0.0;
         }
         let mut max_err = 0.0f32;
-        for c in &self.constraints {
-            if c.stiffness < 0.9 {
-                continue;
-            }
+        for &idx in &self.primary_order {
+            let c = &self.constraints[idx];
             let d = self.bones[c.a].pos.distance(self.bones[c.b].pos);
             max_err = max_err.max((d - c.rest_len).abs());
         }
         max_err
+    }
+
+    /// Returns maximum relative strain (`|length - rest_len| / rest_len`) across all primary bones.
+    pub fn max_bone_strain_ratio(&self) -> f32 {
+        if self.rigid_fallback.is_some() {
+            return 0.0;
+        }
+        let mut max_strain = 0.0f32;
+        for &idx in &self.primary_order {
+            let c = &self.constraints[idx];
+            if c.rest_len <= 1e-5 {
+                continue;
+            }
+            let d = self.bones[c.a].pos.distance(self.bones[c.b].pos);
+            max_strain = max_strain.max((d - c.rest_len).abs() / c.rest_len);
+        }
+        max_strain
+    }
+
+    /// Clamps relative Verlet step velocities across every primary connected bone pair while
+    /// conserving linear momentum, preventing extreme impulses or contact bounces from injecting
+    /// divergent per-bone velocities that transiently stretch limbs.
+    fn clamp_connected_bone_velocities(&mut self) {
+        if self.rigid_fallback.is_some() || self.primary_order.is_empty() {
+            return;
+        }
+        const MAX_AXIAL_STRAIN_PER_STEP: f32 = 0.025;
+        const MAX_SHEAR_STRAIN_PER_STEP: f32 = 0.22;
+
+        for _pass in 0..3 {
+            for &idx in &self.primary_order {
+                let c = &self.constraints[idx];
+                let pa = self.bones[c.a].pos;
+                let pb = self.bones[c.b].pos;
+                let wa = self.bones[c.a].inv_mass;
+                let wb = self.bones[c.b].inv_mass;
+                let w_sum = wa + wb;
+                if w_sum <= 0.0 || c.rest_len <= 1e-5 {
+                    continue;
+                }
+                let va = pa - self.bones[c.a].prev;
+                let vb = pb - self.bones[c.b].prev;
+                let rel_v = vb - va;
+                if !rel_v.is_finite() {
+                    continue;
+                }
+                let delta = pb - pa;
+                let dir = delta.normalize_or_zero();
+                let mut clamped_rel = if dir.length_squared() > 0.5 {
+                    let v_axial = rel_v.dot(dir);
+                    let max_axial = c.rest_len * MAX_AXIAL_STRAIN_PER_STEP;
+                    let clamped_axial = v_axial.clamp(-max_axial, max_axial);
+                    let v_perp = rel_v - dir * v_axial;
+                    let max_perp = c.rest_len * MAX_SHEAR_STRAIN_PER_STEP;
+                    let perp_len = v_perp.length();
+                    let clamped_perp = if perp_len > max_perp && perp_len.is_finite() {
+                        v_perp * (max_perp / perp_len)
+                    } else {
+                        v_perp
+                    };
+                    dir * clamped_axial + clamped_perp
+                } else {
+                    let max_total = c.rest_len * MAX_SHEAR_STRAIN_PER_STEP;
+                    let len = rel_v.length();
+                    if len > max_total && len.is_finite() {
+                        rel_v * (max_total / len)
+                    } else {
+                        rel_v
+                    }
+                };
+                if !clamped_rel.is_finite() {
+                    clamped_rel = Vec3::ZERO;
+                }
+                let excess = rel_v - clamped_rel;
+                if excess.length_squared() <= 1e-10 {
+                    continue;
+                }
+                // Shift `va` and `vb` toward their momentum-preserving pair velocity.
+                let va_new = va + excess * (wa / w_sum);
+                let vb_new = vb - excess * (wb / w_sum);
+                self.bones[c.a].prev = pa - va_new;
+                self.bones[c.b].prev = pb - vb_new;
+            }
+        }
+    }
+
+    /// Final primary-only Gauss-Seidel polish plus strict floor-aware parent-to-child bone-length
+    /// clamp so connected bones never visibly over-stretch even under extreme impulses.
+    fn enforce_hard_bone_lengths(&mut self, terrain: &dyn TerrainQuery) {
+        if self.rigid_fallback.is_some() || self.primary_order.is_empty() {
+            return;
+        }
+        // Pass 1: stiff primary-only mass-weighted projection without soft sibling interference.
+        for _ in 0..4 {
+            for &idx in &self.primary_order {
+                let c = &self.constraints[idx];
+                let pa = self.bones[c.a].pos;
+                let pb = self.bones[c.b].pos;
+                let delta = pb - pa;
+                let len = delta.length();
+                if !len.is_finite() || len < 1e-6 {
+                    continue;
+                }
+                let wa = self.bones[c.a].inv_mass;
+                let wb = self.bones[c.b].inv_mass;
+                let w_sum = wa + wb;
+                if w_sum <= 0.0 {
+                    continue;
+                }
+                let corr = delta * (((len - c.rest_len) / len) / w_sum);
+                self.bones[c.a].pos += corr * wa;
+                self.bones[c.b].pos -= corr * wb;
+            }
+            for bone in &mut self.bones {
+                if !bone.simulated {
+                    continue;
+                }
+                let floor_y = terrain.ground_y(bone.pos.x, bone.pos.z) + bone.radius;
+                if bone.pos.y < floor_y {
+                    let dy = floor_y - bone.pos.y;
+                    bone.pos.y = floor_y;
+                    bone.prev.y += dy;
+                }
+            }
+        }
+
+        // Pass 2: exact hierarchical bone-length clamp in parent-before-child order, preserving
+        // ground clearance and wall walkability simultaneously.
+        const MIN_LEN_RATIO: f32 = 0.99;
+        const MAX_LEN_RATIO: f32 = 1.01;
+        for &idx in &self.primary_order {
+            let c = &self.constraints[idx];
+            let pa = self.bones[c.a].pos;
+            let pb = self.bones[c.b].pos;
+            let delta = pb - pa;
+            let len = delta.length();
+            let min_len = c.rest_len * MIN_LEN_RATIO;
+            let max_len = c.rest_len * MAX_LEN_RATIO;
+            if len.is_finite() && len >= min_len && len <= max_len {
+                continue;
+            }
+            let dir = if len.is_finite() && len > 1e-6 {
+                delta / len
+            } else {
+                let fb = self.bones[c.b].init_dir;
+                if fb.length_squared() > 0.5 && fb.is_finite() {
+                    fb.normalize()
+                } else {
+                    Vec3::Y
+                }
+            };
+            let target_len = if len.is_finite() {
+                len.clamp(min_len, max_len)
+            } else {
+                c.rest_len
+            };
+            let mut new_pb = pa + dir * target_len;
+            let floor_y = terrain.ground_y(new_pb.x, new_pb.z) + self.bones[c.b].radius;
+            if new_pb.y < floor_y {
+                let vy = floor_y - pa.y;
+                if vy.abs() <= target_len {
+                    let horiz_len = (target_len * target_len - vy * vy).max(0.0).sqrt();
+                    let hdir = safe_normalize_xz(delta, Vec3::X);
+                    new_pb = Vec3::new(pa.x + hdir.x * horiz_len, floor_y, pa.z + hdir.z * horiz_len);
+                } else {
+                    new_pb.y = floor_y;
+                }
+            }
+            // Avoid pushing a walkable child across an unwalkable wall; pull parent instead if safe.
+            if !terrain.is_walkable(new_pb.x, new_pb.z) && terrain.is_walkable(pb.x, pb.z) {
+                let mut new_pa = pb - dir * target_len;
+                let pa_floor = terrain.ground_y(new_pa.x, new_pa.z) + self.bones[c.a].radius;
+                if new_pa.y < pa_floor {
+                    let vy = pa_floor - pb.y;
+                    if vy.abs() <= target_len {
+                        let horiz_len = (target_len * target_len - vy * vy).max(0.0).sqrt();
+                        let hdir = safe_normalize_xz(-delta, Vec3::X);
+                        new_pa = Vec3::new(pb.x + hdir.x * horiz_len, pa_floor, pb.z + hdir.z * horiz_len);
+                    } else {
+                        new_pa.y = pa_floor;
+                    }
+                }
+                if terrain.is_walkable(new_pa.x, new_pa.z) {
+                    let shift = new_pa - pa;
+                    self.bones[c.a].pos = new_pa;
+                    self.bones[c.a].prev += shift;
+                    continue;
+                }
+            }
+            let shift = new_pb - pb;
+            self.bones[c.b].pos = new_pb;
+            // Carry `prev` with the hard clamp so positional projection never injects rebound velocity.
+            self.bones[c.b].prev += shift;
+        }
     }
 
     /// Wakes the ragdoll immediately and applies an instant velocity/spin kick.
@@ -1070,10 +1339,16 @@ impl SkeletonRagdoll {
             radial_dir
         };
 
-        let dv = (push_dir * (event.strength * falloff) + Vec3::Y * (event.upward_lift * falloff))
+        let mut dv = (push_dir * (event.strength * falloff) + Vec3::Y * (event.upward_lift * falloff))
             * impulse_scale;
+        let dv_len = dv.length();
+        const MAX_IMPULSE_DV: f32 = 52.0;
+        if dv_len > MAX_IMPULSE_DV && dv_len.is_finite() {
+            dv *= MAX_IMPULSE_DV / dv_len;
+        }
         let spin_axis = Vec3::Y.cross(push_dir).normalize_or_zero();
-        let spin = spin_axis * (event.torque * falloff * impulse_scale * 0.45);
+        let spin_mag = (event.torque * falloff * impulse_scale * 0.45).clamp(-14.0, 14.0);
+        let spin = spin_axis * spin_mag;
 
         if let Some(rigid) = &mut self.rigid_fallback {
             rigid.vel += dv;
@@ -1082,7 +1357,7 @@ impl SkeletonRagdoll {
             return;
         }
 
-        let dt = nominal_dt.clamp(1.0 / 240.0, 1.0 / 30.0);
+        let dt = nominal_dt.clamp(1.0 / 360.0, 1.0 / 30.0);
         for bone in &mut self.bones {
             if !bone.simulated {
                 continue;
@@ -1092,6 +1367,7 @@ impl SkeletonRagdoll {
             // Shifting `prev` backward injects exact instantaneous velocity in Verlet form.
             bone.prev -= bone_dv * dt;
         }
+        self.clamp_connected_bone_velocities();
     }
 
     /// Advances the ragdoll by `dt` seconds against terrain, active vortices, and hero footstep push.
@@ -1217,6 +1493,10 @@ impl SkeletonRagdoll {
                 }
             }
 
+            // 2a. Final primary bone-length polish and exact hierarchical clamp so limbs never
+            //     visibly over-stretch after terrain/wall projection or high-intensity blasts.
+            self.enforce_hard_bone_lengths(terrain);
+
             // 2b. Apply floor friction/bounce and wall ricochet once per substep using pre-projection velocity.
             for (idx, bone) in self.bones.iter_mut().enumerate() {
                 if !bone.simulated {
@@ -1231,6 +1511,7 @@ impl SkeletonRagdoll {
                     config,
                 );
             }
+            self.clamp_connected_bone_velocities();
 
             // 3. Clamp maximum horizontal drift from the server-authoritative corpse tile
             //    uniformly across all bones so bone lengths stay exact.
@@ -1313,6 +1594,7 @@ impl SkeletonRagdoll {
                 let inv_sub_dt = 1.0 / sub_dt.max(1e-4);
                 let mut max_h_speed = 0.0f32;
                 let mut max_v_speed = 0.0f32;
+                let mut touched_floor = false;
                 for bone in &mut self.bones {
                     let vx = (bone.pos.x - bone.prev.x) * h_damp;
                     let vy = (bone.pos.y - bone.prev.y) * h_damp;
@@ -1329,7 +1611,11 @@ impl SkeletonRagdoll {
                     if bone.pos.y < floor_y {
                         bone.pos.y = floor_y;
                         bone.prev.y = floor_y;
+                        touched_floor = true;
                     }
+                }
+                if touched_floor {
+                    self.enforce_hard_bone_lengths(terrain);
                 }
                 let post_clear = (min_clear + step_y).max(0.0);
                 settled_h = max_h_speed < 0.8 && max_v_speed < 1.2 && post_clear <= 0.12;
@@ -2443,6 +2729,43 @@ pub fn skill_physics_spec(skill_id: u32) -> Option<SkillPhysicsSpec> {
     }
 }
 
+/// Barbarian Leap / Leap Attack horizontal flight velocity in HD units/s
+/// (matches `2304 / 4096 * 25 Hz * 2.0 HD/subtile = 28.125`).
+pub const LEAP_PATH_VELOCITY_HD_S: f32 = 2304.0 / 4096.0 * 25.0 * 2.0;
+
+/// Keepalive refresh window for sustained caster-anchored vortices (Hurricane / Whirlwind).
+const SUSTAINED_VORTEX_KEEPALIVE_S: f32 = 0.5;
+
+/// Default action-frame or fallback touchdown delay in seconds for skills whose visual detonation
+/// or stomp impact happens after cast start.
+///
+/// - Corpse Explosion (`74`): Necromancer `SC` base action frame (`8 / 25 Hz = 0.32 s`).
+/// - Leap (`132`) & Leap Attack (`143`): fallback touchdown delay (`0.52 s` = `0.20 s` takeoff
+///   windup + `0.32 s` minimum air time) when live distance or landing callback is absent.
+pub fn default_skill_impact_delay_s(skill_id: u32) -> f32 {
+    match skill_id {
+        74 => 0.32,
+        132 | 143 => 0.52,
+        _ => 0.0,
+    }
+}
+
+/// Computes the expected Leap / Leap Attack touchdown time in seconds from takeoff windup
+/// (`0.20 s`) plus distance-scaled flight time (`>= 8 / 25 s = 0.32 s`).
+pub fn leap_flight_land_delay_s(caster_pos: [f32; 3], target_pos: [f32; 3]) -> f32 {
+    const WINDUP_S: f32 = 0.20;
+    const MIN_AIR_S: f32 = 8.0 / 25.0;
+    let dx = target_pos[0] - caster_pos[0];
+    let dz = target_pos[2] - caster_pos[2];
+    let dist = dx.hypot(dz);
+    let flight = if dist.is_finite() {
+        (dist / LEAP_PATH_VELOCITY_HD_S).max(MIN_AIR_S)
+    } else {
+        MIN_AIR_S
+    };
+    (WINDUP_S + flight).clamp(WINDUP_S + MIN_AIR_S, 2.0)
+}
+
 // ---------------------------------------------------------------------------
 // PhysicsWorld — Unified Presentation Physics State & Force-Field Bus
 // ---------------------------------------------------------------------------
@@ -2452,6 +2775,16 @@ struct RecentHitMemory {
     direction: Vec3,
     strength: f32,
     expires_at_s: f32,
+}
+
+/// Delayed blast impulse scheduled to fire at a skill's action frame or fallback touchdown time.
+#[derive(Clone, Debug)]
+struct ScheduledImpulse {
+    remaining_s: f32,
+    /// Optional `(caster_unit, skill_id)` tag so an exact landing callback can trigger and
+    /// cancel the pending fallback timer without double-firing.
+    tag: Option<(u32, u32)>,
+    event: ImpulseEvent,
 }
 
 /// Unified client presentation physics world managing monster ragdolls, living hit-lean recoils,
@@ -2466,7 +2799,9 @@ pub struct PhysicsWorld {
     recent_hits: HashMap<u64, RecentHitMemory>,
     props: HashMap<u64, PropBody>,
     impulses: Vec<ImpulseEvent>,
+    scheduled_impulses: Vec<ScheduledImpulse>,
     vortices: Vec<VortexField>,
+    active_sustained_vortices: HashSet<(u32, u32)>,
     caster_positions: HashMap<u32, Vec3>,
     peer_cast_serials: HashMap<u32, u32>,
     hero_pos: Option<Vec3>,
@@ -2493,7 +2828,9 @@ impl PhysicsWorld {
             recent_hits: HashMap::new(),
             props: HashMap::new(),
             impulses: Vec::new(),
+            scheduled_impulses: Vec::new(),
             vortices: Vec::new(),
+            active_sustained_vortices: HashSet::new(),
             caster_positions: HashMap::new(),
             peer_cast_serials: HashMap::new(),
             hero_pos: None,
@@ -2517,7 +2854,9 @@ impl PhysicsWorld {
         self.recent_hits.clear();
         self.props.clear();
         self.impulses.clear();
+        self.scheduled_impulses.clear();
         self.vortices.clear();
+        self.active_sustained_vortices.clear();
         self.caster_positions.clear();
         self.peer_cast_serials.clear();
         self.hero_pos = None;
@@ -2533,7 +2872,7 @@ impl PhysicsWorld {
             sleeping_ragdolls,
             active_recoils: self.recoils.values().filter(|r| r.is_active()).count(),
             active_vortices: self.vortices.len(),
-            queued_impulses: self.impulses.len(),
+            queued_impulses: self.impulses.len() + self.scheduled_impulses.len(),
             tracked_props: self.props.len(),
         }
     }
@@ -2571,8 +2910,12 @@ impl PhysicsWorld {
         }
         if field.id == 0 {
             if let Some(owner) = field.owner_unit {
-                // Refresh an existing vortex owned by the same caster if one is active.
-                if let Some(existing) = self.vortices.iter_mut().find(|v| v.owner_unit == Some(owner)) {
+                // Refresh an existing vortex owned by the same caster and skill if one is active.
+                if let Some(existing) = self
+                    .vortices
+                    .iter_mut()
+                    .find(|v| v.owner_unit == Some(owner) && v.skill_id == field.skill_id)
+                {
                     existing.origin = field.origin;
                     existing.velocity = field.velocity;
                     existing.radius = field.radius;
@@ -2594,13 +2937,27 @@ impl PhysicsWorld {
         id
     }
 
-    /// Emits radial blast or tangential vortex force fields for a cast skill.
+    /// Emits radial blast or tangential vortex force fields for a cast skill using its default
+    /// action-frame or touchdown delay (`Corpse Explosion 74`, `Leap 132`, `Leap Attack 143`).
     pub fn emit_skill_cast(
         &mut self,
         skill_id: u32,
         caster_pos: [f32; 3],
         target_pos: [f32; 3],
         caster_unit: Option<u32>,
+    ) {
+        self.emit_skill_cast_with_delay(skill_id, caster_pos, target_pos, caster_unit, None);
+    }
+
+    /// Emits radial blast or tangential vortex force fields for a cast skill with an optional
+    /// explicit impact delay override in seconds.
+    pub fn emit_skill_cast_with_delay(
+        &mut self,
+        skill_id: u32,
+        caster_pos: [f32; 3],
+        target_pos: [f32; 3],
+        caster_unit: Option<u32>,
+        delay_override_s: Option<f32>,
     ) {
         let caster = Vec3::from(caster_pos);
         let target = Vec3::from(target_pos);
@@ -2612,6 +2969,16 @@ impl PhysicsWorld {
         let Some(spec) = skill_physics_spec(skill_id) else {
             return;
         };
+        let delay_s = delay_override_s
+            .filter(|d| d.is_finite() && *d >= 0.0)
+            .unwrap_or_else(|| {
+                if matches!(skill_id, 132 | 143) {
+                    leap_flight_land_delay_s(caster_pos, target_pos)
+                } else {
+                    default_skill_impact_delay_s(skill_id)
+                }
+            });
+
         match spec {
             SkillPhysicsSpec::RadialBlast {
                 radius,
@@ -2620,7 +2987,23 @@ impl PhysicsWorld {
                 at_caster,
             } => {
                 let origin = if at_caster { caster_pos } else { target_pos };
-                self.push_impulse(ImpulseEvent::radial(origin, radius, strength, upward_lift));
+                let event = ImpulseEvent::radial(origin, radius, strength, upward_lift);
+                if delay_s > 0.0 {
+                    // Replace any stale leap fallback for the same caster if a new leap begins.
+                    if matches!(skill_id, 132 | 143)
+                        && let Some(uid) = caster_unit
+                    {
+                        self.scheduled_impulses
+                            .retain(|s| !matches!(s.tag, Some((u, sk)) if u == uid && matches!(sk, 132 | 143)));
+                    }
+                    self.scheduled_impulses.push(ScheduledImpulse {
+                        remaining_s: delay_s,
+                        tag: caster_unit.map(|u| (u, skill_id)),
+                        event,
+                    });
+                } else {
+                    self.push_impulse(event);
+                }
             }
             SkillPhysicsSpec::DirectionalBlast {
                 radius,
@@ -2628,13 +3011,22 @@ impl PhysicsWorld {
                 upward_lift,
             } => {
                 let dir = safe_normalize_xz(target - caster, Vec3::X);
-                self.push_impulse(ImpulseEvent::directional(
+                let event = ImpulseEvent::directional(
                     target_pos,
                     dir.to_array(),
                     radius,
                     strength,
                     upward_lift,
-                ));
+                );
+                if delay_s > 0.0 {
+                    self.scheduled_impulses.push(ScheduledImpulse {
+                        remaining_s: delay_s,
+                        tag: caster_unit.map(|u| (u, skill_id)),
+                        event,
+                    });
+                } else {
+                    self.push_impulse(event);
+                }
             }
             SkillPhysicsSpec::Vortex {
                 radius,
@@ -2660,9 +3052,133 @@ impl PhysicsWorld {
                     upward_lift,
                     remaining_s: duration_s,
                     owner_unit: if travel_speed == 0.0 { caster_unit } else { None },
+                    skill_id: Some(skill_id),
                 });
             }
         }
+    }
+
+    /// Triggers a Leap (`132`) or Leap Attack (`143`) touchdown stomp radial blast at `landing_pos`
+    /// and cancels any pending scheduled fallback timer for the same caster so it never double-fires.
+    pub fn trigger_leap_landing(
+        &mut self,
+        skill_id: u32,
+        landing_pos: [f32; 3],
+        caster_unit: Option<u32>,
+    ) {
+        if !matches!(skill_id, 132 | 143) {
+            return;
+        }
+        if let Some(uid) = caster_unit {
+            self.scheduled_impulses
+                .retain(|s| !matches!(s.tag, Some((u, sk)) if u == uid && matches!(sk, 132 | 143)));
+        }
+        let Some(SkillPhysicsSpec::RadialBlast {
+            radius,
+            strength,
+            upward_lift,
+            ..
+        }) = skill_physics_spec(skill_id)
+        else {
+            return;
+        };
+        self.push_impulse(ImpulseEvent::radial(landing_pos, radius, strength, upward_lift));
+    }
+
+    /// Refreshes or spawns a sustained caster-anchored vortex for `(owner_unit, skill_id)` at `origin`.
+    fn refresh_sustained_vortex(&mut self, owner_unit: u32, skill_id: u32, origin: [f32; 3]) {
+        if !origin.iter().all(|v| v.is_finite()) {
+            return;
+        }
+        if let Some(existing) = self
+            .vortices
+            .iter_mut()
+            .find(|v| v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id))
+        {
+            existing.origin = origin;
+            existing.remaining_s = existing.remaining_s.max(SUSTAINED_VORTEX_KEEPALIVE_S);
+            return;
+        }
+        let Some(SkillPhysicsSpec::Vortex {
+            radius,
+            swirl_strength,
+            inward_pull,
+            upward_lift,
+            travel_speed,
+            ..
+        }) = skill_physics_spec(skill_id)
+        else {
+            return;
+        };
+        if travel_speed != 0.0 {
+            return;
+        }
+        self.push_vortex(VortexField {
+            id: 0,
+            origin,
+            velocity: [0.0, 0.0, 0.0],
+            radius,
+            swirl_strength,
+            inward_pull,
+            upward_lift,
+            remaining_s: SUSTAINED_VORTEX_KEEPALIVE_S,
+            owner_unit: Some(owner_unit),
+            skill_id: Some(skill_id),
+        });
+    }
+
+    /// Synchronizes the full set of currently active sustained caster-anchored vortices for this
+    /// frame (e.g. Hurricane state `144` -> skill `250`, Whirlwind state `174` / active channel
+    /// -> skill `151`).
+    ///
+    /// - Entries present in `active` are spawned or refreshed indefinitely while the state persists.
+    /// - Any `(owner_unit, skill_id)` previously observed active that disappears from `active` is
+    ///   cleared immediately so swirl forces stop the moment the buff or channel ends.
+    /// - Cast-spawned vortices whose state has not yet arrived over the wire are left untouched.
+    pub fn sync_active_sustained_vortices(&mut self, active: &[(u32, u32, [f32; 3])]) {
+        let mut next_active = HashSet::with_capacity(active.len());
+        for &(owner_unit, skill_id, origin) in active {
+            next_active.insert((owner_unit, skill_id));
+            self.refresh_sustained_vortex(owner_unit, skill_id, origin);
+        }
+        for &(owner_unit, skill_id) in &self.active_sustained_vortices {
+            if !next_active.contains(&(owner_unit, skill_id)) {
+                self.vortices
+                    .retain(|v| !(v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id)));
+            }
+        }
+        self.active_sustained_vortices = next_active;
+    }
+
+    /// Synchronizes a single sustained caster-anchored vortex `(owner_unit, skill_id)` at `origin`.
+    pub fn sync_sustained_vortex(
+        &mut self,
+        owner_unit: u32,
+        skill_id: u32,
+        origin: [f32; 3],
+        active: bool,
+    ) {
+        if active {
+            self.active_sustained_vortices.insert((owner_unit, skill_id));
+            self.refresh_sustained_vortex(owner_unit, skill_id, origin);
+        } else if self.active_sustained_vortices.remove(&(owner_unit, skill_id)) {
+            self.vortices
+                .retain(|v| !(v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id)));
+        }
+    }
+
+    /// Immediately removes any caster-anchored vortex matching `(owner_unit, skill_id)`.
+    pub fn clear_sustained_vortex(&mut self, owner_unit: u32, skill_id: u32) {
+        self.active_sustained_vortices.remove(&(owner_unit, skill_id));
+        self.vortices
+            .retain(|v| !(v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id)));
+    }
+
+    /// Returns `true` when an active vortex owned by `owner_unit` for `skill_id` is present.
+    pub fn has_active_vortex(&self, owner_unit: u32, skill_id: u32) -> bool {
+        self.vortices
+            .iter()
+            .any(|v| v.owner_unit == Some(owner_unit) && v.skill_id == Some(skill_id) && v.remaining_s > 0.0)
     }
 
     /// Deduplicated peer cast emitter (fires once per `(caster_unit, serial)`).
@@ -2782,6 +3298,23 @@ impl PhysicsWorld {
         let dt = dt.min(0.05);
         self.time_s += dt;
         self.frame_index = self.frame_index.wrapping_add(1);
+
+        // Fire scheduled action-frame or fallback landing impulses whose countdown reached zero.
+        if !self.scheduled_impulses.is_empty() {
+            let mut due = Vec::new();
+            let mut idx = 0;
+            while idx < self.scheduled_impulses.len() {
+                self.scheduled_impulses[idx].remaining_s -= dt;
+                if self.scheduled_impulses[idx].remaining_s <= 0.0 {
+                    due.push(self.scheduled_impulses.swap_remove(idx).event);
+                } else {
+                    idx += 1;
+                }
+            }
+            for event in due {
+                self.push_impulse(event);
+            }
+        }
 
         // Advance lingering impulses and apply them to bodies (do not let an older
         // lingering blast wave cancel an authoritative server landing convergence).
@@ -3258,7 +3791,8 @@ mod tests {
         );
         let settled_pos = world.ragdoll(42).unwrap().center_of_mass();
 
-        // Fire a Corpse Explosion radial blast right beside the sleeping corpse!
+        // Fire a Corpse Explosion radial blast right beside the sleeping corpse; it must wait for
+        // the Necromancer cast action frame (0.32 s) before waking and launching the corpse.
         world.emit_skill_cast(
             74,
             [settled_pos.x - 1.5, 0.0, settled_pos.z],
@@ -3266,8 +3800,15 @@ mod tests {
             Some(1),
         );
         assert!(
+            world.ragdoll(42).unwrap().is_sleeping(),
+            "Corpse Explosion must wait for its cast action frame before waking corpse"
+        );
+        for _ in 0..21 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(
             !world.ragdoll(42).unwrap().is_sleeping(),
-            "radial blast must wake sleeping ragdoll corpse"
+            "radial blast must wake sleeping ragdoll corpse at detonation"
         );
         for _ in 0..40 {
             world.step(1.0 / 60.0, &terrain);
@@ -3434,6 +3975,299 @@ mod tests {
             "corpse COM should converge onto authoritative landing ({landing_x}, {landing_z}), got ({}, {})",
             landed_com.x,
             landed_com.z
+        );
+    }
+
+    /// Builds a 14-bone humanoid skeleton with full 3-segment legs (`pelvis -> thigh -> shin -> foot`)
+    /// matching D2R bipedal monster chains for strict high-impulse limb stretch testing.
+    fn make_articulated_rogue_skeleton() -> (Skeleton, Pose) {
+        let spec = [
+            ("root", -1, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ("pelvis", 0, [0.0, 1.9, 0.0], [0.0, 1.9, 0.0]),
+            ("spine", 1, [0.0, 0.7, 0.0], [0.0, 2.6, 0.0]),
+            ("chest", 2, [0.0, 0.7, 0.0], [0.0, 3.3, 0.0]),
+            ("head", 3, [0.0, 0.65, 0.0], [0.0, 3.95, 0.0]),
+            ("left_upperarm", 3, [-0.55, -0.1, 0.0], [-0.55, 3.2, 0.0]),
+            ("left_hand", 5, [-0.65, -0.5, 0.0], [-1.2, 2.7, 0.0]),
+            ("right_upperarm", 3, [0.55, -0.1, 0.0], [0.55, 3.2, 0.0]),
+            ("right_hand", 7, [0.65, -0.5, 0.0], [1.2, 2.7, 0.0]),
+            ("left_thigh", 1, [-0.35, -0.75, 0.0], [-0.35, 1.15, 0.0]),
+            ("left_shin", 9, [-0.05, -0.75, 0.0], [-0.4, 0.4, 0.0]),
+            ("left_foot", 10, [0.0, -0.35, 0.2], [-0.4, 0.05, 0.2]),
+            ("right_thigh", 1, [0.35, -0.75, 0.0], [0.35, 1.15, 0.0]),
+            ("right_shin", 12, [0.05, -0.75, 0.0], [0.4, 0.4, 0.0]),
+            ("right_foot", 13, [0.0, -0.35, 0.2], [0.4, 0.05, 0.2]),
+        ];
+        let bones: Vec<Bone> = spec
+            .iter()
+            .map(|&(name, parent, lt, wp)| make_bone(name, parent, lt, wp))
+            .collect();
+        let parents: Vec<i32> = bones.iter().map(|b| b.parent).collect();
+        let inverses: Vec<Matrix> = bones.iter().map(|b| b.inverse).collect();
+        let locals: Vec<Matrix> = bones
+            .iter()
+            .map(|b| d2r_animation::compose(&b.local).unwrap())
+            .collect();
+        let pose = d2r_animation::build_pose(&parents, &inverses, &locals).unwrap();
+        let skel = Skeleton {
+            name: "test_articulated_rogue".to_owned(),
+            bones,
+        };
+        (skel, pose)
+    }
+
+    #[test]
+    fn corpse_explosion_detonates_at_action_frame_not_cast_start() {
+        let (skel, rest_pose) = make_humanoid_skeleton();
+        let anchor = [0.0, 0.0, 0.0];
+        let actor_world = translated_world(anchor);
+        let terrain = FlatTerrain { floor_y: 0.0 };
+
+        let mut world = PhysicsWorld::default();
+        let _ = world.sample_death_ragdoll(7, &skel, &rest_pose, &actor_world, anchor, 0.0);
+        for _ in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(world.ragdoll(7).unwrap().is_sleeping());
+        let pre_pos = world.ragdoll(7).unwrap().center_of_mass();
+
+        // Default Corpse Explosion (74) delays 0.32 s (Necromancer SC frame 8 / 25 Hz).
+        world.emit_skill_cast(
+            74,
+            [pre_pos.x - 4.0, 0.0, pre_pos.z],
+            [pre_pos.x - 1.0, 0.0, pre_pos.z],
+            Some(1),
+        );
+        assert_eq!(world.stats().queued_impulses, 1);
+
+        // During the first 0.25 s (15 frames at 60 Hz), the corpse must remain untouched.
+        for _ in 0..15 {
+            world.step(1.0 / 60.0, &terrain);
+            assert!(
+                world.ragdoll(7).unwrap().is_sleeping(),
+                "Corpse Explosion must not detonate during cast windup"
+            );
+        }
+
+        // Cross the 0.32 s action frame (total 21 frames = 0.35 s): blast detonates & launches corpse.
+        for _ in 0..6 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(
+            !world.ragdoll(7).unwrap().is_sleeping(),
+            "Corpse Explosion must detonate at the 0.32 s action frame"
+        );
+        assert!(world.is_corpse_airborne(7));
+        assert_eq!(world.stats().queued_impulses, 0);
+
+        // Settle again and verify an FCR-scaled override (0.24 s = 6 / 25 Hz) detonates at 0.24 s.
+        for _ in 0..260 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(world.ragdoll(7).unwrap().is_sleeping());
+        let pre_fcr = world.ragdoll(7).unwrap().center_of_mass();
+        world.emit_skill_cast_with_delay(
+            74,
+            [pre_fcr.x - 4.0, 0.0, pre_fcr.z],
+            [pre_fcr.x - 1.0, 0.0, pre_fcr.z],
+            Some(1),
+            Some(0.24),
+        );
+        for _ in 0..12 {
+            world.step(1.0 / 60.0, &terrain);
+            assert!(world.ragdoll(7).unwrap().is_sleeping(), "FCR CE must wait until 0.24 s");
+        }
+        for _ in 0..4 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(
+            !world.ragdoll(7).unwrap().is_sleeping(),
+            "FCR CE must detonate right after 0.24 s"
+        );
+    }
+
+    #[test]
+    fn leap_and_leap_attack_stomp_fires_at_touchdown_with_fallback() {
+        let (skel, rest_pose) = make_humanoid_skeleton();
+        let anchor = [12.0, 0.0, 0.0];
+        let actor_world = translated_world(anchor);
+        let terrain = FlatTerrain { floor_y: 0.0 };
+
+        let mut world = PhysicsWorld::default();
+        let _ = world.sample_death_ragdoll(11, &skel, &rest_pose, &actor_world, anchor, 0.0);
+        for _ in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(world.ragdoll(11).unwrap().is_sleeping());
+        let corpse_pos = world.ragdoll(11).unwrap().center_of_mass();
+
+        // 1. Leap (132) armed with a fallback timer; must NOT fire at takeoff or mid-flight!
+        world.emit_skill_cast_with_delay(
+            132,
+            [0.0, 0.0, 0.0],
+            [corpse_pos.x - 1.0, 0.0, corpse_pos.z],
+            Some(5),
+            Some(0.70),
+        );
+        assert!(world.ragdoll(11).unwrap().is_sleeping(), "Leap must not fire at takeoff");
+        for _ in 0..24 {
+            world.step(1.0 / 60.0, &terrain);
+            assert!(world.ragdoll(11).unwrap().is_sleeping(), "Leap must not fire mid-flight");
+        }
+
+        // Exact touchdown callback triggers the stomp immediately at landing coordinates and
+        // cancels the pending fallback timer so it cannot double-fire later.
+        world.trigger_leap_landing(132, [corpse_pos.x - 1.0, 0.0, corpse_pos.z], Some(5));
+        assert!(
+            !world.ragdoll(11).unwrap().is_sleeping(),
+            "Leap touchdown callback must wake corpse immediately at landing"
+        );
+        assert_eq!(
+            world.stats().queued_impulses,
+            0,
+            "Leap touchdown callback must cancel the pending fallback timer"
+        );
+
+        // 2. Leap Attack (143) without a landing callback: scheduled fallback must fire cleanly
+        //    at flight touchdown (~0.52 s minimum for short hop, scaling with distance).
+        for _ in 0..260 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(world.ragdoll(11).unwrap().is_sleeping());
+        let settled2 = world.ragdoll(11).unwrap().center_of_mass();
+        world.emit_skill_cast(
+            143,
+            [settled2.x - 6.0, 0.0, settled2.z],
+            [settled2.x - 1.0, 0.0, settled2.z],
+            Some(5),
+        );
+        // Must stay quiet for at least 0.45 s (27 frames).
+        for _ in 0..27 {
+            world.step(1.0 / 60.0, &terrain);
+            assert!(
+                world.ragdoll(11).unwrap().is_sleeping(),
+                "Leap Attack fallback must not fire before touchdown"
+            );
+        }
+        // By 0.60 s (9 more frames), the fallback touchdown stomp fires automatically.
+        for _ in 0..9 {
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(
+            !world.ragdoll(11).unwrap().is_sleeping(),
+            "Leap Attack fallback must fire at touchdown when callback is not reached"
+        );
+        assert_eq!(world.stats().queued_impulses, 0);
+    }
+
+    #[test]
+    fn hurricane_and_whirlwind_sustained_vortices_refresh_and_clear_cleanly() {
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let mut world = PhysicsWorld::default();
+
+        // Cast Hurricane (250) on Druid unit 10; brief RTT frames before state 144 arrives must
+        // NOT cancel the freshly cast vortex.
+        world.emit_skill_cast(250, [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], Some(10));
+        assert!(world.has_active_vortex(10, 250));
+        world.sync_active_sustained_vortices(&[]);
+        assert!(
+            world.has_active_vortex(10, 250),
+            "empty sustained sync before state confirmation must preserve cast vortex during RTT"
+        );
+
+        // Once state 144 is active, Hurricane vortex stays alive well past its 2.5 s cast duration
+        // (step 4.0 s = 240 frames) and tracks the Druid's moving position.
+        for frame in 0..240 {
+            let pos = [frame as f32 * 0.05, 0.0, 0.0];
+            world.sync_active_sustained_vortices(&[(10, 250, pos)]);
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(
+            world.has_active_vortex(10, 250),
+            "sustained Hurricane vortex must stay alive past 2.5 s while state 144 is active"
+        );
+
+        // The moment state 144 ends, Hurricane vortex clears immediately.
+        world.sync_active_sustained_vortices(&[]);
+        assert!(
+            !world.has_active_vortex(10, 250),
+            "Hurricane vortex must clear immediately when state 144 ends"
+        );
+
+        // Whirlwind (151) on Barbarian unit 20 stays alive well past its 0.85 s cast duration
+        // during a long single channel (2.0 s = 120 frames) and stops cleanly when WW ends.
+        world.emit_skill_cast(151, [5.0, 0.0, 5.0], [20.0, 0.0, 5.0], Some(20));
+        for frame in 0..120 {
+            let pos = [5.0 + frame as f32 * 0.1, 0.0, 5.0];
+            world.sync_active_sustained_vortices(&[(20, 151, pos)]);
+            world.step(1.0 / 60.0, &terrain);
+        }
+        assert!(
+            world.has_active_vortex(20, 151),
+            "sustained Whirlwind vortex must stay alive past 0.85 s while channeling"
+        );
+
+        world.sync_active_sustained_vortices(&[]);
+        assert!(
+            !world.has_active_vortex(20, 151),
+            "Whirlwind vortex must stop immediately when Whirlwind ends"
+        );
+        assert_eq!(world.stats().active_vortices, 0);
+    }
+
+    #[test]
+    fn extreme_high_intensity_blast_never_overstretches_articulated_leg_bones() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let anchor = [0.0, 0.0, 0.0];
+        let actor_world = translated_world(anchor);
+        let terrain = FlatTerrain { floor_y: 0.0 };
+
+        let mut world = PhysicsWorld::new(PhysicsConfig {
+            impulse_scale: 2.0,
+            ..PhysicsConfig::default()
+        });
+        let _ = world.sample_death_ragdoll(77, &skel, &rest_pose, &actor_world, anchor, 0.0);
+
+        // Let the rogue settle onto the ground before the extreme blast.
+        for step in 0..240 {
+            world.step(1.0 / 60.0, &terrain);
+            let strain = world.ragdoll(77).unwrap().max_bone_strain_ratio();
+            assert!(
+                strain <= 0.02,
+                "death launch bone strain exceeded 2% at step {step}: {strain}"
+            );
+        }
+        let settled_com = world.ragdoll(77).unwrap().center_of_mass();
+
+        // Point-blank extreme Corpse Explosion radial blast at intensity = 2.0.
+        world.push_impulse(ImpulseEvent::radial(
+            [settled_com.x - 0.4, 0.0, settled_com.z],
+            12.5,
+            28.0,
+            15.0,
+        ));
+
+        let mut max_disp = 0.0f32;
+        for step in 0..120 {
+            world.step(1.0 / 60.0, &terrain);
+            let r = world.ragdoll(77).unwrap();
+            let strain = r.max_bone_strain_ratio();
+            let len_err = r.max_bone_length_error();
+            assert!(
+                strain <= 0.02,
+                "bone over-stretched at step {step} under intensity=2.0 blast: strain={strain:.4}, err={len_err:.4}"
+            );
+            assert!(
+                len_err <= 0.03,
+                "absolute bone error exceeded 0.03 HD at step {step}: err={len_err:.4}"
+            );
+            let pose = r.build_pose(&skel, &actor_world);
+            assert!(pose.skin.iter().flatten().all(|v| v.is_finite()));
+            max_disp = max_disp.max(r.center_of_mass().distance(settled_com));
+        }
+        assert!(
+            max_disp > 2.0,
+            "corpse should still launch dramatically under intensity=2.0 blast (disp={max_disp})"
         );
     }
 }
