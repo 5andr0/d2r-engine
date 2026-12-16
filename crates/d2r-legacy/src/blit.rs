@@ -188,6 +188,7 @@ pub struct LegacyBlitPass {
     uniform_buf: wgpu::Buffer,
     texture: wgpu::Texture,
     bind_group: wgpu::BindGroup,
+    tex_format: wgpu::TextureFormat,
     tex_width: u32,
     tex_height: u32,
 }
@@ -299,12 +300,19 @@ impl LegacyBlitPass {
             mapped_at_creation: false,
         });
 
+        let tex_format = if target_format.is_srgb() {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        };
+
         let (texture, bind_group) = Self::create_texture_and_bg(
             device,
             &bind_group_layout,
             &sampler_nearest,
             &sampler_linear,
             &uniform_buf,
+            tex_format,
             tex_width,
             tex_height,
         );
@@ -317,17 +325,20 @@ impl LegacyBlitPass {
             uniform_buf,
             texture,
             bind_group,
+            tex_format,
             tex_width,
             tex_height,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn create_texture_and_bg(
         device: &wgpu::Device,
         layout: &wgpu::BindGroupLayout,
         sampler_nearest: &wgpu::Sampler,
         sampler_linear: &wgpu::Sampler,
         uniform_buf: &wgpu::Buffer,
+        tex_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
     ) -> (wgpu::Texture, wgpu::BindGroup) {
@@ -341,7 +352,7 @@ impl LegacyBlitPass {
             mip_level_count: 1,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
@@ -393,6 +404,7 @@ impl LegacyBlitPass {
                 &self.sampler_nearest,
                 &self.sampler_linear,
                 &self.uniform_buf,
+                self.tex_format,
                 width,
                 height,
             );

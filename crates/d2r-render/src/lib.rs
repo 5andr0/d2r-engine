@@ -6,6 +6,7 @@ extern crate d2r_shader_client as d2r_shader_iridia;
 #[cfg(feature = "shader-client")]
 extern crate d2r_shader_client as d2r_iridia_terrain;
 
+pub use d2r_legacy;
 pub use d2r_render_skills::*;
 
 #[cfg(feature = "map-scene")]

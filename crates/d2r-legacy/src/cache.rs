@@ -4,11 +4,11 @@
 use crate::cof::Cof;
 use crate::dc6::Dc6;
 use crate::dcc::Dcc;
-use crate::dt1::Dt1;
+use crate::dt1::{Ds1Room, Dt1};
 use crate::palette::{PalShift, Palette, Pl2};
 use crate::{LegacyError, Result};
 use d2r_assets::gamefiles::GameFiles;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
@@ -27,9 +27,11 @@ pub struct LegacyAssetCache {
     pl2s: RwLock<HashMap<String, Arc<Pl2>>>,
     palshifts: RwLock<HashMap<String, Arc<PalShift>>>,
     dt1s: RwLock<HashMap<String, Arc<Dt1>>>,
+    ds1s: RwLock<HashMap<String, Arc<Ds1Room>>>,
     dc6s: RwLock<HashMap<String, Arc<Dc6>>>,
     dccs: RwLock<HashMap<String, Arc<Dcc>>>,
     cofs: RwLock<HashMap<String, Arc<Cof>>>,
+    missing: RwLock<HashSet<String>>,
     hits: AtomicU64,
     misses: AtomicU64,
 }
@@ -91,6 +93,22 @@ impl LegacyAssetCache {
 
     pub fn load_dt1(&self, gamefiles: &GameFiles, path: &str) -> Result<Arc<Dt1>> {
         self.load_or_decode(&self.dt1s, gamefiles, path, Dt1::parse)
+    }
+
+    pub fn load_ds1(&self, gamefiles: &GameFiles, path: &str) -> Result<Arc<Ds1Room>> {
+        self.load_or_decode(&self.ds1s, gamefiles, path, Ds1Room::parse)
+    }
+
+    /// Returns `true` if `path` was previously recorded as absent in CASC.
+    pub fn is_known_missing(&self, path: &str) -> bool {
+        let key = Self::normalize_key(path);
+        self.missing.read().unwrap().contains(&key)
+    }
+
+    /// Records `path` as absent so repeated optional probes skip CASC lookups.
+    pub fn mark_missing(&self, path: &str) {
+        let key = Self::normalize_key(path);
+        self.missing.write().unwrap().insert(key);
     }
 
     pub fn load_dc6(&self, gamefiles: &GameFiles, path: &str) -> Result<Arc<Dc6>> {
