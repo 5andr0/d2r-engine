@@ -1776,6 +1776,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             // The Armageddon rock also reserves
             // slots on its fall, ribbon included, and packs the source 0/1 Fresnel Booleans.
             let opt = super::castapi::druid::armageddon_pack_options(p, spec, opt);
+            let opt = super::castapi::boss_deaths::catapult_pack_options(p, spec, opt);
             #[cfg(all(windows, feature = "map-viewer"))]
             let opt = super::castapi::revealed_missiles::fire_options(p, opt);
             rows.push(json!({"skill": p.skill, "key": spec.key, "source": spec.source}));
@@ -2418,6 +2419,7 @@ fn build_phased_direct(
     for (spec, p) in pack_specs(&unique).into_iter().zip(&unique) {
         let opt = missile_pack_options(&spec, p, base_opt.clone());
         let opt = super::castapi::druid::armageddon_pack_options(p, &spec, opt);
+        let opt = super::castapi::boss_deaths::catapult_pack_options(p, &spec, opt);
         #[cfg(all(windows, feature = "map-viewer"))]
         let opt = super::castapi::revealed_missiles::fire_options(p, opt);
         job_specs.entry(p.program.to_ascii_lowercase()).or_insert((spec, opt, p.skill_name.clone()));
@@ -4234,8 +4236,10 @@ impl CastFx {
             self.inst.set_teleported(warp);
             // A caster overlay following the caster root is attached to the warped unit too.
             self.inst.set_owner_teleporting(super::castapi::casteronly::owner_warp_bit(warp && self.other.is_none(), self.motion.as_ref().is_some_and(|m| m.warps_with_player()), self.overlay, self.equipment, crate::runcast::follow().is_some(), super::castapi::casteronly::tele_overlay_bit_on()));
-            if let Some((name, _, v)) = self.host_ints.iter().rev().find(|h| h.1 <= t) {
-                self.inst.set_host_int(name, *v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
+            for (name, at, v) in &self.host_ints {
+                if *at <= t {
+                    self.inst.set_host_int(name, *v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
+                }
             }
             // A host int that the motion sets at this age (a Hydra head's server-mode state).
             if let Some((name, v)) = self.motion.as_ref().and_then(|m| m.host_int_at(t)) {
