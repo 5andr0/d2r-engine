@@ -1191,7 +1191,7 @@ fn pack_host(p: &MissilePlan, flight: crate::prepared::packaging::EffectFlight) 
 pub fn missile_pack_options(spec: &crate::prepared::packaging::EffectSpec, p: &MissilePlan,
     opt: crate::prepared::packaging::PackOptions) -> crate::prepared::packaging::PackOptions {
     let q = [0.0, 0.0, 0.0, 1.0];
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     let q = crate::classfx::sigils::rotation(p.skill).unwrap_or(q);
     let flight = crate::prepared::packaging::EffectFlight { sim: spec.sim.clone(), velocity: [0.0, 0.0, p.speed_world_per_s], q, range_s: Some(p.range_s()) };
     // castapi: a skill may pack its own programs under another host (CastSkill::pack_host).
@@ -1342,7 +1342,7 @@ mod cast_key_tests {
         assert_eq!(entry.version(), CastSorc(vec![39]).version());
     }
 
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     #[test]
     fn cast_key_world_preload_rejects_the_old_cloud_report() {
         let entry = CastSorc(vec![39]);
@@ -1623,10 +1623,10 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             if crate::world_frame::unit_overlay::holds_on() { " shrine-holds1204 ama-holds1204 chronicle-backlight-v1 warlock-holds-v1" } else { "" },
             // Overlay.txt row 70 (FX_itemGleam) is packed only in an entry with this tag
             if crate::world_frame::unit_overlay::item_gleam_on() { " item-gleam" } else { "" });
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         let revealed = crate::host_kind::cast_catalogue()
             .then(super::castapi::revealed_missiles::fire_params);
-        #[cfg(not(all(windows, feature = "map-viewer")))]
+        #[cfg(not(feature = "map-viewer"))]
         let revealed = None;
         let shape = shape + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
         let shape = format!("{shape}{}", super::castapi::state::barb_state::params());
@@ -1665,7 +1665,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
                 eprintln!("pack times plan of skill {skill}: {:.2} s", t.elapsed().as_secs_f64());
             }
         }
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         if crate::host_kind::cast_catalogue() {
             for (key, plan) in super::castapi::revealed_missiles::plans(&read) {
                 match plan {
@@ -1777,7 +1777,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             // slots on its fall, ribbon included, and packs the source 0/1 Fresnel Booleans.
             let opt = super::castapi::druid::armageddon_pack_options(p, spec, opt);
             let opt = super::castapi::boss_deaths::catapult_pack_options(p, spec, opt);
-            #[cfg(all(windows, feature = "map-viewer"))]
+            #[cfg(feature = "map-viewer")]
             let opt = super::castapi::revealed_missiles::fire_options(p, opt);
             rows.push(json!({"skill": p.skill, "key": spec.key, "source": spec.source}));
             jobs.push((spec.clone(), opt));
@@ -2071,7 +2071,7 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     };
     let mut plans: BTreeMap<u32, std::result::Result<MissilePlan, String>> = admitted().into_iter().map(|s| (s, plan_for_class(s))).collect();
     lap("skill plans", &mut build_timings);
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     if crate::host_kind::cast_catalogue() {
         plans.extend(super::castapi::revealed_missiles::plans(&read));
     }
@@ -2420,7 +2420,7 @@ fn build_phased_direct(
         let opt = missile_pack_options(&spec, p, base_opt.clone());
         let opt = super::castapi::druid::armageddon_pack_options(p, &spec, opt);
         let opt = super::castapi::boss_deaths::catapult_pack_options(p, &spec, opt);
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         let opt = super::castapi::revealed_missiles::fire_options(p, opt);
         job_specs.entry(p.program.to_ascii_lowercase()).or_insert((spec, opt, p.skill_name.clone()));
     }
@@ -2794,7 +2794,7 @@ pub struct CastFx {
     /// lifecycle, but its place is the item entity's world through its own motion, never the caster root
     /// (runcast follow); previously the Fallen torch flame was drawn at the Sorceress's feet.
     equipment: bool,
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     revealed_missile: Option<super::castapi::revealed_missiles::Reveal>,
     standard_stage_at: Option<f64>,
     /// castapi unit motion (`CastSkill::spawn`); None = the table chain fields above.
@@ -3220,7 +3220,7 @@ impl CastFx {
                 serial: CAST_SERIAL_BASE + n % (CAST_SERIAL_BASE - 1),
                 overlay: false,
                 equipment: false,
-                #[cfg(all(windows, feature = "map-viewer"))]
+                #[cfg(feature = "map-viewer")]
                 revealed_missile: None,
                 standard_stage_at: None,
                 motion: None,
@@ -3304,7 +3304,7 @@ impl CastFx {
                 serial: CAST_SERIAL_BASE + n % (CAST_SERIAL_BASE - 1),
                 overlay: false,
                 equipment: false,
-                #[cfg(all(windows, feature = "map-viewer"))]
+                #[cfg(feature = "map-viewer")]
                 revealed_missile: None,
                 standard_stage_at: None,
                 motion: None,
@@ -3494,12 +3494,12 @@ impl CastFx {
         Ok(out)
     }
 
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     pub fn is_revealed_missile(&self) -> bool {
         self.revealed_missile.is_some()
     }
 
-    #[cfg(all(windows, feature = "map-viewer"))]
+    #[cfg(feature = "map-viewer")]
     pub fn revealed_missile(
         missile: u16, anchor: [f32; 3], life_s: f32, owner: (u8, u32), light: bool,
     ) -> Result<Option<Self>> {
@@ -3895,7 +3895,7 @@ impl CastFx {
             serial: CAST_SERIAL_BASE + n % (CAST_SERIAL_BASE - 1),
             overlay: false,
             equipment: false,
-            #[cfg(all(windows, feature = "map-viewer"))]
+            #[cfg(feature = "map-viewer")]
             revealed_missile: None,
             standard_stage_at: None,
             // ancients-fx 1211: a missile unit (missile clock set) of a hard-kill HD entity leaves with its life.
@@ -4042,12 +4042,12 @@ impl CastFx {
         if self.report.finished {
             return Ok(());
         }
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         if self.revealed_missile.as_ref().is_some_and(|reveal| !reveal.in_scope()) {
             self.report.finished = true;
             return Ok(());
         }
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         if let Some(reveal) = &self.revealed_missile
             && let Some(stop) = reveal.stop_age(std::time::Instant::now(), self.report.live_ticks)
         {
@@ -4711,7 +4711,7 @@ fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 
         serial: CAST_SERIAL_BASE + n % (CAST_SERIAL_BASE - 1),
         overlay: true,
         equipment: false,
-        #[cfg(all(windows, feature = "map-viewer"))]
+        #[cfg(feature = "map-viewer")]
         revealed_missile: None,
         standard_stage_at: None,
         motion: None,

@@ -1175,7 +1175,7 @@ pub struct LocalGroundLeg {
 
 // crates/world-host: moved from world_host::client::equip (both types live below the world host;
 // the orphan rule keeps the impl in this crate). Same gate as client.
-#[cfg(all(windows, feature = "map-viewer"))]
+#[cfg(feature = "map-viewer")]
 impl From<LocalGroundLeg> for crate::map_actor::GroundLegId {
     fn from(leg: LocalGroundLeg) -> Self {
         Self { player: leg.owner.player, placement_epoch: leg.owner.placement_epoch,
