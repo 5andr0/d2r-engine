@@ -134,12 +134,21 @@ pub fn is_necro_lit_program(source: &str) -> bool {
         || source.eq_ignore_ascii_case(SAND_MAGGOT_BURROW)
         // Horadric Staff orifice ritual mesh (`horadric_staff.model`, Lit.NormalMap + Lit.RoughMetalMap).
         || source.eq_ignore_ascii_case(HORADRIC_STAFF_FX)
+        // Baal death falling ceiling chunk shatter (`ceiling_chunk_01.model`) and death guts (`Baal_meatbits.model`,
+        // `guts04.model`), all lit Default_Mesh rock/organic meshes with original Lit.NormalMap + Lit.RoughMetalMap.
+        || source.eq_ignore_ascii_case(BAAL_CEILING_CHUNK_BREAK)
+        || source.eq_ignore_ascii_case(BAAL_DEATH_GUTS)
 }
 
 /// The Sand Maggot burrow program (lit dirt-pile meshes, pack token `lit-mesh-maggot`).
 pub const SAND_MAGGOT_BURROW: &str = "data/hd/vfx/particles/character/enemy/sandmaggot1/vfx_sandmaggot_skill1.particles";
 /// The Horadric Staff orifice ritual missile program (`horadric_staff.model` lit Default_Mesh).
 pub const HORADRIC_STAFF_FX: &str = "data/hd/vfx/particles/missiles/horadric_staff/fx_horadric_staff.particles";
+/// Baal death shattering ceiling chunk program (`ceiling_chunk_01.model` lit Default_Mesh).
+pub const BAAL_CEILING_CHUNK_BREAK: &str =
+    "data/hd/vfx/particles/missiles/expansion_b_ceiling_chunk_break/b_ceiling_chunk_break.particles";
+/// Baal death meat/guts debris program (`Baal_meatbits.model` + `guts04.model` lit Default_Mesh).
+pub const BAAL_DEATH_GUTS: &str = "data/hd/vfx/particles/character/enemy/baalcrab/death_guts.particles";
 
 pub fn bind_lit_surface(
     binding: &mut Bound, lit: u32, normal: String, rough_metal: String,
