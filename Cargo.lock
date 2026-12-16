@@ -376,7 +376,7 @@ dependencies = [
 [[package]]
 name = "d2-mod"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=98e50f879854cc7e585fe13cc07e43aea71fc4fc#98e50f879854cc7e585fe13cc07e43aea71fc4fc"
+source = "git+https://github.com/5andr0/d2-proto?rev=7dbefddda9def047cd8961cf660ab73b82fbe02c#7dbefddda9def047cd8961cf660ab73b82fbe02c"
 dependencies = [
  "serde",
  "serde_json",

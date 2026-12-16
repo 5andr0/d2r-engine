@@ -57,7 +57,7 @@ thiserror = "=2.0.21"
 toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse", "display"] }
 # Shared 3-tier mod runtime from d2-proto (default-features = false here so CPU-only engine crates
 # do not pull wasmi unless they enable the `wasm` feature; d2-mod enables wasmi's `portable-dispatch`).
-d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "98e50f879854cc7e585fe13cc07e43aea71fc4fc", default-features = false }
+d2-mod = { git = "https://github.com/5andr0/d2-proto", rev = "7dbefddda9def047cd8961cf660ab73b82fbe02c", default-features = false }
 sha2 = "=0.10.9"
 byteorder = "=1.5.0"
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
