@@ -1418,6 +1418,8 @@ struct Cow {
     physics_driven: bool,
     /// True when the sleeping ragdoll's settled pose has already been uploaded to GPU buffers.
     physics_sleeping_uploaded: bool,
+    /// Actor world anchor `[x, y, z]` used when the last ragdoll pose was uploaded to GPU buffers.
+    physics_uploaded_world_pos: Option<[f32; 3]>,
     /// Previous frame's GetHit flag so newly entered hit-recovery frames trigger recoil once.
     physics_was_gethit: bool,
 }
@@ -2508,7 +2510,15 @@ impl KindActors {
                 continue;
             }
             // A unit whose box is outside the view is not staged (bound state kept; nothing drawn).
-            if !staged_view(seen(pos), cow.gpu.is_some(), || near(pos)) {
+            // For physics-driven corpses, also check the simulated ragdoll COM so corpses blasted
+            // or carried into view stay rendered even when their original death tile scrolls away.
+            let ragdoll_vis_pos = if crate::ragdoll::is_enabled() && matches!(mode, UnitMode::Death | UnitMode::Dead) {
+                crate::ragdoll::with_global_world(|pw| pw.ragdoll_visual_pos(id))
+            } else {
+                None
+            };
+            let unit_seen = seen(pos) || ragdoll_vis_pos.is_some_and(seen);
+            if !staged_view(unit_seen, cow.gpu.is_some(), || near(pos) || ragdoll_vis_pos.is_some_and(near)) {
                 if trace && let Some(key) = crate::map_external_units::external_key(id) {
                     use crate::world_frame::monster_admission::{Phase, note};
                     note(key, Phase::Render, "outside_frustum", format_args!("position={pos:?} half={}", self.view_h));
@@ -2734,65 +2744,78 @@ impl KindActors {
                     cow.skinned = Some((clip, t.to_bits()));
                     cow.pose_world = None;
                     cow.pose_skin = None;
+                    cow.physics_sleeping_uploaded = false;
+                    cow.physics_uploaded_world_pos = None;
                 } else if let Some(g) = &cow.gpu {
-                    if let Some(k) = &blend {
-                        // The crossfade pose (key-4 palettes, or the CPU skin of the blended pose).
-                        if g.is_skin4() {
-                            let pose = self.set.pose_matrices_key(k)?;
+                    // When presentation ragdoll physics already owns a dying/dead corpse's GPU
+                    // pose, never overwrite its palettes/vertices with the static `dead` clip.
+                    let ragdoll_owns_corpse = crate::ragdoll::is_enabled()
+                        && matches!(requested_mode, UnitMode::Death | UnitMode::Dead)
+                        && cow.physics_driven;
+                    if !ragdoll_owns_corpse {
+                        if let Some(k) = &blend {
+                            // The crossfade pose (key-4 palettes, or the CPU skin of the blended pose).
+                            if g.is_skin4() {
+                                let pose = self.set.pose_matrices_key(k)?;
+                                g.write_palettes(up, &self.set, &pose.skin)?;
+                                staged_pose = Some(pose);
+                            } else {
+                                let mut raw = Vec::new();
+                                self.set.skin_into_key(k, &mut raw)?;
+                                g.write_vertices_via(up, &raw)?;
+                            }
+                            cow.skinned = None;
+                            cow.pose_world = None;
+                            cow.pose_skin = None;
+                        } else if cow.skinned != Some((clip, t.to_bits())) && g.is_skin4() {
+                            // A key-4 unit rewrites its palettes only (the pose, posted or computed here).
+                            let pose = match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits()) { Some((.., pose)) => pose, None => self.set.pose_matrices(clip, t)? };
                             g.write_palettes(up, &self.set, &pose.skin)?;
                             staged_pose = Some(pose);
-                        } else {
-                            let mut raw = Vec::new();
-                            self.set.skin_into_key(k, &mut raw)?;
-                            g.write_vertices_via(up, &raw)?;
-                        }
-                        cow.skinned = None;
-                        cow.pose_world = None;
-                        cow.pose_skin = None;
-                    } else if cow.skinned != Some((clip, t.to_bits())) && g.is_skin4() {
-                        // A key-4 unit rewrites its palettes only (the pose, posted or computed here).
-                        let pose = match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits()) { Some((.., pose)) => pose, None => self.set.pose_matrices(clip, t)? };
-                        g.write_palettes(up, &self.set, &pose.skin)?;
-                        staged_pose = Some(pose);
-                        cow.skinned = Some((clip, t.to_bits()));
-                        cow.pose_world = None;
-                        cow.pose_skin = None;
-                    } else if cow.skinned != Some((clip, t.to_bits())) {
-                        // The preskinned bytes of this (clip, t) when present, else the former call.
-                        match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits() && !p.2.is_empty()) { // Empty = pose-only job
-                            Some((_, _, raw, pose)) => {
-                                g.write_vertices_via(up, &raw)?; // cut 11
-                                staged_pose = Some(pose);
+                            cow.skinned = Some((clip, t.to_bits()));
+                            cow.pose_world = None;
+                            cow.pose_skin = None;
+                        } else if cow.skinned != Some((clip, t.to_bits())) {
+                            // The preskinned bytes of this (clip, t) when present, else the former call.
+                            match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits() && !p.2.is_empty()) { // Empty = pose-only job
+                                Some((_, _, raw, pose)) => {
+                                    g.write_vertices_via(up, &raw)?; // cut 11
+                                    staged_pose = Some(pose);
+                                }
+                                None => g.write_vertices_via(up, &self.set.skin(clip, t)?.0)?, // cut 11
                             }
-                            None => g.write_vertices_via(up, &self.set.skin(clip, t)?.0)?, // cut 11
+                            cow.skinned = Some((clip, t.to_bits()));
+                            cow.pose_world = None;
+                            cow.pose_skin = None;
                         }
-                        cow.skinned = Some((clip, t.to_bits()));
-                        cow.pose_world = None;
-                        cow.pose_skin = None;
                     }
                 }
                 if let Some(g) = &cow.gpu {
                     if crate::ragdoll::is_enabled() {
                         let is_dying = matches!(requested_mode, UnitMode::Death | UnitMode::Dead);
                         if is_dying {
+                            let same_world_pos = cow.physics_uploaded_world_pos == Some(pos);
                             let skip_upload = cow.physics_driven
                                 && cow.physics_sleeping_uploaded
-                                && crate::ragdoll::with_global_world(|pw| {
-                                    pw.ragdoll(id).is_some_and(|r| r.is_sleeping())
+                                && same_world_pos
+                                && crate::ragdoll::with_global_world_mut(|pw| {
+                                    pw.touch_and_is_sleeping(id)
                                 });
                             if !skip_upload {
                                 let init_pose = match staged_pose.take() {
                                     Some(p) => p,
                                     None => pose_now(&self.set)?,
                                 };
+                                let already_dead = requested_mode == UnitMode::Dead;
                                 let (ragdoll_pose, is_sleeping) = crate::ragdoll::with_global_world_mut(|pw| {
-                                    let p = pw.sample_death_ragdoll(
+                                    let p = pw.sample_corpse_ragdoll(
                                         id,
                                         self.set.skeleton(),
                                         &init_pose,
                                         &world,
                                         pos,
                                         facing,
+                                        already_dead,
                                     );
                                     let slp = pw.ragdoll(id).is_some_and(|r| r.is_sleeping());
                                     (p, slp)
@@ -2804,15 +2827,17 @@ impl KindActors {
                                     self.set.skin_from_matrices(&ragdoll_pose.skin, &mut raw)?;
                                     g.write_vertices_via(up, &raw)?;
                                 }
+                                cow.pose_world = Some(ragdoll_pose.world.clone());
+                                cow.pose_skin = Some(ragdoll_pose.skin.clone());
                                 staged_pose = Some(ragdoll_pose);
                                 cow.skinned = None;
-                                cow.pose_world = None;
-                                cow.pose_skin = None;
                                 cow.physics_driven = true;
                                 cow.physics_sleeping_uploaded = is_sleeping;
+                                cow.physics_uploaded_world_pos = Some(pos);
                             }
                         } else {
                             cow.physics_sleeping_uploaded = false;
+                            cow.physics_uploaded_world_pos = None;
                             let in_gethit = requested_mode == UnitMode::GetHit;
                             if in_gethit && !cow.physics_was_gethit {
                                 crate::ragdoll::with_global_world_mut(|pw| {
@@ -2872,6 +2897,7 @@ impl KindActors {
                         // Physics was just toggled off: immediately restore the animated pose.
                         cow.physics_driven = false;
                         cow.physics_sleeping_uploaded = false;
+                        cow.physics_uploaded_world_pos = None;
                         cow.physics_was_gethit = false;
                         let normal_pose = pose_now(&self.set)?;
                         if g.is_skin4() {
@@ -3187,7 +3213,12 @@ impl KindActors {
                             #[cfg(not(feature = "map-shadow"))]
                             let shape = false;
                             if !shape {
-                                let centre = [cow.pick_world[12], cow.pick_world[13], cow.pick_world[14]];
+                                let centre = if cow.physics_driven && matches!(mode, UnitMode::Death | UnitMode::Dead) {
+                                    crate::ragdoll::with_global_world(|pw| pw.ragdoll_visual_pos(id))
+                                        .unwrap_or([cow.pick_world[12], cow.pick_world[13], cow.pick_world[14]])
+                                } else {
+                                    [cow.pick_world[12], cow.pick_world[13], cow.pick_world[14]]
+                                };
                                 let rect = external_bounds::screen_box(&inventory.vp, centre, self.view_h, inventory.size);
                                 let supplied = (0..16).find(|&row| crate::map_external_units::mode_from_monmode(row) == Some(mode));
                                 inventory.admit(uid, generation, supplied, rect);
