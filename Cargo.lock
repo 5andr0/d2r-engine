@@ -493,6 +493,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "d2r-legacy"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "d2r-assets",
+ "d2r-options",
+ "glam",
+ "png",
+ "thiserror 2.0.21",
+ "wgpu",
+]
+
+[[package]]
 name = "d2r-map"
 version = "0.1.0"
 dependencies = [
