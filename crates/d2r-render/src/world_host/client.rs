@@ -1863,6 +1863,12 @@ impl WorldFrameHost for WorldScene {
             aura_turns.frame(&scene.p_streamer.casts, dt); // move / aura-turn 1212: the classic aura turn of every unit before the aura draws
             meditation.frame(&mut scene.p_streamer, &scene.args.root, &owners);
             auras.frame(&mut scene.p_streamer, &scene.args.root, &owners);
+            crate::map_particles::castapi::boss_deaths::frame_with_floor(
+                &mut scene.p_streamer,
+                &scene.args.root,
+                &|x, z| floor.unit_height(x, z),
+                &critter_walkable,
+            );
         }
         // With a fixed frame time (`set_fixed_dt`) the frame clock (grass CB10[2].w,
         // foliage and Clutter wind time) follows the scene world clock, so a batch that saves every frame sees the
