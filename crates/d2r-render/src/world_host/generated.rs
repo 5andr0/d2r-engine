@@ -1427,6 +1427,7 @@ impl Generated {
 }
 
 // world: the crate's established HANDLE type (map_binder, map_streaming_gpu; clashing_extern_declarations).
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThread() -> *mut std::ffi::c_void;
@@ -1435,6 +1436,7 @@ unsafe extern "system" {
 fn producer_thread(s: Arc<Shared>, world: GeneratedWorld, producer: Producer, tx: mpsc::Sender<Produced>) {
     // Background production below the frame thread (pacing); scheduling only.
     // SAFETY: documented Win32 calls on the current thread's pseudo handle.
+    #[cfg(windows)]
     unsafe { SetThreadPriority(GetCurrentThread(), -1) };
     let mut my_epoch = d2r_assets::mem_hooks::collect_epoch();
     loop {
