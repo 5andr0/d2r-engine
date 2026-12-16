@@ -1724,6 +1724,28 @@ impl ActorSet {
         !self.emissive.draws.is_empty()
             || self.meshes.iter().any(|mesh| mesh.groups.iter().any(|group| group.block[3] != 0))
     }
+    /// Applies per-group PS `b4` scalar blocks `(mesh_name, first_index, index_count) -> block`
+    /// onto matching mesh groups. Returns the count of groups updated to a nonzero block.
+    pub fn apply_group_blocks(
+        &mut self,
+        blocks: &std::collections::BTreeMap<(String, u32, u32), [u32; 4]>,
+    ) -> usize {
+        let Some(meshes) = std::sync::Arc::get_mut(&mut self.meshes) else {
+            return 0;
+        };
+        let mut applied = 0usize;
+        for mesh in meshes {
+            for g in &mut mesh.groups {
+                if let Some(&block) = blocks.get(&(mesh.name.clone(), g.first_index, g.index_count)) {
+                    g.block = block;
+                    if block != [0; 4] {
+                        applied += 1;
+                    }
+                }
+            }
+        }
+        applied
+    }
     /// Original pose matrices of `clip` at `seconds` (inside the clip).
     pub fn pose_matrices(&self, clip: &str, seconds: f32) -> Result<d2r_animation::Pose> {
         pose_parts(&self.skeleton, self.clips_now(), clip, seconds) // Clips_now

@@ -6,7 +6,7 @@
 use super::super::super::cast::{explosion_plan, int, json_of, tsv_rows, MissilePlan, Read, MISSILES_JSON, MISSILES_TXT};
 use super::super::{Fixed, EffectUnit};
 use d2r_particles::pvm::InstanceConfig;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 pub const SHATTER_ENV: &str = "D2R_SHATTER";
@@ -62,6 +62,8 @@ pub struct Shatter {
 struct Tables {
     /// monstats `Id` (lower case) -> monstats2 `Height` through `MonStatsEx`.
     height: BTreeMap<String, i32>,
+    /// monstats `Id` (lower case) rows with `boss == 1` or `primeevil == 1` (never shatter on death).
+    boss_immune: BTreeSet<String>,
     /// missiles.txt `*ID` -> `Missile`.
     rows: BTreeMap<i32, String>,
     /// Rows with a packed plan (lower case).
@@ -92,6 +94,47 @@ pub fn heights(monstats: &[BTreeMap<String, String>], monstats2: &[BTreeMap<Stri
             Some((id, *h2.get(&ex)?))
         })
         .collect()
+}
+
+/// monstats `Id` (lower case) rows marked `boss == 1` or `primeevil == 1` (Act/Prime bosses never shatter).
+pub fn boss_immune_ids(monstats: &[BTreeMap<String, String>]) -> BTreeSet<String> {
+    monstats
+        .iter()
+        .filter_map(|r| {
+            let boss = int(r, "boss").unwrap_or(0) != 0 || int(r, "primeevil").unwrap_or(0) != 0;
+            if boss {
+                Some(r.get("Id")?.to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// True when `monstats` is a boss or prime evil that never shatters into ice on cold death.
+/// Reads installed `monstats.txt` when loaded, with an Act/Prime boss fallback before table load.
+pub fn is_boss_immune(monstats: &str) -> bool {
+    let lower = monstats.to_ascii_lowercase();
+    if let Ok(g) = TABLES.lock()
+        && let Some(t) = g.as_ref()
+    {
+        return t.boss_immune.contains(&lower);
+    }
+    matches!(
+        lower.as_str(),
+        "andariel"
+            | "duriel"
+            | "mephisto"
+            | "diablo"
+            | "baalcrab"
+            | "baalclone"
+            | "ubermephisto"
+            | "uberdiablo"
+            | "uberbaal"
+            | "uberandariel"
+            | "uberduriel"
+            | "uberizual"
+    )
 }
 
 /// Selects an icebreak class from the monster's height.
@@ -136,7 +179,7 @@ pub fn start_plans(read: Read) -> Vec<(u32, std::result::Result<MissilePlan, Str
         let ms2 = tsv_rows(&read("data/global/excel/monstats2.txt")?);
         let rows = tsv_rows(&read(MISSILES_TXT)?).iter().filter_map(|r| Some((int(r, "*ID")?, r.get("Missile")?.clone()))).collect();
         let planned = plans.iter().filter_map(|(_, p)| p.as_ref().ok().map(|p| p.missile.to_ascii_lowercase())).collect();
-        Ok(Tables { height: heights(&ms, &ms2), rows, planned })
+        Ok(Tables { height: heights(&ms, &ms2), boss_immune: boss_immune_ids(&ms), rows, planned })
     })();
     match tables {
         Ok(t) => {
@@ -273,7 +316,7 @@ mod tests {
         let ms = vec![row(&[("Id", "hellbovine"), ("MonStatsEx", "hellbovine")]), row(&[("Id", "fallen1"), ("MonStatsEx", "fallen1")]), row(&[("Id", "npc"), ("MonStatsEx", "npc")])];
         let ms2 = vec![row(&[("Id", "hellbovine"), ("Height", "3")]), row(&[("Id", "fallen1"), ("Height", "1")]), row(&[("Id", "npc"), ("Height", "0")])];
         let rows = [(271, "monglacialspike"), (272, "icebreaksmall"), (273, "icebreakmedium"), (274, "icebreaklarge"), (275, "icebreaksmoke")].iter().map(|(i, n)| (*i, n.to_string())).collect();
-        Tables { height: heights(&ms, &ms2), rows, planned: SHATTER_ROWS.iter().map(|s| s.to_string()).collect() }
+        Tables { height: heights(&ms, &ms2), boss_immune: boss_immune_ids(&ms), rows, planned: SHATTER_ROWS.iter().map(|s| s.to_string()).collect() }
     }
     #[test]
     fn height_selects_the_icebreak_class() {

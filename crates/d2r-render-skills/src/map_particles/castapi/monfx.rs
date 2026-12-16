@@ -388,8 +388,26 @@ pub struct ClipEvent {
 
 /// clip -> (events, clip duration).
 pub type KindClips = BTreeMap<String, (Vec<ClipEvent>, f32)>;
+/// One `SpawnObjectEffect` event of a monster timeline clip, bound to a hidden unit-part VFX shell model.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObjFxEvent {
+    pub program: String,
+    pub time: f32,
+    pub duration: f32,
+    pub part: String,
+    pub hard_kill: bool,
+    pub model: String,
+}
+/// clip -> (object-effect events, clip duration).
+pub type KindObjFxClips = BTreeMap<String, (Vec<ObjFxEvent>, f32)>;
 /// monstats -> its clips with effects.
 static CLIPS: Mutex<BTreeMap<String, KindClips>> = Mutex::new(BTreeMap::new());
+/// monstats -> its clips with `SpawnObjectEffect` events (e.g. Mephisto `death` on `special2` / `attack2` on `special1`).
+static OBJFX_CLIPS: Mutex<BTreeMap<String, KindObjFxClips>> = Mutex::new(BTreeMap::new());
+/// Last drawn `(clip, seconds)` per unit for `SpawnObjectEffect` crossing checks.
+static OBJFX_SEEN: Mutex<BTreeMap<u64, Seen>> = Mutex::new(BTreeMap::new());
+/// Pending `SpawnObjectEffect` units staged during `CowKind::stage`, drained by `clip_fx_frame`.
+static PENDING_OBJFX: Mutex<Vec<(String, String, u64, super::EffectUnit)>> = Mutex::new(Vec::new());
 
 /// The played `SpawnVFX` events of every clip of a timelines document (SOURCE order) and the notes of the withheld ones.
 pub fn kind_clips(tl: &Value) -> (KindClips, Vec<String>) {
@@ -398,16 +416,47 @@ pub fn kind_clips(tl: &Value) -> (KindClips, Vec<String>) {
 
 /// [`kind_clips`]; `object`: an event without `boneName` (attached or not) takes the entity itself
 /// (`map_monfx_bones::ENTITY_BONE`, the object's part world) instead of being withheld (attached) or taking
-/// bone `root` (detached). ancients-fx 1211: the statues' `fx_ancientbarb_depetrify_anyaver` (attachToEntity true, no
-/// bone) and `vfx_ancientbarb_defeat_glows_statue` (attachToEntity false, no bone).
+/// bone `root` (detached).
 pub fn kind_clips_with(tl: &Value, object: bool) -> (KindClips, Vec<String>) {
+    let (clips, _, notes) = kind_clips_with_objfx(tl, object, None);
+    (clips, notes)
+}
+
+/// [`kind_clips_with`] with optional entity definition `entity`: when provided and `SpawnObjectEffect` is
+/// enabled, `SpawnObjectEffect` events whose `unitPart` resolves to a model in `entity` are collected
+/// into `KindObjFxClips` instead of being withheld.
+pub fn kind_clips_with_objfx(
+    tl: &Value,
+    object: bool,
+    entity: Option<&Value>,
+) -> (KindClips, KindObjFxClips, Vec<String>) {
     let mut out = KindClips::new();
+    let mut objfx_out = KindObjFxClips::new();
     let mut notes = Vec::new();
-    let Some(clips) = tl["timelines"].as_object() else { return (out, vec!["no timelines".into()]) };
+    let Some(clips) = tl["timelines"].as_object() else { return (out, objfx_out, vec!["no timelines".into()]) };
     for clip in clips.keys() {
         let Ok((fx, dur)) = super::diabclip::clip_fx(tl, clip) else { continue };
         let mut evs = Vec::new();
+        let mut objfx_evs = Vec::new();
         for f in fx {
+            if f.kind == "SpawnObjectEffect"
+                && let Some(ent) = entity
+                && super::diabclip::objfx_on()
+                && !f.bone.is_empty()
+                && !f.program.is_empty()
+            {
+                if let Some(model) = super::diabclip::part_model(ent, &f.bone) {
+                    objfx_evs.push(ObjFxEvent {
+                        program: f.program,
+                        time: f.time,
+                        duration: f.duration,
+                        part: f.bone,
+                        hard_kill: f.hard_kill,
+                        model,
+                    });
+                    continue;
+                }
+            }
             // diabclip lists attachToEntity false, orientationBoneName and rotationOffset as unported for Diablo;
             // the spawn transform here places all three.
             let blocking: Vec<&str> = f
@@ -460,8 +509,11 @@ pub fn kind_clips_with(tl: &Value, object: bool) -> (KindClips, Vec<String>) {
         if !evs.is_empty() {
             out.insert(clip.clone(), (evs, dur));
         }
+        if !objfx_evs.is_empty() {
+            objfx_out.insert(clip.clone(), (objfx_evs, dur));
+        }
     }
-    (out, notes)
+    (out, objfx_out, notes)
 }
 
 /// The prepared-entry params part of the clip programs.
@@ -532,7 +584,12 @@ pub fn clip_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<Miss
                 continue;
             }
         };
-        let (clips, notes) = kind_clips(&tl);
+        let entity_doc = if *monstats == "mephisto" {
+            super::super::cast::json_of(read, &format!("data/hd/character/enemy/{hd}.json")).ok()
+        } else {
+            None
+        };
+        let (clips, objfx_clips, notes) = kind_clips_with_objfx(&tl, false, entity_doc.as_ref());
         let mut bones: Vec<String> = Vec::new();
         for (clip, (evs, dur)) in &clips {
             for e in evs {
@@ -556,6 +613,27 @@ pub fn clip_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<Miss
                     plans.push((key, Ok(super::diabclip::clip_plan(key, &format!("monfx {monstats}"), &e.program, *dur))));
                     key += 1;
                 }
+            }
+        }
+        for (clip, (evs, dur)) in &objfx_clips {
+            for e in evs {
+                super::diabclip::register_context(&e.program, &e.model);
+                if print {
+                    println!(
+                        "906 monfx {monstats} {clip} SpawnObjectEffect {} t {} dur {} on {}: context model {} (SOURCE)",
+                        e.program, e.time, e.duration, e.part, e.model
+                    );
+                }
+                if !seen.iter().any(|p| p.eq_ignore_ascii_case(&e.program)) {
+                    seen.push(e.program.clone());
+                    plans.push((key, Ok(super::diabclip::clip_plan(key, &format!("monfx {monstats}"), &e.program, *dur))));
+                    key += 1;
+                }
+            }
+        }
+        if !objfx_clips.is_empty() {
+            if let Ok(mut g) = OBJFX_CLIPS.lock() {
+                g.insert(monstats.to_string(), objfx_clips);
             }
         }
         if print {
@@ -922,11 +1000,149 @@ fn sentry_light_program(program: &str) -> bool {
         && (lower.contains("sentrylight") || lower.contains("chargedbolt_death"))
 }
 
+/// Stage any `SpawnObjectEffect` timeline events for a monster unit (`CowKind::stage` hook).
+/// Uses `diabclip::capture_actor` + `ObjFxMotion` to skin the hidden VFX shell part (e.g. Mephisto's
+/// `body_vfxshell.model` on `special2` during `death` and `arms_vfxshell.model` on `special1` during `attack2`).
+pub fn stage_object_effects(
+    unit: u64,
+    monstats: &str,
+    set: &crate::map_actor::ActorSet,
+    clip: &str,
+    t: f32,
+    world: [f32; 16],
+) {
+    if !clip_on() || !super::diabclip::objfx_on() {
+        return;
+    }
+    let key = monstats.to_ascii_lowercase();
+    let Some((evs, dur)) = OBJFX_CLIPS
+        .lock()
+        .ok()
+        .and_then(|g| g.get(&key).and_then(|clips| clips.get(clip)).cloned())
+    else {
+        if let Ok(mut seen) = OBJFX_SEEN.lock()
+            && seen.contains_key(&unit)
+        {
+            seen.insert(unit, (clip.to_string(), t));
+        }
+        return;
+    };
+    let prev = OBJFX_SEEN
+        .lock()
+        .ok()
+        .and_then(|mut seen| seen.insert(unit, (clip.to_string(), t)));
+    let due: Vec<&ObjFxEvent> = evs.iter().filter(|e| crossed(prev.as_ref(), clip, t, e.time)).collect();
+    if due.is_empty() {
+        return;
+    }
+    let clip_fx: Vec<super::diabclip::ClipFx> = due
+        .iter()
+        .map(|e| super::diabclip::ClipFx {
+            clip: clip.to_string(),
+            kind: "SpawnObjectEffect".into(),
+            program: e.program.clone(),
+            time: e.time,
+            duration: e.duration,
+            bone: e.part.clone(),
+            target_bone: None,
+            hard_kill: e.hard_kill,
+            translation_offset: [0.0; 3],
+            orientation_bone: String::new(),
+            rotation_offset: [0.0; 3],
+            unported: Vec::new(),
+        })
+        .collect();
+    let steps = vec![super::diabclip::Step { clip: clip.into(), start: 0.0, length: dur, clip_s: dur }];
+    let clips_map: BTreeMap<String, (Vec<super::diabclip::ClipFx>, f32)> = [(clip.to_string(), (clip_fx, dur))].into();
+    let cap = super::diabclip::capture_actor(CLIP_KEY_BASE, set, clip, steps, world, &clips_map);
+    let parts = cap.parts.clone().unwrap_or_default();
+    if cap.skins.is_empty() || parts.is_empty() {
+        return;
+    }
+    let f = [world[8], 0.0, world[10]];
+    let fl = (f[0] * f[0] + f[2] * f[2]).sqrt();
+    let dir = if fl > 1e-6 { [f[0] / fl, 0.0, f[2] / fl] } else { [0.0, 0.0, 1.0] };
+    let mut queued = Vec::new();
+    for e in due {
+        let meshes: Vec<usize> = parts.iter().enumerate().filter(|(_, m)| m.part == e.part).map(|(i, _)| i).collect();
+        if meshes.is_empty() {
+            continue;
+        }
+        let end = if e.duration <= 0.0 { dur } else { (e.time + e.duration).min(dur) };
+        let start = e.time.max(t);
+        if end <= start {
+            continue;
+        }
+        let motion = std::sync::Arc::new(super::diabclip::ObjFxMotion {
+            skins: cap.skins.clone(),
+            parts: parts.clone(),
+            meshes,
+            start,
+            anchor: cap.at,
+            world,
+            dir,
+        });
+        queued.push((
+            monstats.to_string(),
+            clip.to_string(),
+            unit,
+            super::EffectUnit {
+                program: e.program.clone(),
+                anchor: cap.at,
+                delay_s: 0.0,
+                life_s: (end - start).max(0.0),
+                offset: [0.0; 3],
+                track: None,
+                missile_frames: None,
+                motion,
+                running_for_life: true,
+                hide_at_end: e.hard_kill,
+                light: false,
+                label: format!("{monstats} {clip} objfx {} (monfx, unit {unit})", e.part),
+                host_ints: Vec::new(),
+                seed: None,
+                policies: Vec::new(),
+            },
+        ));
+    }
+    if !queued.is_empty()
+        && let Ok(mut q) = PENDING_OBJFX.lock()
+    {
+        q.extend(queued);
+    }
+}
+
 /// Scene HOOK, every frame after the casts of the tick: the clip effects whose event time the units' drawn clips
 /// crossed, started as castapi units (`CastFx::equipment_fx`: overlay lifecycle, own motion).
 pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::Path) {
     if !clip_on() {
         return;
+    }
+    let pending_objfx = PENDING_OBJFX.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+    if !pending_objfx.is_empty() {
+        let mut counts = CLIP_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        for (monstats, clip, unit_id, u) in pending_objfx {
+            let program = u.program.clone();
+            let at = u.anchor;
+            let life = u.life_s;
+            let first = CLIP_PRINTED.lock().map(|mut v| if v.contains(&program) { false } else { v.push(program.clone()); true }).unwrap_or(false);
+            match super::super::cast::CastFx::equipment_fx(root, &s.catalogue, u) {
+                Ok(fx) => {
+                    if first {
+                        println!("906 monfx {monstats} {clip} SpawnObjectEffect {program} at {at:?} life {life:.3} s (unit {unit_id})");
+                    }
+                    counts.0 += 1;
+                    *CLIP_SPAWNS.lock().unwrap_or_else(|e| e.into_inner()).entry(format!("{monstats} {clip}")).or_default() += 1;
+                    s.casts.push(fx);
+                }
+                Err(err) => {
+                    if counts.2 == 0 {
+                        println!("906 monfx {monstats} {clip} SpawnObjectEffect {program} not started ({err})");
+                    }
+                    counts.2 += 1;
+                }
+            }
+        }
     }
     let Ok(mut kinds) = CLIPS.lock().map(|g| g.clone()) else { return };
     // The external-only kinds under their prefix (external units only).
@@ -952,6 +1168,9 @@ pub fn clip_fx_frame(s: &mut super::super::ParticleStreamer, root: &std::path::P
     crate::map_monfx_bones::retain(&|u| present.contains(&u) || companions.contains(&u) || staged.contains(&u)); // Druid companions + clientgrass staged units
     let Ok(mut seen) = SEEN.lock() else { return };
     seen.retain(|u, _| present.contains(u));
+    if let Ok(mut oseen) = OBJFX_SEEN.lock() {
+        oseen.retain(|u, _| present.contains(u) || staged.contains(u));
+    }
     let mut counts = CLIP_COUNTS.lock().unwrap_or_else(|e| e.into_inner());
     let wait_on = pose_wait_on();
     let mut waits = POSE_WAITS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1361,6 +1580,26 @@ mod tests {
                 "ord22: EXTERNAL_CLIP_KINDS missing {required}"
             );
         }
+        // 3. Mephisto SpawnObjectEffect: `death` on `special2` (`body_vfxshell.model`) and `attack2` on `special1` (`arms_vfxshell.model`).
+        let meph_tl = read_tl("mephisto");
+        drop(read_tl);
+        let meph_ent: Value = serde_json::from_slice(&game.read_raw("data/hd/character/enemy/mephisto.json").unwrap()).unwrap();
+        let (_, meph_objfx, meph_notes) = kind_clips_with_objfx(&meph_tl, false, Some(&meph_ent));
+        assert!(meph_notes.is_empty(), "mephisto objfx notes should not withhold: {meph_notes:?}");
+        let (death_objfx, _) = meph_objfx.get("death").expect("mephisto death SpawnObjectEffect");
+        assert!(
+            death_objfx.iter().any(|e| e.program.to_ascii_lowercase().ends_with("vfx_mephisto_death_objfx.particles")
+                && e.part == "special2"
+                && e.model.to_ascii_lowercase().ends_with("body_vfxshell.model")),
+            "mephisto death objfx mismatch: {death_objfx:?}"
+        );
+        let (atk2_objfx, _) = meph_objfx.get("attack2").expect("mephisto attack2 SpawnObjectEffect");
+        assert!(
+            atk2_objfx.iter().any(|e| e.program.to_ascii_lowercase().ends_with("vfx_mephisto_attack2_objfx.particles")
+                && e.part == "special1"
+                && e.model.to_ascii_lowercase().ends_with("arms_vfxshell.model")),
+            "mephisto attack2 objfx mismatch: {atk2_objfx:?}"
+        );
     }
 
     /// ancients-fx 1211: an object timeline event without a bone takes the entity (attached or detached); the

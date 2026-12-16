@@ -936,9 +936,20 @@ impl WorldUnits {
                 // The Cows stage keeps bone worlds by renderer id.
                 crate::map_monfx_bones::bone_world(external_units::external_id(k)?, &bone).map(|w| [w[12], w[13], w[14]])
             });
-            // Trigger `shatter` once when the server confirms `state 107`
-            // (`shatter`) or a frozen monster enters `DEATH`/`DEAD`, before `corpse_hidden` omits the corpse.
-            if (u.shattered || (matches!(u.monmode, 0 | 12) && (u.frozen || t.was_frozen))) && !t.shattered_emitted.get() {
+            // Trigger `shatter` once when a non-boss monster enters `DEATH`/`DEAD` with
+            // server-confirmed `state 107` (`shatter`) or `freeze` (`state 1`), before `corpse_hidden`
+            // omits the corpse. Classic D2 pre-rolls `state 107` on cold hits while the monster is
+            // still alive, so living modes never shatter or hide the unit, and Act/Prime bosses never shatter.
+            let dead_or_dying = matches!(u.monmode, 0 | 12);
+            #[cfg(feature = "map-particles")]
+            let boss_immune = crate::map_particles::castapi::state::shatter::is_boss_immune(&u.monstats);
+            #[cfg(not(feature = "map-particles"))]
+            let boss_immune = matches!(
+                u.monstats.to_ascii_lowercase().as_str(),
+                "andariel" | "duriel" | "mephisto" | "diablo" | "baalcrab" | "baalclone"
+            );
+            let can_shatter = dead_or_dying && !boss_immune;
+            if can_shatter && (u.shattered || u.frozen || t.was_frozen) && !t.shattered_emitted.get() {
                 if let Some(y) = ground(at[0], at[1]) {
                     t.shattered_emitted.set(true);
                     #[cfg(feature = "map-particles")]
@@ -949,7 +960,7 @@ impl WorldUnits {
                     );
                 }
             }
-            if u.corpse_hidden || u.shattered || (t.shattered_emitted.get() && matches!(u.monmode, 0 | 12)) {
+            if u.corpse_hidden || (can_shatter && (u.shattered || t.shattered_emitted.get())) {
                 continue;
             }
             // Valkyrie/animation/combined.timelines `death` lasts 1.0s and `dead`
@@ -1714,6 +1725,41 @@ mod tests {
         world.apply(vec![Update(WorldUnit { monmode: 0, frozen: true, shattered: true, ..base })], 2.6);
         assert_eq!(world.stage(2.6, &loaded, &flat, &mut store).drawn, 0);
         assert!(store.get(key).is_none());
+    }
+
+    #[test]
+    fn living_shatter_state_and_boss_cold_death_keep_unit_visible() {
+        use WorldUnitCommand::{Spawn, Update};
+        let mut world = WorldUnits::default();
+        let mut store = external_units::ExternalUnits::default();
+        let fallen = WorldUnit { facing: Some(0.0), monmode: 2, shattered: true, ..unit(20, 1) };
+        let meph = WorldUnit {
+            facing: Some(0.0),
+            monmode: 2,
+            monstats: "mephisto".into(),
+            entity_path: "data/hd/character/enemy/mephisto.json".into(),
+            shattered: true,
+            ..unit(21, 1)
+        };
+        let fk = fallen.key().unwrap();
+        let mk = meph.key().unwrap();
+        let all_ready = |_: &str, _: &str| KindReady::Ready;
+        // Classic D2 pre-rolls state 107 (`shatter`) while living on cold hits: neither unit hides while alive.
+        world.apply(vec![Spawn(fallen.clone()), Spawn(meph.clone())], 1.0);
+        assert_eq!(world.stage(1.2, &all_ready, &flat, &mut store).drawn, 2);
+        assert!(store.get(fk).is_some() && store.get(mk).is_some());
+        // Entering DEATH (`monmode: 0`): regular monster shatters and hides; boss (`mephisto`) keeps its death animation.
+        world.apply(
+            vec![
+                Update(WorldUnit { monmode: 0, ..fallen }),
+                Update(WorldUnit { monmode: 0, frozen: true, ..meph }),
+            ],
+            2.0,
+        );
+        assert_eq!(world.stage(2.3, &all_ready, &flat, &mut store).drawn, 1);
+        assert!(store.get(fk).is_none(), "regular monster shatters on cold death");
+        let drawn_meph = store.get(mk).expect("boss keeps death animation even with cold shatter state");
+        assert_eq!(drawn_meph.mode, crate::map_units::UnitMode::Death);
     }
 
     #[test]

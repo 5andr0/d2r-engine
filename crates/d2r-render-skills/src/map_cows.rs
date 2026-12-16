@@ -370,6 +370,59 @@ pub fn kind_emissive_block(
     (Some(first), format!("uniform PS b4 {first:08x?} (EmissiveIntensity {})", f32::from_bits(first[3])))
 }
 
+/// Applies per-group original material scalar blocks (PS `b4`) from a monster kind's visible body
+/// models (LOD 0) directly onto `set.meshes[*].groups[*].block` so multi-material monsters (e.g.
+/// Mephisto) keep each group's exact authored scalar block instead of withholding mixed blocks.
+/// Returns `(applied_nonzero_groups, distinct_blocks)`.
+pub fn apply_kind_material_blocks(
+    read: &dyn Fn(&str) -> std::result::Result<Vec<u8>, String>,
+    entity_bytes: &[u8],
+    body_variant: &str,
+    set: &mut ActorSet,
+) -> (usize, usize) {
+    let Ok(def) = d2r_assets::actor::read_actor_definition(entity_bytes, body_variant) else {
+        return (0, 0);
+    };
+    let mut by_group: BTreeMap<(String, u32, u32), [u32; 4]> = BTreeMap::new();
+    let mut distinct: std::collections::BTreeSet<[u32; 4]> = std::collections::BTreeSet::new();
+    for component in &def.models {
+        let lod0 = component
+            .logical_filename
+            .strip_suffix(".model")
+            .map(|stem| format!("{stem}_lod0.model"))
+            .unwrap_or_else(|| component.logical_filename.clone());
+        let (path, bytes) = match read(&lod0) {
+            Ok(b) => (lod0, b),
+            Err(_) => match read(&component.logical_filename) {
+                Ok(b) => (component.logical_filename.clone(), b),
+                Err(_) => continue,
+            },
+        };
+        let Ok(mut reader) = d2r_assets::gr2::Reader::new(&bytes) else { continue };
+        let Ok(model) = d2r_assets::model::read_model(&mut reader) else { continue };
+        let Ok(imported) = d2r_map::generation::model_import::import_model(&path, &bytes) else { continue };
+        for part in &imported.parts {
+            let Some(m) = model.meshes.get(part.raw_mesh) else { continue };
+            if m.render_layer & component.visible_layers == 0 {
+                continue;
+            }
+            let Some(mat) = part.material_row.and_then(|r| imported.materials.get(r)) else {
+                distinct.insert([0; 4]);
+                continue;
+            };
+            if mat.technique.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("StandardHair")) {
+                continue;
+            }
+            let Ok(first) = u32::try_from(part.group.1.saturating_mul(3)) else { continue };
+            let Ok(count) = u32::try_from(part.group.2.saturating_mul(3)) else { continue };
+            distinct.insert(mat.scalar_block);
+            by_group.insert((m.name.clone(), first, count), mat.scalar_block);
+        }
+    }
+    let applied = set.apply_group_blocks(&by_group);
+    (applied, distinct.len())
+}
+
 /// `valkyrie.json` declares `entity_vfx_mesh`
 /// (`valkyrie_VFX.model`, part `special3`, variant `lit`), a full-body VFX shell used for the
 /// summon/despawn golden flash, NOT normal lit armor. Our opaque Standard actor pipeline draws
@@ -2045,7 +2098,7 @@ impl KindActors {
             }
         }
         let mut src = ReadSource(read);
-        let set = match (companion_set, state_clips) {
+        let mut set = match (companion_set, state_clips) {
             (Some((set, _)), _) => set,
             (None, Some(state_clips)) => {
                 let load = |src: &mut ReadSource<'_>, variant: &str, definition: &d2r_assets::actor::ActorDefinition| {
@@ -2149,10 +2202,19 @@ impl KindActors {
         let graph = graph.0;
         let emissive_block = if monster_emissive_on() {
             let (block, note) = kind_emissive_block(read, &entity, &body_variant);
-            if block.is_some() || note.starts_with("mixed") {
+            if block.is_some() {
                 println!("906 monster {} material block (move): {note}", kind.monstats);
+                block
+            } else if note.starts_with("mixed") {
+                let (applied, distinct) = apply_kind_material_blocks(read, &entity, &body_variant, &mut set);
+                println!(
+                    "906 monster {} material block (move): per-group PS b4 applied ({applied} nonzero group(s), {distinct} distinct)",
+                    kind.monstats
+                );
+                None
+            } else {
+                None
             }
-            block
         } else {
             None
         };
@@ -2551,6 +2613,8 @@ impl KindActors {
                 let mut staged_pose: Option<d2r_animation::Pose> = None;
                 let Some(key) = donor(pos, cow.donor.as_deref(), windows, terrain) else { return Ok(None) };
                 let world = self.world(facing, pos)?;
+                #[cfg(feature = "map-particles")]
+                crate::map_particles::castapi::monfx::stage_object_effects(id, &self.monstats, &self.set, clip, t, world);
                 cow.pick_world = world;
                 tc = crate::crowd::add(crate::crowd::Part::DonorWorld, tc); // Crowd split (timing only)
                 if cow.awaits_skin4 && crate::map_actor::gpuskin::rebind_ready(&self.set) {

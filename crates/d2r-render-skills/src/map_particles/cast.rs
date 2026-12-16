@@ -1212,7 +1212,24 @@ pub fn missile_pack_options(spec: &crate::prepared::packaging::EffectSpec, p: &M
     let decal_receiver = opt.decal_receiver
         || (super::cast_decals::scope() != super::cast_decals::Scope::Off
             && super::cast_decals::routed(super::cast_decals::scope(), &spec.source));
-    crate::prepared::packaging::PackOptions { host: Some(host), omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, ..opt }
+    // Bind GR2 StandardMaterial AlbedoTexture on Diablo_Standard_Mesh chasm programs
+    // (mephistohole* / smithhole*) so they sample evilhole1_alb instead of white.
+    let standard_mesh_albedo = opt.standard_mesh_albedo
+        || (!omit_standard_mesh
+            && is_smithhole_program(&spec.source)
+            && std::env::var("D2R_STANDARD_MESH_ALBEDO").map_or(true, |v| v.trim() != "0"));
+    crate::prepared::packaging::PackOptions { host: Some(host), omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, standard_mesh_albedo, ..opt }
+}
+
+fn is_smithhole_program(source: &str) -> bool {
+    [
+        "data/hd/vfx/particles/missiles/smithholebirth/vfx_smithholebirth.particles",
+        "data/hd/vfx/particles/missiles/smithholeneutral/vfx_smithholeneutral.particles",
+        "data/hd/vfx/particles/missiles/smithholedeath/vfx_smithholedeath.particles",
+        "data/hd/vfx/particles/missiles/smithholedead/vfx_smithholedead.particles",
+    ]
+    .iter()
+    .any(|program| source.eq_ignore_ascii_case(program))
 }
 
 // Old reports can contain a bind refusal for a cached scalar boolean
@@ -7966,6 +7983,19 @@ mod shape_frame_tests {
         assert!(super::lazy_bind_mode(Some("1")));
         assert!(!super::lazy_bind_mode(Some("0")));
         assert!(!super::lazy_bind_mode(Some(" 0 ")));
+    }
+
+    #[test]
+    fn smithhole_missile_pack_enables_standard_mesh_albedo() {
+        for prog in [
+            "data/hd/vfx/particles/missiles/smithholebirth/vfx_smithholebirth.particles",
+            "data/hd/vfx/particles/missiles/smithholeneutral/vfx_smithholeneutral.particles",
+            "data/hd/vfx/particles/missiles/smithholedeath/vfx_smithholedeath.particles",
+            "data/hd/vfx/particles/missiles/smithholedead/vfx_smithholedead.particles",
+        ] {
+            assert!(super::is_smithhole_program(prog), "{prog}");
+        }
+        assert!(!super::is_smithhole_program("data/hd/vfx/particles/missiles/fire_ball/fire_ball.particles"));
     }
 }
 

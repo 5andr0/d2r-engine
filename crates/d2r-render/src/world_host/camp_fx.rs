@@ -852,6 +852,11 @@ impl CampFx {
                 me.say(format!("906 camp object presetUnits[{i}] id {} WITHHELD (no objects.txt record)", u.id));
                 continue;
             };
+            // Live server quest portal (`HellGate`, rec 342) transitions mode 0 -> 1 -> 2 when
+            // Mephisto dies; `object_fx` owns its dynamic `FX_Hellgate.particles` with live `__a_ObjectState`.
+            if rec == 342 {
+                continue;
+            }
             let Some((key, asset)) = keys.get(rec as usize) else {
                 me.say(format!("906 camp object {class} WITHHELD (objects.json has no key for record {rec})"));
                 continue;
@@ -2676,5 +2681,62 @@ mod tests {
         assert!((base[0].1[13] - 1.1646191).abs() < 1e-4, "base y={}", base[0].1[13]);
         assert!((roots[&0][13] - 1.1646191).abs() < 1e-4, "root y={}", roots[&0][13]);
         assert!(floor_snap_matches(&snap, &floor));
+    }
+
+    #[test]
+    fn hellgate_lazy_dynamic_state_transition_emits_portal_particles() {
+        use crate::map_particles as mp;
+        use std::sync::Arc;
+        let root = std::path::PathBuf::from(".");
+        d2r_assets::gamefiles::require();
+        let source = "data/hd/vfx/particles/objects/dummy/hell_gate/FX_Hellgate.particles";
+        let effect = match crate::world_host::object_fx::bind_one_direct(&root, source, true) {
+            Some(Ok(e)) => e,
+            Some(Err(e)) => panic!("bind_one_direct FX_Hellgate failed: {e}"),
+            None => panic!("FX_Hellgate not in object_fx PROGRAMS"),
+        };
+        assert!(!effect.records.is_empty(), "FX_Hellgate must have template records");
+        let empty = Arc::new(mp::Catalogue { effects: BTreeMap::new() });
+        let mut streamer = mp::ParticleStreamer::new(empty, BTreeMap::new()).unwrap();
+        streamer
+            .attach_native(mp::native_particles::NativeConfig::new(&root))
+            .unwrap();
+        // Lazily insert into catalogue AFTER attach_native (mirrors ensure_lazy_program / late_fx).
+        let key = source.to_ascii_lowercase();
+        let mut effects = BTreeMap::new();
+        effects.insert(key.clone(), effect);
+        streamer.catalogue = Arc::new(mp::Catalogue { effects });
+        let placement = VfxPlacement {
+            window: (16, 0),
+            entity: "hell_gate/entity_root".into(),
+            id: 0x4000_0000_0000_0000 | 116,
+            source: "data/hd/objects/dummy/hell_gate.json".into(),
+            filename: source.into(),
+            hard_kill_on_destroy: false,
+            world: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [204., 0., 138., 1.]],
+        };
+        let owner = ParticleOwner { q: [0., 0., 0., 1.], state: 0 };
+        let serial = streamer.spawn_dynamic(&placement, owner, 0.0).unwrap();
+        let native = streamer.native.as_ref().unwrap();
+        assert!(native.sims.contains_key(&serial), "lazy dynamic effect must start a NativeSim");
+        assert!(native.report().errors.is_empty(), "native errors: {:?}", native.report().errors);
+
+        let alive_total = |s: &mp::ParticleStreamer| -> usize {
+            let inst = &s.native.as_ref().unwrap().sims[&serial].inst;
+            (0..inst.layer_count()).map(|l| inst.alive(l)).sum()
+        };
+        // Advance at state 0 (closed), then transition 0 -> 1 -> 2.
+        streamer.advance_placements(1.0);
+        let alive_0 = alive_total(&streamer);
+        streamer.set_dynamic_state(serial, 1);
+        streamer.advance_placements(2.5);
+        let alive_1 = alive_total(&streamer);
+        streamer.set_dynamic_state(serial, 2);
+        streamer.advance_placements(4.5);
+        let alive_2 = alive_total(&streamer);
+        let errs = streamer.native.as_ref().unwrap().report().errors;
+        println!("FX_Hellgate alive particles: state0={alive_0}, state1={alive_1}, state2={alive_2}, errors={errs:?}");
+        assert!(errs.is_empty(), "FX_Hellgate tick errors: {errs:?}");
+        assert!(alive_2 > 0, "FX_Hellgate must emit live portal particles in state 2 (got state0={alive_0}, state1={alive_1}, state2={alive_2})");
     }
 }
