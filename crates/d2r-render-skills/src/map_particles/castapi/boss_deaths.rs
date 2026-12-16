@@ -370,7 +370,7 @@ pub fn schedule(kind: BossDeathKind, seed_word: u32) -> DeathSchedule {
                             spawns.push(SpawnItem { frame: f, row: "catapult spike ball", offset: off, dir: None, life_frames: Some(16) });
                             let hit = f + 14;
                             spawns.push(SpawnItem { frame: hit, row: "catapult spike explosion", offset: off, dir: None, life_frames: Some(36) });
-                            cues.push(Cue { frame: hit, sound: "catapult_hit_1", offset: off });
+                            cues.push(Cue { frame: hit, sound: "sorceress_firebolt_impact_1", offset: off });
                         }
                         2 => {
                             spawns.push(SpawnItem { frame: f, row: "catapult cold ball", offset: off, dir: None, life_frames: Some(16) });
@@ -382,7 +382,7 @@ pub fn schedule(kind: BossDeathKind, seed_word: u32) -> DeathSchedule {
                             spawns.push(SpawnItem { frame: f, row: "catapult plague ball", offset: off, dir: None, life_frames: Some(16) });
                             let hit = f + 14;
                             spawns.push(SpawnItem { frame: hit, row: "catapult plague cloud", offset: off, dir: None, life_frames: Some(60) });
-                            cues.push(Cue { frame: hit, sound: "catapult_hit_1", offset: off });
+                            cues.push(Cue { frame: hit, sound: "sandmaggotmama_goo_1", offset: off });
                         }
                         _ => {
                             spawns.push(SpawnItem { frame: f, row: "catapultchargedball", offset: off, dir: None, life_frames: Some(16) });
@@ -560,6 +560,8 @@ mod tests {
 
         let shenk = schedule(BossDeathKind::Shenk, seed_for(4));
         assert!(shenk.spawns.iter().any(|s| s.row == "catapult meteor ball"));
+        assert!(shenk.cues.iter().any(|c| c.sound == "sorceress_firebolt_impact_1"));
+        assert!(shenk.cues.iter().any(|c| c.sound == "sandmaggotmama_goo_1"));
     }
 
     #[test]

@@ -946,7 +946,17 @@ impl WorldUnits {
             #[cfg(not(feature = "map-particles"))]
             let boss_immune = matches!(
                 u.monstats.to_ascii_lowercase().as_str(),
-                "andariel" | "duriel" | "mephisto" | "diablo" | "baalcrab" | "baalclone"
+                "andariel"
+                    | "duriel"
+                    | "mephisto"
+                    | "diablo"
+                    | "diabloclone"
+                    | "uberdiablo"
+                    | "baalcrab"
+                    | "baalclone"
+                    | "uberbaal"
+                    | "izual"
+                    | "uberizual"
             );
             let can_shatter = dead_or_dying && !boss_immune;
             if can_shatter && (u.shattered || u.frozen || t.was_frozen) && !t.shattered_emitted.get() {

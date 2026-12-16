@@ -783,6 +783,12 @@ pub struct CampFx {
 pub fn camp_floor_on() -> bool {
     std::env::var("D2R_CAMP_FLOOR").map_or(true, |v| v != "0")
 }
+/// Live server quest objects whose state-driven VFX (`__a_ObjectState`) are owned by `object_fx`
+/// rather than statically baked at Neutral mode by `camp_fx`.
+fn is_live_quest_object(rec: i32) -> bool {
+    matches!(rec, 342 | 376 | 392..=396 | 546 | 558 | 563 | 565 | 566)
+}
+
 /// Frames between floor queries for the camp placements whose floor is not loaded yet.
 const FLOOR_RETRY: u32 = 15;
 impl CampFx {
@@ -852,9 +858,10 @@ impl CampFx {
                 me.say(format!("906 camp object presetUnits[{i}] id {} WITHHELD (no objects.txt record)", u.id));
                 continue;
             };
-            // Live server quest portal (`HellGate`, rec 342) transitions mode 0 -> 1 -> 2 when
-            // Mephisto dies; `object_fx` owns its dynamic `FX_Hellgate.particles` with live `__a_ObjectState`.
-            if rec == 342 {
+            // Live server quest objects whose state-driven VFX (`__a_ObjectState`) are owned by `object_fx`:
+            // Mephisto HellGate (342), Hellforge (376), Chaos Sanctuary 5 Seals (392..=396),
+            // Arreat Summit Ancients Altar (546), Frozen Anya (558), Worldstone / Destruction's End Portals (563, 565, 566).
+            if is_live_quest_object(rec) {
                 continue;
             }
             let Some((key, asset)) = keys.get(rec as usize) else {
@@ -2146,6 +2153,15 @@ mod tests {
         assert!(camp_models_fast_for(Some("1")));
         assert!(!camp_models_fast_for(Some("0")));
         assert!(!camp_models_fast_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn skips_live_act4_and_act5_quest_objects_from_static_camp_bake() {
+        for rec in [342, 376, 392, 393, 394, 395, 396, 546, 558, 563, 565, 566] {
+            assert!(is_live_quest_object(rec), "expected record {rec} to defer to object_fx");
+        }
+        assert!(!is_live_quest_object(1));
+        assert!(!is_live_quest_object(119));
     }
 
     /// Installed-game CPU check of the six programs omitted from Cold Plains window 208-32.

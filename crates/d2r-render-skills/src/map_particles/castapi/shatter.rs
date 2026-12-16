@@ -126,6 +126,7 @@ pub fn is_boss_immune(monstats: &str) -> bool {
             | "duriel"
             | "mephisto"
             | "diablo"
+            | "diabloclone"
             | "baalcrab"
             | "baalclone"
             | "ubermephisto"
@@ -133,6 +134,7 @@ pub fn is_boss_immune(monstats: &str) -> bool {
             | "uberbaal"
             | "uberandariel"
             | "uberduriel"
+            | "izual"
             | "uberizual"
     )
 }
@@ -349,5 +351,22 @@ mod tests {
             assert!(c.no_scene_hit);
             assert!(c.host_ints.is_empty());
         }
+    }
+    #[test]
+    fn act4_and_act5_bosses_are_cold_shatter_immune() {
+        for boss in [
+            "diablo",
+            "diabloclone",
+            "uberdiablo",
+            "izual",
+            "uberizual",
+            "baalcrab",
+            "baalclone",
+            "uberbaal",
+        ] {
+            assert!(is_boss_immune(boss), "expected {boss} to be immune to cold shatter");
+        }
+        assert!(!is_boss_immune("fallen1"));
+        assert!(!is_boss_immune("overseer1"));
     }
 }

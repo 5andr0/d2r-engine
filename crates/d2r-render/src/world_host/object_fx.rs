@@ -59,7 +59,7 @@ const CHRONICLE_PORTAL_FX: &str = "data/hd/vfx/particles/objects/vfx_only/town_p
 /// variant), packed at Opened (2) like the town portal. `holy_shrine_act_1` packs at Operating (1): under the
 /// round 1319h host its layers live only there (`probe_host_programs`; round 1319c could not simulate it). Their keys (`*portal_h`) do not start with `1319`,
 /// so `D2R_SHRINE_FX=0` keeps them; `D2R_RED_PORTAL_FX=0` leaves them out.
-pub const PROGRAMS: [(&str, &str, i32); 161] = [
+pub const PROGRAMS: [(&str, &str, i32); 162] = [
     (BASE_PORTAL_FX, "1314townportal", 2),
     (CHRONICLE_PORTAL_FX, "chronicleportal", 2),
     ("data/hd/vfx/particles/objects/vfx_only/town_portal/vfx_town_portal_newstuff_newred.particles", "redportal_h", 2),
@@ -234,6 +234,7 @@ pub const PROGRAMS: [(&str, &str, i32); 161] = [
     // Arreat Summit Ancients Altar, Frozen River Anya and Act III Gidbinn.
     ("data/hd/vfx/particles/objects/env_pillars/ancients_altar/vfx_ancient_altar.particles", "1204ancientaltar", 0),
     ("data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_spawn.particles", "1204anyafrozen", 0),
+    ("data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_burst.particles", "evanyaburst", 0),
     ("data/hd/vfx/particles/objects/env_organic/gid_b_inn_decoy/vfx_gid_b_inn_decoy.particles", "1204gidbinn", 0),
     // Act I-V scripted quest setpiece event missiles (`missiles.txt` / `missiles.json`).
     ("data/hd/vfx/particles/missiles/light_beams/FX_light_beams_missiles.particles", "evdenlight", 0),
@@ -401,7 +402,9 @@ impl Preparer for ObjectFxPrep {
         // objfx 28: include the Chronicle town portal alongside the base program.
         // objfx 29: include Act I-V scripted quest setpiece missile effects (Den light shaft, Tainted Sun light,
         //     Horadric Staff lightning, Hellforge Soulstone shards & rising souls, Anya thaw magic/steam, Ancients core).
-        if self.shrines { 11 } else { 29 }
+        // objfx 30: enable Diablo_Default_Mesh adapter + modes 3/4 capacity for Hellforge quest effects and include
+        //     Anya's thaw burst (`fx_anya_yet_again_burst.particles`).
+        if self.shrines { 11 } else { 30 }
     }
     fn label(&self) -> String {
         if self.shrines { "server shrine particles".into() } else { "server object particles".into() }
@@ -456,13 +459,15 @@ impl Preparer for ObjectFxPrep {
             // `1204*` non-icon, non-missile object VFX (forest_altar, wells, Cairn Stones, quest props) need Neutral/Operating/Opened.
             let multi_state = self.shrines
                 || (key.starts_with("1204") && !key.starts_with("1204icon") && !key.starts_with("1204cairn") && !key.starts_with("1204ev"));
+            let states: &[i32] = if key == "1204qhellforge" { &HELLFORGE_OBJECT_STATES } else { &OBJECT_STATES };
             let is_shrine_icon = crate::map_particles::shrinepair::pair(source);
+            let default_mesh_adapter = uses_default_mesh_adapter(source);
             let mana_ctx = source.eq_ignore_ascii_case(crate::world_frame::unit_overlay::MANA_SHRINE_PROGRAM)
                 && crate::world_frame::unit_overlay::mana_shrine_context_on();
             let options = packaging::PackOptions {
-                capacity_hosts: if multi_state { state_hosts(&spec.sim, state, false) } else { Vec::new() },
+                capacity_hosts: if multi_state { state_hosts_for(&spec.sim, state, false, states) } else { Vec::new() },
                 default_billboard_mode0: is_shrine_icon,
-                default_mesh_adapter: is_shrine_icon,    // Diablo_Default_Mesh for shrine overlays
+                default_mesh_adapter,
                 host: if mana_ctx {
                     Some(packaging::SimulationHost(std::sync::Arc::new(ObjectHost { sim: spec.sim.clone(), update_context: true, transition_to: None })))
                 } else {
@@ -482,7 +487,7 @@ impl Preparer for ObjectFxPrep {
                     let spec = packaging::EffectSpec { sim: InstanceConfig { allow_reference_stubs: true, ..spec.sim.clone() }, ..spec };
                     let options = packaging::PackOptions {
                         host: Some(packaging::SimulationHost(std::sync::Arc::new(ObjectHost { sim: spec.sim.clone(), update_context: mana_ctx, transition_to: None }))),
-                        capacity_hosts: if multi_state { state_hosts(&spec.sim, state, true) } else { Vec::new() },
+                        capacity_hosts: if multi_state { state_hosts_for(&spec.sim, state, true, states) } else { Vec::new() },
                         ..options.clone()
                     };
                     let again = pack_object_bundle(&s, &spec, &options, out);
@@ -493,7 +498,7 @@ impl Preparer for ObjectFxPrep {
                     let spec = packaging::EffectSpec { sim: trans_sim.clone(), ..spec };
                     let options = packaging::PackOptions {
                         host: Some(packaging::SimulationHost(std::sync::Arc::new(ObjectHost { sim: trans_sim, update_context: mana_ctx, transition_to: Some(1) }))),
-                        capacity_hosts: if multi_state { state_hosts(&spec.sim, 0, true) } else { Vec::new() },
+                        capacity_hosts: if multi_state { state_hosts_for(&spec.sim, 0, true, states) } else { Vec::new() },
                         ..options.clone()
                     };
                     let again = pack_object_bundle(&s, &spec, &options, out);
@@ -563,20 +568,37 @@ fn pack_object_bundle(s: &packaging::Session, spec: &packaging::EffectSpec, opt:
 /// stay single-state (their opening state 1 is open work, a smaller capacity rule first).
 pub const STATES_ENV: &str = "D2R_OBJECT_STATES";
 pub const OBJECT_STATES: [i32; 3] = [0, 1, 2];
+/// Hellforge (`soul_stone_forge`) adds smash modes 3 (`__e_Special0`) and 4 (`__e_Special1`).
+pub const HELLFORGE_OBJECT_STATES: [i32; 5] = [0, 1, 2, 3, 4];
+
+/// Object programs whose `Diablo_Default_Mesh.pkma` renderers bind through the default mesh adapter:
+/// shrine overlays plus Hellforge anvil/shard/rising-soul quest VFX.
+pub fn uses_default_mesh_adapter(source: &str) -> bool {
+    crate::map_particles::shrinepair::pair(source)
+        || source.eq_ignore_ascii_case("data/hd/vfx/particles/objects/env_manmade/soul_stone_forge/vfx_soul_stone_forge.particles")
+        || source.eq_ignore_ascii_case("data/hd/vfx/particles/missiles/soul_forge_shard/vfx_soul_forge_shard.particles")
+        || source.eq_ignore_ascii_case("data/hd/vfx/particles/missiles/soul_forge_rising_soul/soul_forge_rising_soul.particles")
+}
+
 pub fn state_capacity_enabled() -> bool {
     std::env::var(STATES_ENV).map_or(true, |v| v.trim() != "0")
 }
 
-/// The capacity hosts of a pack at `packed` (empty when off).
-fn state_hosts(sim: &d2r_particles::pvm::InstanceConfig, packed: i32, cast_rule: bool) -> Vec<packaging::SimulationHost> {
+/// The capacity hosts of a pack at `packed` over `states` (empty when off).
+fn state_hosts_for(sim: &d2r_particles::pvm::InstanceConfig, packed: i32, cast_rule: bool, states: &[i32]) -> Vec<packaging::SimulationHost> {
     if !state_capacity_enabled() {
         return Vec::new();
     }
-    OBJECT_STATES
+    states
         .iter()
         .filter(|&&s| s != packed)
         .map(|&s| packaging::SimulationHost(std::sync::Arc::new(StateCapacity { sim: d2r_particles::pvm::InstanceConfig { object_state: Some(s), ..sim.clone() }, cast_rule })))
         .collect()
+}
+
+/// The capacity hosts of a pack at `packed` (empty when off).
+fn state_hosts(sim: &d2r_particles::pvm::InstanceConfig, packed: i32, cast_rule: bool) -> Vec<packaging::SimulationHost> {
+    state_hosts_for(sim, packed, cast_rule, &OBJECT_STATES)
 }
 
 /// Expose multi-state capacity hosts (0/1/2) for `camp_fx`'s `1137wpfire` so waypoint Operating
@@ -721,10 +743,11 @@ fn bind_one_direct_entry(
         withhold_capsule_quads: false,
     };
     let is_shrine_icon = crate::map_particles::shrinepair::pair(source);
+    let default_mesh_adapter = uses_default_mesh_adapter(source);
     let omit_unported = !is_shrine && omit_unported_env;
     let options = packaging::PackOptions {
         default_billboard_mode0: is_shrine_icon,
-        default_mesh_adapter: is_shrine_icon,    // Diablo_Default_Mesh for shrine overlays
+        default_mesh_adapter,
         omit_standard_mesh: omit_unported,   // Shrines keep GR2 WaterMaterial tinted via water_tint; wells omit unported Standard_Mesh
         omit_liquid: omit_unported_env,          // Omit Diablo_Liquid.pkma on shrines & base objects
         ..base_options.clone()
@@ -1477,8 +1500,10 @@ pub fn trigger_tainted_sun() {
 }
 
 /// Trigger `S2C 0x89` event 16 (`FreeAnya`, `missiles.txt` 528 `anya center` -> 532 `anya icemagic`
-/// `vfx_expansion_icecavequest_magic.particles` + 597 `anyasteam1` `vfx_anyasteam_1.particles`) at
-/// the supplied `anya_yet_again` ice prison. Off switch: `D2R_QUEST_BURST=0`.
+/// `vfx_expansion_icecavequest_magic.particles` + 597 `anyasteam1` `vfx_anyasteam_1.particles`, plus
+/// `anya_yet_again_opened` `fx_anya_yet_again_burst.particles` at 1.533 s) at the supplied `anya_yet_again`
+/// ice prison. Captures the ice prison position immediately because the server removes it shortly after opening.
+/// Off switch: `D2R_QUEST_BURST=0`.
 pub fn trigger_free_anya() {
     if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
         return;
@@ -1493,11 +1518,20 @@ pub fn trigger_free_anya() {
             local: [0., 0., 0.],
         },
     ];
+    const BURST: &[QuestBurstItem] = &[QuestBurstItem {
+        file: "data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_burst.particles",
+        local: [0., 0., 0.],
+    }];
     with(|s| {
+        let cached_pos = s
+            .supplied
+            .values()
+            .find(|sup| sup.definition.to_ascii_lowercase().contains("anya_yet_again"))
+            .map(|sup| sup.ground_hd);
         s.quest_bursts.push(QuestBurst {
             tag: "free_anya",
             anchor_substr: "anya_yet_again",
-            anchor_pos: None,
+            anchor_pos: cached_pos,
             use_hero_anchor: true,
             items: ITEMS,
             delay_s: 0.0,
@@ -1507,12 +1541,25 @@ pub fn trigger_free_anya() {
             serials: Vec::new(),
             key_seed: 0x00A5_1204_0000_0010,
         });
+        s.quest_bursts.push(QuestBurst {
+            tag: "free_anya_burst",
+            anchor_substr: "anya_yet_again",
+            anchor_pos: cached_pos,
+            use_hero_anchor: true,
+            items: BURST,
+            delay_s: 1.533,
+            duration_s: 5.0,
+            armed_at: None,
+            started: None,
+            serials: Vec::new(),
+            key_seed: 0x00A5_0000_0000_0011,
+        });
     });
 }
 
-/// Trigger `S2C 0x89` event 19 (`WorldstoneShake`, `missiles.txt` 541 `ancient death center` ->
-/// `ancient_death_center.json` `vfx_ancientbarb_ancientCore.particles`) at the supplied `ancients_altar`.
-/// Off switch: `D2R_QUEST_BURST=0`.
+/// Trigger Arreat Summit Ancients core burst (`missiles.txt` 541 `ancient death center` ->
+/// `ancient_death_center.json` `vfx_ancientbarb_ancientCore.particles`) anchored strictly on the
+/// supplied `ancients_altar` (never on the hero in Worldstone Chamber). Off switch: `D2R_QUEST_BURST=0`.
 pub fn trigger_worldstone_shake() {
     if std::env::var("D2R_QUEST_BURST").is_ok_and(|v| v.trim() == "0") {
         return;
@@ -1526,7 +1573,7 @@ pub fn trigger_worldstone_shake() {
             tag: "worldstone_shake",
             anchor_substr: "ancients_altar",
             anchor_pos: None,
-            use_hero_anchor: true,
+            use_hero_anchor: false,
             items: ITEMS,
             delay_s: 0.0,
             duration_s: 10.0,
@@ -2770,7 +2817,7 @@ mod tests {
             let s = PROGRAMS.iter().filter(|p| shrines.wants(p.1)).count();
             // Shrine icons, forest_altar, wells/fountains, Cairn Stones, quest VFX.
             assert_eq!(b[..5], ["1314townportal", "chronicleportal", "redportal_h", "redversionportal_h", "1314shrinecave1"]);
-            assert_eq!(b.len(), 81);
+            assert_eq!(b.len(), 82);
             assert!(b[5..15].iter().all(|k| k.starts_with("1204icon")), "{b:?}");
             assert_eq!(b[15], "1204forestaltar");
             assert!(b[16..].iter().all(|k| k.starts_with("1204") || k.starts_with("ev")), "{b:?}");
@@ -2915,8 +2962,8 @@ mod tests {
         assert!(standard_mesh_albedo_on());
         let prep_base = ObjectFxPrep { lit: true, shrines: false };
         let prep_shrine = ObjectFxPrep { lit: true, shrines: true };
-        // Base pack version includes the Chronicle town portal and Act I-V quest setpiece missile effects.
-        assert_eq!(prep_base.version(), 29);
+        // Base pack version includes the Chronicle town portal and Act I-V quest setpiece effects.
+        assert_eq!(prep_base.version(), 30);
         assert_eq!(prep_shrine.version(), 11);
         let host = ObjectHost {
             sim: d2r_particles::pvm::InstanceConfig { object_state: Some(0), ..Default::default() },
@@ -3871,6 +3918,99 @@ mod tests {
             eprintln!("cairn lazy sim {source}: live_frames={live_frames}/75 max_live={max_live} errors={:?}", report.errors);
             assert!(report.errors.is_empty(), "{source} native errors: {:?}", report.errors);
             assert!(max_live > 0, "{source} produced zero live frames across 75 ticks");
+            streamer.despawn_dynamic(serial);
+        }
+    }
+
+    #[test]
+    fn act4_and_act5_object_fx_adapters_and_burst_anchoring() {
+        assert!(uses_default_mesh_adapter("data/hd/vfx/particles/objects/env_manmade/soul_stone_forge/vfx_soul_stone_forge.particles"));
+        assert!(uses_default_mesh_adapter("data/hd/vfx/particles/missiles/soul_forge_shard/vfx_soul_forge_shard.particles"));
+        assert!(uses_default_mesh_adapter("data/hd/vfx/particles/missiles/soul_forge_rising_soul/soul_forge_rising_soul.particles"));
+        assert!(!uses_default_mesh_adapter("data/hd/vfx/particles/objects/env_manmade/diablo_seal_1/vfx_diabloe_seal_1.particles"));
+        assert_eq!(HELLFORGE_OBJECT_STATES, [0, 1, 2, 3, 4]);
+        assert!(PROGRAMS.iter().any(|&(p, k, _)| k == "evanyaburst" && p.ends_with("fx_anya_yet_again_burst.particles")));
+
+        // Verify FreeAnya snapshots anya_yet_again position before removal and schedules the 1.533 s burst,
+        // while WorldstoneShake never falls back to the hero anchor.
+        with(|s| {
+            s.supplied.clear();
+            s.quest_bursts.clear();
+        });
+        supply(9001, Some(("data/hd/objects/env_organic/anya_yet_again.json", [42.0, -18.0])));
+        trigger_free_anya();
+        trigger_worldstone_shake();
+        with(|s| {
+            let anya = s.quest_bursts.iter().find(|b| b.tag == "free_anya").expect("free_anya burst");
+            assert_eq!(anya.anchor_pos, Some([42.0, -18.0]));
+            let burst = s.quest_bursts.iter().find(|b| b.tag == "free_anya_burst").expect("free_anya_burst");
+            assert_eq!(burst.anchor_pos, Some([42.0, -18.0]));
+            assert!((burst.delay_s - 1.533).abs() < 1e-6);
+            let ws = s.quest_bursts.iter().find(|b| b.tag == "worldstone_shake").expect("worldstone_shake");
+            assert!(!ws.use_hero_anchor, "Ancients core VFX must not anchor on the hero in Worldstone Chamber");
+            s.supplied.clear();
+            s.quest_bursts.clear();
+        });
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn installed_act4_act5_quest_object_programs_bind_and_tick() {
+        use crate::map_particles::{Catalogue, ParticleOwner, ParticleStreamer};
+        use crate::map_particles::native_particles::NativeConfig;
+        use d2r_particles::pvm::SlotRule;
+        let _ = d2r_assets::gamefiles::require();
+        let root = Path::new(".");
+        let mut streamer = ParticleStreamer::new(
+            std::sync::Arc::new(Catalogue { effects: BTreeMap::new() }),
+            BTreeMap::new(),
+        )
+        .expect("streamer");
+        let cfg = NativeConfig {
+            extracted: root.join(".local/extracted"),
+            slot_rule: SlotRule::ReferenceAddsSlot,
+            camera: [0.0, 40.0, 40.0],
+            catch_up: 16,
+        };
+        streamer.attach_native(cfg).expect("attach native");
+        let mut lines = Vec::new();
+        let cases: &[(&str, u32)] = &[
+            ("data/hd/vfx/particles/objects/env_manmade/soul_stone_forge/vfx_soul_stone_forge.particles", 3),
+            ("data/hd/vfx/particles/missiles/soul_forge_shard/vfx_soul_forge_shard.particles", 0),
+            ("data/hd/vfx/particles/missiles/soul_forge_rising_soul/soul_forge_rising_soul.particles", 0),
+            ("data/hd/vfx/particles/objects/env_manmade/diablo_seal_1/vfx_diabloe_seal_1.particles", 2),
+            ("data/hd/vfx/particles/objects/env_manmade/diablo_seal_5/vfx_diabloe_seal_5.particles", 2),
+            ("data/hd/vfx/particles/objects/env_pillars/ancients_altar/vfx_ancient_altar.particles", 0),
+            ("data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_spawn.particles", 0),
+            ("data/hd/vfx/particles/objects/env_organic/anya_yet_again/fx_anya_yet_again_burst.particles", 0),
+            ("data/hd/vfx/particles/missiles/expansion_icecavequest_magic/vfx_expansion_icecavequest_magic.particles", 0),
+            ("data/hd/vfx/particles/missiles/anyasteam_1/vfx_anyasteam_1.particles", 0),
+            ("data/hd/vfx/particles/character/enemy/ancientbarb1/vfx_ancientbarb_ancientCore.particles", 0),
+            ("data/hd/vfx/particles/objects/dummy/final_portal/final_portal.particles", 2),
+        ];
+        for &(source, state) in cases {
+            ensure_lazy_program(&mut streamer, Some(root), source, &mut lines);
+            assert!(
+                streamer.catalogue.effects.contains_key(&source.to_ascii_lowercase())
+                    || streamer.catalogue.effects.contains_key(source),
+                "failed to lazy-bind {source}: {lines:?}"
+            );
+            let vfx = [Vfx {
+                entity: "test".into(),
+                filename: source.into(),
+                local: [0.0; 3],
+                hard_kill: false,
+            }];
+            let p = placements(2, "act45", [0., 0., 0., 1.], &vfx, [0.0, 0.0], 0.0).pop().unwrap();
+            let serial = streamer
+                .spawn_dynamic(&p, ParticleOwner { q: [0., 0., 0., 1.], state }, 0.0)
+                .unwrap_or_else(|e| panic!("spawn_dynamic failed for {source}: {e}"));
+            let native = streamer.native.as_mut().expect("native");
+            for f in 0..30usize {
+                let _ = native.view_indexed(serial, f);
+            }
+            let report = native.report();
+            assert!(report.errors.is_empty(), "{source} native errors: {:?}", report.errors);
             streamer.despawn_dynamic(serial);
         }
     }

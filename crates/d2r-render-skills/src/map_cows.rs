@@ -782,7 +782,7 @@ pub struct ActorAmbientFxSpec {
     pub context_override: bool,
 }
 
-pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 7] = [
+pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 13] = [
     ActorAmbientFxSpec {
         key: "1204tyraelwings",
         entity_path: "data/hd/character/npc/tyrael2.json",
@@ -842,6 +842,56 @@ pub const ACTOR_AMBIENT_FX: [ActorAmbientFxSpec; 7] = [
         part_entity: "vfx_entity_objectFX",
         program: "data/hd/vfx/particles/character/enemy/spiritofbarbs/vfx_spiritofbarbs_objecfx.particles",
         context_model: Some("data/hd/character/enemy/spiritofbarbs/VFXshell.model"),
+        context_override: false,
+    },
+    // Izual's spirit NPC (`izualghost.json`) hides all 6 body and wing entities on VFX layer 0x40000000
+    // and draws them exclusively through `ObjectEffectDefinitionComponent` (`Diablo_Uber_Mesh.pkma`).
+    ActorAmbientFxSpec {
+        key: "izualghosttorso",
+        entity_path: "data/hd/character/npc/izualghost.json",
+        part_entity: "entity_torso",
+        program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_objFX.particles",
+        context_model: Some("data/hd/character/npc/izualghost/torso.model"),
+        context_override: false,
+    },
+    ActorAmbientFxSpec {
+        key: "izualghosttorsoshell",
+        entity_path: "data/hd/character/npc/izualghost.json",
+        part_entity: "entity_torsoShell",
+        program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_shell_objFX.particles",
+        context_model: Some("data/hd/character/npc/izualghost/torso.model"),
+        context_override: false,
+    },
+    ActorAmbientFxSpec {
+        key: "izualghosttopwings",
+        entity_path: "data/hd/character/npc/izualghost.json",
+        part_entity: "entity_topWings",
+        program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_topWings_objFX.particles",
+        context_model: Some("data/hd/character/npc/izualghost/topWings.model"),
+        context_override: false,
+    },
+    ActorAmbientFxSpec {
+        key: "izualghostbottomwings",
+        entity_path: "data/hd/character/npc/izualghost.json",
+        part_entity: "entity_bottomWings",
+        program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_bottomWings_objFX.particles",
+        context_model: Some("data/hd/character/npc/izualghost/bottomWings.model"),
+        context_override: false,
+    },
+    ActorAmbientFxSpec {
+        key: "izualghosttopwingsshell",
+        entity_path: "data/hd/character/npc/izualghost.json",
+        part_entity: "entity_topWingsShell",
+        program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_topWingsShell_objFX.particles",
+        context_model: Some("data/hd/character/npc/izualghost/topWing_Vfx.model"),
+        context_override: false,
+    },
+    ActorAmbientFxSpec {
+        key: "izualghostbottomwingsshell",
+        entity_path: "data/hd/character/npc/izualghost.json",
+        part_entity: "entity_bottomWingsShell",
+        program: "data/hd/vfx/particles/character/npc/izualghost/vfx_izualghost_bottomWingsShell_objFX.particles",
+        context_model: Some("data/hd/character/npc/izualghost/bottomWings_Vfx.model"),
         context_override: false,
     },
 ];
@@ -5646,5 +5696,42 @@ mod tests {
         assert_eq!(resolve_with(Some("fhm"), Some(&selection)), None);
         selection.parts[COMPONENT_HD] = PartChoice::Unlisted;
         assert_eq!(resolve_with(Some("lit"), Some(&selection)).as_deref(), Some("lit"));
+    }
+
+    #[test]
+    fn izualghost_ambient_fx_specs_cover_all_six_spirit_shells() {
+        let specs = actor_ambient_specs("data/hd/character/npc/izualghost.json");
+        assert_eq!(specs.len(), 6);
+        let parts: Vec<&str> = specs.iter().map(|s| s.part_entity).collect();
+        for expected in [
+            "entity_torso",
+            "entity_torsoShell",
+            "entity_topWings",
+            "entity_bottomWings",
+            "entity_topWingsShell",
+            "entity_bottomWingsShell",
+        ] {
+            assert!(parts.contains(&expected), "missing izualghost ambient spec for {expected}");
+        }
+        assert!(specs.iter().all(|s| !s.context_override && s.context_model.is_some()));
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn installed_izualghost_objfx_entities_match_actor_ambient_specs() {
+        let game = d2r_assets::gamefiles::require();
+        let bytes = game.read("data/hd/character/npc/izualghost.json").expect("izualghost.json");
+        let doc: serde_json::Value = serde_json::from_slice(&bytes).expect("parse izualghost.json");
+        let found = objfx_entities(&doc);
+        let specs = actor_ambient_specs("data/hd/character/npc/izualghost.json");
+        assert_eq!(found.len(), specs.len(), "izualghost objfx count mismatch: {found:?}");
+        for (entity, prog, model) in &found {
+            let row = specs
+                .iter()
+                .find(|s| s.part_entity == entity)
+                .unwrap_or_else(|| panic!("missing ACTOR_AMBIENT_FX row for izualghost {entity}"));
+            assert!(row.program.eq_ignore_ascii_case(prog), "{entity}: {} vs {prog}", row.program);
+            assert_eq!(row.context_model, model.as_deref(), "{entity}: model mismatch");
+        }
     }
 }

@@ -206,6 +206,26 @@ pub const MAGGOTBABY_ATTACK2: &str = "data/hd/vfx/particles/character/enemy/magg
 pub const DURIEL_DEATH: &str = "data/hd/vfx/particles/character/enemy/duriel/duriel_death.particles";
 /// Installed Duriel death connected liquid gush program (6 torso/flank sockets).
 pub const DURIEL_DEATH_GUSH: &str = "data/hd/vfx/particles/character/enemy/duriel/duriel_death_gush.particles";
+/// Installed Act V Overseer / Shenk detached death blood pool decal.
+pub const OVERSEER_DEATH_BLOOD: &str = "data/hd/vfx/particles/character/enemy/overseer1/death/vfx_overseer_death_blood.particles";
+/// Installed Act V Overseer / Shenk detached death blood decal (`__a_MonsterState` = DT).
+pub const OVERSEER_DEATH_BLOOD_2: &str = "data/hd/vfx/particles/character/enemy/overseer1/death/vfx_overseer_death_blood_2.particles";
+/// Installed Act V Overseer / Shenk death liquid burst (`scene.intersect` ground contact).
+pub const OVERSEER_DEATH_BURST: &str = "data/hd/vfx/particles/character/enemy/overseer1/death/overseer_deathBurst.particles";
+/// Installed Baal (`baalcrab`) death fluid spray & terrain decal (`__a_MonsterState` = DT, `scene.intersect`).
+pub const BAAL_DEATH_FLUIDS: &str = "data/hd/vfx/particles/character/enemy/baalcrab/Baalcrab_deathFluids.particles";
+/// Installed Baal (`baalcrab`) mouth fluid spray (`__a_MonsterState` = DT, `scene.intersect`).
+pub const BAAL_MOUTH_FLUIDS: &str = "data/hd/vfx/particles/character/enemy/baalcrab/baal_MouthFluids.particles";
+/// Installed Baal (`baalcrab`) death viscera burst (`scene.intersect`).
+pub const BAAL_DEATH_GUTS: &str = "data/hd/vfx/particles/character/enemy/baalcrab/death_guts.particles";
+/// Installed Diablo death spirit core VFX (`GeometryLight`).
+pub const DIABLO_DEATH_FX: &str = "data/hd/vfx/particles/character/enemy/diablo/vfx_Diablo_death_FX.particles";
+/// Installed Diablo death horn burst VFX (`GeometryLight`).
+pub const DIABLO_DEATH_HORN_FX: &str = "data/hd/vfx/particles/character/enemy/diablo/vfx_diabloDeath_hornfx.particles";
+/// Installed Izual death burst VFX (`scene.intersect`, `GeometryLight`).
+pub const IZUAL_DEATH_FX: &str = "data/hd/vfx/particles/character/enemy/izual/FX_Izual_Death.particles";
+/// Installed Baal Throne wave-summon cast burst (`GeometryLight`).
+pub const BAAL_THRONE_SKILL3: &str = "data/hd/vfx/particles/character/enemy/baalthrone/baalthrone_skill3.particles";
 
 /// Monster clip programs whose plain `Diablo_Uber.pkma` `FastLit` billboards require `spec.lit` and
 /// `PackOptions::cinematic_fastlit_billboards` so the original lit VS/PS and normal sidecars bind.
@@ -220,6 +240,9 @@ pub fn decal_clip_program(program: &str) -> bool {
         || program.eq_ignore_ascii_case(FALLEN_BLOODSPRAY)
         || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
         || program.eq_ignore_ascii_case(DURIEL_DEATH)
+        || program.eq_ignore_ascii_case(OVERSEER_DEATH_BLOOD)
+        || program.eq_ignore_ascii_case(OVERSEER_DEATH_BLOOD_2)
+        || program.eq_ignore_ascii_case(BAAL_DEATH_FLUIDS)
 }
 
 /// Monster clip programs wired to the real horizontal ground-plane `scene.intersect` collider so falling
@@ -229,26 +252,39 @@ pub fn ground_contact_clip_program(program: &str) -> bool {
         || program.eq_ignore_ascii_case(MAGGOTBABY_ATTACK2)
         || program.eq_ignore_ascii_case(DURIEL_DEATH)
         || program.eq_ignore_ascii_case(DURIEL_DEATH_GUSH)
+        || program.eq_ignore_ascii_case(OVERSEER_DEATH_BURST)
+        || program.eq_ignore_ascii_case(BAAL_DEATH_FLUIDS)
+        || program.eq_ignore_ascii_case(BAAL_MOUTH_FLUIDS)
+        || program.eq_ignore_ascii_case(BAAL_DEATH_GUTS)
+        || program.eq_ignore_ascii_case(IZUAL_DEATH_FX)
 }
 
 /// Monster clip programs that remain on `no_scene_hit = true` (detached decal pools without falling droplets).
 pub fn no_scene_hit_clip_program(program: &str) -> bool {
     program.eq_ignore_ascii_case(FALLEN_BLOODARC)
         || program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
+        || program.eq_ignore_ascii_case(OVERSEER_DEATH_BLOOD)
+        || program.eq_ignore_ascii_case(OVERSEER_DEATH_BLOOD_2)
 }
 
 /// Monster clip programs whose authored point light layer is admitted to the world light grid.
 pub fn clip_light_enabled(program: &str) -> bool {
     program.eq_ignore_ascii_case(VAMPIRE_CAST)
+        || program.eq_ignore_ascii_case(DIABLO_DEATH_FX)
+        || program.eq_ignore_ascii_case(DIABLO_DEATH_HORN_FX)
+        || program.eq_ignore_ascii_case(IZUAL_DEATH_FX)
+        || program.eq_ignore_ascii_case(BAAL_THRONE_SKILL3)
 }
 
 /// Host integer attributes supplied to a monster clip effect at spawn time.
-/// Arachnid's detached slime pool and Duriel's death pool select their death decal branch from
-/// `__a_MonsterState == 0` (`DT` in `monmode.txt`).
+/// Death decal/fluid programs select their death branch from `__a_MonsterState == 0` (`DT` in `monmode.txt`).
 pub fn clip_host_ints(clip: &str, program: &str) -> Vec<(String, f32, i32)> {
     if clip.eq_ignore_ascii_case("death")
         && (program.eq_ignore_ascii_case(ARACH_SLIME_POOL)
-            || program.eq_ignore_ascii_case(DURIEL_DEATH))
+            || program.eq_ignore_ascii_case(DURIEL_DEATH)
+            || program.eq_ignore_ascii_case(OVERSEER_DEATH_BLOOD_2)
+            || program.eq_ignore_ascii_case(BAAL_DEATH_FLUIDS)
+            || program.eq_ignore_ascii_case(BAAL_MOUTH_FLUIDS))
     {
         vec![("__a_MonsterState".into(), 0.0, 0)]
     } else {
@@ -584,7 +620,7 @@ pub fn clip_plans(read: Read, print: bool) -> Vec<(u32, std::result::Result<Miss
                 continue;
             }
         };
-        let entity_doc = if *monstats == "mephisto" {
+        let entity_doc = if matches!(*monstats, "mephisto" | "diablo") {
             super::super::cast::json_of(read, &format!("data/hd/character/enemy/{hd}.json")).ok()
         } else {
             None
@@ -1015,11 +1051,13 @@ pub fn stage_object_effects(
         return;
     }
     let key = monstats.to_ascii_lowercase();
-    let Some((evs, dur)) = OBJFX_CLIPS
-        .lock()
-        .ok()
-        .and_then(|g| g.get(&key).and_then(|clips| clips.get(clip)).cloned())
-    else {
+    let hd_key = HD_DIRS.lock().ok().and_then(|d| d.get(&key).cloned());
+    let Some((evs, dur)) = OBJFX_CLIPS.lock().ok().and_then(|g| {
+        g.get(&key)
+            .or_else(|| hd_key.as_deref().and_then(|hd| g.get(hd)))
+            .and_then(|clips| clips.get(clip))
+            .cloned()
+    }) else {
         if let Ok(mut seen) = OBJFX_SEEN.lock()
             && seen.contains_key(&unit)
         {
@@ -2379,5 +2417,49 @@ mod tests {
         retire_inactive_attach(&mut active, &drawn);
         assert_eq!(crate::map_particles::castapi::EffectMotion::range_end(&follow2), Some(0.0));
         assert!(active.is_empty());
+    }
+
+    #[test]
+    fn act4_and_act5_clip_program_routing_and_host_ints() {
+        assert!(decal_clip_program(OVERSEER_DEATH_BLOOD));
+        assert!(decal_clip_program(OVERSEER_DEATH_BLOOD_2));
+        assert!(decal_clip_program(BAAL_DEATH_FLUIDS));
+        assert!(no_scene_hit_clip_program(OVERSEER_DEATH_BLOOD));
+        assert!(no_scene_hit_clip_program(OVERSEER_DEATH_BLOOD_2));
+        assert!(!no_scene_hit_clip_program(BAAL_DEATH_FLUIDS));
+        assert!(ground_contact_clip_program(OVERSEER_DEATH_BURST));
+        assert!(ground_contact_clip_program(BAAL_DEATH_FLUIDS));
+        assert!(ground_contact_clip_program(BAAL_MOUTH_FLUIDS));
+        assert!(ground_contact_clip_program(BAAL_DEATH_GUTS));
+        assert!(ground_contact_clip_program(IZUAL_DEATH_FX));
+        assert!(clip_light_enabled(DIABLO_DEATH_FX));
+        assert!(clip_light_enabled(DIABLO_DEATH_HORN_FX));
+        assert!(clip_light_enabled(IZUAL_DEATH_FX));
+        assert!(clip_light_enabled(BAAL_THRONE_SKILL3));
+        assert_eq!(clip_host_ints("death", OVERSEER_DEATH_BLOOD_2), vec![("__a_MonsterState".into(), 0.0, 0)]);
+        assert_eq!(clip_host_ints("death", BAAL_DEATH_FLUIDS), vec![("__a_MonsterState".into(), 0.0, 0)]);
+        assert_eq!(clip_host_ints("death", BAAL_MOUTH_FLUIDS), vec![("__a_MonsterState".into(), 0.0, 0)]);
+        assert!(clip_host_ints("neutral", BAAL_DEATH_FLUIDS).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn installed_diablo_spawn_object_effects_resolve_spirit_and_hands() {
+        let game = d2r_assets::gamefiles::require();
+        let read = |rel: &str| game.read(rel).map_err(|e| format!("{rel}: {}", e.0));
+        let tl = crate::map_particles::cast::json_of(&read, &timelines_path("diablo")).expect("diablo timelines");
+        let entity = crate::map_particles::cast::json_of(&read, "data/hd/character/enemy/diablo.json").expect("diablo.json");
+        let (_clips, objfx, _notes) = kind_clips_with_objfx(&tl, false, Some(&entity));
+        let (death_evs, _) = objfx.get("death").expect("diablo death SpawnObjectEffect");
+        assert!(
+            death_evs.iter().any(|e| {
+                e.part == "special4"
+                    && e.model.eq_ignore_ascii_case("data/hd/character/enemy/diablo/spirit.model")
+                    && e.program.to_ascii_lowercase().contains("vfx_diablo_death_spirit_objfx.particles")
+            }),
+            "expected Diablo death spirit SpawnObjectEffect on special4: {death_evs:?}"
+        );
+        assert!(objfx.contains_key("skill2"), "expected Diablo skill2 SpawnObjectEffect");
+        assert!(objfx.contains_key("skill3"), "expected Diablo skill3 SpawnObjectEffect");
     }
 }

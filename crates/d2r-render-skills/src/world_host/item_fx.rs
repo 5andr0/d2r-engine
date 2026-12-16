@@ -345,10 +345,10 @@ impl d2r_assets::prepared::Preparer for ActorAmbientFx {
         ACTOR_AMBIENT_ENTRY.into()
     }
     fn version(&self) -> u32 {
-        1
+        2
     }
     fn label(&self) -> String {
-        "Actor ambient effects (Tyrael/Hadriel wings, Willowisp, Druid spirits)".into()
+        "Actor ambient effects (Tyrael/Hadriel wings, Izual spirit, Willowisp, Druid spirits)".into()
     }
     fn params(&self) -> Vec<u8> {
         format!(
