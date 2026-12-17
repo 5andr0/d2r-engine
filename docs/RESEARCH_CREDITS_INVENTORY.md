@@ -84,7 +84,7 @@ A tool can have been used successfully for research without being the game runti
 
 **WhiteoutFlakes / CornFlakes:** Copyright (c) 2026 Fernando Sahmkow, BSD-3-Clause, together with the retained **AI-Derived Works Notice**. That notice treats automated/AI-derived code as derivative work and requires retention of the original copyright, license conditions and disclaimer; it does not prohibit AI or research. Selected translated Rust schemas retain both notices (the native copied sources left with the C++ baseline), including `crates/d2r-particles/src/LICENSE.whiteout` and `LICENSE-AI.whiteout.md`.
 
-**Incorporated code:** D2MOO selected classic recurrences retain its full MIT notice in d2r-engine `NOTICE.md` (with the Redivivus MIT text). LSLib animation adaptations, pybg3 and bcdec retain their notices. bcdec’s editorial statement about upstream accepting no LLM-generated code is separate from its MIT/Unlicense grants for using the library.
+**Incorporated code:** D2MOO selected classic recurrences retain its full MIT notice in d2r-engine `NOTICE.md` (with the Redivivus MIT text). LSLib animation adaptations, pybg3 and bcdec retain their notices. bcdec’s editorial statement about upstream accepting no AI-generated code is separate from its MIT/Unlicense grants for using the library.
 
 **Copyleft:** OpenDiablo2 is a GPL-3.0 format reference, not a claim that its code is linked into the game. Wine vkd3d is a separately replaceable LGPL-2.1-or-later source-built compiler module: preserve its exact source/build/license materials and review replacement/relinking requirements before distribution. Symphonia retains MPL-2.0 file-level source obligations when covered code is distributed. Research permission does not erase later distribution obligations.
 
