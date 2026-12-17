@@ -19,6 +19,7 @@
 //! Off switch: `D2R_AMAZON_CASTAPI=0`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use d2r_game::missile_collision::MissileRow;
@@ -30,7 +31,7 @@ use super::super::cast::{
 };
 use super::super::diablo::CLASSIC_HZ;
 use super::castoverlay::{OVERLAY_TXT, overlay_program_for_skill};
-use super::chargedbolt::{cell_centre_world, world_cell};
+use super::chargedbolt::cell_centre_world;
 use super::diabclip::clip_plan;
 use super::state::{FollowUnit, STATES_TXT, note_hard_kill};
 use super::{CastInput, CastSkill, EffectMotion, EffectUnit, Fixed, Straight, unit_sub};
@@ -125,13 +126,13 @@ pub fn plans(read: Read, print: bool) -> Vec<(u32, Result<MissilePlan, String>)>
         if print {
             match &res {
                 Ok(p) => println!(
-                    "906 castapi amazon ({id}): {} -> {} (+ {} subs, caster={:?})",
+                    "castapi amazon ({id}): {} -> {} (+ {} subs, caster={:?})",
                     p.skill_name,
                     p.program,
                     p.subs.len(),
                     p.caster.as_ref().map(|c| c.overlay.as_str())
                 ),
-                Err(e) => println!("906 castapi amazon ({id}): WITHHELD ({e})"),
+                Err(e) => println!("castapi amazon ({id}): WITHHELD ({e})"),
             }
         }
         out.push((id, res));
@@ -791,6 +792,27 @@ struct GuidedArrowSource {
 }
 
 static GUIDED_SRC: Mutex<Option<Arc<GuidedArrowSource>>> = Mutex::new(None);
+static HAS_PENDING_IMPACTS: AtomicBool = AtomicBool::new(false);
+static PENDING_IMPACTS: Mutex<Vec<crate::classfx::ring_presentation::Presentation>> = Mutex::new(Vec::new());
+
+/// Whether any Amazon dynamic impact presentations are waiting to materialize in the scene.
+pub(crate) fn pending_impacts() -> bool {
+    HAS_PENDING_IMPACTS.load(Ordering::Relaxed)
+}
+
+/// Drain queued Amazon dynamic impact presentations for the current frame.
+pub(crate) fn take_pending_impacts() -> Vec<crate::classfx::ring_presentation::Presentation> {
+    let Ok(mut queue) = PENDING_IMPACTS.lock() else { return Vec::new() };
+    HAS_PENDING_IMPACTS.store(false, Ordering::Relaxed);
+    std::mem::take(&mut *queue)
+}
+
+fn enqueue_impact(presentation: crate::classfx::ring_presentation::Presentation) {
+    if let Ok(mut queue) = PENDING_IMPACTS.lock() {
+        queue.push(presentation);
+        HAS_PENDING_IMPACTS.store(true, Ordering::Relaxed);
+    }
+}
 
 #[derive(Clone, Copy)]
 struct GuidedSample {
@@ -1007,7 +1029,7 @@ impl EffectMotion for GuidedMotion {
                             seed: None,
                             policies: Vec::new(),
                         };
-                        crate::classfx::ring_presentation::enqueue(crate::classfx::ring_presentation::Presentation {
+                        enqueue_impact(crate::classfx::ring_presentation::Presentation {
                             skill: GUIDED_ARROW,
                             name: "Guided Arrow",
                             missile: Some("teethexplode"),
@@ -1402,7 +1424,7 @@ mod tests {
         let ha_bytes = read(&is8.program).unwrap();
         let ha_prog = d2r_particles::pvm::EffectProgram::bind(&ha_bytes).unwrap();
         let ha_plans = d2r_particles::pvm::capture::plan(&ha_prog).unwrap();
-        let ha_lights = crate::map_particles::lights::light_renderers(&ha_prog, &ha_plans).unwrap_or_default();
+        let ha_lights = crate::map_particle_lights::light_renderers(&ha_prog, &ha_plans).unwrap_or_default();
         println!("HardenArmor_Overlay light renderers: {}", ha_lights.len());
 
         // Decoy (28) and Valkyrie (32) now have summon appearance plans (no longer withheld).
@@ -1473,7 +1495,7 @@ mod tests {
     fn gpu_amazon_skills_visual_sheet() {
         use crate::map_particles::native_particles::NativeEffect;
         use crate::map_particles::particle_gpu::{MapParticlesGpu, ParticleGpuStats};
-        use crate::map_particles::{Catalogue, ParticleDraw, ParticleEffect, ParticleInstance, ParticleStreamer, WindowKey};
+        use crate::map_particles::{Catalogue, ParticleDraw, ParticleEffect, ParticleInstance, ParticleStreamer};
         use crate::prepared::packaging::{self, PackOptions};
         use d2r_assets::prepared::{Cache, Inputs, Mode, Outputs, Preparer};
         use std::path::PathBuf;
@@ -1518,6 +1540,9 @@ mod tests {
             if let Some(sub) = p.subs.iter().find(|s| s.plan.missile == "explodingarrowexp") {
                 push_plan("16_exploding_arrow_exp", sub.plan.clone(), false, 10);
             }
+        }
+        if let Some(Ok(p)) = all_plans.get(&22) {
+            push_plan("22_guided_arrow", p.clone(), true, 16);
         }
         if let Some(Ok(p)) = all_plans.get(&27) {
             if let Some(sub) = p.subs.iter().find(|s| s.plan.missile == "immolationfire") {
@@ -1674,10 +1699,13 @@ mod tests {
         });
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
 
-        let eye = glam::Vec3::new(0.0, 24.0, 24.0);
-        let target = glam::Vec3::new(0.0, 3.0, 0.0);
-        let view = glam::Mat4::look_at_rh(eye, target, glam::Vec3::Y).to_cols_array();
-        let proj = glam::Mat4::perspective_rh(40.0_f32.to_radians(), w as f32 / h as f32, 0.5, 200.0).to_cols_array();
+        let cam = crate::map_terrain::OriginalCamera::gameplay([0.0, 2.5, 0.0])
+            .expect("gameplay camera")
+            .with_zoom(2.0)
+            .expect("zoomed gameplay camera");
+        let view = cam.view;
+        let proj = cam.projection;
+        let depth_clear = crate::map_terrain::depth_convention(&proj).expect("depth convention").clear();
 
         let catalogue = Arc::new(catalogue);
         let repo_root = std::env::var_os("D2R_ROOT").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
@@ -1703,7 +1731,7 @@ mod tests {
                 serial,
                 ParticleInstance {
                     serial,
-                    window: WindowKey(0, 0),
+                    window: (0, 0),
                     key: case.plan.program.clone(),
                     world,
                     spawned: 0.0,
@@ -1719,6 +1747,7 @@ mod tests {
                 slot_rule: d2r_particles::pvm::SlotRule::Native,
                 allow_reference_stubs: true,
                 native_axes: true,
+                camera_position: cam.eye,
                 missile_frames: case.moving.then_some((case.plan.range_frames.max(16.0), CLASSIC_HZ)),
                 ..Default::default()
             };
@@ -1732,7 +1761,12 @@ mod tests {
                 }
                 let _ = inst.tick_frame(1.0 / 60.0);
                 if t == case.sample_tick {
-                    frames = native.frames_indexed(&inst).unwrap_or_default();
+                    frames = if native.direct_pvm {
+                        native.frames_indexed(&inst)
+                    } else {
+                        native.frames(&inst).map(|v| v.into_iter().enumerate().collect())
+                    }
+                    .unwrap_or_default();
                 }
             }
             let draws: Vec<ParticleDraw> = frames
@@ -1741,7 +1775,7 @@ mod tests {
                 .collect();
 
             let mut stats = ParticleGpuStats::default();
-            let _ = gpu.update(&device, &queue, &streamer, &draws, &view, &proj);
+            let _ = gpu.update(&device, &queue, &streamer, &draws, &view, &proj).expect("update particles");
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("amazon-frame") });
             {
                 let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -1758,7 +1792,7 @@ mod tests {
                     depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                         view: &depth_view,
                         depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
+                            load: wgpu::LoadOp::Clear(depth_clear),
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
@@ -1788,7 +1822,7 @@ mod tests {
                 timeout: Some(std::time::Duration::from_secs(60)),
             });
             rx.recv().unwrap().expect("map readback");
-            let mapped = slice.get_mapped_range();
+            let mapped = slice.get_mapped_range().expect("mapped readback range");
             let mut rgba = vec![0u8; (w * h * 4) as usize];
             let mut non_bg = 0usize;
             for y in 0..h as usize {

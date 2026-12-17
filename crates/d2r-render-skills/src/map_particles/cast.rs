@@ -5638,13 +5638,14 @@ fn released_war_cry(casts: &mut Vec<CastFx>) {
 
 fn released_class_ring(casts: &mut Vec<CastFx>) {
     use crate::classfx::ring_presentation;
-    if !ring_presentation::pending() {
+    let has_amazon = super::castapi::amazon::pending_impacts();
+    if !ring_presentation::pending() && !has_amazon {
         return;
     }
     let Ok(mut guard) = STATE.lock() else { return };
     let Some(state) = guard.as_mut() else { return };
     let action = Release { time: 0., bone: String::new(), offset: [0.; 3] };
-    for presentation in ring_presentation::take() {
+    for presentation in ring_presentation::take().into_iter().chain(super::castapi::amazon::take_pending_impacts()) {
         let count = presentation.units.len();
         let before = casts.len();
         for (i, unit) in presentation.units.into_iter().enumerate() {
