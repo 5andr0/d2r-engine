@@ -13,6 +13,7 @@ pub mod dc6;
 pub mod dcc;
 pub mod dt1;
 pub mod missiles;
+pub mod overlays;
 pub mod palette;
 pub mod renderer;
 
