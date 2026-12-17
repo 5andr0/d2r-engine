@@ -558,6 +558,7 @@ impl WorldScene {
     pub unsafe fn process_caches() {
         use std::path::PathBuf;
         let prepared = || std::env::var_os(d2r_assets::prepared::ENV_DIR).filter(|d| !d.is_empty()).map(PathBuf::from).unwrap_or_else(d2r_assets::prepared::default_dir);
+        #[cfg(windows)]
         let dir = match std::env::var_os("D2R_DXIL_CACHE_DIR") {
             Some(d) => PathBuf::from(d),
             None => {
@@ -567,6 +568,7 @@ impl WorldScene {
                 dir
             }
         };
+        #[cfg(windows)]
         if dir.as_os_str().is_empty() {
             println!("world DXIL cache off (D2R_DXIL_CACHE_DIR empty)");
         } else {
@@ -873,6 +875,7 @@ impl WorldScene {
             platform.add_to_source(&mut src.floor);
         }
         println!("world scene ready {}: {}", clock(), scene.receipt);
+        #[cfg(windows)]
         wgpu_hal::dx12::flush_dxil_bundle1204();
         if let Some(s) = crate::pretrans::summary() {
             println!("world {s} (at scene ready)"); // clientload (log only)
@@ -1003,6 +1006,7 @@ impl WorldScene {
     /// and ground items, and forgets the process plan (`generated::close_plan`), so the next confirmed level opens
     /// with [`Self::open`] in the same process.
     pub fn close(mut self) -> Result<(), String> {
+        #[cfg(windows)]
         wgpu_hal::dx12::flush_dxil_bundle1204();
         crate::map_particles::pair_cache::flush_bundle();
         self.reset_warcry_recipients();

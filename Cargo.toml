@@ -99,7 +99,7 @@ glam = { version = "=0.33.12", features = ["bytemuck"] }
 libloading = "=0.8.9"
 naga = { version = "=30.0.1", features = ["spv-in", "spv-out", "wgsl-in", "wgsl-out", "msl-out", "hlsl-out"] }
 # Windows defaults to DX12. The renderer, UI and XR add their other backends per target.
-wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "dx12", "wgsl", "counters"] }
+wgpu = { version = "=30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "counters"] }
 ash = { version = "=0.38.0", default-features = false, features = ["std"] }
 bytemuck = { version = "=1.25.2", features = ["derive"] }
 png = "=0.18.1"
