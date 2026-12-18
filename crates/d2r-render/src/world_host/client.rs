@@ -1859,7 +1859,7 @@ impl WorldFrameHost for WorldScene {
                     &live_missile_vortices,
                     &peer_casts,
                 );
-                crate::ragdoll::with_global_world_mut(|pw| {
+                let settled_corpses = crate::ragdoll::with_global_world_mut(|pw| {
                     if !handled_by_mod {
                         pw.set_plan_origin_hd(plan_origin_hd);
                         pw.update_hero_motion(hero_pos, dt);
@@ -1877,7 +1877,11 @@ impl WorldFrameHost for WorldScene {
                         walkable_fn: |x, z| critter_walkable(x, z),
                     };
                     pw.step(dt, &terrain);
+                    pw.drain_settled_corpses()
                 });
+                if !settled_corpses.is_empty() {
+                    crate::ragdoll::notify_corpses_settled(&settled_corpses);
+                }
             }
             // The item-granted state overlays (full-set glow, Trang-Oul cast) on the drawn players: the
             // shaped form units just written, the others actors, the set_player hero. D2R_CLIENT_ITEMSTATE=0 off.
