@@ -841,8 +841,49 @@ fn resolve_wgsl(repo: &Path) -> Result<(String, String, String)> {
 }
 
 const SOFT_DEPTH: &str = include_str!("../map_particles_depth.wgsl");
-/// scene_particles647 `SoftDepth` on the traversal depth: PS t38 R32 absolute
-/// linear depth via the SourceLinearDepth45 HOST transport (labelled host input).
+/// Pure dirty-check and stack-buffer packing for `SoftDepth`'s 16-byte uniform buffer
+/// (`[P33, P43, far, reversed]`). Returns `(byte_offset, stack_bytes, valid_len)` when a write is needed.
+fn soft_depth_uniform_update(
+    cached_p33_p43: [u32; 2],
+    cached_far: f32,
+    camera_enabled: bool,
+    p33_p43: [f32; 2],
+    far: f32,
+) -> Option<(u64, [u8; 12], usize)> {
+    let next_bits = [p33_p43[0].to_bits(), p33_p43[1].to_bits()];
+    let update_proj = camera_enabled && next_bits != cached_p33_p43;
+    let update_far = far != cached_far && far.is_finite() && far > 0.0;
+    if update_proj && update_far {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&p33_p43[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&p33_p43[1].to_le_bytes());
+        bytes[8..12].copy_from_slice(&far.to_le_bytes());
+        Some((0, bytes, 12))
+    } else if update_proj {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&p33_p43[0].to_le_bytes());
+        bytes[4..8].copy_from_slice(&p33_p43[1].to_le_bytes());
+        Some((0, bytes, 8))
+    } else if update_far {
+        let mut bytes = [0u8; 12];
+        bytes[0..4].copy_from_slice(&far.to_le_bytes());
+        Some((8, bytes, 4))
+    } else {
+        None
+    }
+}
+
+/// Whether a fragment binding list samples the soft-depth linear depth texture (`t38`).
+fn pair_uses_soft_depth(ps_bindings: &[BindingManifestEntry]) -> bool {
+    ps_bindings.iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))
+}
+
+/// Pure gate deciding whether the full-res soft-depth linearization pass must run this frame.
+fn should_encode_soft_depth(stage_soft: bool, has_soft_target: bool, active_soft_particles: bool) -> bool {
+    stage_soft && has_soft_target && active_soft_particles
+}
+
+/// `SoftDepth` on the traversal depth: PS t38 R32 absolute linear depth via host transport.
 struct SoftDepth {
     _texture: wgpu::Texture,
     view: wgpu::TextureView,
@@ -850,6 +891,8 @@ struct SoftDepth {
     group: wgpu::BindGroup,
     _projection: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    /// Last written `(projection[10], projection[14])` bit patterns.
+    p33_p43: [u32; 2],
     /// The background (sky) depth last written (follows `transport_near_far`).
     far: f32,
 }
@@ -857,23 +900,32 @@ impl SoftDepth {
     /// The background depth follows the frame's linear-depth range (on-foot zoom).
     fn set_far(&mut self, queue: &wgpu::Queue, projection: &M4) -> Result<()> {
         let (_, far) = crate::map_terrain::transport_near_far(projection)?;
-        if crate::camera::enabled() {
-            queue.write_buffer(&self._projection, 0, &[projection[10], projection[14]].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>()); // P33/P43 follow the frame (orthographic on foot, perspective in free fly)
-        }
-        if far != self.far && far.is_finite() && far > 0.0 {
-            queue.write_buffer(&self._projection, 8, &far.to_le_bytes());
-            self.far = far;
+        let camera_on = crate::camera::enabled();
+        let p33_p43 = [projection[10], projection[14]];
+        if let Some((offset, bytes, len)) = soft_depth_uniform_update(self.p33_p43, self.far, camera_on, p33_p43, far) {
+            crate::frame_upload::write(queue, &self._projection, offset, &bytes[..len]);
+            if offset == 0 {
+                self.p33_p43 = [p33_p43[0].to_bits(), p33_p43[1].to_bits()];
+            }
+            if offset == 8 || len == 12 {
+                self.far = far;
+            }
         }
         Ok(())
     }
     fn prepare(device: &wgpu::Device, depth: &wgpu::TextureView, projection: &M4, extent: [u32; 2]) -> Result<Self> {
         // z = P43 / (d - P33) for both conventions; background = far (forward far plane, or the
-        // labelled RETAINED_LAYOUT_FAR stand-in for the reversed infinite projection, 878d).
+        // labelled RETAINED_LAYOUT_FAR stand-in for the reversed infinite projection).
         let (a, b) = (projection[10], projection[14]);
         let reversed = crate::map_terrain::depth_convention(projection)? == crate::map_terrain::DepthConvention::Reversed;
         let (_, far) = crate::map_terrain::transport_near_far(projection)?;
         need([a, b, far].iter().all(|x| x.is_finite()) && far > 0.0, "exact finite current projection required")?;
-        let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 soft-depth P33/P43/far/reversed"), contents: &[a, b, far, if reversed { 1.0 } else { 0.0 }].iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>(), usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }); // Far follows the zoom
+        let mut init_bytes = [0u8; 16];
+        init_bytes[0..4].copy_from_slice(&a.to_le_bytes());
+        init_bytes[4..8].copy_from_slice(&b.to_le_bytes());
+        init_bytes[8..12].copy_from_slice(&far.to_le_bytes());
+        init_bytes[12..16].copy_from_slice(&(if reversed { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+        let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soft-depth P33/P43/far/reversed"), contents: &init_bytes, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }); // Far follows the zoom
         let texture = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("887 absolute linear depth t38 (SourceLinearDepth45 HOST)"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, crate::rt_pool::Class::LinearDepth);
         let view = texture.create_view(&Default::default());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("SourceLinearDepth45 HOST/887"), source: wgpu::ShaderSource::Wgsl(SOFT_DEPTH.into()) });
@@ -898,7 +950,7 @@ impl SoftDepth {
         });
         let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("887 current D32 -> absoluteR32"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(depth) }, wgpu::BindGroupEntry { binding: 1, resource: pbuf.as_entire_binding() }] });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("887 original soft-depth s3 POINT/CLAMP (native sourceSoft)"), ..Default::default() });
-        Ok(Self { _texture: texture, view, pipeline, group, _projection: pbuf, sampler, far: far })
+        Ok(Self { _texture: texture, view, pipeline, group, _projection: pbuf, sampler, p33_p43: [a.to_bits(), b.to_bits()], far })
     }
 }
 
@@ -910,6 +962,7 @@ struct ShaderPairGpu {
     pass: ParticlePass,
     transport: bool,
     lit: bool,
+    soft: bool,
     /// Per stage, the frame-ring bindings in binding order (dynamic offsets).
     dynamic: [Vec<Dyn>; 2],
 }
@@ -1246,7 +1299,8 @@ fn pair_gpu(device: &wgpu::Device, p: &ShaderPair, compare: wgpu::CompareFunctio
             cache: None,
         });
         laps.pipelines += lap(&mut lt);
-    Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, dynamic })
+    let soft = pair_uses_soft_depth(&bindings[1]);
+    Ok(ShaderPairGpu { pipeline, layouts, bindings, pass: p.pass, transport, lit: p.lit, soft, dynamic })
 }
 /// One record's geometry, textures and samplers (moved unchanged from `prepare_at`).
 #[allow(clippy::too_many_arguments)]
@@ -2133,17 +2187,19 @@ impl MapParticlesGpu {
     /// camera are window independent) and the 886 light grid packed for the same view.
     pub fn set_environment(&mut self, queue: &wgpu::Queue, bank: &[u8], grid: &crate::map_lights::LightGrid) -> Result<()> {
         let Some(lit) = self.lit.as_mut() else { return Ok(()) };
-        let (cb0, cb1, cam, mut cb10) = lit_pages(bank)?;
+        need(bank.len() == 28 * 1536, "whole28 environment bank")?;
+        let page = |n: usize| &bank[(14 + n) * 1536..(15 + n) * 1536];
+        let cam: [u8; 208] = page(3)[..208].try_into().unwrap();
+        let mut env = [0u8; LIT_ENV_BYTES as usize];
+        env[..160].copy_from_slice(&page(0)[..160]);
+        env[256..416].copy_from_slice(&page(1)[..160]);
+        env[512..512 + 1440].copy_from_slice(&page(10)[..1440]);
         // Lit draws bind this shared page instead of the per-draw page. Its depth
         // encoding must describe our t38, even when the terrain bank leaves row 53 zero.
         static ABSOLUTE_DEPTH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if self.soft.is_some() && *ABSOLUTE_DEPTH.get_or_init(|| std::env::var("D2R_LIT_SOFT_DEPTH").map_or(true, |v| v != "0")) {
-            super::set_absolute_soft_depth(&mut cb10);
+            super::set_absolute_soft_depth(&mut env[512..512 + 1440]);
         }
-        let mut env = vec![0u8; LIT_ENV_BYTES as usize];
-        env[..160].copy_from_slice(&cb0);
-        env[256..416].copy_from_slice(&cb1);
-        env[512..512 + 1440].copy_from_slice(&cb10);
         // With the scene's tiled writer on these buffers (`light_buffers`) the
         // lit PS keeps the setter's CB10[13].zw (32, 20) and reads the same per-tile lists as terrain, as the
         // original does; otherwise one cell (their own t4 / t5 / t8, written from the one-cell pack below).
@@ -2155,9 +2211,9 @@ impl MapParticlesGpu {
             let hex = |b: &[u8]| b.chunks_exact(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ");
             let uploaded_cb10 = &env[512..512 + 1440];
             let row = |n: usize| hex(&uploaded_cb10[n * 16..n * 16 + 16]);
-            format!("cb0[0..10] {} | cb1[0..10] {} | cb10[0] {} [13] {} [53] {} [85..90] {}", hex(&cb0), hex(&cb1), row(0), row(13), row(53), hex(&uploaded_cb10[85 * 16..90 * 16]))
+            format!("cb0[0..10] {} | cb1[0..10] {} | cb10[0] {} [13] {} [53] {} [85..90] {}", hex(&env[..160]), hex(&env[256..416]), row(0), row(13), row(53), hex(&uploaded_cb10[85 * 16..90 * 16]))
         });
-        crate::frame_upload::write(queue, &lit.env, 0, &env); // 900: frame-thread belt
+        crate::frame_upload::write(queue, &lit.env, 0, &env);
         lit.camera_rows = Some(cam);
         if !lit.tiled && lit.light.as_ref() != Some(grid) {
             need(grid.data.len() as u64 <= T8_ELEMENTS * 16 && grid.grid.len() == 1024, "light grid fits the lit t5/t8 buffers")?;
@@ -2343,7 +2399,7 @@ impl MapParticlesGpu {
                         return Err(bad(d2r_assets::stop::STOPPED)); // start
                     }
                     let (bindings, _) = pair_bindings(&p.prepared)?;
-                    needs_soft |= bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }));
+                    needs_soft |= pair_uses_soft_depth(&bindings[1]);
                     any_lit |= p.lit;
                     gpus.push(if now_pairs.contains(&i) { Some(match start.remove(&i) { Some(g) => g, None => pair_gpu(device, p, compare, &mut laps)? }) } else { None });
                 }
@@ -2608,7 +2664,7 @@ impl MapParticlesGpu {
         if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
             return Err(bad("lazy effect requires lit inputs unavailable on this scene"));
         }
-        if built.iter().any(|(_, g)| g.bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))) && self.soft.is_none() {
+        if built.iter().any(|(_, g)| g.soft) && self.soft.is_none() {
             return Err(bad("lazy effect requires soft depth unavailable on this scene"));
         }
         for (i, g) in built {
@@ -2638,7 +2694,7 @@ impl MapParticlesGpu {
                 if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
                     return Some(Err("late effects WITHHELD (a lit pair, and the start catalogue prepared no lit inputs)".into()));
                 }
-                if built.iter().any(|(_, g)| g.bindings[1].iter().any(|r| r.register == 38 && matches!(r.resource, K::Texture { .. }))) && self.soft.is_none() {
+                if built.iter().any(|(_, g)| g.soft) && self.soft.is_none() {
                     return Some(Err("late effects WITHHELD (a soft pair, and the start catalogue prepared no soft depth)".into()));
                 }
                 for (i, g) in built {
@@ -3279,6 +3335,19 @@ impl MapParticlesGpu {
         Ok(items.iter().filter(|x| x.ring != usize::MAX).count())
     }
 
+    /// Whether any active (non-refused) particle draw queued for the current frame samples soft depth (t38).
+    fn has_active_soft_particles(&self) -> bool {
+        self.frame_items.iter().any(|it| {
+            it.ring != usize::MAX
+                && self
+                    .records
+                    .get(&it.record)
+                    .and_then(|rg| self.pairs.get(rg.pair))
+                    .and_then(|p| p.as_ref())
+                    .is_some_and(|gpu| gpu.soft)
+        })
+    }
+
     fn encode_passes(
         &self, encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::Texture, hdr_view: &wgpu::TextureView,
         depth_view: &wgpu::TextureView, caster: Option<&crate::classfx::paladin_aura::caster_depth::CasterDepth>,
@@ -3297,7 +3366,7 @@ impl MapParticlesGpu {
         let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items));
         // With the opaque pass writing depth, the soft depth follows it (see [`soft_after_opaque_on`]);
         // the reduced Transparency Quality levels draw before the opaque pass, so they keep the former order.
-        let mut soft_pending = stages.soft && self.soft.is_some();
+        let mut soft_pending = should_encode_soft_depth(stages.soft, self.soft.is_some(), self.has_active_soft_particles());
         if soft_pending && !(soft_after_opaque() && low.is_none()) {
             self.encode_soft_depth(encoder, begin(first));
             first = false;
@@ -4329,6 +4398,67 @@ mod tests {
         assert_eq!(px.expect("changed content decoded").width, 2);
         let _ = std::fs::remove_file(&p);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn soft_depth_gate_skips_when_zero_soft_particles_queued() {
+        assert!(!should_encode_soft_depth(true, true, false), "skip linearization when 0 soft particles are active");
+        assert!(should_encode_soft_depth(true, true, true), "encode linearization when an active soft particle is queued");
+        assert!(!should_encode_soft_depth(false, true, true), "stage without soft flag never linearizes");
+        assert!(!should_encode_soft_depth(true, false, true), "missing soft-depth target never linearizes");
+
+        let make_entry = |register: u32, resource: K| BindingManifestEntry {
+            source_resource_id: register,
+            class: RegisterClass::ShaderResource,
+            register,
+            space: 0,
+            group: 1,
+            binding: register,
+            resource,
+            physical_binding_required: true,
+        };
+        let tex_2d = K::Texture {
+            dimension: "d2".into(),
+            arrayed: false,
+            multisampled: false,
+            sample: "float".into(),
+        };
+        let non_soft = [
+            make_entry(10, tex_2d.clone()),
+            make_entry(38, K::Sampler { comparison: false }),
+        ];
+        assert!(!pair_uses_soft_depth(&non_soft));
+        let soft = [
+            make_entry(10, tex_2d.clone()),
+            make_entry(38, tex_2d),
+        ];
+        assert!(pair_uses_soft_depth(&soft));
+    }
+
+    #[test]
+    fn soft_depth_uniform_update_skips_unchanged_and_packs_on_stack() {
+        let p33 = 0.0f32;
+        let p43 = 1.0f32;
+        let cached = [p33.to_bits(), p43.to_bits()];
+        // Unchanged projection and far -> 0 buffer writes.
+        assert_eq!(soft_depth_uniform_update(cached, 1060.0, true, [p33, p43], 1060.0), None);
+        // Camera disabled ignores projection change when far is unchanged.
+        assert_eq!(soft_depth_uniform_update(cached, 1060.0, false, [0.5, 2.0], 1060.0), None);
+        // Far-only update writes 4 bytes at offset 8.
+        let (off, bytes, len) = soft_depth_uniform_update(cached, 1060.0, true, [p33, p43], 800.0).unwrap();
+        assert_eq!((off, len), (8, 4));
+        assert_eq!(&bytes[..4], &800.0f32.to_le_bytes());
+        // Projection-only update writes 8 bytes at offset 0.
+        let (off, bytes, len) = soft_depth_uniform_update(cached, 1060.0, true, [0.25, 4.0], 1060.0).unwrap();
+        assert_eq!((off, len), (0, 8));
+        assert_eq!(&bytes[0..4], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &4.0f32.to_le_bytes());
+        // Combined projection + far update coalesces into one 12-byte write at offset 0.
+        let (off, bytes, len) = soft_depth_uniform_update(cached, 1060.0, true, [0.25, 4.0], 900.0).unwrap();
+        assert_eq!((off, len), (0, 12));
+        assert_eq!(&bytes[0..4], &0.25f32.to_le_bytes());
+        assert_eq!(&bytes[4..8], &4.0f32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &900.0f32.to_le_bytes());
     }
 
     #[test]
