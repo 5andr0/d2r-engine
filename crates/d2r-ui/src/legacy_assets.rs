@@ -808,10 +808,22 @@ impl LegacyUiAssets {
     /// Sprites that only use palette indices `0..=224` share a single cached atlas across all 5 Acts;
     /// sprites touching act-specific indices `225..=255` (such as `buysellbtn.dc6`) are cached per Act.
     pub fn sprite(&self, files: &dyn Files, path: &str) -> Option<Arc<LegacySprite>> {
-        let key = Self::normalize_path(path);
-        if let Some(shared) = self.shared_sprites.borrow().get(&key) {
-            return shared.clone();
+        let already_norm = path.trim() == path
+            && !path.bytes().any(|b| b.is_ascii_uppercase() || b == b'\\');
+        if already_norm {
+            if let Some(shared) = self.shared_sprites.borrow().get(path) {
+                return shared.clone();
+            }
         }
+        let key = if already_norm {
+            path.to_owned()
+        } else {
+            let norm = Self::normalize_path(path);
+            if let Some(shared) = self.shared_sprites.borrow().get(&norm) {
+                return shared.clone();
+            }
+            norm
+        };
         let act = self.active_act();
         if let Some(per_act) = self.act_sprites.borrow().get(&(key.clone(), act)) {
             return per_act.clone();
@@ -1661,6 +1673,64 @@ mod tests {
         assert!(Arc::ptr_eq(&shared_a1, &shared_a2));
         assert!(!Arc::ptr_eq(&dep_a1, &dep_a2));
         assert_eq!(&dep_a2.sheet.rgba[0..4], &[0, 255, 0, 255]);
+    }
+
+    #[test]
+    fn steady_state_second_frame_performs_zero_file_reads_or_redecodes() {
+        struct CountingFiles {
+            inner: MapFiles,
+            reads: Cell<usize>,
+        }
+        impl Files for CountingFiles {
+            fn read(&self, rel: &str) -> Result<Vec<u8>, String> {
+                self.reads.set(self.reads.get() + 1);
+                self.inner.read(rel)
+            }
+        }
+
+        let mut files = HashMap::new();
+        let mut pal1 = vec![0u8; 768];
+        pal1[10 * 3..10 * 3 + 3].copy_from_slice(&[30, 20, 10]);
+        pal1[242 * 3..242 * 3 + 3].copy_from_slice(&[0, 0, 255]);
+        files.insert(paths::act_palette_path(1).to_owned(), pal1.clone());
+        files.insert(paths::PALETTE_UNITS.to_owned(), pal1);
+        files.insert(
+            paths::HUD_800.to_owned(),
+            encode_dc6_bytes(&[(4, 4, 10)]),
+        );
+        files.insert(
+            paths::BUY_SELL_BTN.to_owned(),
+            encode_dc6_bytes(&[(4, 4, 242)]),
+        );
+
+        let reader = CountingFiles {
+            inner: MapFiles(files),
+            reads: Cell::new(0),
+        };
+        let cache = LegacyUiAssets::new();
+
+        // Frame 1: loads palette, shared sprite, act-dependent sprite, and negatively caches missing sprite.
+        cache.set_act(1);
+        let hud_f1 = cache.sprite(&reader, paths::HUD_800).expect("hud frame 1");
+        let btn_f1 = cache.sprite(&reader, paths::BUY_SELL_BTN).expect("btn frame 1");
+        assert!(cache.sprite(&reader, "data/global/ui/panel/absent.dc6").is_none());
+        let reads_after_frame1 = reader.reads.get();
+        assert!(reads_after_frame1 >= 3);
+
+        // Frame 2 (same act set repeatedly, as on every redraw): zero file reads, identical Arc sheets.
+        cache.set_act(1);
+        let hud_f2 = cache.sprite(&reader, paths::HUD_800).expect("hud frame 2");
+        let btn_f2 = cache.sprite(&reader, paths::BUY_SELL_BTN).expect("btn frame 2");
+        assert!(cache.sprite(&reader, "data/global/ui/panel/absent.dc6").is_none());
+        assert_eq!(
+            reader.reads.get(),
+            reads_after_frame1,
+            "second steady-state frame must perform zero file reads or DC6 re-decodes"
+        );
+        assert!(Arc::ptr_eq(&hud_f1, &hud_f2));
+        assert!(Arc::ptr_eq(&hud_f1.sheet, &hud_f2.sheet));
+        assert!(Arc::ptr_eq(&btn_f1, &btn_f2));
+        assert!(Arc::ptr_eq(&btn_f1.sheet, &btn_f2.sheet));
     }
 
     #[test]

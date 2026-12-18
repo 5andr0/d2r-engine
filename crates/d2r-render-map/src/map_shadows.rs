@@ -84,17 +84,22 @@ pub fn set_shadow_quality(q: u32) -> Result<()> {
     SHADOW_QUALITY.store(q, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
-/// Directional shadow cache kill switch. Off: `D2R_SHADOW_CACHE=0`.
+/// Directional shadow depth-texture copy cache switch (opt-in; default off).
+/// On: `D2R_SHADOW_CACHE=1` / `true` / `on` / `yes`.
 pub const SHADOW_CACHE_ENV: &str = "D2R_SHADOW_CACHE";
 
-/// Whether directional shadow caching (static Slice 0 caching and empty Slice 1 skip) is enabled.
+/// Whether directional shadow caching (static Slice 0 D16 copy cache and empty Slice 1 skip) is enabled.
+///
+/// Defaults to `false` (opt-in via `D2R_SHADOW_CACHE=1` / `true` / `on` / `yes`): copying the
+/// 32 MiB 4096x4096 D16 shadow map regresses active walk and cast frames, while texel-snapped
+/// unjittered shadow projection, per-chunk shadow bundles, and spot-shadow caching stay enabled.
 pub fn shadow_cache_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| shadow_cache_for(std::env::var(SHADOW_CACHE_ENV).ok().as_deref()))
 }
 
 fn shadow_cache_for(v: Option<&str>) -> bool {
-    !v.is_some_and(|s| s.trim() == "0")
+    v.is_some_and(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
 }
 
 /// Texel-grid snapping switch for directional Slice 0 frustum fitting. Off: `D2R_SHADOW_TEXEL_SNAP=0`.
@@ -2859,10 +2864,17 @@ fn oriented_aabb_cache_reuses_entries_and_matches_direct_decode() {
 
 #[test]
 fn shadow_cache_and_texel_snap_env_gates() {
-    assert!(shadow_cache_for(None));
-    assert!(shadow_cache_for(Some("1")));
+    assert!(!shadow_cache_for(None));
+    assert!(!shadow_cache_for(Some("")));
     assert!(!shadow_cache_for(Some("0")));
     assert!(!shadow_cache_for(Some(" 0 ")));
+    assert!(!shadow_cache_for(Some("false")));
+    assert!(shadow_cache_for(Some("1")));
+    assert!(shadow_cache_for(Some(" 1 ")));
+    assert!(shadow_cache_for(Some("true")));
+    assert!(shadow_cache_for(Some("TRUE")));
+    assert!(shadow_cache_for(Some("on")));
+    assert!(shadow_cache_for(Some("yes")));
     assert!(shadow_texel_snap_for(None));
     assert!(shadow_texel_snap_for(Some("1")));
     assert!(!shadow_texel_snap_for(Some("0")));
