@@ -2017,6 +2017,58 @@ pub fn draw(ui: &mut Ui, o: &mut Options, _keys: &[usize]) -> Action {
     a
 }
 
+/// Lists every sprite sheet referenced by the options window frame, controls, and VRAM bar
+/// so the host can prefetch them off the main thread (`Assets::prefetch_sheets`).
+pub fn sheet_files(assets: &crate::assets::Assets) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |s: Option<&str>| {
+        if let Some(name) = s.filter(|n| !n.is_empty()) {
+            out.push(name.to_string());
+        }
+    };
+    let panel = SETTINGS;
+    let lay = assets.layout(panel);
+    if let Some(win) = jsonc::find(&lay, "Background") {
+        for ch in win.get("children").and_then(Value::as_array).into_iter().flatten() {
+            let f = assets.profile.resolve(ch.get("fields").unwrap_or(&Value::Null));
+            push(f.get("filename").and_then(Value::as_str));
+        }
+    }
+    push(assets.fields(panel, "SettingsBackground").get("filename").and_then(Value::as_str));
+    push(Some(
+        assets
+            .fields(panel, "OptionsTabs")
+            .get("filename")
+            .and_then(Value::as_str)
+            .unwrap_or("Controller/Panel/Stash/V2/StashTabs"),
+    ));
+    push(Some("PANEL\\closebtn_4x"));
+    push(Some("FrontEnd\\HD\\Final\\FrontEnd_ButtonMed"));
+    push(Some("PauseMenu\\HorizontalIndicator"));
+    push(Some("PauseMenu\\VerticalIndicator"));
+    push(Some("PauseMenu\\Divider"));
+    push(Some("FrontEnd\\HD\\Final\\FrontEnd_ScrollUpBtn"));
+    push(Some("FrontEnd\\HD\\Final\\FrontEnd_ScrollDownBtn"));
+    push(Some("Lobby\\CreateGame\\CreateGame_AdvancedCheckbox"));
+    for var in [
+        "SettingsSliderBackground",
+        "SettingsSliderLeftButtonFields",
+        "SettingsSliderRightButtonFields",
+    ] {
+        push(assets.var(var).get("filename").and_then(Value::as_str));
+    }
+    let video = assets.layout(GAME_VIDEO);
+    for widget in ["VRAMUsageImage", "VRAMUsageRectangle"] {
+        if let Some(f) = jsonc::fields(&video, &assets.profile, widget) {
+            push(f.get("filename").and_then(Value::as_str));
+        }
+    }
+    out.retain(|f| !f.is_empty());
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

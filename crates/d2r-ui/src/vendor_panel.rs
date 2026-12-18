@@ -166,8 +166,35 @@ pub struct VendorLayout {
 }
 
 impl VendorLayout {
+    /// Lists every sprite sheet referenced by the vendor panel layout so the host can prefetch
+    /// them off the main thread (`Assets::prefetch_sheets`).
+    pub fn sheet_files(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for img in [&self.background, &self.background_repair, &self.hinge, &self.gold_icon].into_iter().flatten() {
+            out.push(&img.sheet);
+        }
+        out.push(&self.tabs.sheet);
+        for btn in [&self.repair, &self.repair_all, &self.refresh, &self.close].into_iter().flatten() {
+            out.push(&btn.sheet);
+        }
+        if let Some(gem) = &self.grid.gem_socket {
+            out.push(gem);
+        }
+        out.retain(|f| !f.is_empty());
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
     pub fn transform(&self, extent: [f32; 2]) -> PanelTransform {
         PanelTransform::new(extent, self.anchor, self.rect, self.panel_scale)
+    }
+
+    /// Lists every sprite sheet referenced by the installed vendor panel layout.
+    pub fn installed_sheet_files(assets: &Assets) -> Vec<String> {
+        Self::load(assets)
+            .map(|l| l.sheet_files().into_iter().map(str::to_owned).collect())
+            .unwrap_or_default()
     }
 
     /// Reads the installed layout through the HD profile.

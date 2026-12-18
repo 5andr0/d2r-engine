@@ -234,6 +234,36 @@ fn grow_margin(r: Rect, ui: &Ui<'_>, m: [f32; 4]) -> Rect {
     Rect::new(r.x - l, r.y - t, r.w + l + ri, r.h + t + b)
 }
 
+/// Lists every layout sprite filename referenced by the lower HUD panel (`HUDPanel`),
+/// preserving draw priority order and removing duplicates so [`Assets::prefetch_sheets`]
+/// can decode them off the main thread before the first uncovered frame.
+pub fn sheet_files(assets: &Assets) -> Vec<String> {
+    let hud = assets.layout(HUD_PANEL);
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |f: Option<&str>| {
+        if let Some(name) = f.filter(|s| !s.is_empty()) {
+            if !out.iter().any(|existing| existing == name) {
+                out.push(name.to_string());
+            }
+        }
+    };
+    push(fields_assets(assets, widget(&hud, &["Overlay"])).get("filename").and_then(Value::as_str));
+    for (name, _) in GLOBES {
+        push(fields_assets(assets, widget(&hud, &[name, "BallImage"])).get("filename").and_then(Value::as_str));
+        push(fields_assets(assets, widget(&hud, &[name, "EdgeImage"])).get("filename").and_then(Value::as_str));
+    }
+    for name in ["ExpBar", "StaminaBar", "RunButton", "BeltPopupArrow", "StatUp", "SkillUp", "QuestAlert"] {
+        push(fields_assets(assets, widget(&hud, &[name])).get("filename").and_then(Value::as_str));
+    }
+    if let Some(children) = widget(&hud, &["MiniMenu"]).and_then(|m| m.get("children")).and_then(Value::as_array) {
+        for node in children {
+            let f = fields_assets(assets, Some(node));
+            push(f.get("filename").and_then(Value::as_str));
+        }
+    }
+    out
+}
+
 impl LowerHudCache {
     pub(crate) fn get(assets: &Assets) -> Arc<Self> {
         if let Some(c) = assets.lower_hud.borrow().as_ref() {
@@ -704,6 +734,12 @@ impl Panel {
     pub fn bounds(&self, w: f32, h: f32, scale: f32) -> Rect {
         let o = self.origin(w, h, scale);
         Rect::new(o[0], o[1], self.rect.w * scale, self.rect.h * scale)
+    }
+
+    /// Lists every layout sprite filename referenced by the lower HUD panel (`HUDPanel`),
+    /// preserving draw priority order and removing duplicates (`Assets::prefetch_sheets`).
+    pub fn sheet_files(assets: &Assets) -> Vec<String> {
+        sheet_files(assets)
     }
 }
 
@@ -1895,5 +1931,53 @@ mod tests {
         assert_eq!(mini_menu_tip(MiniMenu::Inventory, [Some("I"), None], &strings), None, "no name string, no tooltip");
         assert_eq!(MiniMenu::ALL.map(MiniMenu::index), [0, 1, 2, 3, 4, 5, 6]);
         assert_eq!(MiniMenu::ALL.map(MiniMenu::command_id), [Some(0), Some(1), Some(12), Some(7), Some(2), Some(4), None]);
+    }
+
+    #[test]
+    fn lower_hud_sheet_files_collects_and_deduplicates_sprites() {
+        let mut a = Assets::new(Box::new(EmptyFiles));
+        let layout = jsonc::parse(
+            r#"{
+                "type": "HUDPanel", "name": "HUDPanel",
+                "fields": { "rect": { "x": 0, "y": 0, "width": 100, "height": 100 } },
+                "children": [
+                    { "type": "ImageWidget", "name": "Overlay", "fields": { "filename": "HUD/Overlay" } },
+                    { "type": "Widget", "name": "HealthGlobe", "children": [
+                        { "type": "ImageWidget", "name": "BallImage", "fields": { "filename": "HUD/Globe" } },
+                        { "type": "ImageWidget", "name": "EdgeImage", "fields": { "filename": "HUD/Edge" } }
+                    ] },
+                    { "type": "Widget", "name": "ManaGlobe", "children": [
+                        { "type": "ImageWidget", "name": "BallImage", "fields": { "filename": "HUD/Globe" } },
+                        { "type": "ImageWidget", "name": "EdgeImage", "fields": { "filename": "HUD/Edge" } }
+                    ] },
+                    { "type": "ImageWidget", "name": "ExpBar", "fields": { "filename": "HUD/Exp" } },
+                    { "type": "ImageWidget", "name": "StaminaBar", "fields": { "filename": "HUD/Stamina" } },
+                    { "type": "ButtonWidget", "name": "RunButton", "fields": { "filename": "HUD/Run" } },
+                    { "type": "ButtonWidget", "name": "BeltPopupArrow", "fields": { "filename": "HUD/Arrow" } },
+                    { "type": "ButtonWidget", "name": "StatUp", "fields": { "filename": "HUD/StatUp" } },
+                    { "type": "Widget", "name": "MiniMenu", "children": [
+                        { "type": "ButtonWidget", "name": "Char", "fields": { "filename": "HUD/MiniChar", "menu": "character" } },
+                        { "type": "ButtonWidget", "name": "Inv", "fields": { "filename": "HUD/MiniInv", "menu": "inventory" } }
+                    ] }
+                ]
+            }"#,
+        )
+        .unwrap();
+        a.insert_layout(HUD_PANEL, layout);
+        assert_eq!(
+            sheet_files(&a),
+            vec![
+                "HUD/Overlay",
+                "HUD/Globe",
+                "HUD/Edge",
+                "HUD/Exp",
+                "HUD/Stamina",
+                "HUD/Run",
+                "HUD/Arrow",
+                "HUD/StatUp",
+                "HUD/MiniChar",
+                "HUD/MiniInv",
+            ]
+        );
     }
 }
