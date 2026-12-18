@@ -38,6 +38,7 @@ pub mod legacy_assets;
 pub mod legacy_cursor;
 pub mod legacy_hud;
 pub mod legacy_panels;
+pub mod legacy_overlay;
 pub mod playtest_hud;
 pub mod options;
 pub mod overlay;
