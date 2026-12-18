@@ -37,7 +37,7 @@ impl Cows {
         for loader in &mut self.ranked_bodies {
             if let Some(done) = loader.poll(visible.clone()) {
                 match done {
-                    Ok(kind) => self.kinds.push(kind),
+                    Ok(kind) => self.push_kind(kind),
                     Err(reason) => self.withheld.push((loader.kind.monstats.clone(), reason)),
                 }
             }
