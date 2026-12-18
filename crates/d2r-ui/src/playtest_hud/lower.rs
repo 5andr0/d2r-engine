@@ -1935,7 +1935,7 @@ mod tests {
 
     #[test]
     fn lower_hud_sheet_files_collects_and_deduplicates_sprites() {
-        let mut a = Assets::new(Box::new(EmptyFiles));
+        let mut a = Assets::synthetic(crate::jsonc::Profile::default(), Vec::new(), Default::default());
         let layout = jsonc::parse(
             r#"{
                 "type": "HUDPanel", "name": "HUDPanel",
