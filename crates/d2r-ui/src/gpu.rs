@@ -106,7 +106,8 @@ struct TexCache {
     epoch: u64,
     tex_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    sheets: HashMap<usize, Texture>,
+    sampler_nearest: wgpu::Sampler,
+    sheets: HashMap<(usize, bool), Texture>,
     white: Texture,
 }
 
@@ -145,8 +146,9 @@ impl TexCache {
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ui"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default() });
+        let sampler_nearest = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("ui nearest"), mag_filter: wgpu::FilterMode::Nearest, min_filter: wgpu::FilterMode::Nearest, ..Default::default() });
         let white = make_texture(device, queue, &tex_layout, &sampler, 1, 1, &[255; 4], None);
-        TexCache { device: device.clone(), epoch: 0, tex_layout, sampler, sheets: HashMap::new(), white }
+        TexCache { device: device.clone(), epoch: 0, tex_layout, sampler, sampler_nearest, sheets: HashMap::new(), white }
     }
 
     /// The device's shared cache (created on first use), or a private one with `D2R_UI_SHARED_TEXTURES=0`.
@@ -260,7 +262,11 @@ impl Renderer {
     /// loading screen's 10-frame image, about 69 MB, once the client no longer draws it). A later draw uploads it again.
     /// Returns whether one was cached.
     pub fn forget_sheet(&self, sheet: &crate::assets::SheetRef) -> bool {
-        lock(&self.textures).sheets.remove(&(Arc::as_ptr(sheet) as usize)).is_some()
+        let mut tc = lock(&self.textures);
+        let k = Arc::as_ptr(sheet) as usize;
+        let removed_linear = tc.sheets.remove(&(k, false)).is_some();
+        let removed_nearest = tc.sheets.remove(&(k, true)).is_some();
+        removed_linear || removed_nearest
     }
 
     /// Uploads what the list needs (new sheets, a changed glyph atlas) and records the pass.
@@ -273,45 +279,49 @@ impl Renderer {
         let mut tc = lock(&textures);
         // textures
         for q in &list.quads {
-            if let Tex::Sheet(s) = &q.tex {
-                let k = Arc::as_ptr(s) as usize;
-                if !tc.sheets.contains_key(&k) {
-                    let fits = s.strip_w > 0 && s.h > 0 && s.strip_w <= self.max_dim && s.h <= self.max_dim;
-                    let grid = (!fits).then(|| grid_of(s, self.max_dim)).flatten();
-                    if !fits && grid.is_none() {
-                        if !self.refused.contains(&s.name) {
-                            eprintln!("906 ui WARNING sprite {} ({}x{}) exceeds the texture limit {}: not drawn", s.name, s.strip_w, s.h, self.max_dim);
-                            self.refused.push(s.name.clone());
-                        }
-                        continue;
+            let (s, nearest) = match &q.tex {
+                Tex::Sheet(s) => (s, false),
+                Tex::SheetNearest(s) => (s, true),
+                _ => continue,
+            };
+            let k = (Arc::as_ptr(s) as usize, nearest);
+            if !tc.sheets.contains_key(&k) {
+                let fits = s.strip_w > 0 && s.h > 0 && s.strip_w <= self.max_dim && s.h <= self.max_dim;
+                let grid = (!fits).then(|| grid_of(s, self.max_dim)).flatten();
+                if !fits && grid.is_none() {
+                    if !self.refused.contains(&s.name) {
+                        eprintln!("906 ui WARNING sprite {} ({}x{}) exceeds the texture limit {}: not drawn", s.name, s.strip_w, s.h, self.max_dim);
+                        self.refused.push(s.name.clone());
                     }
-                    let t = match grid {
-                        None => make_texture(device, queue, &tc.tex_layout, &tc.sampler, s.strip_w, s.h, &s.rgba, Some(s.clone())),
-                        Some(cols) => {
-                            // one frame per grid cell, same pixels (the strip is only re-arranged).
-                            // perfb PF4: every frame is written into its cell straight from the strip, the
-                            // source rows read at the strip's own pitch, so there is no zero-filled CPU grid and no
-                            // CPU repack (logoanimation: 2 x ~20 MiB on its first frame). wgpu zero-initialises
-                            // the texels no frame covers (the unused cells) before the first partial write, as the
-                            // zeroed grid did.
-                            let rows = s.frames.div_ceil(cols);
-                            let (gw, gh) = (cols * s.frame_w, rows * s.h);
-                            let mut t = new_texture(device, &tc.tex_layout, &tc.sampler, gw, gh, Some(s.clone()));
-                            let pitch = s.strip_w * 4;
-                            for (src, cx, cy) in grid_cells(s, cols) {
-                                queue.write_texture(
-                                    wgpu::TexelCopyTextureInfo { texture: &t._tex, mip_level: 0, origin: wgpu::Origin3d { x: cx, y: cy, z: 0 }, aspect: wgpu::TextureAspect::All },
-                                    &s.rgba[src],
-                                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(s.h) },
-                                    wgpu::Extent3d { width: s.frame_w, height: s.h, depth_or_array_layers: 1 },
-                                );
-                            }
-                            t.grid = Some((s.stride as f32, s.frame_w as f32, cols, s.h as f32));
-                            t
-                        }
-                    };
-                    tc.sheets.insert(k, t);
+                    continue;
                 }
+                let sampler = if nearest { &tc.sampler_nearest } else { &tc.sampler };
+                let t = match grid {
+                    None => make_texture(device, queue, &tc.tex_layout, sampler, s.strip_w, s.h, &s.rgba, Some(s.clone())),
+                    Some(cols) => {
+                        // one frame per grid cell, same pixels (the strip is only re-arranged).
+                        // perfb PF4: every frame is written into its cell straight from the strip, the
+                        // source rows read at the strip's own pitch, so there is no zero-filled CPU grid and no
+                        // CPU repack (logoanimation: 2 x ~20 MiB on its first frame). wgpu zero-initialises
+                        // the texels no frame covers (the unused cells) before the first partial write, as the
+                        // zeroed grid did.
+                        let rows = s.frames.div_ceil(cols);
+                        let (gw, gh) = (cols * s.frame_w, rows * s.h);
+                        let mut t = new_texture(device, &tc.tex_layout, sampler, gw, gh, Some(s.clone()));
+                        let pitch = s.strip_w * 4;
+                        for (src, cx, cy) in grid_cells(s, cols) {
+                            queue.write_texture(
+                                wgpu::TexelCopyTextureInfo { texture: &t._tex, mip_level: 0, origin: wgpu::Origin3d { x: cx, y: cy, z: 0 }, aspect: wgpu::TextureAspect::All },
+                                &s.rgba[src],
+                                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(pitch), rows_per_image: Some(s.h) },
+                                wgpu::Extent3d { width: s.frame_w, height: s.h, depth_or_array_layers: 1 },
+                            );
+                        }
+                        t.grid = Some((s.stride as f32, s.frame_w as f32, cols, s.h as f32));
+                        t
+                    }
+                };
+                tc.sheets.insert(k, t);
             }
         }
         // perfb PF4: the glyph atlas texture is this renderer's own (its bind group uses the shared layout and sampler)
@@ -343,14 +353,21 @@ impl Renderer {
             b
         } else {
             Vec::new()
-        }; // (sheet key, kind 0 white 1 sheet 2 glyphs, first, count)
+        }; // (sheet key, kind 0 white 1 linear sheet 2 glyphs 3 nearest sheet, first, count)
         for q in &list.quads {
             let (kind, key, size, grid) = match &q.tex {
                 Tex::White => (0u8, None, [1., 1.], None),
                 Tex::Sheet(s) => {
                     let k = Arc::as_ptr(s) as usize;
-                    match tc.sheets.get(&k) {
+                    match tc.sheets.get(&(k, false)) {
                         Some(t) => (1, Some(k), t.size, t.grid),
+                        None => continue,
+                    }
+                }
+                Tex::SheetNearest(s) => {
+                    let k = Arc::as_ptr(s) as usize;
+                    match tc.sheets.get(&(k, true)) {
+                        Some(t) => (3, Some(k), t.size, t.grid),
                         None => continue,
                     }
                 }
@@ -415,7 +432,8 @@ impl Renderer {
         pass.set_vertex_buffer(0, vbuf.slice(..need));
         for &(key, kind, first, count) in &batches {
             let bind = match (kind, key) {
-                (1, Some(k)) => &tc.sheets[&k].bind,
+                (1, Some(k)) => &tc.sheets[&(k, false)].bind,
+                (3, Some(k)) => &tc.sheets[&(k, true)].bind,
                 (2, _) => match &self.glyphs {
                     Some((t, _)) => &t.bind,
                     None => continue,

@@ -34,6 +34,7 @@ pub mod npc_dialog_panel; // Installed NPC menu and scrolling speech.
 pub mod gpu;
 pub mod jsonc;
 pub mod layout;
+pub mod legacy_assets;
 pub mod playtest_hud;
 pub mod options;
 pub mod overlay;
