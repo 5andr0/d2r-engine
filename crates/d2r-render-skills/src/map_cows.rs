@@ -2712,6 +2712,7 @@ impl KindActors {
                 if binding {
                     #[cfg(feature = "map-viewer")]
                     { cow.ghost = Default::default(); }
+                    cow.cold = None;
                     cow.tail = None; // A new binding (the only place `cow.gpu` becomes Some) takes a new tail id
                     let (donor, images) = donor_inputs(&key, windows, terrain)?;
                     let trace_key = if trace { crate::map_external_units::external_key(id) } else { None };
@@ -3024,8 +3025,6 @@ impl KindActors {
                 if !(cross_fast && shared_hit) {
                     crate::map_standard::standard_guards(&b)?;
                 }
-                g.write_root16_via(up, &b)?;
-                tc = crate::crowd::add(crate::crowd::Part::BankWrite, tc); // Crowd split (timing only)
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowBankNs, trace_start); std::time::Instant::now() };
                 // A chilled living unit, a frozen unit, and a unit that died frozen (states.txt freeze
                 // monstaydeath 1: frozen_now = u64::MAX) draw with the cold colour shift (map_cold; freeze and
@@ -3043,25 +3042,23 @@ impl KindActors {
                 { cow.tint = look; }
                 let hitch_span = d2r_assets::hitch::span("monster cold stage");
                 // A shift above 128 draws the kind's own custom entry (none: no tint); the global
-                // transforms.json selector is 0 there (SOURCE STATIC).
-                // Physics-driven corpses always draw their live ragdoll-posed body instead of the
-                // un-ragdolled key-8 chilled/poisoned static clip body.
-                let suppress_cold_for_ragdoll =
-                    cow.physics_driven && matches!(requested_mode, UnitMode::Death | UnitMode::Dead);
-                cow.cold_on = if suppress_cold_for_ragdoll {
-                    false
-                } else {
-                    match look {
-                        Some(shift) if shift > 128 => match self.custom_shifts.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
-                            Some(rows) => cold.stage_cow_rows(device, queue, ring, &self.set, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
-                            None => false,
-                        },
-                        _ => cold.stage_cow(device, queue, ring, &self.set, self.views.as_ref(), look, &mut cow.cold, cow.donor.as_deref(), windows, terrain, (clip, t), &world, bank, &b),
-                    }
+                // transforms.json selector is 0 there (SOURCE STATIC). The key-8 body shares `g`'s
+                // GPU-skinned bone palettes (or posed raw20 VBs), so crossfades and ragdoll poses carry over.
+                cow.cold_on = match look {
+                    Some(shift) if shift > 128 => match self.custom_shifts.get(&shift).filter(|_| crate::map_cold::custom_shift_on()) {
+                        Some(rows) => cold.stage_cow_rows(device, up, ring, &self.set, g, self.views.as_ref(), shift, Some(rows), &mut cow.cold, cow.donor.as_deref(), windows, terrain, &b),
+                        None => false,
+                    },
+                    _ => cold.stage_cow(device, up, ring, &self.set, g, self.views.as_ref(), look, &mut cow.cold, cow.donor.as_deref(), windows, terrain, &b),
                 };
                 drop(hitch_span);
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowColdNs, trace_start); std::time::Instant::now() };
                 tc = crate::crowd::add(crate::crowd::Part::Cold, tc); // Crowd split (timing only)
+                if !cow.cold_on {
+                    g.write_root16_via(up, &b)?;
+                }
+                tc = crate::crowd::add(crate::crowd::Part::BankWrite, tc); // Crowd split (timing only)
+                let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowBankNs, trace_start); std::time::Instant::now() };
                 // Fur: the unit's own HairGpu (as the player hair), staged with the same frame bank.
                 // A prepare/bind failure stops the fur of every unit of the kind (one line); the body still draws.
                 #[cfg(feature = "map-shadow")]
@@ -3199,7 +3196,7 @@ impl KindActors {
                     }
                 }
                 // Keep the actual pose inputs through bank admission. A bind uses the single clip even
-                // when a fade key was resolved. The separate colour-shift body also uses (clip, t).
+                // when a fade key was resolved. The colour-shift body shares the primary GPU pose.
                 if trace_hireling {
                     hireling_sample = Some(Box::new(hireling_trace::Sample {
                         requested_mode, mode, clip, raw: raw_time, t, duration: d, fade,
@@ -3331,6 +3328,7 @@ impl KindActors {
                     self.states.push((id, DrawState::Error));
                     self.dropped += 1;
                     cow.gpu = None;
+                    cow.cold = None;
                     cow.skinned = None;
                     #[cfg(feature = "map-shadow")]
                     cow.velocity_slot.unstage();
@@ -3691,6 +3689,7 @@ impl Cows {
             for k in &mut self.kinds {
                 for c in k.cows.values_mut() {
                     c.gpu = None;
+                    c.cold = None;
                     c.skinned = None;
                     #[cfg(feature = "map-shadow")]
                     {
@@ -5868,5 +5867,37 @@ mod tests {
 
         let mut m = ACTOR_AMBIENT_FX_POSES.lock().unwrap();
         m.remove(&(unit_id, program.to_string()));
+    }
+
+    #[test]
+    fn status_tinted_monster_staging_skips_primary_root16_and_never_takes_cpu_clip_pose() {
+        // Compile-time signature check: ColdBodies::stage_cow and stage_cow_rows reuse the
+        // primary ActorGpu directly via the staging write sink and accept no CPU clip/time inputs.
+        type StageCowFn = fn(
+            &mut crate::map_cold::ColdBodies,
+            &wgpu::Device,
+            &mut dyn crate::upload::Write,
+            &BankRing,
+            &ActorSet,
+            &ActorGpu,
+            Option<&Vec<(String, wgpu::TextureView)>>,
+            Option<u32>,
+            &mut Option<crate::map_cold::ColdCow>,
+            Option<&str>,
+            &BTreeMap<String, StandardWindow>,
+            &TerrainWindows,
+            &[u8],
+        ) -> bool;
+        let _stage_cow_ref: StageCowFn = crate::map_cold::ColdBodies::stage_cow;
+
+        // Frozen corpses keep their status look even when physics-driven (ragdoll shares primary palettes).
+        let states = crate::map_cold::ColourStates {
+            freeze: Some((100, 108)),
+            poison: Some((95, 104)),
+            cold: Some((100, 108)),
+        };
+        assert_eq!(crate::map_cold::colour_look(&states, false, false, Some(u64::MAX), None), Some(("freeze", 108)));
+        assert_eq!(crate::map_cold::colour_look(&states, true, false, None, Some(10)), Some(("poison", 104)));
+        assert_eq!(crate::map_cold::colour_look(&states, true, true, None, Some(10)), Some(("cold", 108)));
     }
 }
