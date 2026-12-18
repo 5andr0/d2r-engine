@@ -2392,7 +2392,11 @@ mod tests {
 
     #[test]
     fn own_video_layout_rows_match_the_store_options() {
-        let defs: Vec<store::Def> = store::record::defs().into_iter().chain(store::video::defs()).collect();
+        let defs: Vec<store::Def> = store::record::defs()
+            .into_iter()
+            .chain(store::video::defs())
+            .chain(store::display::defs().into_iter().filter(|d| d.id == store::display::ids::RESOLUTION_SCALE))
+            .collect();
         let seen = own_layout_rows(VIDEO, &defs);
         for of in ["binding:record", "record:next", "record:status"] {
             assert!(seen.iter().any(|s| s == of), "{of}");
@@ -2685,6 +2689,17 @@ mod tests {
                         let r = f["range"].as_array().unwrap();
                         assert_eq!((r[0].as_i64(), r[1].as_i64()), (Some(0), Some(store::video::RATE_POSITIONS as i64)), "{id}: positions");
                         assert_eq!(store::video::cap_position(d.default.as_i64().unwrap() as i32), store::video::RATE_POSITIONS, "{id}: default = right end");
+                    }
+                    ("SettingsSliderWidget", store::Kind::Int { min, max })
+                        if id == store::display::ids::RESOLUTION_SCALE =>
+                    {
+                        // The stored option accepts 50..=200 while the live renderer and Video slider clamp to 50..=150.
+                        let r = f["range"].as_array().unwrap();
+                        let (lo, hi) = (r[0].as_i64().unwrap(), r[1].as_i64().unwrap());
+                        assert!(lo >= min && hi <= max && lo < hi, "{id}: slider range [{lo}, {hi}] inside store [{min}, {max}]");
+                        let inc = f["increment"].as_i64().unwrap();
+                        let def = d.default.as_i64().unwrap();
+                        assert!((lo..=hi).contains(&def) && (def - lo) % inc == 0, "{id}: the default is a step");
                     }
                     ("SettingsSliderWidget", store::Kind::Int { min, max }) => {
                         let r = f["range"].as_array().unwrap();

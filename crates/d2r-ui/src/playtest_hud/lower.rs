@@ -1942,11 +1942,11 @@ mod tests {
                 "fields": { "rect": { "x": 0, "y": 0, "width": 100, "height": 100 } },
                 "children": [
                     { "type": "ImageWidget", "name": "Overlay", "fields": { "filename": "HUD/Overlay" } },
-                    { "type": "Widget", "name": "HealthGlobe", "children": [
+                    { "type": "Widget", "name": "HealthBall", "children": [
                         { "type": "ImageWidget", "name": "BallImage", "fields": { "filename": "HUD/Globe" } },
                         { "type": "ImageWidget", "name": "EdgeImage", "fields": { "filename": "HUD/Edge" } }
                     ] },
-                    { "type": "Widget", "name": "ManaGlobe", "children": [
+                    { "type": "Widget", "name": "ManaBall", "children": [
                         { "type": "ImageWidget", "name": "BallImage", "fields": { "filename": "HUD/Globe" } },
                         { "type": "ImageWidget", "name": "EdgeImage", "fields": { "filename": "HUD/Edge" } }
                     ] },
