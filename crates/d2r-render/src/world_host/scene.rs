@@ -1288,6 +1288,12 @@ pub struct Scene {
     pub caster_depth: Option<crate::classfx::paladin_aura::caster_depth::CasterDepth>,
     /// DLSS Super Resolution (None unless D2R_DLSS_SR / --dlss-sr).
     pub sr: Option<super::sr::ViewerSr>,
+    /// Lightweight HDR + depth resampler when Render Scale is active without DLSS SR.
+    pub render_scaler: Option<super::sr::RenderScaleUpscaler>,
+    /// Active internal render scale percentage (`50..=150`, default `100`).
+    pub resolution_scale: u32,
+    /// Cached extent-independent SMAA programs reused across live resizes.
+    pub smaa_programs: Option<Arc<crate::map_smaa::SmaaPrograms>>,
     /// What a live Video setting switch re-creates from (scene/live.rs).
     /// world step 5d-2: the live switch kit's inputs, taken by the viewer Scene (viewer scene.rs: Kit::new).
     pub kit_inputs: Option<(Arc<md::DisplayPrograms>, md::DisplayInputs, Arc<atm::AtmospherePrograms>)>,
@@ -1354,6 +1360,7 @@ pub struct Scene {
     pub extra_received: BTreeSet<String>,
     pub fact_frames: (AuthoredFrame, AuthoredFrame),
     pub coverages: std::collections::VecDeque<(t::TerrainCoverage, sm::StandardCoverage)>,
+    pub coverage_submissions: std::collections::VecDeque<wgpu::SubmissionIndex>,
     pub pending_gpu: BTreeMap<u64, usize>,
     pub gpu_times: BTreeMap<u64, f64>,
     pub events: Vec<Value>,
@@ -1941,9 +1948,17 @@ impl Scene {
         let depth = target(t::scene_depth_format(), "906 depth"); // depth24
         let (hdr_v, normal_v, depth_v) = (hdr.create_view(&Default::default()), normal.create_view(&Default::default()), depth.create_view(&Default::default()));
         let sr = super::sr::ViewerSr::new(device, queue, &depth_v)?;
-        let (display_in, out_depth_v) = match &sr {
-            Some(s) => (s.output(), s.depth_out_view().clone()),
-            None => (&hdr, depth_v.clone()),
+        let out_ext = super::extent::ext();
+        let render_ext = super::extent::scene_ext();
+        let render_scaler = if sr.is_none() && render_ext != out_ext {
+            Some(super::sr::RenderScaleUpscaler::new(device, queue, &hdr, &depth_v, render_ext, out_ext)?)
+        } else {
+            None
+        };
+        let (display_in, out_depth_v) = match (&sr, &render_scaler) {
+            (Some(s), _) => (s.output(), s.depth_out_view().clone()),
+            (None, Some(sc)) => (sc.output(), sc.depth_out_view().clone()),
+            (None, None) => (&hdr, depth_v.clone()),
         };
         let dp = match pre.as_mut().and_then(|p| take(&mut p.display, &mut p.log, "display programs")) {
             Some(p) => p,
@@ -1961,17 +1976,26 @@ impl Scene {
             Some(p) => p,
             None => atm::AtmospherePrograms::prepare(&args.root, &device.limits())?,
         };
-        // prep B12: SMAA/ASSAO programs from the start thread when present (else prepared here).
-        // Taken before the atmosphere; ASSAO is built beside the atmosphere and
-        // SMAA (D2R_SCENE_PIPES=0: after them, as before).
-        let smaa_programs = pre.as_mut().and_then(|p| take(&mut p.smaa, &mut p.log, "SMAA programs"));
+        // SMAA/ASSAO programs from the start thread when present (else prepared here);
+        // keep the extent-independent SMAA programs cached on the scene for fast live resizes.
+        let aa_mode = crate::map_smaa::AaMode::from_env()?;
+        let prewarmed_smaa = pre.as_mut().and_then(|p| take(&mut p.smaa, &mut p.log, "SMAA programs"));
+        let smaa_programs = if aa_mode == crate::map_smaa::AaMode::Off {
+            None
+        } else {
+            match prewarmed_smaa {
+                Some(p) => Some(p),
+                None => Some(crate::map_smaa::SmaaPrograms::prepare(&args.root, &device.limits())?),
+            }
+        };
+        let smaa_for_init = smaa_programs.clone();
         let assao_programs = pre.as_mut().and_then(|p| take(&mut p.assao, &mut p.log, "ASSAO programs"));
         let (atmosphere_result, assao_result) = build_in_parallel(
             "ASSAO",
             || -> Result<_, Any> {
                 let atmosphere = atm::MapAtmosphere::new(device, queue, &atmo_programs, &out_depth_v, (super::extent::ext()[0], super::extent::ext()[1]), display.bloom_scene.format())?; // formats HOOK (HDR o0 in the original R11G11B10_FLOAT; off D2R_FORMAT_HDR=0) (the atmosphere writes the bloom scene)
                 let atmo_env = atm::AtmosphereEnvironment::new(&env)?;
-                let smaa = crate::map_smaa::MapSmaa::from_env_with(device, queue, &args.root, smaa_programs, display.aa_target(), &out_depth_v, &atmosphere.linear_depth)?; // 925 HOOK (dlss: output-size depth): original SMAA (D2R_ANTIALIASING)
+                let smaa = crate::map_smaa::MapSmaa::new_with(device, queue, &args.root, aa_mode, smaa_for_init, display.aa_target(), &out_depth_v, &atmosphere.linear_depth)?;
                 Ok((atmosphere, atmo_env, smaa))
             },
             || crate::map_assao::MapAssao::from_env_with(device, queue, &args.root, assao_programs, &hdr, &normal_v, &depth_v), // 925 HOOK (AO): original ASSAO (D2R_AMBIENT_OCCLUSION)
@@ -2457,6 +2481,9 @@ impl Scene {
             hdr,
             hdr_v,
             sr,
+            render_scaler,
+            resolution_scale: super::extent::resolution_scale_pct(),
+            smaa_programs,
             kit_inputs: Some((dp, di, atmo_programs)),
             display_bloom,
             normal_v,
@@ -2496,6 +2523,7 @@ impl Scene {
             extra_received: BTreeSet::new(),
             fact_frames,
             coverages: Default::default(),
+            coverage_submissions: Default::default(),
             pending_gpu: BTreeMap::new(),
             gpu_times: BTreeMap::new(),
             events: start_events,
@@ -6640,10 +6668,14 @@ impl Scene {
         let display_split = if !sr_submitted && !self.submit_before_present && !super::submit::ab_off("final", frame) { super::submit::split_final() } else { 0 };
         self.display.sync_sharpening(&queue); // Live Sharpening / Brightness / Color Blind rows (no-op unless changed)
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Display);
+        if let Some(scaler) = self.render_scaler.as_ref() {
+            scaler.encode(&mut encoder);
+        }
         if let Some(trace) = &mut pass_trace {
-            let (hdr, depth) = match &self.sr {
-                Some(sr) => (sr.output(), sr.depth_out()),
-                None => (&self.hdr, self.depth_v.texture()),
+            let (hdr, depth) = match (&self.sr, &self.render_scaler) {
+                (Some(sr), _) => (sr.output(), sr.depth_out()),
+                (None, Some(sc)) => (sc.output(), sc.depth_out()),
+                (None, None) => (&self.hdr, self.depth_v.texture()),
             };
             trace.copy(&mut encoder, "display_hdr", hdr);
             trace.copy(&mut encoder, "display_depth", depth);
@@ -6784,6 +6816,7 @@ impl Scene {
         }
         commands.extend(finished); // bundles HOOK cut 8
         let command = queue.submit(commands);
+        let coverage_submission = command.clone();
         if let (Some(t), Some(sample)) = (&self.bench_pass, pass_trace.or(grass_trace)) {
             t.submit(sample);
         }
@@ -6844,23 +6877,31 @@ impl Scene {
             self.pending_gpu.insert(frame, s);
         }
         self.coverages.push_back((coverage, model_coverage));
+        self.coverage_submissions.push_back(coverage_submission);
         crate::frame_trace::add_since(crate::frame_trace::Slot::AfterSubmitNs, trace_start);
         r.t_submit_ms = r.submit_ms;
         mark!(14);
         let w0 = Instant::now();
         let mut note_at = Duration::from_secs(5);
         while self.coverages.len() > 2 {
-            if self.coverages.front().map(|c| c.0.completed() && c.1.completed()).unwrap() {
+            if self.coverages.front().is_some_and(|c| c.0.completed() && c.1.completed()) {
                 self.coverages.pop_front();
+                self.coverage_submissions.pop_front();
             } else {
                 if w0.elapsed() > note_at {
-                    // B10b site 37: keep waiting with one line every 5 s; a real hang is
+                    // Keep waiting with one line every 5 s; a real hang is
                     // ended by the frame watchdog (FRAME_HANG_S), not by this wait.
-                    println!("906 frame {frame}: frame completion callback not observed for {:.0} s; still waiting (frame watchdog {FRAME_HANG_S} s)", w0.elapsed().as_secs_f64());
+                    println!("frame {frame}: frame completion callback not observed for {:.0} s; still waiting (frame watchdog {FRAME_HANG_S} s)", w0.elapsed().as_secs_f64());
                     note_at += Duration::from_secs(5);
                 }
-                let _ = device.poll(wgpu::PollType::Poll);
-                std::thread::yield_now();
+                let oldest = self.coverage_submissions.front().cloned();
+                let _ = device.poll(wgpu::PollType::Wait {
+                    submission_index: oldest,
+                    timeout: Some(Duration::from_millis(5)),
+                });
+                if self.coverages.front().is_some_and(|c| !(c.0.completed() && c.1.completed())) {
+                    std::thread::sleep(Duration::from_micros(250));
+                }
             }
         }
         if let Some(ts) = self.ts.as_mut() {
@@ -7671,6 +7712,9 @@ impl Scene {
         if let Some(sr) = &self.sr {
             return sr.depth_out_view(); // Output-size depth for NR
         }
+        if let Some(scaler) = &self.render_scaler {
+            return scaler.depth_out_view();
+        }
         &self.depth_v
     }
     pub fn bestiary_display(&self) -> &wgpu::Texture {
@@ -8112,12 +8156,12 @@ impl Scene {
             shadow_static_slice0, shadow_slice0_cache: _, shadow_slice1_cache: _, shadow_static_casters_gen: _, decals,
             terrain_shadow, depth_policy, bestiary_key_off, bound_casters, bound_alpha, caster_bounds, bounds_rx, refl_programs,
             census_job, census, generated, refl_gpu, p_streamer, p_gpu, p_slots, castbg,
-            p_lit_images, hdr, hdr_v, normal_v, depth_v, caster_depth, sr, kit_inputs,
+            p_lit_images, hdr, hdr_v, normal_v, depth_v, caster_depth, sr, render_scaler, resolution_scale: _, smaa_programs, kit_inputs,
             display_bloom, ts, bound, resident_keys, bound_models, bound_grass, grass_released, bound_foliage, foliage_shared,
             binder, instance_models, finisher, dropper, frames_done, bind_inflight, evict_gen, frame_now,
             clock_base, world_time, world_dt, pair_rx, pipes, foliage_kind_refused, gpu_last_wanted, upload_started,
             missing_open, missing_stage_frames, missing_intervals, upload_walls, upload_seeded, prime_waited, upload_first, facts_tx, facts_rx,
-            extra_tx, extra_rx, extra_received, fact_frames, coverages, pending_gpu, gpu_times, events,
+            extra_tx, extra_rx, extra_received, fact_frames, coverages, coverage_submissions, pending_gpu, gpu_times, events,
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
             vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,
@@ -8164,7 +8208,7 @@ impl Scene {
                 });
                 let hc = s.spawn(move || {
                     let t = std::time::Instant::now();
-                    drop((atmosphere, display, smaa, assao, atmo_env, grass_dom, refl_gpu, refl_programs, display_bloom, hdr, hdr_v, normal_v, depth_v, caster_depth, copy_probe_tex, kit_inputs));
+                    drop((atmosphere, display, smaa, assao, atmo_env, grass_dom, refl_gpu, refl_programs, display_bloom, hdr, hdr_v, normal_v, depth_v, caster_depth, copy_probe_tex, render_scaler, smaa_programs, kit_inputs));
                     let ms = t.elapsed().as_secs_f64() * 1e3;
                     (ms >= 20.).then(|| format!("par_post_atmo {ms:.0}"))
                 });
@@ -8195,7 +8239,7 @@ impl Scene {
                 evict_gen frame_now clock_base world_time world_dt pair_rx pipes foliage_kind_refused
                 gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls
                 upload_seeded prime_waited upload_first facts_tx facts_rx extra_tx extra_rx
-                extra_received fact_frames coverages pending_gpu gpu_times events gpu_evictions cached_reuploads
+                extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
                 refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar
                 vram_key vram_at vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak
                 idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print upload_progress_at
@@ -8218,11 +8262,11 @@ impl Scene {
             uploads limits display atmosphere smaa assao atmo_env caster_pipe preview_alpha caster_warm
             caster_warm_sent caster_warm_checked caster_warm_rx shadow_targets shadow_static_slice0 decals terrain_shadow depth_policy bestiary_key_off bound_casters bound_alpha caster_bounds
             bounds_rx refl_programs census_job census generated refl_gpu p_streamer p_gpu p_slots castbg
-            p_lit_images hdr hdr_v normal_v depth_v caster_depth copy_probe_tex sr kit_inputs display_bloom ts
+            p_lit_images hdr hdr_v normal_v depth_v caster_depth copy_probe_tex sr render_scaler smaa_programs kit_inputs display_bloom ts
             bound resident_keys bound_models bound_grass grass_released bound_foliage foliage_shared binder instance_models finisher dropper
             frames_done bind_inflight evict_gen frame_now clock_base world_time world_dt pair_rx pipes foliage_kind_refused
             gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls upload_seeded prime_waited upload_first facts_tx facts_rx
-            extra_tx extra_rx extra_received fact_frames coverages pending_gpu gpu_times events gpu_evictions cached_reuploads
+            extra_tx extra_rx extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
             refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar vram_key vram_at
             vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
             upload_progress_at shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since receipt workers

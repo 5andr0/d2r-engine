@@ -469,7 +469,11 @@ impl Options {
             }
             Page::Video | Page::Gameplay | Page::Viewer => {
                 let defs = match page {
-                    Page::Video => store::record::defs().into_iter().chain(store::video::defs()).collect(),
+                    Page::Video => store::record::defs()
+                        .into_iter()
+                        .chain(store::video::defs())
+                        .chain(store::display::defs().into_iter().filter(|d| d.id == store::display::ids::RESOLUTION_SCALE))
+                        .collect(),
                     Page::Gameplay => store::gameplay::defs(),
                     _ => store::viewer::defs(),
                 };
@@ -1631,6 +1635,14 @@ fn recording_page(ui: &mut Ui, o: &mut Options, file: &str) {
                             changed = true;
                             if let Ok(mut s) = o.store.write() {
                                 s.set(id, Value::from(store::video::cap_value(pos)));
+                            }
+                        }
+                    } else if id == store::display::ids::RESOLUTION_SCALE {
+                        let mut v = stored.clamp(range[0], range[1]);
+                        if ui.slider_shown(&wid, &p, r, &mut v, range, inc, !locked, |q| format!("{q}%")) {
+                            changed = true;
+                            if let Ok(mut s) = o.store.write() {
+                                s.set(id, Value::from(v));
                             }
                         }
                     } else {
