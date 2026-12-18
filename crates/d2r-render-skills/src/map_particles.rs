@@ -1763,6 +1763,7 @@ impl ParticleStreamer {
             || crate::classfx::war_cry_presentation::pending()
             || crate::classfx::ring_presentation::pending()
             || crate::classfx::bind_demon_overlay_pending()
+            || cast::druid_ticker_pending()
         {
             cast::select(self, cast_now, view, projection, stats, &mut out);
         } else if let Some(actor) = crate::classfx::spirit_aura_overlay::queued_oak_actor() {
