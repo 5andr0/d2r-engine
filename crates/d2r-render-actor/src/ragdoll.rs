@@ -1131,6 +1131,7 @@ pub struct SkeletonRagdoll {
     bound_radius: f32,
     vortex_phase: f32,
     local_spine_axis: Vec3,
+    started_prone: bool,
     just_launched: bool,
     grab_owner: Option<GrabOwner>,
     grab_locked_by_server: bool,
@@ -1403,6 +1404,7 @@ impl SkeletonRagdoll {
         } else {
             Vec3::Y
         };
+        let started_prone = local_spine_axis.y.abs() < 0.45;
 
         let mut ragdoll = Self {
             server_anchor,
@@ -1424,6 +1426,7 @@ impl SkeletonRagdoll {
             bound_radius,
             vortex_phase,
             local_spine_axis,
+            started_prone,
             just_launched: lift > 1.0,
             grab_owner: None,
             grab_locked_by_server: false,
@@ -1504,6 +1507,11 @@ impl SkeletonRagdoll {
         (self.rot * self.local_spine_axis).y.abs()
     }
 
+    /// Returns `(self.rot * Vec3::Y).y` in `[-1.0, 1.0]` (`+1.0` = back-up flat pose, `-1.0` = inverted).
+    pub fn world_up_y(&self) -> f32 {
+        (self.rot * Vec3::Y).y
+    }
+
     /// Returns the current linear velocity vector of the rigid core in HD units/s.
     pub fn velocity(&self) -> Vec3 {
         self.vel
@@ -1549,37 +1557,71 @@ impl SkeletonRagdoll {
             .or(self.last_vortex_origin)
             .unwrap_or(self.server_anchor);
         let d_xz = Vec3::new(self.com.x - origin.x, 0.0, self.com.z - origin.z);
-        let radial = if d_xz.length_squared() > 1e-4 && d_xz.is_finite() {
-            d_xz.normalize()
+        let dist_xz = if d_xz.is_finite() { d_xz.length() } else { 0.0 };
+        let (ps, pc) = self.vortex_phase.sin_cos();
+        let phase_radial = Vec3::new(pc, 0.0, ps);
+        let phase_frac = (self.vortex_phase / std::f32::consts::TAU).clamp(0.0, 1.0);
+        let tight_funnel = dist_xz < 3.0;
+
+        let radial = if tight_funnel {
+            // Tight funnel (Tornado/Twister): blend deterministic 360-degree `vortex_phase` outward
+            // direction with `d_xz` so tightly packed corpses fan out into a spiral rather than
+            // clumping on one side.
+            let d_dir = if dist_xz > 1e-2 {
+                d_xz / dist_xz
+            } else {
+                phase_radial
+            };
+            let d_weight = (dist_xz / 3.0).clamp(0.0, 1.0) * 0.35;
+            let blended = phase_radial * (1.0 - d_weight) + d_dir * d_weight;
+            if blended.length_squared() > 1e-4 && blended.is_finite() {
+                blended.normalize()
+            } else {
+                phase_radial
+            }
         } else {
-            let (s, c) = self.vortex_phase.sin_cos();
-            Vec3::new(c, 0.0, s)
+            d_xz / dist_xz
         };
         let tangent = Vec3::new(-radial.z, 0.0, radial.x);
-        let phase_frac = (self.vortex_phase / std::f32::consts::TAU).clamp(0.0, 1.0);
+        let spin_dir = match self.last_vortex_skill_id {
+            Some(250) => -tangent,
+            _ => tangent,
+        };
 
-        // Preserve live tangential orbital velocity vector; if barely moving at release, seed
-        // a smooth tangential speed matching the owning vortex's spin direction.
         let mut horiz = Vec3::new(self.vel.x, 0.0, self.vel.z);
-        if horiz.length() < 4.0 {
-            let spin_dir = match self.last_vortex_skill_id {
-                Some(250) => -tangent,
-                _ => tangent,
-            };
-            horiz += spin_dir * (7.5 + phase_frac * 3.5);
+        if tight_funnel {
+            // Seed a smooth tangential floor around each corpse's spiral arm plus an outward
+            // radial fan so a tight funnel pack arcs outward 360 degrees before bouncing and
+            // sliding across the grass, without cancelling pre-release orbital/funnel momentum.
+            let pre_hlen = if horiz.is_finite() { horiz.length() } else { 0.0 };
+            let cur_tang = horiz.dot(spin_dir);
+            let tang_floor = 7.0 + phase_frac * 3.5;
+            if cur_tang < tang_floor {
+                horiz += spin_dir * (tang_floor - cur_tang);
+            }
+            let fan_speed = 4.8 + phase_frac * 3.7;
+            horiz += radial * fan_speed;
+            let min_speed = pre_hlen.max(tang_floor.hypot(fan_speed)).max(12.0);
+            let cur_len = horiz.length();
+            if cur_len > 1e-4 && cur_len < min_speed {
+                horiz *= min_speed / cur_len;
+            }
+        } else {
+            // Wide orbit (Hurricane / Whirlwind): preserve live tangential orbital velocity vector;
+            // if barely moving at release, seed a smooth tangential speed matching the vortex spin.
+            if horiz.length() < 4.0 {
+                horiz += spin_dir * (7.5 + phase_frac * 3.5);
+            }
+            let fan_speed = 3.5 + phase_frac * 3.0;
+            let angle_jitter = (self.vortex_phase * 2.0).sin() * 0.16;
+            let (ja_s, ja_c) = angle_jitter.sin_cos();
+            let fan_dir = Vec3::new(
+                radial.x * ja_c - radial.z * ja_s,
+                0.0,
+                radial.x * ja_s + radial.z * ja_c,
+            );
+            horiz += fan_dir * fan_speed;
         }
-
-        // Impart a gentle outward radial fan (3.0..5.5 HD/s) with subtle deterministic angular
-        // spread so a pack released together fans out into a spiral rather than clumping.
-        let fan_speed = 3.0 + phase_frac * 2.5;
-        let angle_jitter = (self.vortex_phase * 2.0).sin() * 0.16;
-        let (ja_s, ja_c) = angle_jitter.sin_cos();
-        let fan_dir = Vec3::new(
-            radial.x * ja_c - radial.z * ja_s,
-            0.0,
-            radial.x * ja_s + radial.z * ja_c,
-        );
-        horiz += fan_dir * fan_speed;
 
         const MAX_RELEASE_HORIZ: f32 = 26.0;
         let hlen = horiz.length();
@@ -1589,7 +1631,11 @@ impl SkeletonRagdoll {
         self.vel.x = horiz.x;
         self.vel.z = horiz.z;
         // Preserve gentle parabolic glide instead of slamming downward.
-        let min_arc_y = 1.8 + phase_frac * 1.4;
+        let min_arc_y = if tight_funnel {
+            4.0 + phase_frac * 2.5
+        } else {
+            2.5 + phase_frac * 1.5
+        };
         self.vel.y = self.vel.y.clamp(-5.0, 9.5).max(min_arc_y);
     }
 
@@ -2200,24 +2246,58 @@ impl SkeletonRagdoll {
         } else {
             self.min_body_clearance(terrain)
         };
-        if !in_vortex && !self.just_launched && clearance_now <= 0.45 && self.vel.y.abs() < 3.5 {
-            let world_spine = self.rot * self.local_spine_axis;
-            if world_spine.y.abs() > 0.14 {
-                let horiz = Vec3::new(world_spine.x, 0.0, world_spine.z);
-                let s_horiz = if horiz.length_squared() > 1e-4 && horiz.is_finite() {
-                    horiz.normalize()
-                } else {
-                    let (s, c) = self.vortex_phase.sin_cos();
-                    Vec3::new(c, 0.0, s)
-                };
-                // `world_spine x s_horiz` rotates `world_spine` strictly downward toward horizontal
-                // for both upright (`y > 0`) and upside-down (`y < 0`) orientations.
-                let flat_axis = world_spine.cross(s_horiz).normalize_or_zero();
-                if flat_axis.length_squared() > 0.5 {
-                    let tilt_angle = world_spine.y.abs().clamp(0.0, 1.0).asin();
-                    let target_rate = (tilt_angle * 8.5).clamp(1.2, 6.5);
-                    let cur_rate = self.ang_vel.dot(flat_axis);
-                    self.ang_vel += flat_axis * ((target_rate - cur_rate) * (12.0 * dt).min(1.0));
+        if !in_vortex && !self.just_launched && clearance_now <= 0.55 && self.vel.y.abs() < 4.0 {
+            if self.started_prone {
+                let world_up = self.rot * Vec3::Y;
+                if world_up.y < 0.92 {
+                    let cross = world_up.cross(Vec3::Y);
+                    let right_axis = if cross.length_squared() > 1e-4 && cross.is_finite() {
+                        cross.normalize()
+                    } else {
+                        let world_spine = self.rot * self.local_spine_axis;
+                        let spine_horiz = Vec3::new(world_spine.x, 0.0, world_spine.z);
+                        if spine_horiz.length_squared() > 1e-4 && spine_horiz.is_finite() {
+                            spine_horiz.normalize()
+                        } else {
+                            Vec3::X
+                        }
+                    };
+                    let tilt_angle = world_up.y.clamp(-1.0, 1.0).acos();
+                    let target_rate = (tilt_angle * 9.0).clamp(1.6, 8.0);
+                    let cur_rate = self.ang_vel.dot(right_axis);
+                    self.ang_vel += right_axis * ((target_rate - cur_rate) * (14.0 * dt).min(1.0));
+                }
+            } else {
+                let world_spine = self.rot * self.local_spine_axis;
+                if world_spine.y.abs() > 0.14 {
+                    let horiz = Vec3::new(world_spine.x, 0.0, world_spine.z);
+                    let s_horiz = if horiz.length_squared() > 1e-4 && horiz.is_finite() {
+                        horiz.normalize()
+                    } else {
+                        let (s, c) = self.vortex_phase.sin_cos();
+                        Vec3::new(c, 0.0, s)
+                    };
+                    // `world_spine x s_horiz` rotates `world_spine` strictly downward toward horizontal
+                    // for both upright (`y > 0`) and upside-down (`y < 0`) orientations.
+                    let flat_axis = world_spine.cross(s_horiz).normalize_or_zero();
+                    if flat_axis.length_squared() > 0.5 {
+                        let tilt_angle = world_spine.y.abs().clamp(0.0, 1.0).asin();
+                        let target_rate = (tilt_angle * 8.5).clamp(1.2, 6.5);
+                        let cur_rate = self.ang_vel.dot(flat_axis);
+                        self.ang_vel += flat_axis * ((target_rate - cur_rate) * (12.0 * dt).min(1.0));
+                    }
+                }
+            }
+        }
+        // Gently relax articulated limb joints toward their flat rest pose when settled near the
+        // floor so bent legs and arms settle onto the ground instead of freezing sticking up.
+        if !in_vortex && !self.just_launched && clearance_now <= 0.45 && self.vel.length() < 4.0 {
+            let relax_alpha = (5.5 * dt).min(1.0);
+            let ang_damp = (-6.0 * dt).exp();
+            for b in &mut self.bones {
+                if let Some(j) = &mut b.joint {
+                    j.flex_rot = j.flex_rot.slerp(Quat::IDENTITY, relax_alpha).normalize();
+                    j.ang_vel *= ang_damp;
                 }
             }
         }
@@ -2260,7 +2340,11 @@ impl SkeletonRagdoll {
         let energy =
             0.5 * self.vel.length_squared() + 0.25 * self.ang_vel.length_squared() + 0.02 * limb_energy;
         let grounded_near_floor = max_pen > 0.0 || clearance_now < 0.35;
-        let lying_flat = (self.rot * self.local_spine_axis).y.abs() <= 0.25;
+        let lying_flat = if self.started_prone {
+            (self.rot * Vec3::Y).y >= 0.85
+        } else {
+            (self.rot * self.local_spine_axis).y.abs() <= 0.25
+        };
         if !in_vortex
             && self.grab_owner.is_none()
             && grounded_near_floor
@@ -6391,5 +6475,169 @@ mod tests {
             rest3.x
         );
         assert_eq!(ce_reports.len(), 1, "Chain CE resting spot must emit C2S 0x04 report");
+    }
+
+    #[test]
+    fn prone_corpse_flipped_upside_down_around_spine_rights_flat_before_sleeping() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let cfg = PhysicsConfig::default();
+
+        // Lay the skeleton prone horizontally along +Z (matching an already-dead `DD` corpse pose
+        // whose longest spine axis is horizontal and whose `Vec3::Y` is the flat back-up normal).
+        let prone_rot = Mat4::from_translation(Vec3::new(0.0, 0.35, 0.0))
+            * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+        let prone_world: Vec<Matrix> = rest_pose
+            .world
+            .iter()
+            .map(|m| {
+                let prod = prone_rot * mat4_from_row(m);
+                row_from_mat4(prod)
+            })
+            .collect();
+
+        let anchor = [20.0, 0.0, 20.0];
+        let mut ragdoll = SkeletonRagdoll::from_death_pose(
+            &skel,
+            &prone_world,
+            &translated_world(anchor),
+            Vec3::X,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+        );
+        assert!(
+            ragdoll.started_prone,
+            "horizontal DD corpse pose must be classified as started_prone (local_spine.y={:.3})",
+            ragdoll.local_spine_axis.y
+        );
+
+        // Flip the prone corpse 180 degrees around its horizontal spine axis so its spine stays
+        // horizontal (`world_spine_verticality() ~ 0`) while its body/legs point straight up
+        // (`world_up_y() ~ -1.0`).
+        let spine = ragdoll.local_spine_axis;
+        ragdoll.rot = Quat::from_axis_angle(spine, std::f32::consts::PI);
+        ragdoll.vel = Vec3::ZERO;
+        ragdoll.ang_vel = Vec3::ZERO;
+        for b in &mut ragdoll.bones {
+            if let Some(j) = &mut b.joint {
+                j.flex_rot = Quat::from_rotation_x(0.45);
+            }
+        }
+        ragdoll.update_fk();
+
+        assert!(
+            ragdoll.world_spine_verticality() < 0.05,
+            "flipped prone corpse keeps horizontal spine (verticality={:.3})",
+            ragdoll.world_spine_verticality()
+        );
+        assert!(
+            ragdoll.world_up_y() < -0.95,
+            "test setup must start strictly inverted around spine (world_up_y={:.3})",
+            ragdoll.world_up_y()
+        );
+
+        for _ in 0..240 {
+            ragdoll.step(dt, &terrain, &[], None, &cfg);
+            if ragdoll.is_sleeping() {
+                assert!(
+                    ragdoll.world_up_y() >= 0.85,
+                    "prone ragdoll must NEVER sleep inverted (world_up_y={:.3})",
+                    ragdoll.world_up_y()
+                );
+            }
+        }
+
+        assert!(
+            ragdoll.is_sleeping(),
+            "inverted prone corpse must roll over flat and settle to sleep (world_up_y={:.3})",
+            ragdoll.world_up_y()
+        );
+        assert!(
+            ragdoll.world_up_y() >= 0.85,
+            "settled prone corpse must rest right-side-up on its flat pose (world_up_y={:.3})",
+            ragdoll.world_up_y()
+        );
+        for b in &ragdoll.bones {
+            if let Some(j) = &b.joint {
+                let (_, angle) = quat_axis_angle(j.flex_rot);
+                assert!(
+                    angle < 0.15,
+                    "grounded limb flex must relax toward flat rest pose (angle={angle:.3} rad)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tight_tornado_pack_fans_out_across_quadrants_in_spiral_on_release() {
+        let (skel, rest_pose) = make_articulated_rogue_skeleton();
+        let terrain = FlatTerrain { floor_y: 0.0 };
+        let dt = 1.0 / 60.0;
+        let mut world = PhysicsWorld::default();
+
+        // Spawn 6 corpses tightly around the Tornado center so they bunch inside the narrow funnel
+        // (`d_xz < 3.0`) before release.
+        let center = [60.0f32, 0.0, 60.0];
+        let offsets = [
+            [0.2, 0.1],
+            [0.5, 0.3],
+            [0.9, 0.2],
+            [1.3, 0.6],
+            [1.7, 0.9],
+            [2.1, 1.1],
+        ];
+        for (i, [dx, dz]) in offsets.iter().enumerate() {
+            let p = [center[0] + dx, 0.0, center[2] + dz];
+            let _ = world.sample_corpse_ragdoll(
+                900 + i as u64,
+                &skel,
+                &rest_pose,
+                &translated_world(p),
+                p,
+                0.0,
+                true,
+            );
+        }
+
+        // Spin inside a stationary Tornado funnel for 0.6 s so all 6 are tightly captured.
+        for _ in 0..36 {
+            world.sync_active_missile_vortices_with_caster(&[(1201, 10, 245, center)], dt);
+            world.step(dt, &terrain);
+        }
+        // Release the Tornado and let all 6 corpses spiral out and settle.
+        world.sync_active_missile_vortices_with_caster(&[], dt);
+        for _ in 0..240 {
+            world.step(dt, &terrain);
+        }
+
+        let mut quadrants = [false; 4];
+        for i in 0..6u64 {
+            let r = world.ragdoll(900 + i).unwrap();
+            assert!(r.is_sleeping(), "corpse {} must settle cleanly to sleep", 900 + i);
+            let c = r.center_of_mass();
+            let dx = c.x - center[0];
+            let dz = c.z - center[2];
+            let dist = dx.hypot(dz);
+            assert!(
+                dist > 5.0,
+                "tight Tornado release must fling corpse {} outward in spiral (dist={dist:.2})",
+                900 + i
+            );
+            let q = match (dx >= 0.0, dz >= 0.0) {
+                (true, true) => 0,
+                (false, true) => 1,
+                (false, false) => 2,
+                (true, false) => 3,
+            };
+            quadrants[q] = true;
+        }
+        let spread_quadrants = quadrants.iter().filter(|&&hit| hit).count();
+        assert!(
+            spread_quadrants >= 3,
+            "tight Tornado pack must fan out across >= 3 quadrants instead of clumping (quadrants={quadrants:?})"
+        );
     }
 }
