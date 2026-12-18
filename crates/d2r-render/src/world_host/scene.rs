@@ -5578,9 +5578,14 @@ impl Scene {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: &self.depth_v, depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(t::HOST_DEPTH.clear()), store: wgpu::StoreOp::Store }), stencil_ops: None }),
                 ..Default::default()
             });
+            let at_cull = at::at_cull_on();
             for (k, _) in &drawn_models {
                 if let Some(a) = self.bound_alpha.get(k) {
-                    a.record_prepass(&mut pass);
+                    if at_cull {
+                        a.record_prepass_culled(&mut pass, &view_clip);
+                    } else {
+                        a.record_prepass(&mut pass);
+                    }
                 }
             }
         }
@@ -5712,7 +5717,7 @@ impl Scene {
         // List-0 depth that was written only inside the
         // Standard colour pass, i.e. after the Batch 16A D0 capture, so the units (tested against D0) drew over it:
         // - AlphaThreshold key 4 (without the original AT order, i.e. on Depth32Float): the Pandemonium gargoyle;
-        //   the Standard-pass key 4 still runs (same depth values). D2R_AT_D0=0 = former.
+        //   List-0 depth can be reused because later draws only raise reversed Z. D2R_AT_D0=0 disables the early pass.
         // - the world StandardBlend (Lut Gholein adobe house walls) and DetailNormal (cliffs, mountain walls)
         //   passes: drawn here instead of in the Standard pass (opaque, depth test + write; the Standard colour is
         //   depth EQUAL, so the final colour per pixel is unchanged). D2R_EXTRA_D0=0 = former.
@@ -5735,9 +5740,15 @@ impl Scene {
                 self.world_extra.record(&mut pass);
             }
             let mut n = 0usize;
+            let at_cull = at::at_cull_on();
             for (k, _) in drawn_models.iter().filter(|_| at_early) {
                 if let Some(a) = self.bound_alpha.get(k) {
-                    n += a.record_prepass_list0(&mut pass, self.bound_models[k].floor_all());
+                    let floor = self.bound_models[k].floor_all();
+                    n += if at_cull {
+                        a.record_prepass_list0_culled(&mut pass, floor, &view_clip)
+                    } else {
+                        a.record_prepass_list0(&mut pass, floor)
+                    };
                 }
             }
             static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5757,8 +5768,13 @@ impl Scene {
                 }),
                 ..Default::default()
             });
+            let floor_cull = floor_depth_cull_on();
             for (k, offs) in &drawn_models {
-                self.bound_models[k].record_depth_floor(&mut pass, offs);
+                if floor_cull {
+                    let _ = self.bound_models[k].record_depth_floor_culled(&mut pass, offs, &view_clip);
+                } else {
+                    self.bound_models[k].record_depth_floor(&mut pass, offs);
+                }
             }
         }
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Terrain);
@@ -5830,16 +5846,28 @@ impl Scene {
             // parts 2b: AlphaThreshold original key 4 (depth, colour untouched) of every window,
             // then key 1 (depth EQUAL, no write) of every window. atorder: key 4 ran before the
             // terrain unless D2R_AT_ORDER=0.
+            let at_cull = at::at_cull_on();
             if !at_first {
+                let floor_only = should_record_at_floor_only_in_standard(at_early, at_prepass_dedup_on());
                 for (k, _) in &drawn_models {
                     if let Some(a) = self.bound_alpha.get(k) {
-                        a.record_prepass(&mut pass);
+                        if floor_only {
+                            a.record_prepass_floor_culled(&mut pass, self.bound_models[k].floor_all(), at_cull.then_some(&view_clip));
+                        } else if at_cull {
+                            a.record_prepass_culled(&mut pass, &view_clip);
+                        } else {
+                            a.record_prepass(&mut pass);
+                        }
                     }
                 }
             }
             for (k, _) in &drawn_models {
                 if let Some(a) = self.bound_alpha.get(k) {
-                    let recorded = a.record_colour(&mut pass);
+                    let recorded = if at_cull {
+                        a.record_colour_culled(&mut pass, &view_clip)
+                    } else {
+                        a.record_colour(&mut pass)
+                    };
                     if let Some(trace) = &mut bench { trace.alpha_colour.push((k.clone(), recorded)); }
                 }
             }
@@ -7896,6 +7924,36 @@ pub fn should_skip_empty_ppr(skip_enabled: bool, planes_empty: bool, need_water_
     skip_enabled && planes_empty && (!need_water_or_lava || assao_linear_usable)
 }
 
+/// Skip repeating List-0 AlphaThreshold prepass in the Standard pass when it already ran before D0 capture
+/// (only List-2 floor AT draws remain for the Standard pass). Off: `D2R_AT_PREPASS_DEDUP=0`.
+pub const AT_PREPASS_DEDUP_ENV: &str = "D2R_AT_PREPASS_DEDUP";
+
+fn at_prepass_dedup_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| at_prepass_dedup_for(std::env::var(AT_PREPASS_DEDUP_ENV).ok().as_deref()))
+}
+
+fn at_prepass_dedup_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+/// Decides whether the Standard-pass AlphaThreshold prepass only needs List-2 floor draws.
+pub fn should_record_at_floor_only_in_standard(at_early: bool, dedup_enabled: bool) -> bool {
+    at_early && dedup_enabled
+}
+
+/// Frustum-cull and front-to-back sort List-2 Standard floor-model depth chunks. Off: `D2R_FLOOR_DEPTH_CULL=0`.
+pub const FLOOR_DEPTH_CULL_ENV: &str = "D2R_FLOOR_DEPTH_CULL";
+
+fn floor_depth_cull_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| floor_depth_cull_for(std::env::var(FLOOR_DEPTH_CULL_ENV).ok().as_deref()))
+}
+
+fn floor_depth_cull_for(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
 fn compute_shadow_hidden_hash(
     bound_casters: &BTreeMap<String, sh::CasterWindow>,
     bound_alpha: &BTreeMap<String, at::AlphaThresholdWindow>,
@@ -8026,6 +8084,26 @@ pub mod pairthread_tests {
         assert!(!super::should_skip_empty_ppr(true, false, true, true));
         // Kill switch off: never skip PPR.
         assert!(!super::should_skip_empty_ppr(false, true, false, true));
+    }
+
+    #[test]
+    fn alpha_prepass_dedup_and_floor_depth_cull_switches() {
+        assert_eq!(super::AT_PREPASS_DEDUP_ENV, "D2R_AT_PREPASS_DEDUP");
+        assert!(super::at_prepass_dedup_for(None));
+        assert!(super::at_prepass_dedup_for(Some("1")));
+        assert!(!super::at_prepass_dedup_for(Some("0")));
+        assert!(!super::at_prepass_dedup_for(Some(" 0 ")));
+
+        assert!(super::should_record_at_floor_only_in_standard(true, true));
+        assert!(!super::should_record_at_floor_only_in_standard(true, false));
+        assert!(!super::should_record_at_floor_only_in_standard(false, true));
+        assert!(!super::should_record_at_floor_only_in_standard(false, false));
+
+        assert_eq!(super::FLOOR_DEPTH_CULL_ENV, "D2R_FLOOR_DEPTH_CULL");
+        assert!(super::floor_depth_cull_for(None));
+        assert!(super::floor_depth_cull_for(Some("1")));
+        assert!(!super::floor_depth_cull_for(Some("0")));
+        assert!(!super::floor_depth_cull_for(Some(" 0 ")));
     }
 }
 

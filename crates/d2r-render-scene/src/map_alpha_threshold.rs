@@ -388,6 +388,41 @@ pub fn at_dyn_bg_on() -> bool {
     *ON.get_or_init(|| std::env::var(AT_DYN_BG_ENV).map_or(true, |v| v.trim() != "0"))
 }
 
+/// Frustum-cull AlphaThreshold camera passes (prepass, List-0 D0 prepass, and colour) against
+/// the window/draw world AABBs. Off: `D2R_AT_CULL=0`.
+pub const AT_CULL_ENV: &str = "D2R_AT_CULL";
+
+pub fn at_cull_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| at_cull_switch(std::env::var(AT_CULL_ENV).ok().as_deref()))
+}
+
+fn at_cull_switch(v: Option<&str>) -> bool {
+    !v.is_some_and(|s| s.trim() == "0")
+}
+
+fn window_culled_by_clip(window_bounds: Option<&[[f32; 3]; 2]>, clip: Option<&sh::M4>) -> bool {
+    matches!((window_bounds, clip), (Some(wb), Some(c)) if !sh::box_in_clip(wb, c))
+}
+
+fn prepass_draw_kept(
+    mesh: usize,
+    bounds: Option<[[f32; 3]; 2]>,
+    hidden: &std::collections::BTreeSet<usize>,
+    floor_filter: Option<(&std::collections::BTreeSet<usize>, bool)>,
+    clip: Option<&sh::M4>,
+) -> bool {
+    if hidden.contains(&mesh) {
+        return false;
+    }
+    if let Some((floor, want_floor)) = floor_filter
+        && floor.contains(&mesh) != want_floor
+    {
+        return false;
+    }
+    clip.is_none_or(|c| bounds.is_none_or(|b| sh::box_in_clip(&b, c)))
+}
+
 fn at_buf_key(b: &wgpu::Buffer) -> usize {
     b as *const wgpu::Buffer as usize
 }
@@ -1644,6 +1679,52 @@ impl AlphaThresholdWindow {
         }
         self.record_with(pass, &self.prepass, &self.prepass_dyn_g0, None, |d| Some((&d.prepass, d.prepass_g1_id)), |d| !self.hidden.contains(&d.mesh) && !floor.contains(&d.mesh))
     }
+    /// [`Self::record_prepass_list0`] with whole-window (and per-draw fallback) view-frustum culling against `clip`.
+    pub fn record_prepass_list0_culled(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        floor: &std::collections::BTreeSet<usize>,
+        clip: &sh::M4,
+    ) -> usize {
+        if floor.is_empty() || !self.draws.iter().any(|d| floor.contains(&d.mesh)) {
+            return self.record_prepass_culled(pass, clip);
+        }
+        if window_culled_by_clip(self.window_bounds.as_ref(), Some(clip)) {
+            return 0;
+        }
+        self.record_with(
+            pass,
+            &self.prepass,
+            &self.prepass_dyn_g0,
+            None,
+            |d| Some((&d.prepass, d.prepass_g1_id)),
+            |d| prepass_draw_kept(d.mesh, d.bounds, &self.hidden, Some((floor, false)), Some(clip)),
+        )
+    }
+    /// Key 4 of the List-2 floor-model AT draws only (not hidden, in `floor`), optionally frustum-culled
+    /// against `clip`. Used in the Standard pass when List-0 AT prepass already ran before D0 capture so
+    /// List-0 draws do not run their alpha-tested prepass twice.
+    pub fn record_prepass_floor_culled(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        floor: &std::collections::BTreeSet<usize>,
+        clip: Option<&sh::M4>,
+    ) -> usize {
+        if floor.is_empty() || !self.draws.iter().any(|d| floor.contains(&d.mesh)) {
+            return 0;
+        }
+        if window_culled_by_clip(self.window_bounds.as_ref(), clip) {
+            return 0;
+        }
+        self.record_with(
+            pass,
+            &self.prepass,
+            &self.prepass_dyn_g0,
+            None,
+            |d| Some((&d.prepass, d.prepass_g1_id)),
+            |d| prepass_draw_kept(d.mesh, d.bounds, &self.hidden, Some((floor, true)), clip),
+        )
+    }
     /// The fading draws of this window (`hidden`: prepass and colour;
     /// `shadowless`: casters). Returns whether the colour set changed.
     pub fn hidden_count(&self) -> usize {
@@ -1918,5 +1999,44 @@ mod tests {
         let id: sh::M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
         assert!(sh::box_in_clip(&[[-0.5, -0.5, 0.2], [0.5, 0.5, 0.8]], &id));
         assert!(!sh::box_in_clip(&[[2.5, -0.5, 0.2], [3.5, 0.5, 0.8]], &id));
+    }
+
+    #[test]
+    fn at_cull_switch_and_list_partition() {
+        assert_eq!(AT_CULL_ENV, "D2R_AT_CULL");
+        assert!(at_cull_switch(None));
+        assert!(at_cull_switch(Some("1")));
+        assert!(!at_cull_switch(Some("0")));
+        assert!(!at_cull_switch(Some(" 0 ")));
+
+        let id: sh::M4 = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1.];
+        let visible = [[-0.5, -0.5, 0.2], [0.5, 0.5, 0.8]];
+        let outside = [[2.5, -0.5, 0.2], [3.5, 0.5, 0.8]];
+        let non_finite = [[f32::NAN, -0.5, 0.2], [0.5, 0.5, 0.8]];
+
+        assert!(!window_culled_by_clip(Some(&visible), Some(&id)));
+        assert!(window_culled_by_clip(Some(&outside), Some(&id)));
+        assert!(!window_culled_by_clip(Some(&outside), None));
+        assert!(!window_culled_by_clip(None, Some(&id)));
+        assert!(!window_culled_by_clip(Some(&non_finite), Some(&id)));
+
+        let hidden: std::collections::BTreeSet<usize> = [3].into_iter().collect();
+        let floor: std::collections::BTreeSet<usize> = [2, 4].into_iter().collect();
+
+        // Visible List-0 vs List-2 floor partition is disjoint and covers every visible non-hidden draw.
+        for mesh in 1..=5 {
+            let list0 = prepass_draw_kept(mesh, Some(visible), &hidden, Some((&floor, false)), Some(&id));
+            let list2 = prepass_draw_kept(mesh, Some(visible), &hidden, Some((&floor, true)), Some(&id));
+            assert!(!(list0 && list2), "mesh {mesh} must not be drawn in both List-0 and List-2");
+            assert_eq!(list0 || list2, !hidden.contains(&mesh), "mesh {mesh} coverage");
+        }
+        // Off-screen draws are culled when clip is present and kept when culling is off.
+        assert!(!prepass_draw_kept(1, Some(outside), &hidden, Some((&floor, false)), Some(&id)));
+        assert!(!prepass_draw_kept(2, Some(outside), &hidden, Some((&floor, true)), Some(&id)));
+        assert!(prepass_draw_kept(1, Some(outside), &hidden, Some((&floor, false)), None));
+        assert!(prepass_draw_kept(2, Some(outside), &hidden, Some((&floor, true)), None));
+        // Missing bounds conservatively stay visible.
+        assert!(prepass_draw_kept(1, None, &hidden, Some((&floor, false)), Some(&id)));
+        assert!(prepass_draw_kept(2, None, &hidden, Some((&floor, true)), Some(&id)));
     }
 }
