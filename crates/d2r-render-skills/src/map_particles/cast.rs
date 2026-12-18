@@ -6170,6 +6170,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     lifecycle(&mut casts);
     lap(TraceSlot::CastLifeNs, trace_start);
     let trace_start = std::time::Instant::now();
+    let vp = mat(view, projection);
     for (index, fx) in casts.iter_mut().enumerate() {
         if fx.report.finished {
             continue;
@@ -6192,7 +6193,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
             // One part per instance (the fire cast ground part has its own world).
             let serial = inst.serial;
             let bounds = inst.world_bounds;
-            let vis = visible(&bounds, view, projection);
+            let vis = super::visible_vp(&bounds, &vp);
             s.instances.insert(serial, inst);
             if !vis {
                 if crate::classfx::sweep_on() && !fx.report.culled && !recs.is_empty() {

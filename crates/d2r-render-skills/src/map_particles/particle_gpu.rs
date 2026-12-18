@@ -993,6 +993,56 @@ struct RecordGpu {
     textures: BTreeMap<u32, Arc<ParticleImage>>,
     samplers: BTreeMap<u32, Arc<wgpu::Sampler>>,
 }
+#[derive(Clone)]
+struct RecordEntry {
+    key: (String, usize),
+    gpu: RecordGpu,
+}
+/// Dense indexed table of prepared GPU records (`effect_key, record_index -> record_id`),
+/// supporting zero-allocation `&str` lookups in the per-frame pre-pass and O(1) indexing in commit/encode.
+#[derive(Clone, Default)]
+pub(super) struct RecordTable {
+    items: Vec<RecordEntry>,
+    by_effect: std::collections::HashMap<String, Vec<Option<usize>>>,
+}
+impl RecordTable {
+    fn insert(&mut self, key: (String, usize), gpu: RecordGpu) -> usize {
+        if let Some(id) = self.id(&key.0, key.1) {
+            self.items[id].gpu = gpu;
+            return id;
+        }
+        let id = self.items.len();
+        let (effect, rec) = (key.0.clone(), key.1);
+        self.items.push(RecordEntry { key, gpu });
+        let slots = self.by_effect.entry(effect).or_default();
+        if slots.len() <= rec {
+            slots.resize(rec + 1, None);
+        }
+        slots[rec] = Some(id);
+        id
+    }
+    fn extend(&mut self, iter: impl IntoIterator<Item = ((String, usize), RecordGpu)>) {
+        for (k, v) in iter {
+            self.insert(k, v);
+        }
+    }
+    #[inline]
+    fn id(&self, effect: &str, record: usize) -> Option<usize> {
+        self.by_effect.get(effect)?.get(record).copied().flatten()
+    }
+    #[inline]
+    fn get_by_id(&self, id: usize) -> &RecordGpu {
+        &self.items[id].gpu
+    }
+    #[inline]
+    pub(super) fn key_by_id(&self, id: usize) -> &(String, usize) {
+        &self.items[id].key
+    }
+    #[inline]
+    fn contains(&self, effect: &str, record: usize) -> bool {
+        self.id(effect, record).is_some()
+    }
+}
 /// Particle draws share immutable GPU data across instances of the same model.
 /// - Immutable, one copy per program record (SOURCE: the .particles program file, built at preparation):
 ///   pipeline + layouts per shader pair, shared VFX76 vertices and indices, textures and samplers
@@ -1043,6 +1093,60 @@ fn group_key(rg: &RecordGpu) -> GroupKey {
     let s = rg.samplers.iter().map(|(b, x)| (*b | 1 << 31, Arc::as_ptr(x) as *const u8 as usize, (0, 0)));
     (rg.pair, t.chain(s).collect())
 }
+/// Dense indexed table of shared bind-group pairs with a direct `record_id -> group_id` fast path.
+#[derive(Default)]
+struct GroupTable {
+    items: Vec<[wgpu::BindGroup; 2]>,
+    keys: Vec<GroupKey>,
+    by_key: BTreeMap<GroupKey, usize>,
+    by_record: Vec<Option<usize>>,
+}
+impl GroupTable {
+    fn clear(&mut self) {
+        self.items.clear();
+        self.keys.clear();
+        self.by_key.clear();
+        self.by_record.clear();
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+    #[inline]
+    fn get_by_id(&self, id: usize) -> Option<&[wgpu::BindGroup; 2]> {
+        self.items.get(id)
+    }
+    #[inline]
+    fn key_by_id(&self, id: usize) -> &GroupKey {
+        &self.keys[id]
+    }
+    #[inline]
+    fn for_record(&self, record_id: usize) -> Option<usize> {
+        self.by_record.get(record_id).copied().flatten()
+    }
+    #[inline]
+    fn bind_record(&mut self, record_id: usize, group_id: usize) {
+        if self.by_record.len() <= record_id {
+            self.by_record.resize(record_id + 1, None);
+        }
+        self.by_record[record_id] = Some(group_id);
+    }
+    #[inline]
+    fn id_by_key(&self, key: &GroupKey) -> Option<usize> {
+        self.by_key.get(key).copied()
+    }
+    fn insert(&mut self, key: GroupKey, groups: [wgpu::BindGroup; 2]) -> usize {
+        if let Some(&id) = self.by_key.get(&key) {
+            self.items[id] = groups;
+            return id;
+        }
+        let id = self.items.len();
+        self.items.push(groups);
+        self.keys.push(key.clone());
+        self.by_key.insert(key, id);
+        id
+    }
+}
 /// Ring capacity in draws for `need` draws (powers of two from 64; never shrinks, so the
 /// high-water mark is the busiest frame).
 fn ring_cap(cap: usize, need: usize) -> usize {
@@ -1055,6 +1159,7 @@ struct Ring {
     cap: usize,
 }
 /// This frame's ring bytes on the CPU, rebuilt every frame (`begin`).
+/// Retains `bank`/`stream` lengths at high-water mark so steady frames avoid zero-filling.
 #[derive(Default)]
 struct RingCpu {
     bank: Vec<u8>,
@@ -1064,23 +1169,62 @@ struct RingCpu {
 }
 impl RingCpu {
     fn begin(&mut self) {
-        self.bank.clear();
-        self.stream.clear();
         self.vb.clear();
         self.draws = 0;
+    }
+    #[inline]
+    fn bank_bytes(&self) -> &[u8] {
+        &self.bank[..self.draws * BANK]
+    }
+    #[inline]
+    fn stream_bytes(&self) -> &[u8] {
+        &self.stream[..self.draws * STREAM]
     }
     /// Places one draw: (ring index, byte range of its own vertices in the vertex ring).
     fn push(&mut self, bank: &[u8], stream: &[u8], vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
         debug_assert!(bank.len() == BANK && stream.len() == STREAM);
-        self.bank.extend_from_slice(bank);
-        self.stream.extend_from_slice(stream);
+        let idx = self.draws;
+        let b_end = (idx + 1) * BANK;
+        let s_end = (idx + 1) * STREAM;
+        if self.bank.len() < b_end {
+            self.bank.resize(b_end, 0);
+        }
+        if self.stream.len() < s_end {
+            self.stream.resize(s_end, 0);
+        }
+        self.bank[idx * BANK..b_end].copy_from_slice(bank);
+        self.stream[idx * STREAM..s_end].copy_from_slice(stream);
         let vb = vertex.map(|v| {
             let at = self.vb.len() as u64;
             self.vb.extend_from_slice(v);
             (at, v.len() as u64)
         });
-        self.draws += 1;
-        (self.draws - 1, vb)
+        self.draws = idx + 1;
+        (idx, vb)
+    }
+    /// Reserves one ring slot (appending optional own vertices immediately); bank/stream bytes
+    /// are populated before `finish_slab` / `flush_ring`.
+    #[inline]
+    fn reserve_slot(&mut self, vertex: Option<&[u8]>) -> (usize, Option<(u64, u64)>) {
+        let idx = self.draws;
+        let vb = vertex.map(|v| {
+            let at = self.vb.len() as u64;
+            self.vb.extend_from_slice(v);
+            (at, v.len() as u64)
+        });
+        self.draws = idx + 1;
+        (idx, vb)
+    }
+    /// Ensures `bank` and `stream` cover at least `self.draws` slots.
+    fn ensure_draw_len(&mut self) {
+        let b_need = self.draws * BANK;
+        if self.bank.len() < b_need {
+            self.bank.resize(b_need, 0);
+        }
+        let s_need = self.draws * STREAM;
+        if self.stream.len() < s_need {
+            self.stream.resize(s_need, 0);
+        }
     }
 }
 /// One draw of this frame.
@@ -1088,8 +1232,8 @@ struct Item {
     instance: u64,
     pass: ParticlePass,
     behind_caster: bool,
-    record: (String, usize),
-    group: GroupKey,
+    record_id: usize,
+    group_id: usize,
     ring: usize,
     vb: Option<(u64, u64)>,
     /// batch: index into `placed` (a batch of N quads of one renderer).
@@ -1098,7 +1242,7 @@ struct Item {
 /// batch: an open batch of this frame (frame item place, first record, instance model-view, members' bank and stream).
 struct Pending {
     item: usize,
-    record: (String, usize),
+    record_id: usize,
     mv: M4,
     members: Vec<(Box<[u8; BANK]>, Box<[u8; STREAM]>)>,
 }
@@ -1748,7 +1892,7 @@ fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<
 /// the list. As [`MapParticlesGpu::late_done`] checks for a whole late build, an effect with a lit pair
 /// without the start's lit inputs, or a soft pair without its soft depth, is WITHHELD (one line); a record whose pair
 /// is not built (its effect withheld or failed) is not taken, so a draw of it counts as withheld.
-fn absorb_chunks(pairs: &mut Vec<Option<ShaderPairGpu>>, records: &mut BTreeMap<(String, usize), RecordGpu>, lit: bool, soft: bool, chunks: Vec<stream::Chunk>) {
+fn absorb_chunks(pairs: &mut Vec<Option<ShaderPairGpu>>, records: &mut RecordTable, lit: bool, soft: bool, chunks: Vec<stream::Chunk>) {
     for (key, r) in chunks {
         let Ok((built, recs)) = r else { continue };
         let lit_missing = !lit && built.iter().any(|(_, g)| g.lit);
@@ -2009,7 +2153,7 @@ pub struct PreviewGpuAssets {
     device: wgpu::Device,
     compare: wgpu::CompareFunction,
     pairs: Vec<Option<ShaderPairGpu>>,
-    records: BTreeMap<(String, usize), RecordGpu>,
+    records: RecordTable,
     shared: SharedResources,
     needs_soft: bool,
     any_lit: bool,
@@ -2050,7 +2194,7 @@ pub struct MapParticlesGpu {
     pub receipt: serde_json::Value,
     /// `None` = a cast-only pair whose builder thread has not delivered it yet.
     pairs: Vec<Option<ShaderPairGpu>>,
-    records: BTreeMap<(String, usize), RecordGpu>,
+    records: RecordTable,
     soft: Option<SoftDepth>,
     lit: Option<LitResources>,
     _sum: wgpu::Texture,
@@ -2064,7 +2208,7 @@ pub struct MapParticlesGpu {
     ring: Option<Ring>,
     cpu: RingCpu,
     vb: Option<(wgpu::Buffer, u64)>,
-    groups: BTreeMap<GroupKey, [wgpu::BindGroup; 2]>,
+    groups: GroupTable,
     groups_created: u64,
     /// The transport binding 127 (draw first instance 0) of every slot: one constant 16-byte
     /// buffer for all, created at preparation (was one per slot, created on the frame thread).
@@ -2088,9 +2232,9 @@ pub struct MapParticlesGpu {
     /// castbg: the start's shared images, samplers and geometry (late effects reuse them: one copy in VRAM).
     shared: SharedResources,    /// The frame's profile exposure for VS b10[0].x (None = the former constant 1).
     exposure: Option<f32>,
-    /// batch: open batches by (instance, shared groups, pass), this frame's batches and placed batches, their SoA
+    /// batch: open batches by (instance, shared group id, pass), this frame's batches and placed batches, their SoA
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
-    open: BTreeMap<(u64, GroupKey, u8), usize>,
+    open: BTreeMap<(u64, usize, u8), usize>,
     batches: Vec<Pending>,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
@@ -2405,7 +2549,7 @@ impl MapParticlesGpu {
                 }
                 let gpu_pairs_done = started.elapsed().as_secs_f64() * 1e3;
                 let mut shared = SharedResources::default();
-                let mut records = BTreeMap::new();
+                let mut records = RecordTable::default();
                 for (key, effect) in &catalogue.effects {
                     if deferred_keys.contains(key) {
                         continue;
@@ -2495,7 +2639,7 @@ impl MapParticlesGpu {
                 };
                 Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream })
             };
-            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: BTreeMap::new(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
+            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
             // cast-stability 1212 HOOK (liquid ahead): the liquid programs of the hero's class and the shared effects,
             // in the cast stream's order (classpre::order), computed and loaded on the receiver's worker.
             if super::liquid::ahead_on() {
@@ -2759,16 +2903,15 @@ impl MapParticlesGpu {
     }
     /// One draw of `update` (B10b: moved unchanged from the loop body; its errors refuse this draw).
     #[allow(clippy::too_many_arguments)]
-    fn draw_particle(&mut self, device: &wgpu::Device, streamer: &ParticleStreamer, d: &ParticleDraw, view: &M4, projection: &M4, camera: &mut Option<(u64, ExportCamera)>, st: &mut ParticleGpuStats) -> Result<()> {
+    fn draw_particle(&mut self, device: &wgpu::Device, streamer: &ParticleStreamer, d: &ParticleDraw, record_id: usize, view: &M4, projection: &M4, camera: &mut Option<(u64, ExportCamera)>, st: &mut ParticleGpuStats) -> Result<()> {
         let inst = &streamer.instances[&d.instance];
-        let record = (inst.key.clone(), d.record);
         let hitch_span = d2r_assets::hitch::span("particles draw bind group");
-        let group = self.group(device, &record)?;
+        let group_id = self.group_id(device, record_id)?;
         drop(hitch_span);
         let rec = &streamer.catalogue.effects[&inst.key].records[d.record];
         // Decided before the export (was after it; a pure predicate), so the export knows the level.
         let behind_caster = behind_caster(crate::classfx::paladin_aura::caster_depth_aura(), streamer, &inst.key, d.instance, d.record);
-        let pass = self.pairs[self.records[&record].pair].as_ref().expect("a drawn record's pair is built with it").pass;
+        let pass = self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it").pass;
         let extent = self.extent(&inst.key, d.record, behind_caster, pass);
         let t0 = std::time::Instant::now();
         let camera = match camera {
@@ -2795,7 +2938,7 @@ impl MapParticlesGpu {
         st.export_ms += t0.elapsed().as_secs_f64() * 1e3;
         let mut bank = bank;
         crate::map_particles::exposure::patch(&mut bank[..], crate::map_particles::exposure::frame_value(self.exposure, true));
-        let gpu = self.pairs[self.records[&record].pair].as_ref().expect("a drawn record's pair is built with it");
+        let gpu = self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it");
         let (lit, pass) = (gpu.lit, gpu.pass);
         if lit {
             // 887c: lit PS CB3 rows 0..12 (target size, light-grid tile scale/offset, inverse view*flip, eye)
@@ -2851,7 +2994,7 @@ impl MapParticlesGpu {
         if !behind_caster && pass != ParticlePass::Opaque && !lit && super::batch::on() {
             let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
             if super::batch::batchable(&bank[..], &stream[..], bytes.is_some(), svb, sib) {
-                match self.join(d.instance, &record, &group, pass, camera.model_view, bank, stream) {
+                match self.join(d.instance, record_id, group_id, pass, camera.model_view, bank, stream) {
                     None => return Ok(()),
                     Some((b, s)) => (bank, stream) = (b, s),
                 }
@@ -2872,18 +3015,19 @@ impl MapParticlesGpu {
         st.atlas_vb_writes += vb.is_some() as usize;
         st.write_ms += t0.elapsed().as_secs_f64() * 1e3;
         st.bank_bytes_written += BANK + STREAM;
-        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record, group, ring, vb, batch: None });
+        self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None });
         Ok(())
     }
     /// batch: adds a batchable draw to the open batch of (instance, shared groups, pass); a member whose bank differs
     /// from the batch's first outside the model page, or whose quad differs, is handed back and drawn on its own.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn join(&mut self, instance: u64, record: &(String, usize), group: &GroupKey, pass: ParticlePass, mv: M4, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
-        let key = (instance, group.clone(), pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&record.0, record.1, false, pass)) << 4); // One level per batch
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, mv: M4, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
+        let rkey = self.records.key_by_id(record_id);
+        let key = (instance, group_id, pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4); // One level per batch
         if let Some(&i) = self.open.get(&key) {
             let b = &mut self.batches[i];
-            let same_quad = record == &b.record || {
-                let (a, c) = (&self.records[record], &self.records[&b.record]);
+            let same_quad = record_id == b.record_id || {
+                let (a, c) = (self.records.get_by_id(record_id), self.records.get_by_id(b.record_id));
                 Arc::ptr_eq(&a.vertex, &c.vertex) && Arc::ptr_eq(&a.index, &c.index)
             };
             if !same_quad || !super::batch::same_draw(&b.members[0].0[..], &bank[..]) {
@@ -2893,8 +3037,8 @@ impl MapParticlesGpu {
             return None;
         }
         self.open.insert(key, self.batches.len());
-        self.batches.push(Pending { item: self.frame_items.len(), record: record.clone(), mv, members: vec![(bank, stream)] });
-        self.frame_items.push(Item { instance, pass, behind_caster: false, record: record.clone(), group: group.clone(), ring: usize::MAX, vb: None, batch: None });
+        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, members: vec![(bank, stream)] });
+        self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
         None
     }
     /// batch: places this frame's batches in the frame ring (before `flush_ring`): a single member as the former draw,
@@ -2908,13 +3052,14 @@ impl MapParticlesGpu {
             let built = match b.members.len() {
                 1 => None,
                 _ => {
+                    let rkey = self.records.key_by_id(b.record_id);
                     let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|(x, y)| (&x[..], &y[..])).collect();
-                    let geometry = streamer.catalogue.effects.get(&b.record.0).and_then(|e| e.geometry.get(b.record.1)).ok_or_else(|| bad("shared quad of the batch"));
+                    let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
                     match geometry.and_then(|(vb, ib)| super::batch::build(&members, vb, ib, &b.mv)) {
                         Ok(x) => Some(x),
                         Err(e) => {
                             st.refused_draws += b.members.len(); // the placeholder item keeps ring usize::MAX: not encoded
-                            println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", b.record.0, b.record.1, b.members.len());
+                            println!("906 particles batch {} record {}: batch of {} REFUSED from frame draw ({e})", rkey.0, rkey.1, b.members.len());
                             continue;
                         }
                     }
@@ -2964,35 +3109,35 @@ impl MapParticlesGpu {
         let mut groups = Vec::with_capacity(self.placed.len());
         for it in self.frame_items.iter().filter(|it| it.batch.is_some()) {
             let p = &self.placed[it.batch.unwrap()];
-            groups.push((it.batch.unwrap(), self.make_groups(device, &it.record, Some((buffer, p.stream.1)))?));
+            groups.push((it.batch.unwrap(), self.make_groups(device, it.record_id, Some((buffer, p.stream.1)))?));
         }
         for (i, [g0, _]) in groups {
             self.placed[i].group = Some(g0);
         }
         Ok(())
     }
-    /// The shared bind groups of a record (built on first use; one per pair, textures and
+    /// The shared bind group id of a record (built on first use; one per pair, textures and
     /// samplers; rebuilt after a ring growth or new lit images).
-    fn group(&mut self, device: &wgpu::Device, record: &(String, usize)) -> Result<GroupKey> {
-        let rg = &self.records[record];
-        static REUSE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let key = if *REUSE.get_or_init(|| std::env::var("D2R_GROUP_KEY").as_deref() != Ok("0")) {
-            rg.group_key.get_or_init(|| group_key(rg)).clone()
-        } else {
-            group_key(rg)
-        };
-        if self.groups.contains_key(&key) {
-            return Ok(key);
+    fn group_id(&mut self, device: &wgpu::Device, record_id: usize) -> Result<usize> {
+        if let Some(gid) = self.groups.for_record(record_id) {
+            return Ok(gid);
         }
-        let groups = self.make_groups(device, record, None)?;
-        self.groups.insert(key.clone(), groups);
+        let rg = self.records.get_by_id(record_id);
+        let key = Self::group_key_of(rg);
+        if let Some(gid) = self.groups.id_by_key(&key) {
+            self.groups.bind_record(record_id, gid);
+            return Ok(gid);
+        }
+        let groups = self.make_groups(device, record_id, None)?;
+        let gid = self.groups.insert(key, groups);
+        self.groups.bind_record(record_id, gid);
         self.groups_created += 1;
-        Ok(key)
+        Ok(gid)
     }
     /// The two bind groups of a record over the frame ring; batch: `stream` = (buffer, bytes) binds a batch's
     /// structure-of-arrays stream (its exact length) instead of the 512-byte ring stream.
-    fn make_groups(&self, device: &wgpu::Device, record: &(String, usize), stream: Option<(&wgpu::Buffer, u64)>) -> Result<[wgpu::BindGroup; 2]> {
-        let rg = &self.records[record];
+    fn make_groups(&self, device: &wgpu::Device, record_id: usize, stream: Option<(&wgpu::Buffer, u64)>) -> Result<[wgpu::BindGroup; 2]> {
+        let rg = self.records.get_by_id(record_id);
         let gpu = &self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it");
         let ring = self.ring.as_ref().ok_or_else(|| bad("frame ring before the first update"))?;
         let mut groups = Vec::new();
@@ -3064,8 +3209,8 @@ impl MapParticlesGpu {
     fn flush_ring(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, st: &mut ParticleGpuStats) {
         if self.cpu.draws > 0 {
             let r = self.ring.as_ref().expect("ring sized before the draws");
-            crate::frame_upload::write(queue, &r.bank, 0, &self.cpu.bank);
-            crate::frame_upload::write(queue, &r.stream, 0, &self.cpu.stream);
+            crate::frame_upload::write(queue, &r.bank, 0, self.cpu.bank_bytes());
+            crate::frame_upload::write(queue, &r.stream, 0, self.cpu.stream_bytes());
         }
         let n = self.cpu.vb.len() as u64;
         if n > 0 {
@@ -3082,7 +3227,7 @@ impl MapParticlesGpu {
     }
     /// Whether a live particle record has a prepared GPU binding.
     pub fn has_prepared_record(&self, key: &str, record: usize) -> bool {
-        self.records.contains_key(&(key.to_owned(), record))
+        self.records.contains(key, record)
     }
 
     /// torch diagnostic: with `D2R_PARTICLE_CENSUS=<part of an effect key>` (e.g. `tikitorch`), every
@@ -3103,7 +3248,7 @@ impl MapParticlesGpu {
             let vis = super::visible(&inst.world_bounds, view, projection);
             visible += vis as usize;
             let mine: Vec<&ParticleDraw> = draws.iter().filter(|d| d.instance == inst.serial).collect();
-            let prepared = mine.iter().filter(|d| self.records.contains_key(&(inst.key.clone(), d.record))).count();
+            let prepared = mine.iter().filter(|d| self.records.contains(&inst.key, d.record)).count();
             let b = &inst.world_bounds;
             lines.push(format!(
                 "  serial {} window {:?} at ({:.1}, {:.1}, {:.1}) bounds [{:.1} {:.1} {:.1} .. {:.1} {:.1} {:.1}] {} draws {} prepared {} key {}",
@@ -3181,27 +3326,33 @@ impl MapParticlesGpu {
         let mut camera = None;
         for d in draws {
             let inst = &streamer.instances[&d.instance];
-            if !self.records.contains_key(&(inst.key.clone(), d.record)) && self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
-                && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key)) // Asked first, not waited for
-            {
-                let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
-                self.poll_deferred(Some(&inst.key)); // This cast waits for its pipelines
-            }
-            if !self.records.contains_key(&(inst.key.clone(), d.record)) {
-                // 904: record withheld at preparation (refused orb pair, see receipt "withheld").
-                st.withheld_draws += 1;
-                continue;
-            }
+            let record_id = if let Some(id) = self.records.id(&inst.key, d.record) {
+                id
+            } else {
+                if self.deferred.as_ref().is_some_and(|x| x.job.is_some() && x.keys.contains(&inst.key))
+                    && !self.deferred.as_mut().and_then(|x| x.stream.as_mut()).is_some_and(|s| s.ask(&inst.key)) // Asked first, not waited for
+                {
+                    let _h = d2r_assets::hitch::span(format!("particles wait for cast pipelines {}", inst.key));
+                    self.poll_deferred(Some(&inst.key)); // This cast waits for its pipelines
+                }
+                if let Some(id) = self.records.id(&inst.key, d.record) {
+                    id
+                } else {
+                    // 904: record withheld at preparation (refused orb pair, see receipt "withheld").
+                    st.withheld_draws += 1;
+                    continue;
+                }
+            };
             // B10b: a failing draw is refused for this frame (counted, one console line per
             // (effect, record) episode = consecutive frames with a refusal); never silent. The frame-order
             // invariant (lit draw without this frame's set_environment) stays FATAL, checked here first.
-            if self.pairs[self.records[&(inst.key.clone(), d.record)].pair].as_ref().expect("a drawn record's pair is built with it").lit && self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).is_none() {
+            if self.pairs[self.records.get_by_id(record_id).pair].as_ref().expect("a drawn record's pair is built with it").lit && self.lit.as_ref().and_then(|l| l.camera_rows.as_ref()).is_none() {
                 return Err(bad("lit environment not set for this frame (set_environment)"));
             }
             if !reuse {
                 camera = None;
             }
-            if let Err(e) = self.draw_particle(device, streamer, d, view, projection, &mut camera, &mut st) {
+            if let Err(e) = self.draw_particle(device, streamer, d, record_id, view, projection, &mut camera, &mut st) {
                 st.refused_draws += 1;
                 let k = (inst.key.clone(), d.record);
                 if refused_now.insert(k.clone()) && !self.refused_prev.contains(&k) {
@@ -3282,7 +3433,7 @@ impl MapParticlesGpu {
         if guest.extent != self.extent {
             return Err(bad(format!("joint: preview extents differ ({:?} and {:?})", self.extent, guest.extent)));
         }
-        if [self, guest].iter().any(|g| g.transp.as_ref().and_then(|t| t.frame(&g.frame_items)).is_some()) {
+        if [self, guest].iter().any(|g| g.transp.as_ref().and_then(|t| t.frame(&g.frame_items, &g.records)).is_some()) {
             return Err(bad("joint: a preview instance has reduced Transparency Quality levels this frame"));
         }
         let t0 = std::time::Instant::now();
@@ -3340,9 +3491,8 @@ impl MapParticlesGpu {
         self.frame_items.iter().any(|it| {
             it.ring != usize::MAX
                 && self
-                    .records
-                    .get(&it.record)
-                    .and_then(|rg| self.pairs.get(rg.pair))
+                    .pairs
+                    .get(self.records.get_by_id(it.record_id).pair)
                     .and_then(|p| p.as_ref())
                     .is_some_and(|gpu| gpu.soft)
         })
@@ -3363,7 +3513,7 @@ impl MapParticlesGpu {
         let mut first = true;
         // Below Ultra, the reduced levels first (depth mips, quarter and half draws); the passes below
         // then draw level 0 only. None: every item is level 0 (the former path).
-        let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items));
+        let low = self.transp.as_ref().and_then(|t| t.frame(&self.frame_items, &self.records));
         // With the opaque pass writing depth, the soft depth follows it (see [`soft_after_opaque_on`]);
         // the reduced Transparency Quality levels draw before the opaque pass, so they keep the former order.
         let mut soft_pending = should_encode_soft_depth(stages.soft, self.soft.is_some(), self.has_active_soft_particles());
@@ -3552,9 +3702,9 @@ impl MapParticlesGpu {
             if it.ring == usize::MAX {
                 continue; // batch: a refused batch
             }
-            let rg = &self.records[&it.record];
+            let rg = self.records.get_by_id(it.record_id);
             let gpu = self.pairs[rg.pair].as_ref().expect("a drawn record's pair is built with it");
-            let groups = self.groups.get(&it.group).ok_or_else(|| bad("shared draw group dropped between update and encode"))?;
+            let groups = self.groups.get_by_id(it.group_id).ok_or_else(|| bad("shared draw group dropped between update and encode"))?;
             if let Some(p) = it.batch.map(|i| &self.placed[i]) {
                 // batch: one draw of the renderer's N quads (own group 0 over the batch's stream range).
                 let (g0, ib) = (p.group.as_ref().ok_or_else(|| bad("batch group not built"))?, &self.gib.as_ref().ok_or_else(|| bad("batch index ring"))?.0);
