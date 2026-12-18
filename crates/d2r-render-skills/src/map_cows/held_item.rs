@@ -61,8 +61,8 @@ pub(super) struct Held {
     done: BTreeSet<Key>,
 }
 
-/// The (RH, LH, SH) codes a unit draws: its equipped item's variant once loaded, else its token. Requests the missing loads.
-pub(super) fn hands(
+#[cfg(test)]
+fn hands(
     kinds: &[KindActors],
     monstats: &str,
     id: u64,
@@ -75,7 +75,7 @@ pub(super) fn hands(
     hands_for_kind(kind, monstats, id, rh, lh, sh, wants)
 }
 
-/// [`hands`] using an already-resolved base `KindActors`.
+/// Resolve the three hand slots from the selected base kind and request missing item variants.
 pub(super) fn hands_for_kind(
     kind: Option<&KindActors>,
     monstats: &str,

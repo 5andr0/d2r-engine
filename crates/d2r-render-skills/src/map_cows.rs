@@ -3733,7 +3733,7 @@ impl Cows {
         self.view = view::on().then(|| view::View::new(view, projection));
     }
 
-    pub(super) fn push_kind(&mut self, kind: KindActors) {
+    fn push_kind(&mut self, kind: KindActors) {
         let idx = self.kinds.len();
         if kind.body_tier == 0 {
             self.base_kind_index.entry(kind.monstats.clone()).or_insert(idx);
@@ -3741,7 +3741,7 @@ impl Cows {
         self.kinds.push(kind);
     }
 
-    pub(super) fn base_kind_idx(&self, monstats: &str) -> Option<usize> {
+    fn base_kind_idx(&self, monstats: &str) -> Option<usize> {
         self.base_kind_index.get(monstats).copied()
     }
 

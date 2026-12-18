@@ -3855,7 +3855,8 @@ mod tests {
                     }
                 }
             }
-            assert_eq!((cpu.draws, cpu.bank.len(), cpu.stream.len()), (draws, draws * BANK, draws * STREAM));
+            assert_eq!((cpu.draws, cpu.bank_bytes().len(), cpu.stream_bytes().len()), (draws, draws * BANK, draws * STREAM));
+            assert_eq!((cpu.bank.len(), cpu.stream.len()), (most * BANK, most * STREAM), "scratch storage stops growing at peak demand");
         }
         assert_eq!(cpu.draws, 15, "after the last cast only the map draws are placed");
         assert_eq!(cap, most.next_power_of_two().max(64), "capacity = the busiest frame, not the casts made (75 x 26 instance records)");
