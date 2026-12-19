@@ -6195,23 +6195,34 @@ fn caster_follow(overlay: bool, equipment: bool, own: ([f32; 3], [f32; 3]), root
 /// Pool-stepped instances are claimed longest-first ([`sched::claim_key`]) and build their draw parts in
 /// the same job; the result holds those parts by cast index (`None` = drawn later by [`select`]).
 fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: &M4, now: f64) -> Vec<Option<CastDrawn>> {
-    let mut live = 0usize;
-    let mut has_heavy = false;
-    for f in casts.iter() {
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
+    // Heavy casts that can fan out their own tick run first only while total live casts cannot saturate the worker pool.
+    let total_live = casts.iter().filter(|f| !f.report.finished && !f.culled).count();
+    let fan: Vec<bool> = casts
+        .iter()
+        .map(|f| !f.report.finished && !f.culled && fans_out(total_live, f.report.step_ns >= HEAVY_STEP_NS, f.inst.has_large_parallel_layer(), workers, crate::workers::steal_on()))
+        .collect();
+    for (fx, _) in casts.iter_mut().zip(&fan).filter(|(_, fan)| **fan) {
+        let ticks = fx.report.live_ticks;
+        let t = std::time::Instant::now();
+        step_one(fx, view, projection, now, true);
+        if fx.report.live_ticks != ticks {
+            fx.report.step_ns = (t.elapsed().as_nanos() as u64).max(1);
+        }
+    }
+    let (mut live, mut has_heavy) = (0usize, false);
+    for (f, _) in casts.iter().zip(&fan).filter(|(_, fan)| !**fan) {
         if !f.report.finished && !f.culled {
             live += 1;
-            if f.report.step_ns >= 150_000 {
-                has_heavy = true;
-            }
+            has_heavy |= f.report.step_ns >= HEAVY_STEP_NS;
         }
     }
     if live == 0 {
         return Vec::new();
     }
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
-    let parallel = workers > 1 && sched::cast_parallel() && (live >= PARALLEL_FROM || (live >= 2 && has_heavy));
-    if !parallel {
-        for fx in casts.iter_mut() {
+    let plan = step_plan(StepLoad { live, workers, has_heavy, parallel_on: sched::cast_parallel(), pooled: crate::workers::steal_on() && sched::cast_steal() });
+    if plan == StepPlan::Serial {
+        for (fx, _) in casts.iter_mut().zip(&fan).filter(|(_, fan)| !**fan) {
             if fx.report.finished || fx.culled {
                 continue;
             }
@@ -6224,10 +6235,10 @@ fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: 
         }
         return Vec::new();
     }
-    if crate::workers::steal_on() && sched::cast_steal() {
+    if plan == StepPlan::Pooled {
         use crate::frame_trace::Slot as TraceSlot;
         let count = casts.len();
-        let mut claims: Vec<(u64, (usize, &mut CastFx))> = casts.iter_mut().enumerate().filter(|(_, f)| !f.report.finished && !f.culled).map(|(i, f)| (f.report.step_ns, (i, f))).collect();
+        let mut claims: Vec<(u64, (usize, &mut CastFx))> = casts.iter_mut().enumerate().filter(|(i, f)| !fan[*i] && !f.report.finished && !f.culled).map(|(i, f)| (f.report.step_ns, (i, f))).collect();
         if sched::longest_first() {
             sched::sort_claims(&mut claims);
         }
@@ -6260,7 +6271,7 @@ fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: 
     }
     let n = workers.min(live);
     let mut parts: Vec<Vec<&mut CastFx>> = (0..n).map(|_| Vec::new()).collect();
-    for (i, fx) in casts.iter_mut().filter(|f| !f.report.finished && !f.culled).enumerate() {
+    for (i, fx) in casts.iter_mut().zip(&fan).filter(|(f, fan)| !**fan && !f.report.finished && !f.culled).map(|(f, _)| f).enumerate() {
         parts[i % n].push(fx);
     }
     std::thread::scope(|sc| {
@@ -6278,6 +6289,47 @@ fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: 
         }
     });
     Vec::new()
+}
+
+/// How [`step_all`] schedules this frame's live casts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepPlan {
+    /// One after another on the frame thread.
+    Serial,
+    /// Claimed one by one by the pool workers; a cast inside it never opens a second pool batch.
+    Pooled,
+    /// Scoped threads (the pool is off).
+    Threads,
+}
+
+/// What [`step_plan`] decides from.
+#[derive(Clone, Copy, Debug)]
+struct StepLoad {
+    live: usize,
+    workers: usize,
+    has_heavy: bool,
+    parallel_on: bool,
+    pooled: bool,
+}
+
+/// Measured step time (ns) from which a cast counts as heavy.
+const HEAVY_STEP_NS: u64 = 150_000;
+
+/// A heavy cast whose tick can use the pool is stepped on its own with every worker when total live casts are fewer than the workers, so a lone long cast uses idle cores without serializing dense combat bursts.
+fn fans_out(total_live: usize, heavy: bool, intra_capable: bool, workers: usize, steal_on: bool) -> bool {
+    total_live < workers && heavy && intra_capable && workers > 1 && steal_on
+}
+
+/// Spreads the remaining casts over the workers once there are enough of them (or a heavy pair) to be worth it.
+fn step_plan(l: StepLoad) -> StepPlan {
+    let spread = l.workers > 1 && l.parallel_on && (l.live >= PARALLEL_FROM || (l.live >= 2 && l.has_heavy));
+    if !spread {
+        StepPlan::Serial
+    } else if l.pooled {
+        StepPlan::Pooled
+    } else {
+        StepPlan::Threads
+    }
 }
 
 /// One cast instance's draw parts ([`CastFx::draw`]).
@@ -8388,6 +8440,32 @@ mod shape_frame_tests {
         assert!(super::lazy_bind_mode(Some("1")));
         assert!(!super::lazy_bind_mode(Some("0")));
         assert!(!super::lazy_bind_mode(Some(" 0 ")));
+    }
+
+    #[test]
+    fn heavy_casts_that_can_fan_out_step_alone_and_the_rest_keep_the_pool() {
+        use super::{StepLoad, StepPlan, fans_out, step_plan};
+        let load = |live, has_heavy, pooled| StepLoad { live, workers: 8, has_heavy, parallel_on: true, pooled };
+        // Only a heavy cast with a large parallel layer fans out, and only when total live casts cannot saturate the workers.
+        assert!(fans_out(2, true, true, 8, true));
+        assert!(fans_out(7, true, true, 8, true));
+        assert!(!fans_out(8, true, true, 8, true), "once live casts saturate workers, keep all casts in the outer pool");
+        assert!(!fans_out(20, true, true, 8, true), "dense combat bursts must not serialize heavy casts one by one");
+        assert!(!fans_out(2, false, true, 8, true), "a light intra-capable cast stays with the others");
+        assert!(!fans_out(2, true, false, 8, true), "a heavy cast that cannot fan out stays with the others");
+        assert!(!fans_out(1, true, true, 1, true) && !fans_out(2, true, true, 8, false));
+        // A light intra-capable cast beside five ordinary ones leaves all six pooled.
+        assert_eq!(step_plan(load(6, false, true)), StepPlan::Pooled);
+        // One heavy fanning cast beside one heavy non-fanning cast: the second is the only one left, on the frame thread.
+        assert_eq!(step_plan(load(1, true, true)), StepPlan::Serial);
+        // Few light casts stay on the frame thread; a heavy pair is spread; the pool-off path uses threads.
+        assert_eq!(step_plan(load(3, false, true)), StepPlan::Serial);
+        assert_eq!(step_plan(load(2, true, true)), StepPlan::Pooled);
+        assert_eq!(step_plan(load(5, true, false)), StepPlan::Threads);
+        assert_eq!(step_plan(load(20, false, true)), StepPlan::Pooled);
+        // One worker or the parallel switch off: serial.
+        assert_eq!(step_plan(StepLoad { workers: 1, ..load(6, true, true) }), StepPlan::Serial);
+        assert_eq!(step_plan(StepLoad { parallel_on: false, ..load(6, true, true) }), StepPlan::Serial);
     }
 
     #[test]

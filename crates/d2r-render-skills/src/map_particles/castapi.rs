@@ -682,10 +682,8 @@ pub trait EffectMotion: Send + Sync {
     fn object_context(&self) -> bool {
         false
     }
-    /// After the frames of unit age `t` are built, add the context model's
-    /// posed vertices to the drawn frames (side data read by the particle_gpu draw). Default: nothing.
-    fn frames(&self, _t: f32, _frames: &mut [super::ParticleFrame]) {}
-    /// loadperf direct PVM: object-effect posed vertex attachment over indexed `(record, ParticleFrame)` draws.
+    /// After the frames of unit age `t` are built, add the context model's posed vertices to the drawn
+    /// `(record, ParticleFrame)` pairs (side data read by the particle_gpu draw). Default: nothing.
     fn frames_indexed(&self, _t: f32, _frames: &mut [(usize, super::ParticleFrame)]) {}
     /// The age (s) at which a monster missile's flight ended (character, barrier); None = flying or not a
     /// monster missile (cast then stops the drawn missile there).

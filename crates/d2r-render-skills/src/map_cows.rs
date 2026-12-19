@@ -1018,23 +1018,6 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
     fn tick_cull_safe(&self) -> bool {
         true
     }
-    fn frames(&self, _t: f32, frames: &mut [crate::map_particles::ParticleFrame]) {
-        if !self.object_context || !self.mesh_records.iter().any(|&b| b) {
-            return;
-        }
-        let Some(posed) = self.now().2 else { return };
-        if posed.is_empty() {
-            return;
-        }
-        for (idx, fr) in frames.iter_mut().enumerate() {
-            if self.mesh_records.get(idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
-                fr.side.insert(
-                    crate::map_particles::castapi::diabclip::OBJFX_SIDE,
-                    crate::map_particles::castapi::diabclip::objfx_side(&posed, &fr.sample, self.anchor),
-                );
-            }
-        }
-    }
     fn frames_indexed(&self, _t: f32, frames: &mut [(usize, crate::map_particles::ParticleFrame)]) {
         if !self.object_context || !self.mesh_records.iter().any(|&b| b) {
             return;
@@ -1043,12 +1026,10 @@ impl crate::map_particles::castapi::EffectMotion for ActorAmbientFxFollow {
         if posed.is_empty() {
             return;
         }
+        let mut sides = crate::map_particles::castapi::diabclip::ObjfxSides::new(&posed, self.anchor);
         for (idx, fr) in frames.iter_mut() {
             if self.mesh_records.get(*idx).copied().unwrap_or(false) && fr.sample[304..308] != [0; 4] {
-                fr.side.insert(
-                    crate::map_particles::castapi::diabclip::OBJFX_SIDE,
-                    crate::map_particles::castapi::diabclip::objfx_side(&posed, &fr.sample, self.anchor),
-                );
+                fr.side.insert(crate::map_particles::castapi::diabclip::OBJFX_SIDE, sides.side(&fr.sample));
             }
         }
     }
