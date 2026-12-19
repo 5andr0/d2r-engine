@@ -12,6 +12,7 @@
 //! block of n trace frames (timing A/B in one run; the image is the same either way).
 //! Measured window run w16 (2026-11-25, 123s, 4K): the frame thread waited 3.4 ms per frame at the
 //! particle join (enc_foliage wall 3.60 ms, thread CPU 0.14 ms) for the 5.6 ms of `update`.
+use super::super::batch::Kind;
 use super::*;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
@@ -87,7 +88,7 @@ pub(super) struct Cache {
     /// Reusable per-chunk BANK/STREAM slabs (`D2R_PCPU_SLAB=0` off).
     slab: Vec<SlabChunk>,
     /// Reusable open-batch lookup table keyed by `(instance, group_id, pass_lvl)`.
-    open_slab: std::collections::HashMap<(u64, usize, u8), usize>,
+    open_slab: std::collections::HashMap<(u64, usize, u8, super::super::batch::Kind), usize>,
     /// Reusable ring-slot scatter source list `(chunk_idx, slot)` for parallel copy into `RingCpu`.
     slot_src: Vec<(usize, usize)>,
 }
@@ -123,9 +124,9 @@ enum PreparedMeta {
         bytes: Option<Vec<u8>>,
         mv: M4,
         bend: bool,
-        batch: bool,
+        batch: Option<Kind>,
         /// True when this draw and the previous slot in the same chunk are both batchable for
-        /// the same `(instance, record_id)` and passed `batch::same_draw` on the worker thread.
+        /// the same `(instance, record_id)` and kind and passed `batch::same_bank` on the worker thread.
         same_as_prev: bool,
     },
 }
@@ -135,7 +136,9 @@ struct PendingSlab {
     item: usize,
     record_id: usize,
     mv: M4,
+    kind: Kind,
     members: Vec<(usize, usize)>,
+    own: Vec<Vec<u8>>,
 }
 
 /// Compact pre-pass draw entry storing dense `record_id` (zero per-draw `String` / `GroupKey` clones).
@@ -174,8 +177,8 @@ enum Prepared {
         bytes: Option<Vec<u8>>,
         mv: M4,
         bend: bool,
-        /// batch: the draw may join its instance's batch.
-        batch: bool,
+        /// batch: the kind of batch the draw may join its instance's.
+        batch: Option<Kind>,
     },
 }
 
@@ -274,9 +277,11 @@ fn prepare_into(
             super::super::plane_lit::diag(&inst.key, d.record, "lit", || format!("pass {pass:?} pos {:?} scale {:?} plane5 {:?}", floats::<4>(&fr.sample[..], 0).ok(), floats::<4>(&fr.sample[..], 16).ok(), fr.side.get("source-plane5.d12").and_then(|p| floats::<7>(p, 0).ok())));
         }
     }
-    let batch = !job.behind_caster && pass != ParticlePass::Opaque && !lit && cx.batch_on && {
+    let batch = if !job.behind_caster && pass != ParticlePass::Opaque && !lit && cx.batch_on {
         let (svb, sib) = &effect.geometry[d.record];
-        super::super::batch::batchable(&bank[..], &stream[..], bytes.is_some(), svb, sib)
+        super::super::batch::classify(&bank[..], &stream[..], bytes.as_deref(), svb, sib)
+    } else {
+        None
     };
     if lit {
         super::super::plane_lit::gain(&inst.key, rec, &mut stream[..]);
@@ -356,9 +361,11 @@ fn prepare(cx: &Cx, job: &Job, camera: &mut Option<(u64, ExportCamera)>, local_e
             super::super::plane_lit::diag(&inst.key, d.record, "lit", || format!("pass {pass:?} pos {:?} scale {:?} plane5 {:?}", floats::<4>(&fr.sample[..], 0).ok(), floats::<4>(&fr.sample[..], 16).ok(), fr.side.get("source-plane5.d12").and_then(|p| floats::<7>(p, 0).ok())));
         }
     }
-    let batch = !job.behind_caster && pass != ParticlePass::Opaque && !lit && cx.batch_on && {
+    let batch = if !job.behind_caster && pass != ParticlePass::Opaque && !lit && cx.batch_on {
         let (svb, sib) = &effect.geometry[d.record];
-        super::super::batch::batchable(&bank[..], &stream[..], bytes.is_some(), svb, sib)
+        super::super::batch::classify(&bank[..], &stream[..], bytes.as_deref(), svb, sib)
+    } else {
+        None
     };
     if lit {
         super::super::plane_lit::gain(&inst.key, rec, &mut stream[..]);
@@ -790,7 +797,7 @@ impl MapParticlesGpu {
                 let mut ch = slab_mutexes[c].lock().unwrap_or_else(|p| p.into_inner());
                 ch.meta.clear();
                 let tc = trace_on.then(std::time::Instant::now);
-                let mut prev_batch: Option<(u64, usize, usize)> = None;
+                let mut prev_batch: Option<(u64, usize, usize, Kind)> = None;
                 for (slot, i) in (from..end).enumerate() {
                     let SlabChunk { banks, streams, meta } = &mut *ch;
                     let r = prepare_into(&cx, &jobs[i], &mut camera, &mut banks[slot], &mut streams[slot]);
@@ -798,16 +805,17 @@ impl MapParticlesGpu {
                         Ok(PreparedMeta::Draw { bytes, mv, bend, batch, .. }) => {
                             let cur_inst = jobs[i].draw.instance;
                             let cur_rec = jobs[i].record_id;
-                            let same_as_prev = if batch
-                                && let Some((pi, pr, pslot)) = prev_batch
+                            let same_as_prev = if let Some(kind) = batch
+                                && let Some((pi, pr, pslot, pk)) = prev_batch
                                 && pi == cur_inst
                                 && pr == cur_rec
+                                && pk == kind
                             {
-                                super::super::batch::same_draw(&banks[pslot][..], &banks[slot][..])
+                                super::super::batch::same_bank(kind, &banks[pslot][..], &banks[slot][..])
                             } else {
                                 false
                             };
-                            prev_batch = batch.then_some((cur_inst, cur_rec, slot));
+                            prev_batch = batch.map(|kind| (cur_inst, cur_rec, slot, kind));
                             Ok(PreparedMeta::Draw { bytes, mv, bend, batch, same_as_prev })
                         }
                         other => {
@@ -852,7 +860,7 @@ impl MapParticlesGpu {
         open_slab.clear();
         let mut slot_src = std::mem::take(&mut self.pcpu.slot_src);
         slot_src.clear();
-        let mut last_open: Option<(u64, usize, u8, usize)> = None;
+        let mut last_open: Option<(u64, usize, u8, Kind, usize)> = None;
         let mut last_joined: Option<(u64, usize, usize, usize, usize)> = None;
         for (idx, p) in picked.into_iter().enumerate() {
             let ci = idx / CHUNK;
@@ -879,7 +887,7 @@ impl MapParticlesGpu {
             };
             let pair = self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it");
             let (lit, pass) = (pair.lit, pair.pass);
-            let (bytes, mv, bend, batch, same_as_prev) = match prepared {
+            let (mut bytes, mv, bend, batch, same_as_prev) = match prepared {
                 Ok(PreparedMeta::Zero) => {
                     st.zero_area_draws += 1;
                     let effect_key = &self.records.key_by_id(p.record_id).0;
@@ -906,22 +914,19 @@ impl MapParticlesGpu {
             };
             st.lit_draws += lit as usize;
             st.bend_draws += bend as usize;
-            if batch {
+            if let Some(kind) = batch {
                 let pass_lvl = pass as u8
                     | self.transp.as_ref().map_or(0, |t| {
                         let r = self.records.key_by_id(p.record_id);
                         t.level(&r.0, r.1, false, pass)
                     }) << 4;
                 let existing = match last_open {
-                    Some((li, lg, lpl, bi)) if li == d.instance && lg == group_id && lpl == pass_lvl => Some(bi),
-                    _ => open_slab.get(&(d.instance, group_id, pass_lvl)).copied(),
+                    Some((li, lg, lpl, lk, bi)) if li == d.instance && lg == group_id && lpl == pass_lvl && lk == kind => Some(bi),
+                    _ => open_slab.get(&(d.instance, group_id, pass_lvl, kind)).copied(),
                 };
                 let joined = if let Some(bi) = existing {
                     let b = &mut pending_slab[bi];
-                    let same_quad = b.record_id == p.record_id || {
-                        let (a, c) = (self.records.get_by_id(p.record_id), self.records.get_by_id(b.record_id));
-                        Arc::ptr_eq(&a.vertex, &c.vertex) && Arc::ptr_eq(&a.index, &c.index)
-                    };
+                    let same_quad = same_geometry(&self.records, kind, p.record_id, b.record_id);
                     let same_bank = if same_as_prev
                         && slot > 0
                         && last_joined == Some((d.instance, p.record_id, bi, ci, slot - 1))
@@ -929,11 +934,12 @@ impl MapParticlesGpu {
                         true
                     } else {
                         let (fci, fslot) = b.members[0];
-                        super::super::batch::same_draw(&slab_ready[fci].banks[fslot][..], &slab_ready[ci].banks[slot][..])
+                        super::super::batch::same_bank(kind, &slab_ready[fci].banks[fslot][..], &slab_ready[ci].banks[slot][..])
                     };
                     if same_quad && same_bank {
                         b.members.push((ci, slot));
-                        last_open = Some((d.instance, group_id, pass_lvl, bi));
+                        b.own.extend(bytes.take());
+                        last_open = Some((d.instance, group_id, pass_lvl, kind, bi));
                         last_joined = Some((d.instance, p.record_id, bi, ci, slot));
                         true
                     } else {
@@ -942,10 +948,10 @@ impl MapParticlesGpu {
                     }
                 } else {
                     let bi = pending_slab.len();
-                    open_slab.insert((d.instance, group_id, pass_lvl), bi);
-                    pending_slab.push(PendingSlab { item: self.frame_items.len(), record_id: p.record_id, mv, members: vec![(ci, slot)] });
+                    open_slab.insert((d.instance, group_id, pass_lvl, kind), bi);
+                    pending_slab.push(PendingSlab { item: self.frame_items.len(), record_id: p.record_id, mv, kind, members: vec![(ci, slot)], own: bytes.take().into_iter().collect() });
                     self.frame_items.push(Item { instance: d.instance, pass, behind_caster: false, record_id: p.record_id, group_id, ring: usize::MAX, vb: None, batch: None });
-                    last_open = Some((d.instance, group_id, pass_lvl, bi));
+                    last_open = Some((d.instance, group_id, pass_lvl, kind, bi));
                     last_joined = Some((d.instance, p.record_id, bi, ci, slot));
                     true
                 };
@@ -1010,8 +1016,8 @@ impl MapParticlesGpu {
         let build = |b: &PendingSlab| -> Built {
             let rkey = self.records.key_by_id(b.record_id);
             let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|&(ci, slot)| (&slab_ready[ci].banks[slot][..], &slab_ready[ci].streams[slot][..])).collect();
-            let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
-            geometry.and_then(|(vb, ib)| super::super::batch::build(&members, vb, ib, &b.mv))
+            let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).map(|(vb, ib)| (&vb[..], &ib[..]));
+            super::super::batch::build_kind(b.kind, &members, &b.own, geometry, &b.mv)
         };
         let multi: Vec<usize> = (0..batches.len()).filter(|&i| batches[i].members.len() > 1).collect();
         let built: Vec<OnceLock<Built>> = (0..multi.len()).map(|_| OnceLock::new()).collect();
@@ -1045,8 +1051,7 @@ impl MapParticlesGpu {
             match built {
                 None => {
                     let (ci, slot) = b.members[0];
-                    let (ring, _) = self.cpu.push(&slab_ready[ci].banks[slot][..], &slab_ready[ci].streams[slot][..], None);
-                    it.ring = ring;
+                    (it.ring, it.vb) = self.cpu.push(&slab_ready[ci].banks[slot][..], &slab_ready[ci].streams[slot][..], b.own.first().map(|v| &v[..]));
                     st.bank_bytes_written += BANK + STREAM;
                 }
                 Some((bank, soa, vertices, indices)) => {
@@ -1087,7 +1092,7 @@ impl MapParticlesGpu {
         };
         let pair = self.pairs[pair_index].as_ref().expect("a drawn record's pair is built with it");
         let (lit, pass) = (pair.lit, pair.pass);
-        let (mut bank, mut stream, bytes, mv, bend, batch) = match prepared {
+        let (mut bank, mut stream, mut bytes, mv, bend, batch) = match prepared {
             Ok(Prepared::Zero) => {
                 st.zero_area_draws += 1;
                 let effect_key = &self.records.key_by_id(record_id).0;
@@ -1106,8 +1111,8 @@ impl MapParticlesGpu {
         };
         st.lit_draws += lit as usize;
         st.bend_draws += bend as usize;
-        if batch {
-            match self.join(d.instance, record_id, group_id, pass, mv, bank, stream) {
+        if let Some(kind) = batch {
+            match self.join(d.instance, record_id, group_id, pass, mv, kind, bank, stream, &mut bytes) {
                 None => return Ok(()),
                 Some((b, s)) => (bank, stream) = (b, s),
             }
@@ -1176,8 +1181,8 @@ impl MapParticlesGpu {
         let build = |b: &Pending| -> Built {
             let rkey = self.records.key_by_id(b.record_id);
             let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|(x, y)| (&x[..], &y[..])).collect();
-            let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
-            geometry.and_then(|(vb, ib)| super::super::batch::build(&members, vb, ib, &b.mv))
+            let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).map(|(vb, ib)| (&vb[..], &ib[..]));
+            super::super::batch::build_kind(b.kind, &members, &b.own, geometry, &b.mv)
         };
         let multi: Vec<usize> = (0..batches.len()).filter(|&i| batches[i].members.len() > 1).collect();
         let built: Vec<OnceLock<Built>> = (0..multi.len()).map(|_| OnceLock::new()).collect();
@@ -1211,8 +1216,7 @@ impl MapParticlesGpu {
             match built {
                 None => {
                     let (bank, stream) = &b.members[0];
-                    let (ring, _) = self.cpu.push(&bank[..], &stream[..], None);
-                    it.ring = ring;
+                    (it.ring, it.vb) = self.cpu.push(&bank[..], &stream[..], b.own.first().map(|v| &v[..]));
                     st.bank_bytes_written += BANK + STREAM;
                 }
                 Some((bank, soa, vertices, indices)) => {

@@ -62,7 +62,7 @@ pub const FIELDS: [(usize, usize, usize, usize); 19] = [
 pub fn word_at(bank: &[u8], index: usize) -> u32 {
     u32::from_le_bytes(bank[512 + 4 * index..516 + 4 * index].try_into().unwrap())
 }
-fn set_word(bank: &mut [u8], index: usize, v: u32) {
+pub(super) fn set_word(bank: &mut [u8], index: usize, v: u32) {
     bank[512 + 4 * index..516 + 4 * index].copy_from_slice(&v.to_le_bytes());
 }
 
@@ -83,6 +83,46 @@ pub fn batchable(bank: &[u8], stream: &[u8], own_vertices: bool, shared_vb: &[u8
 /// Two record banks draw alike in one batch: equal outside the model-view page.
 pub fn same_draw(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a[..MODEL.start] == b[..MODEL.start] && a[MODEL.end..] == b[MODEL.end..]
+}
+
+/// What a batch holds: billboard quads over the shared quad (`batchable`), or the node segments of a ribbon renderer
+/// strung into one strip (`ribbon_batch`). Draws of different kinds never share a batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Quad,
+    Ribbon,
+}
+
+/// The kind of batch a record draw can join (`own`: the draw's own vertices), `None`: it draws on its own.
+pub fn classify(bank: &[u8], stream: &[u8], own: Option<&[u8]>, shared_vb: &[u8], shared_ib: &[u8]) -> Option<Kind> {
+    if batchable(bank, stream, own.is_some(), shared_vb, shared_ib) {
+        Some(Kind::Quad)
+    } else if super::ribbon_batch::on() && super::ribbon_batch::batchable(bank, stream, own) {
+        Some(Kind::Ribbon)
+    } else {
+        None
+    }
+}
+
+/// Two draws of one kind draw alike in a batch: quads may differ in the model page (their transform is folded into the
+/// vertices), ribbon segments share the instance model page and so the whole bank.
+pub fn same_bank(kind: Kind, a: &[u8], b: &[u8]) -> bool {
+    match kind {
+        Kind::Quad => same_draw(a, b),
+        Kind::Ribbon => a == b,
+    }
+}
+
+/// One batch of `kind` (`members` = (bank, stream) of each, `own` = the members' own vertices of a ribbon batch) over the
+/// record's shared quad geometry: (bank, structure-of-arrays stream, vertices, indices).
+pub fn build_kind(kind: Kind, members: &[(&[u8], &[u8])], own: &[Vec<u8>], shared: Option<(&[u8], &[u8])>, mv: &M4) -> Result<(Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> {
+    match kind {
+        Kind::Quad => {
+            let (vb, ib) = shared.ok_or_else(|| super::bad("shared quad of the batch"))?;
+            build(members, vb, ib, mv)
+        }
+        Kind::Ribbon => super::ribbon_batch::build(members, own),
+    }
 }
 
 /// The quad transform of a record (stream bytes 0..64, written by `export_frame_at`).

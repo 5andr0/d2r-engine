@@ -1239,18 +1239,31 @@ struct Item {
     /// batch: index into `placed` (a batch of N quads of one renderer).
     batch: Option<usize>,
 }
-/// batch: an open batch of this frame (frame item place, first record, instance model-view, members' bank and stream).
+/// batch: an open batch of this frame (frame item place, first record, instance model-view, members' bank and stream,
+/// and for a ribbon batch the members' own vertices).
 struct Pending {
     item: usize,
     record_id: usize,
     mv: M4,
+    kind: super::batch::Kind,
     members: Vec<(Box<[u8; BANK]>, Box<[u8; STREAM]>)>,
+    own: Vec<Vec<u8>>,
 }
 /// batch: a placed batch: (offset, bytes) in the SoA stream ring, (offset, index count) in the index ring, group 0.
 struct Placed {
     stream: (u64, u64),
     ib: (u64, u32),
     group: Option<wgpu::BindGroup>,
+}
+/// batch: whether two records of one kind can share a batch draw: the same shared quad (ribbon: the same pipeline).
+fn same_geometry(records: &RecordTable, kind: super::batch::Kind, a: usize, b: usize) -> bool {
+    a == b || {
+        let (x, y) = (records.get_by_id(a), records.get_by_id(b));
+        match kind {
+            super::batch::Kind::Quad => Arc::ptr_eq(&x.vertex, &y.vertex) && Arc::ptr_eq(&x.index, &y.index),
+            super::batch::Kind::Ribbon => x.pair == y.pair,
+        }
+    }
 }
 /// 900e: GPU buffers retired by `update` (ring growth), dropped by the host after the frame.
 pub struct ReleasedBuffers(Vec<wgpu::Buffer>);
@@ -2234,7 +2247,7 @@ pub struct MapParticlesGpu {
     exposure: Option<f32>,
     /// batch: open batches by (instance, shared group id, pass), this frame's batches and placed batches, their SoA
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
-    open: BTreeMap<(u64, usize, u8), usize>,
+    open: BTreeMap<(u64, usize, u8, super::batch::Kind), usize>,
     batches: Vec<Pending>,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
@@ -2993,8 +3006,8 @@ impl MapParticlesGpu {
         let mut stream = stream;
         if !behind_caster && pass != ParticlePass::Opaque && !lit && super::batch::on() {
             let (svb, sib) = &streamer.catalogue.effects[&inst.key].geometry[d.record];
-            if super::batch::batchable(&bank[..], &stream[..], bytes.is_some(), svb, sib) {
-                match self.join(d.instance, record_id, group_id, pass, camera.model_view, bank, stream) {
+            if let Some(kind) = super::batch::classify(&bank[..], &stream[..], bytes.as_deref(), svb, sib) {
+                match self.join(d.instance, record_id, group_id, pass, camera.model_view, kind, bank, stream, &mut bytes) {
                     None => return Ok(()),
                     Some((b, s)) => (bank, stream) = (b, s),
                 }
@@ -3018,26 +3031,24 @@ impl MapParticlesGpu {
         self.frame_items.push(Item { instance: d.instance, pass, behind_caster, record_id, group_id, ring, vb, batch: None });
         Ok(())
     }
-    /// batch: adds a batchable draw to the open batch of (instance, shared groups, pass); a member whose bank differs
-    /// from the batch's first outside the model page, or whose quad differs, is handed back and drawn on its own.
+    /// batch: adds a batchable draw to the open batch of (instance, shared groups, pass, kind); a member whose bank differs
+    /// from the batch's first (outside the model page for quads), or whose quad (ribbon: pipeline) differs, is handed back and
+    /// drawn on its own; a joined ribbon member's own vertices are taken from `own`.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, mv: M4, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
+    fn join(&mut self, instance: u64, record_id: usize, group_id: usize, pass: ParticlePass, mv: M4, kind: super::batch::Kind, bank: Box<[u8; BANK]>, stream: Box<[u8; STREAM]>, own: &mut Option<Vec<u8>>) -> Option<(Box<[u8; BANK]>, Box<[u8; STREAM]>)> {
         let rkey = self.records.key_by_id(record_id);
-        let key = (instance, group_id, pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4); // One level per batch
+        let key = (instance, group_id, pass as u8 | self.transp.as_ref().map_or(0, |t| t.level(&rkey.0, rkey.1, false, pass)) << 4, kind); // One level per batch
         if let Some(&i) = self.open.get(&key) {
             let b = &mut self.batches[i];
-            let same_quad = record_id == b.record_id || {
-                let (a, c) = (self.records.get_by_id(record_id), self.records.get_by_id(b.record_id));
-                Arc::ptr_eq(&a.vertex, &c.vertex) && Arc::ptr_eq(&a.index, &c.index)
-            };
-            if !same_quad || !super::batch::same_draw(&b.members[0].0[..], &bank[..]) {
+            if !same_geometry(&self.records, kind, record_id, b.record_id) || !super::batch::same_bank(kind, &b.members[0].0[..], &bank[..]) {
                 return Some((bank, stream));
             }
             b.members.push((bank, stream));
+            b.own.extend(own.take());
             return None;
         }
         self.open.insert(key, self.batches.len());
-        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, members: vec![(bank, stream)] });
+        self.batches.push(Pending { item: self.frame_items.len(), record_id, mv, kind, members: vec![(bank, stream)], own: own.take().into_iter().collect() });
         self.frame_items.push(Item { instance, pass, behind_caster: false, record_id, group_id, ring: usize::MAX, vb: None, batch: None });
         None
     }
@@ -3054,8 +3065,8 @@ impl MapParticlesGpu {
                 _ => {
                     let rkey = self.records.key_by_id(b.record_id);
                     let members: Vec<(&[u8], &[u8])> = b.members.iter().map(|(x, y)| (&x[..], &y[..])).collect();
-                    let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).ok_or_else(|| bad("shared quad of the batch"));
-                    match geometry.and_then(|(vb, ib)| super::batch::build(&members, vb, ib, &b.mv)) {
+                    let geometry = streamer.catalogue.effects.get(&rkey.0).and_then(|e| e.geometry.get(rkey.1)).map(|(vb, ib)| (&vb[..], &ib[..]));
+                    match super::batch::build_kind(b.kind, &members, &b.own, geometry, &b.mv) {
                         Ok(x) => Some(x),
                         Err(e) => {
                             st.refused_draws += b.members.len(); // the placeholder item keeps ring usize::MAX: not encoded
@@ -3069,8 +3080,7 @@ impl MapParticlesGpu {
             match built {
                 None => {
                     let (bank, stream) = &b.members[0];
-                    let (ring, _) = self.cpu.push(&bank[..], &stream[..], None);
-                    it.ring = ring;
+                    (it.ring, it.vb) = self.cpu.push(&bank[..], &stream[..], b.own.first().map(|v| &v[..]));
                     st.bank_bytes_written += BANK + STREAM;
                 }
                 Some((bank, soa, vertices, indices)) => {
