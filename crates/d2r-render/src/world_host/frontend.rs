@@ -1769,7 +1769,7 @@ impl FrontendScene {
                     a.scene_device()
                 } else {
                     let d = match crate::world_device::open_world_device(backend, false, "realm front-end Vulkan owner", &crate::world_device::plain_vulkan_owner) {
-                        Ok(d) if d.info.device_type == wgpu::DeviceType::DiscreteGpu => d,
+                        Ok(d) if crate::world_device::world_gpu_accepted(d.info.device_type) => d,
                         Ok(d) => return Err(format!("realm: discrete GPU required, got {:?}", d.info.name)),
                         Err(e) => return Err(e),
                     };

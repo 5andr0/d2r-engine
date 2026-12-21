@@ -45,6 +45,16 @@ pub fn memory_hints_from(env: Option<&str>) -> wgpu::MemoryHints {
 /// unavailable on a device without it (moved from the viewer's `open_device`).
 pub const GHOSTLY_BLEND: wgpu::Features = wgpu::Features::FLOAT32_BLENDABLE;
 
+/// Windows and Linux world hosts require a discrete GPU. Apple Silicon reports its unified-memory
+/// GPUs as [`wgpu::DeviceType::IntegratedGpu`], so macOS accepts that type as well.
+pub fn world_gpu_accepted(device_type: wgpu::DeviceType) -> bool {
+    match device_type {
+        wgpu::DeviceType::DiscreteGpu => true,
+        wgpu::DeviceType::IntegratedGpu => cfg!(target_os = "macos"),
+        _ => false,
+    }
+}
+
 #[cfg(all(feature = "map-scene", feature = "map-shadow", feature = "map-reflections", feature = "map-display"))]
 pub use open::*;
 
@@ -165,5 +175,17 @@ mod tests {
         assert_eq!(block(memory_hints_from(Some("junk"))), Some((16 << 20, 16 << 20)));
         assert_eq!(block(memory_hints_from(Some("64"))), Some((64 << 20, 64 << 20)));
         assert!(matches!(memory_hints_from(Some("0")), wgpu::MemoryHints::Performance));
+    }
+
+    #[test]
+    fn world_gpu_accepts_discrete_everywhere_and_integrated_on_macos() {
+        assert!(world_gpu_accepted(wgpu::DeviceType::DiscreteGpu));
+        assert_eq!(
+            world_gpu_accepted(wgpu::DeviceType::IntegratedGpu),
+            cfg!(target_os = "macos")
+        );
+        assert!(!world_gpu_accepted(wgpu::DeviceType::Cpu));
+        assert!(!world_gpu_accepted(wgpu::DeviceType::VirtualGpu));
+        assert!(!world_gpu_accepted(wgpu::DeviceType::Other));
     }
 }
