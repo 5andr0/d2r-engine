@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Native Apple Silicon / macOS world rendering uses the Metal wgpu backend. The precise-stage owner opens a Metal device; original precise MSL remains unresolved because naga refuses arithmetic controls. Linux stays on Vulkan and Windows stays on DX12.
 - The C++ baseline (`baseline/`) moved out of the repository to a local-only copy.
   Kept: the pinned vkd3d source build (`support/shader-compiler`, SPIRV-Headers submodule at its designed path),
   `tools/ngx-nr`, `THIRD_PARTY.md` (pruned to code still built). New `NOTICE.md` holds the full

@@ -184,7 +184,7 @@ pub fn contract_for(f: RingFormat) -> CallerContract {
 pub fn target(l: &wgpu::Limits) -> TargetContract {
     TargetContract {
         revision: "d2r-iridia50-target-v1".into(),
-        backend: if cfg!(windows) { "dx12" } else { "vulkan" }.into(),
+        backend: if cfg!(windows) { "dx12" } else if cfg!(target_vendor = "apple") { "metal" } else { "vulkan" }.into(),
         max_bind_groups: l.max_bind_groups,
         max_bindings_per_bind_group: l.max_bindings_per_bind_group,
         max_uniform_buffer_binding_size: l.max_uniform_buffer_binding_size as u64,
@@ -265,8 +265,10 @@ fn shader_source(p: &PreparedShader) -> Result<wgpu::ShaderSource<'_>> {
 /// original program; the others are kept for the diagnostic runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Compiler {
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_vendor = "apple")))]
     VulkanNagaIr,
+    #[cfg(target_vendor = "apple")]
+    MetalNagaIr,
     /// wgpu `Dx12Compiler::Auto` (resolved to FXC on the qualification machine).
     Auto,
     /// SDK DXC with optimisation (fast-math reassociation; not equal).
@@ -281,8 +283,10 @@ pub enum Compiler {
 impl Compiler {
     pub fn parse(variant: &str) -> Result<Self> {
         match variant {
-            #[cfg(not(windows))]
+            #[cfg(all(not(windows), not(target_vendor = "apple")))]
             "vulkan-naga-ir" => Ok(Self::VulkanNagaIr),
+            #[cfg(target_vendor = "apple")]
+            "metal-naga-ir" => Ok(Self::MetalNagaIr),
             "default" => Ok(Self::Auto),
             "sdk-dxc" => Ok(Self::SdkDxc),
             "sdk-dxc-od" => Ok(Self::SdkDxcUnoptimized),
@@ -292,8 +296,10 @@ impl Compiler {
     }
     pub fn variant(self) -> &'static str {
         match self {
-            #[cfg(not(windows))]
+            #[cfg(all(not(windows), not(target_vendor = "apple")))]
             Self::VulkanNagaIr => "vulkan-naga-ir",
+            #[cfg(target_vendor = "apple")]
+            Self::MetalNagaIr => "metal-naga-ir",
             Self::Auto => "default",
             Self::SdkDxc => "sdk-dxc",
             Self::SdkDxcUnoptimized => "sdk-dxc-od",
@@ -302,11 +308,15 @@ impl Compiler {
     }
     #[cfg(not(windows))]
     pub fn instance_descriptor(self) -> Result<wgpu::InstanceDescriptor> {
-        if self != Self::VulkanNagaIr {
-            return Err("DX12 terrain compute requires Windows".into());
+        #[cfg(target_vendor = "apple")]
+        let (expected, backends, wrong) = (Self::MetalNagaIr, wgpu::Backends::METAL, "DX12 terrain compute requires Windows");
+        #[cfg(not(target_vendor = "apple"))]
+        let (expected, backends, wrong) = (Self::VulkanNagaIr, wgpu::Backends::VULKAN, "DX12 terrain compute requires Windows");
+        if self != expected {
+            return Err(wrong.into());
         }
         Ok(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::VULKAN,
+            backends,
             flags: self.instance_flags(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         })
@@ -698,7 +708,7 @@ impl TerrainCacheGpu {
         let adapter = crate::block(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             ..Default::default()
-        })).map_err(|e| format!("Vulkan terrain adapter: {e}"))?;
+        })).map_err(|e| format!("{} terrain adapter: {e}", if cfg!(target_vendor = "apple") { "Metal" } else { "Vulkan" }))?;
         #[cfg(windows)]
         let adapter = crate::block(instance.enumerate_adapters(wgpu::Backends::DX12))
             .into_iter()
@@ -1987,7 +1997,13 @@ impl GpuTerrainCompute {
     /// Submit the lifted terrain module to Vulkan for the requested ring format.
     #[cfg(not(windows))]
     pub fn with_format(repo: &Path, devices: usize, format: RingFormat) -> Result<Self> {
-        Self::with_compiler(repo, devices, format, Compiler::VulkanNagaIr)
+        {
+            #[cfg(target_vendor = "apple")]
+            let compiler = Compiler::MetalNagaIr;
+            #[cfg(not(target_vendor = "apple"))]
+            let compiler = Compiler::VulkanNagaIr;
+            Self::with_compiler(repo, devices, format, compiler)
+        }
     }
 
     /// Producer whose ring outputs have format `format` ([`RING_FORMAT`] for the viewer;
