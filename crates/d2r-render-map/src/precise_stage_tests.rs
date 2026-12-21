@@ -261,24 +261,27 @@ fn dx12_registers_follow_wgpu_hal_layout_order() {
 fn route_selection_is_explicit_per_backend() {
     use PreciseMode::{NagaIr, Passthrough};
     assert_eq!(select_route(wgpu::Backend::Vulkan, Passthrough), Ok(PreciseRoute::VulkanSpirv));
+    match select_route(wgpu::Backend::Metal, Passthrough) {
+        Err(PreciseError::Unresolved(m)) => assert_eq!(m, METAL_PASSTHROUGH_UNRESOLVED),
+        other => panic!("Metal passthrough must stay unresolved: {other:?}"),
+    }
     for mode in [NagaIr, Passthrough] {
-        match select_route(wgpu::Backend::Metal, mode) {
-            Err(PreciseError::Unresolved(m)) => assert_eq!(m, METAL_UNRESOLVED),
-            other => panic!("Metal must be unresolved: {other:?}"),
-        }
         assert!(matches!(select_route(wgpu::Backend::Gl, mode), Err(PreciseError::Refused(_))));
         assert!(matches!(select_route(wgpu::Backend::BrowserWebGpu, mode), Err(PreciseError::Refused(_))));
         assert!(matches!(select_route(wgpu::Backend::Noop, mode), Err(PreciseError::Refused(_))));
     }
     if cfg!(feature = "iridia-adapter") {
         assert_eq!(select_route(wgpu::Backend::Dx12, Passthrough), Ok(PreciseRoute::Dx12Dxil));
-        // 919: the runtime route is naga IR on both backends; it never selects passthrough.
+        // 919: the runtime route is naga IR; it never selects passthrough. Metal uses the same
+        // naga-IR route and lowers arithmetic controls when the MSL module is created.
         assert_eq!(select_route(wgpu::Backend::Vulkan, NagaIr), Ok(PreciseRoute::NagaIr));
         assert_eq!(select_route(wgpu::Backend::Dx12, NagaIr), Ok(PreciseRoute::NagaIr));
+        assert_eq!(select_route(wgpu::Backend::Metal, NagaIr), Ok(PreciseRoute::NagaIr));
     } else {
         assert!(matches!(select_route(wgpu::Backend::Dx12, Passthrough), Err(PreciseError::Unresolved(_))));
         assert!(matches!(select_route(wgpu::Backend::Vulkan, NagaIr), Err(PreciseError::Unresolved(_))));
         assert!(matches!(select_route(wgpu::Backend::Dx12, NagaIr), Err(PreciseError::Unresolved(_))));
+        assert!(matches!(select_route(wgpu::Backend::Metal, NagaIr), Err(PreciseError::Unresolved(_))));
     }
     assert_eq!(PreciseMode::parse("naga-ir"), Ok(NagaIr));
     assert_eq!(PreciseMode::parse("passthrough"), Ok(Passthrough));

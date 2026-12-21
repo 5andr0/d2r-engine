@@ -30,7 +30,7 @@ pub struct WorldOpenOptions {
     pub root: PathBuf,
     /// Render extent in pixels (fixed for the process; run-time resize is UNRESOLVED).
     pub extent: [u32; 2],
-    /// "dx12" (pinned SDK DXC precise owner) or "vulkan".
+    /// "dx12" (pinned SDK DXC precise owner), "vulkan", or "metal".
     pub backend: String,
     /// Map seed and level as the server reports them (map parity with the server's level: HYPOTHESIS).
     pub seed: u32,
@@ -89,8 +89,8 @@ impl WorldOpenOptions {
         if self.extent[0] == 0 || self.extent[1] == 0 {
             return Err(format!("world: empty extent {:?}", self.extent));
         }
-        if !matches!(self.backend.as_str(), "dx12" | "vulkan") {
-            return Err(format!("world: backend {:?} (dx12 | vulkan)", self.backend));
+        if !matches!(self.backend.as_str(), "dx12" | "vulkan" | "metal") {
+            return Err(format!("world: backend {:?} (dx12 | vulkan | metal)", self.backend));
         }
         if d2r_map::generation::seed_world::difficulty_ref(&self.difficulty).is_none() {
             return Err(format!("world: difficulty {:?} (normal | nightmare | hell)", self.difficulty));
@@ -1435,6 +1435,7 @@ mod tests {
     fn open_check_refuses_what_no_world_opens() {
         assert_eq!(fixture().check(), Ok(()));
         assert_eq!(WorldOpenOptions { difficulty: "2".into(), backend: "vulkan".into(), ..fixture() }.check(), Ok(()));
+        assert_eq!(WorldOpenOptions { difficulty: "2".into(), backend: "metal".into(), ..fixture() }.check(), Ok(()));
         assert!(WorldOpenOptions { extent: [0, 1080], ..fixture() }.check().is_err());
         assert!(WorldOpenOptions { backend: "gl".into(), ..fixture() }.check().is_err());
         assert!(WorldOpenOptions { difficulty: "torment".into(), ..fixture() }.check().is_err());

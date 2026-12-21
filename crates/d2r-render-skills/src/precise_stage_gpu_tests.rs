@@ -428,6 +428,7 @@ fn variant(words: &[u32], drop_fc2: bool, drop_default: bool, drop_modes: bool) 
     out
 }
 
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
 fn gpu_vulkan_carrier_separators() {
@@ -546,6 +547,7 @@ fn gpu_dx12_foliage_vs() {
 
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
+#[cfg(not(target_vendor = "apple"))]
 fn gpu_vulkan_foliage_vs() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
@@ -570,6 +572,7 @@ fn gpu_vulkan_foliage_vs() {
 /// mechanics and the payload words. A: imported module with controls removed as naga IR + WGSL
 /// capture (fully reflected); B: the same module written by `plan_companion` (passthrough) + the
 /// companion capture; C: the payload words + companion. Controls-removed modules are diagnostic.
+#[cfg(not(target_vendor = "apple"))]
 #[test]
 #[ignore = "requires D2R_PRECISE_VS under D2R_MAP_FIXTURE_ROOT, D2R_PRECISE_FIXTURE and D2R_PRECISE_OUT"]
 fn gpu_vulkan_route_separators() {
@@ -1580,6 +1583,7 @@ fn run_backend_routes(pt: PreciseOwner, nir: PreciseOwner, tag: &str) -> Value {
         "adapter": format!("{:?}", nir.adapter_info()), "modes": [pt.mode(), nir.mode()],
         "naga_ir_device_features": format!("{:?}", nir.device().features()),
         "naga_ir_passthrough_feature": nir.device().features().contains(wgpu::Features::PASSTHROUGH_SHADERS)});
+    #[cfg(not(target_vendor = "apple"))]
     if let PreciseOwner::Vulkan(o) = &nir {
         report["naga_ir_enabled_extensions"] = json!(o.enabled_extensions);
     }
@@ -1601,7 +1605,16 @@ fn run_backend_routes(pt: PreciseOwner, nir: PreciseOwner, tag: &str) -> Value {
         std::fs::write(out.join(format!("GPU-{tag}.partial.private.json")), serde_json::to_string_pretty(&rows).unwrap()).unwrap();
     }
     for case in &raw {
-        if matches!(pt, PreciseOwner::Vulkan(_)) {
+        if {
+            #[cfg(not(target_vendor = "apple"))]
+            {
+                matches!(pt, PreciseOwner::Vulkan(_))
+            }
+            #[cfg(target_vendor = "apple")]
+            {
+                false
+            }
+        } {
             let row = run_raw(&pt, &nir, case);
             println!("{}", serde_json::to_string(&row).unwrap());
             rows.push(row);
@@ -1638,6 +1651,7 @@ fn run_backend_routes(pt: PreciseOwner, nir: PreciseOwner, tag: &str) -> Value {
     report
 }
 
+#[cfg(not(target_vendor = "apple"))]
 fn vulkan_owners() -> (PreciseOwner, PreciseOwner) {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::VULKAN;
@@ -1749,7 +1763,7 @@ fn gpu_routes() {
     std::fs::write(out.join("GPU-standard668-cross.private.json"), serde_json::to_string_pretty(&json!({"visibility": "private", "publish": false, "draft": true, "standard668_vs_naga_ir_dx12_vs_vulkan": cross})).unwrap()).unwrap();
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_vendor = "apple")))]
 #[test]
 #[ignore = "requires D2R precise shader fixtures and Vulkan"]
 fn gpu_routes() {

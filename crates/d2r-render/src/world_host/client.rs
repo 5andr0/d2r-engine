@@ -771,7 +771,7 @@ impl WorldScene {
                         return Err(super::scene_workers::failed(e, abandon(early, pending)));
                     }
                 };
-                if d.info.device_type != wgpu::DeviceType::DiscreteGpu {
+                if !crate::world_device::world_gpu_accepted(d.info.device_type) {
                     return Err(super::scene_workers::failed(format!("world: discrete GPU required, got {:?}", d.info.name), abandon(early, pending)));
                 }
                 let dev = Device { instance: d.instance, device: d.device, queue: d.queue, info: d.info, owner: d.owner };

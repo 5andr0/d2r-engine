@@ -18,7 +18,10 @@
 //!   `precise` written with a replica of wgpu-hal's register assignment, compiled by the pinned
 //!   SDK DXC and passed as signed DXIL (`iridia-adapter` builds only). Passthrough modules have no
 //!   reflection, so every stage of such a pipeline is passthrough.
-//! - Metal: unresolved; refused.
+//! - Metal: [`PreciseMode::NagaIr`] uses the same imported module. naga's MSL writer cannot
+//!   represent arithmetic controls, so [`crate::shader_checks::module`] lowers them and marks
+//!   the vertex position invariant (`[[position, invariant]]`) before wgpu compiles the MSL.
+//!   Passthrough stays refused: Metal has no SPIR-V or DXIL precise carrier.
 //!
 //! WGSL cannot represent arithmetic controls, so this module never writes, accepts or falls back
 //! to WGSL for a precise stage. The pipeline layout comes from the compiler receipt's bindings
@@ -1014,7 +1017,7 @@ impl PreciseMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum PreciseRoute {
-    /// The imported naga module with its controls through `ShaderSource::Naga` (Vulkan or DX12).
+    /// The imported naga module with its controls through `ShaderSource::Naga` (Vulkan, DX12, or Metal).
     NagaIr,
     /// The precise SPIR-V words (R2 carrier) through Vulkan passthrough (evidence route).
     VulkanSpirv,
@@ -1022,13 +1025,13 @@ pub enum PreciseRoute {
     /// (evidence route).
     Dx12Dxil,
 }
-pub const METAL_UNRESOLVED: &str = "Metal precise consumer unresolved: naga's MSL writer refuses arithmetic controls and no precise MSL/metallib carrier is qualified or adopted";
+pub const METAL_PASSTHROUGH_UNRESOLVED: &str = "Metal precise passthrough unresolved: Metal has no SPIR-V or DXIL carrier; use the naga-IR route";
 
 /// Selects a CPU planning route. Before requesting a Vulkan instance, check
 /// [`VulkanPreciseOwner::require_support`] for the native backend in this build.
 pub fn select_route(backend: wgpu::Backend, mode: PreciseMode) -> Result<PreciseRoute> {
     match (backend, mode) {
-        (wgpu::Backend::Vulkan | wgpu::Backend::Dx12, PreciseMode::NagaIr) => {
+        (wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal, PreciseMode::NagaIr) => {
             if cfg!(feature = "iridia-adapter") {
                 Ok(PreciseRoute::NagaIr)
             } else {
@@ -1047,7 +1050,7 @@ pub fn select_route(backend: wgpu::Backend, mode: PreciseMode) -> Result<Precise
                 ))
             }
         }
-        (wgpu::Backend::Metal, _) => Err(PreciseError::Unresolved(METAL_UNRESOLVED.into())),
+        (wgpu::Backend::Metal, PreciseMode::Passthrough) => Err(PreciseError::Unresolved(METAL_PASSTHROUGH_UNRESOLVED.into())),
         (other, _) => Err(PreciseError::Refused(format!("{other:?} has no precise-stage consumer; WGSL/GLSL would drop arithmetic controls"))),
     }
 }
@@ -1332,6 +1335,7 @@ impl PreciseStageModule {
         let plan = match (route, owner) {
             #[cfg(feature = "iridia-adapter")]
             (PreciseRoute::NagaIr, _) => plan_naga(payload, layout)?,
+            #[cfg(any(windows, all(unix, not(target_vendor = "apple"))))]
             (PreciseRoute::VulkanSpirv, PreciseOwner::Vulkan(_)) => plan_vulkan(payload, layout)?,
             #[cfg(all(feature = "iridia-adapter", windows))]
             (PreciseRoute::Dx12Dxil, PreciseOwner::Dx12(o)) => dx12::plan(o, payload, layout, fragment)?,
@@ -1401,6 +1405,8 @@ pub enum PreciseOwner {
     Vulkan(VulkanPreciseOwner),
     #[cfg(all(feature = "iridia-adapter", windows))]
     Dx12(dx12::Dx12PreciseOwner),
+    #[cfg(target_vendor = "apple")]
+    Metal(MetalPreciseOwner),
 }
 impl PreciseOwner {
     pub fn backend(&self) -> wgpu::Backend {
@@ -1409,6 +1415,8 @@ impl PreciseOwner {
             PreciseOwner::Vulkan(_) => wgpu::Backend::Vulkan,
             #[cfg(all(feature = "iridia-adapter", windows))]
             PreciseOwner::Dx12(_) => wgpu::Backend::Dx12,
+            #[cfg(target_vendor = "apple")]
+            PreciseOwner::Metal(_) => wgpu::Backend::Metal,
         }
     }
     pub fn device(&self) -> &wgpu::Device {
@@ -1417,6 +1425,8 @@ impl PreciseOwner {
             PreciseOwner::Vulkan(o) => &o.device,
             #[cfg(all(feature = "iridia-adapter", windows))]
             PreciseOwner::Dx12(o) => &o.device,
+            #[cfg(target_vendor = "apple")]
+            PreciseOwner::Metal(o) => &o.device,
         }
     }
     pub fn queue(&self) -> &wgpu::Queue {
@@ -1425,6 +1435,8 @@ impl PreciseOwner {
             PreciseOwner::Vulkan(o) => &o.queue,
             #[cfg(all(feature = "iridia-adapter", windows))]
             PreciseOwner::Dx12(o) => &o.queue,
+            #[cfg(target_vendor = "apple")]
+            PreciseOwner::Metal(o) => &o.queue,
         }
     }
     /// The caches of objects made for this owner's device.
@@ -1434,6 +1446,8 @@ impl PreciseOwner {
             PreciseOwner::Vulkan(o) => &o.caches,
             #[cfg(all(feature = "iridia-adapter", windows))]
             PreciseOwner::Dx12(o) => &o.caches,
+            #[cfg(target_vendor = "apple")]
+            PreciseOwner::Metal(o) => &o.caches,
         }
     }
     pub fn adapter_info(&self) -> &wgpu::AdapterInfo {
@@ -1442,6 +1456,8 @@ impl PreciseOwner {
             PreciseOwner::Vulkan(o) => &o.info,
             #[cfg(all(feature = "iridia-adapter", windows))]
             PreciseOwner::Dx12(o) => &o.info,
+            #[cfg(target_vendor = "apple")]
+            PreciseOwner::Metal(o) => &o.info,
         }
     }
     /// The route mode the owner was opened with.
@@ -1451,6 +1467,8 @@ impl PreciseOwner {
             PreciseOwner::Vulkan(o) => o.mode,
             #[cfg(all(feature = "iridia-adapter", windows))]
             PreciseOwner::Dx12(o) => o.mode,
+            #[cfg(target_vendor = "apple")]
+            PreciseOwner::Metal(o) => o.mode,
         }
     }
     pub fn create_module(&self, plan: PreciseModulePlan) -> Result<PreciseStageModule> {
@@ -2260,5 +2278,53 @@ mod device_caches_tests {
         drop(first);
         assert!(held.upgrade().is_none(), "a released owner takes its caches with it");
         assert!(second.get::<Lookups>().0.lock().unwrap().is_empty());
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Apple Metal owner: wgpu Metal device. The naga-IR route lowers arithmetic controls for MSL
+// in `shader_checks::module`; passthrough stays refused because Metal has no precise carrier.
+// ---------------------------------------------------------------------------------------------
+
+#[cfg(target_vendor = "apple")]
+#[derive(Clone)]
+pub struct MetalPreciseOwner {
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+    pub info: wgpu::AdapterInfo,
+    pub mode: PreciseMode,
+    pub caches: DeviceCaches,
+}
+
+#[cfg(target_vendor = "apple")]
+impl MetalPreciseOwner {
+    pub fn open(adapter: &wgpu::Adapter, desc: wgpu::DeviceDescriptor<'_>, mode: PreciseMode) -> Result<Self> {
+        let info = adapter.get_info();
+        if info.backend != wgpu::Backend::Metal {
+            return Err(PreciseError::Refused("Metal precise owner needs a Metal adapter".into()));
+        }
+        if desc.required_features.contains(wgpu::Features::PASSTHROUGH_SHADERS) {
+            return Err(PreciseError::Refused("the Metal owner never requests PASSTHROUGH_SHADERS".into()));
+        }
+        let (device, queue) = crate::block_on(adapter.request_device(&desc)).map_err(|e| PreciseError::Device(e.to_string()))?;
+        Ok(Self { device, queue, info, mode, caches: Default::default() })
+    }
+}
+
+/// Host hooks still name a Vulkan owner. On Apple the Vulkan precise path is unavailable.
+#[cfg(target_vendor = "apple")]
+#[derive(Clone)]
+pub struct VulkanPreciseOwner;
+
+#[cfg(target_vendor = "apple")]
+impl VulkanPreciseOwner {
+    pub(super) fn unsupported() -> PreciseError {
+        PreciseError::Unresolved("Vulkan support is disabled in this Apple build. Use the Metal world backend.".into())
+    }
+    pub fn require_support() -> Result<()> {
+        Err(Self::unsupported())
+    }
+    pub fn open(_adapter: &wgpu::Adapter, _desc: wgpu::DeviceDescriptor<'_>, _mode: PreciseMode) -> Result<Self> {
+        Err(Self::unsupported())
     }
 }

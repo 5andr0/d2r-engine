@@ -107,6 +107,7 @@ impl SpotShadows {
         let backend = match owner.backend() {
             wgpu::Backend::Dx12 => "dx12",
             wgpu::Backend::Vulkan => "vulkan",
+            wgpu::Backend::Metal => "metal",
             b => return Err(format!("no original spot caster program for {b:?}")),
         };
         let depth = sh::depth_policy();
