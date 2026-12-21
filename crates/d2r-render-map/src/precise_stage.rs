@@ -18,7 +18,10 @@
 //!   `precise` written with a replica of wgpu-hal's register assignment, compiled by the pinned
 //!   SDK DXC and passed as signed DXIL (`iridia-adapter` builds only). Passthrough modules have no
 //!   reflection, so every stage of such a pipeline is passthrough.
-//! - Metal: unresolved; refused.
+//! - Metal: [`PreciseMode::NagaIr`] uses the same imported module. naga's MSL writer cannot
+//!   represent arithmetic controls, so [`crate::shader_checks::module`] lowers them and marks
+//!   the vertex position invariant (`[[position, invariant]]`) before wgpu compiles the MSL.
+//!   Passthrough stays refused: Metal has no SPIR-V or DXIL precise carrier.
 //!
 //! WGSL cannot represent arithmetic controls, so this module never writes, accepts or falls back
 //! to WGSL for a precise stage. The pipeline layout comes from the compiler receipt's bindings
@@ -1014,7 +1017,7 @@ impl PreciseMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum PreciseRoute {
-    /// The imported naga module with its controls through `ShaderSource::Naga` (Vulkan or DX12).
+    /// The imported naga module with its controls through `ShaderSource::Naga` (Vulkan, DX12, or Metal).
     NagaIr,
     /// The precise SPIR-V words (R2 carrier) through Vulkan passthrough (evidence route).
     VulkanSpirv,
@@ -1022,13 +1025,13 @@ pub enum PreciseRoute {
     /// (evidence route).
     Dx12Dxil,
 }
-pub const METAL_UNRESOLVED: &str = "Metal precise consumer unresolved: naga's MSL writer refuses arithmetic controls and no precise MSL/metallib carrier is qualified or adopted";
+pub const METAL_PASSTHROUGH_UNRESOLVED: &str = "Metal precise passthrough unresolved: Metal has no SPIR-V or DXIL carrier; use the naga-IR route";
 
 /// Selects a CPU planning route. Before requesting a Vulkan instance, check
 /// [`VulkanPreciseOwner::require_support`] for the native backend in this build.
 pub fn select_route(backend: wgpu::Backend, mode: PreciseMode) -> Result<PreciseRoute> {
     match (backend, mode) {
-        (wgpu::Backend::Vulkan | wgpu::Backend::Dx12, PreciseMode::NagaIr) => {
+        (wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal, PreciseMode::NagaIr) => {
             if cfg!(feature = "iridia-adapter") {
                 Ok(PreciseRoute::NagaIr)
             } else {
@@ -1047,7 +1050,7 @@ pub fn select_route(backend: wgpu::Backend, mode: PreciseMode) -> Result<Precise
                 ))
             }
         }
-        (wgpu::Backend::Metal, _) => Err(PreciseError::Unresolved(METAL_UNRESOLVED.into())),
+        (wgpu::Backend::Metal, PreciseMode::Passthrough) => Err(PreciseError::Unresolved(METAL_PASSTHROUGH_UNRESOLVED.into())),
         (other, _) => Err(PreciseError::Refused(format!("{other:?} has no precise-stage consumer; WGSL/GLSL would drop arithmetic controls"))),
     }
 }
@@ -2279,8 +2282,8 @@ mod device_caches_tests {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Apple Metal owner: wgpu Metal device. Precise MSL remains unresolved (naga refuses arithmetic
-// controls), so this owner opens the device and refuses precise modules through `select_route`.
+// Apple Metal owner: wgpu Metal device. The naga-IR route lowers arithmetic controls for MSL
+// in `shader_checks::module`; passthrough stays refused because Metal has no precise carrier.
 // ---------------------------------------------------------------------------------------------
 
 #[cfg(target_vendor = "apple")]

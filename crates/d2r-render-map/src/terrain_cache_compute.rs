@@ -1885,7 +1885,7 @@ fn shader_module(d: &wgpu::Device, p: Option<&PreparedShader>, pass: Option<Pass
         let source = wgpu::ShaderSource::Naga(Cow::Owned(p.payload().module().map_err(|e| format!("terrain Naga IR: {e:?}"))?));
         #[cfg(windows)]
         let source = shader_source(p)?;
-        return Ok((d.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
+        return Ok((crate::shader_checks::module(d, wgpu::ShaderModuleDescriptor { label: Some(label), source }), entry.to_owned(), Value::Null));
     }
     let c = pass.ok_or("passthrough route without its DXIL")?;
     if let Some(module) = owner {
