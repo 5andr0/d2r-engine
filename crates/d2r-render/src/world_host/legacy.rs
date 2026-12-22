@@ -8,6 +8,8 @@
 //! between 3D HD and classic 2D happens instantaneously without dropping the warm 3D
 //! `WorldScene`.
 
+mod action;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -44,7 +46,11 @@ use d2r_legacy::tints::{
 use d2r_map::generation::outdoor_official::out_room_dt1_mask;
 use d2r_map::placement::MapPlan;
 
+pub use action::LegacyAction;
+
+use crate::attack::ModeTables;
 use crate::equip::colour::{ColourItem, ColourTables};
+use crate::world_frame::CastRates;
 
 /// Classic hero animation mode mapped from client locomotion / cast / life state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -53,7 +59,16 @@ pub enum LegacyHeroMode {
     Neutral,
     Walk,
     Run,
+    /// A1.
     Attack,
+    /// A2.
+    Attack2,
+    Throw,
+    Kick,
+    Special1,
+    Special2,
+    Special3,
+    Special4,
     Cast,
     Death,
     Dead,
@@ -67,6 +82,13 @@ impl LegacyHeroMode {
             Self::Walk => "wl",
             Self::Run => "rn",
             Self::Attack => "a1",
+            Self::Attack2 => "a2",
+            Self::Throw => "th",
+            Self::Kick => "kk",
+            Self::Special1 => "s1",
+            Self::Special2 => "s2",
+            Self::Special3 => "s3",
+            Self::Special4 => "s4",
             Self::Cast => "sc",
             Self::Death => "dt",
             Self::Dead => "dd",
@@ -126,6 +148,8 @@ pub struct LegacyHeroInput {
     pub anim_rate_pct: u32,
     /// Elapsed animation time in seconds for the current mode.
     pub anim_time_s: f32,
+    /// The COF frame of a running [`LegacyAction`] ([`LegacyAction::sample`]); None: `mode` plays by time.
+    pub action_frame: Option<u16>,
 }
 
 /// Live monster, hireling, summon, boss, or town NPC state supplied per frame.
@@ -208,6 +232,8 @@ pub struct LegacyOtherPlayerInput {
     /// Animation speed modifier percent (`100` = base classic `AnimData.d2` rate).
     pub anim_rate_pct: u32,
     pub anim_time_s: f32,
+    /// The COF frame of a running [`LegacyAction`] ([`LegacyAction::sample`]); None: `mode` plays by time.
+    pub action_frame: Option<u16>,
 }
 
 /// Server-revealed classic 2D missile or spell projectile supplied per frame.
@@ -667,6 +693,9 @@ pub struct LegacyWorldView {
     missile_sim: LegacyMissileSim,
     missile_sprites: LegacyMissileSpriteCache,
     active_cast_overlays: Vec<ActiveCastOverlay>,
+    /// The skills.txt modes and AnimData rates of player actions. The HD host shares its copy only once it draws a
+    /// frame, which it never does when the client starts in Legacy mode, so this view reads its own.
+    mode_tables: Option<Arc<ModeTables>>,
     last_sim_time_s: Option<f32>,
     warlock_notice_logged: bool,
     dt1_libraries: HashMap<(u32, u32), Arc<Dt1Library>>,
@@ -706,6 +735,14 @@ impl LegacyWorldView {
         let missile_table = LegacyMissileTable::from_game_files(gf).unwrap_or_default();
         let skill_cast_table = LegacySkillCastTable::from_game_files(gf).unwrap_or_default();
         let missile_sprites = LegacyMissileSpriteCache::with_asset_cache(Arc::clone(&cache));
+        let mode_tables = crate::attack::shared_mode_tables().or_else(|| {
+            ModeTables::read(|path| {
+                gf_src.read(path).map(|b| b.bytes().to_vec()).map_err(|e| format!("{path}: {e}"))
+            })
+            .map(Arc::new)
+            .inspect_err(|e| eprintln!("d2r-legacy: no player action tables ({e}); player actions are not posed"))
+            .ok()
+        });
 
         let config = LegacyRenderConfig::from_options(options);
         let clamped = options.clone().clamped();
@@ -726,6 +763,7 @@ impl LegacyWorldView {
             missile_sim: LegacyMissileSim::default(),
             missile_sprites,
             active_cast_overlays: Vec::new(),
+            mode_tables,
             last_sim_time_s: None,
             warlock_notice_logged: false,
             dt1_libraries: HashMap::new(),
@@ -1126,17 +1164,13 @@ impl LegacyWorldView {
         weapon_class: &str,
         equipment: &[(Component, String)],
     ) -> Option<CachedComposite> {
-        // Fallback chain of (mode, weapon_class) pairs so missing animation variants still render cleanly.
-        let candidates: [(&str, &str); 6] = [
-            (mode, weapon_class),
-            (mode, "hth"),
-            ("nu", weapon_class),
-            ("nu", "hth"),
-            ("tn", weapon_class),
-            ("tn", "hth"),
-        ];
+        // Fallback chain of (mode, weapon class) pairs so missing animation variants still render cleanly. A hero action
+        // without a COF draws another action before the standing pose.
+        let hero_action = category == "chars"
+            && matches!(mode, "a1" | "a2" | "th" | "kk" | "s1" | "s2" | "s3" | "s4" | "sc");
+        let modes: &[&str] = if hero_action { &[mode, "a1", "sc", "nu", "tn"] } else { &[mode, "nu", "tn"] };
         let mut resolved = None;
-        for &(md, wc) in &candidates {
+        for (md, wc) in modes.iter().flat_map(|&md| [(md, weapon_class), (md, "hth")]) {
             let cof_path = format!("data/global/{category}/{token}/cof/{token}{md}{wc}.cof");
             if self.cache.is_known_missing(&cof_path) {
                 continue;
@@ -1419,6 +1453,32 @@ impl LegacyWorldView {
         push_overlay_draw_calls(calls, subtile, overlays, lights);
     }
 
+    /// The action pose of `skill` for a player of `class` wearing `equipped`, at the unit's cast and attack `rates`
+    /// (module [`action`]). None: the skill has no action pose, or the tables are missing.
+    pub fn player_action(
+        &self,
+        class: u8,
+        equipped: &[EquippedItem],
+        skill: u32,
+        rates: CastRates,
+    ) -> Option<LegacyAction> {
+        let hero_class =
+            ClassicHeroClass::from_class_id(class).unwrap_or(ClassicHeroClass::Necromancer);
+        let token = hero_class.token();
+        let family = if equipped.is_empty() {
+            hero_default_weapon(class).0.to_owned()
+        } else {
+            self.equip_resolver
+                .resolve_hero_plan(hero_class, equipped, &self.color_table, None, None)
+                .weapon_class
+                .to_ascii_lowercase()
+        };
+        LegacyAction::resolve(self.mode_tables.as_ref()?, token, &family, skill, rates, &|mode, wc| {
+            self.gamefiles
+                .contains(&format!("data/global/chars/{token}/cof/{token}{mode}{wc}.cof"))
+        })
+    }
+
     /// Resolves a classic playable hero or peer (`chars/<token>`) plan with live equipment,
     /// item tints, state tints, and Warlock fallback handling.
     fn resolve_player_plan(
@@ -1589,7 +1649,7 @@ impl LegacyWorldView {
                     (c.mode(), Some(c.frame()))
                 }
                 LegacyHeroMode::Dead => (plan.corpse_mode(), Some(0)),
-                other => (other.code(), None),
+                other => (other.code(), hero.action_frame.map(usize::from)),
             };
             if let Some((comp, loaded_md, loaded_wc)) = self.build_actor_from_plan(&plan, mode_code)
             {
@@ -1666,7 +1726,7 @@ impl LegacyWorldView {
                     (c.mode(), Some(c.frame()))
                 }
                 LegacyHeroMode::Dead => (plan.corpse_mode(), Some(0)),
-                other => (other.code(), None),
+                other => (other.code(), peer.action_frame.map(usize::from)),
             };
             if let Some((comp, loaded_md, loaded_wc)) = self.build_actor_from_plan(&plan, mode_code)
             {
@@ -2682,6 +2742,62 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].world_x, out[0].world_y), (140.0, 140.0));
         assert_eq!((out[1].world_x, out[1].world_y), (180.0, 180.0));
+    }
+
+    fn gear(codes: &[(EquipSlot, &str)]) -> Vec<EquippedItem> {
+        codes.iter().map(|&(slot, code)| EquippedItem::new(slot, code)).collect()
+    }
+
+    /// Every skill with an action mode, on every classic class and weapon class: the skills.txt mode where the class has its
+    /// COF, a length equal to the shared (HD) timing, and frames inside the drawn COF.
+    #[test]
+    #[ignore = "requires installed D2R game files"]
+    fn casc_skills_play_their_mode_at_the_shared_timing() {
+        use EquipSlot::{LeftArm as L, RightArm as R};
+        let _ = gamefiles::require();
+        let view = LegacyWorldView::open(&LegacyVideoOptions::default()).expect("open LegacyWorldView");
+        let tables = view.mode_tables.clone().expect("a view opened without the HD host has its own tables");
+        let weapons: &[&[(EquipSlot, &str)]] = &[
+            &[], &[(R, "ssd")], &[(R, "jav")], &[(R, "spr")], &[(R, "gsd")], &[(R, "sst")], &[(R, "lbw")], &[(R, "lxb")],
+            &[(R, "ssd"), (L, "ssd")], &[(R, "tax"), (L, "tax")], &[(R, "ktr")], &[(R, "ktr"), (L, "ktr")],
+        ];
+        let rates = CastRates { fcr: 30, attack_rate_pct: 120 };
+        let (mut own, mut substituted, mut timed) = (0, 0, 0);
+        for class in 0..7u8 {
+            let token = hero_class_token(class);
+            for worn in weapons {
+                let worn = gear(worn);
+                let family = if worn.is_empty() {
+                    hero_default_weapon(class).0.to_owned()
+                } else {
+                    let c = ClassicHeroClass::from_class_id(class).unwrap();
+                    view.equip_resolver.resolve_hero_plan(c, &worn, &view.color_table, None, None).weapon_class.to_ascii_lowercase()
+                };
+                for (&skill, anim) in tables.anim.iter().filter(|(_, a)| matches!(a.as_str(), "A1" | "A2" | "TH" | "KK" | "S1" | "S2" | "S3" | "S4" | "SC" | "SQ")) {
+                    let action = view.player_action(class, &worn, skill, rates).unwrap_or_else(|| panic!("{token} {family} {skill}"));
+                    // A sequence of another class may name frames this class lacks; the renderer then holds the last one.
+                    let own_class = matches!((skill, class), (10 | 19, 0) | (41 | 49, 1) | (107, 3) | (133 | 140 | 143, 4) | (230, 5) | (260 | 266, 6));
+                    for &(mode, frame) in action.rows().iter().filter(|_| anim != "SQ" || own_class) {
+                        let path = |wc: &str| format!("data/global/chars/{token}/cof/{token}{}{wc}.cof", mode.code());
+                        let cof = view.cache.load_cof(view.gamefiles, &path(&family))
+                            .or_else(|_| view.cache.load_cof(view.gamefiles, &path("hth"))).unwrap();
+                        assert!(usize::from(frame) < cof.frames_per_direction, "{token} {family} {skill} {mode:?} {frame}");
+                    }
+                    if anim != "SQ" {
+                        if action.mode().code().eq_ignore_ascii_case(anim) { own += 1 } else { substituted += 1 }
+                    }
+                    let same = action.mode().code().eq_ignore_ascii_case(anim);
+                    if let Some(t) = crate::attack::other_timing(&tables, class, skill, &family, rates) {
+                        if same {
+                            assert_eq!((action.duration_s() * 25.).round() as u32, t.cycle_ticks + 1, "{token} {family} {skill} {}", t.source);
+                            timed += 1;
+                        }
+                    }
+                }
+            }
+        }
+        println!("own mode {own}, substituted {substituted}, timed like HD {timed}");
+        assert!(own > 10 * substituted && timed > 0);
     }
 
     #[test]

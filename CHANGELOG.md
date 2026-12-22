@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Legacy 2D: a player action plays the mode its skills.txt `anim` names (A1, A2, TH, KK, S1-S4, SC) or its sequence rows, for the length of the animation at the unit's attack or cast rate.
 - The C++ baseline (`baseline/`) moved out of the repository to a local-only copy.
   Kept: the pinned vkd3d source build (`support/shader-compiler`, SPIRV-Headers submodule at its designed path),
   `tools/ngx-nr`, `THIRD_PARTY.md` (pruned to code still built). New `NOTICE.md` holds the full
