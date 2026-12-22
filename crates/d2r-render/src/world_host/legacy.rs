@@ -16,7 +16,7 @@ use d2r_assets::source::{AssetBytes, AssetSource};
 use d2r_legacy::anim_data::AnimDataTable;
 use d2r_legacy::blit::{LegacyAspectMode, LegacyBlitPass, LegacyEmulation};
 use d2r_legacy::cache::LegacyAssetCache;
-use d2r_legacy::cof::{classic_dir_to_dcc, Component, CompositeActor};
+use d2r_legacy::cof::{classic_dir_to_dcc, Cof, Component, CompositeActor};
 use d2r_legacy::dc6::Dc6;
 use d2r_legacy::dcc::Dcc;
 use d2r_legacy::dt1::{
@@ -32,7 +32,7 @@ use d2r_legacy::overlays::{
 };
 use d2r_legacy::palette::{PalShift, Pl2};
 use d2r_legacy::renderer::{
-    LegacyActor, LegacyActorSprite, LegacyBlendMode, LegacyLight, LegacyMissile,
+    iso_unproject, LegacyActor, LegacyActorSprite, LegacyBlendMode, LegacyLight, LegacyMissile,
     LegacyMissileSprite, LegacyOverlaySprite, LegacyRenderConfig, LegacyRenderer, LegacyTileMap,
     LegacyTileMapFrameParams, LegacyVideoOptions, LegacyViewport,
 };
@@ -41,10 +41,12 @@ use d2r_legacy::tints::{
     LegacyColorTable, MonsterRank, ResolvedActorPlan, StateColorTable, UnitVisualState,
     UnitVisualTint,
 };
+use d2r_map::environment::{GameClock, TimeOfDay};
 use d2r_map::generation::outdoor_official::out_room_dt1_mask;
 use d2r_map::placement::MapPlan;
 
 use crate::equip::colour::{ColourItem, ColourTables};
+use crate::world_host::campfire::{self, EnvObjects};
 
 /// Classic hero animation mode mapped from client locomotion / cast / life state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -267,12 +269,77 @@ struct ClassicLevelInfo {
     ambient_light: u8,
 }
 
-#[derive(Clone, Debug)]
+/// Maps an `objects.txt` mode index (`0..=7`) to its 2-character classic COF/DCC mode code.
+pub fn object_mode_code(mode: u8) -> &'static str {
+    match mode {
+        0 => "nu",
+        1 => "op",
+        2 => "on",
+        3 => "s1",
+        4 => "s2",
+        5 => "s3",
+        6 => "s4",
+        7 => "s5",
+        _ => "nu",
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ClassicObjectMode {
+    frame_delta: Option<u32>,
+    cycle_anim: bool,
+    start: usize,
+    order_flag: u8,
+    lit: Option<f32>,
+}
+
+impl Default for ClassicObjectMode {
+    fn default() -> Self {
+        Self {
+            frame_delta: None,
+            cycle_anim: true,
+            start: 0,
+            order_flag: 0,
+            lit: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct ClassicObjectDef {
     token: String,
     light_diameter: f32,
     light_rgb: [f32; 3],
     additive: bool,
+    draw_under: u8,
+    x_offset: i32,
+    y_offset: i32,
+    modes: [ClassicObjectMode; 8],
+}
+
+impl ClassicObjectDef {
+    fn mode_def(&self, mode: u8) -> ClassicObjectMode {
+        self.modes
+            .get(usize::from(mode))
+            .copied()
+            .unwrap_or_default()
+    }
+
+    fn light_diameter_for_mode(&self, mode: u8) -> f32 {
+        let m = self.mode_def(mode);
+        let any_mode_lit = self.modes.iter().any(|md| md.lit.is_some_and(|v| v > 0.0));
+        if any_mode_lit {
+            m.lit.unwrap_or(0.0)
+        } else {
+            m.lit.filter(|&v| v > 0.0).unwrap_or(self.light_diameter)
+        }
+    }
+
+    fn draw_under_for_mode(&self, mode: u8) -> bool {
+        self.draw_under >= 2
+            || (self.draw_under == 1 && mode >= 2)
+            || self.mode_def(mode).order_flag == 1
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +355,7 @@ struct CompositeGeomKey {
     mode: String,
     weapon_class: String,
     equip_sig: String,
+    exact_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -301,8 +369,12 @@ struct CachedComposite {
 struct PresetAmbientObject {
     subtile: [f32; 2],
     objects_record: i32,
+    env_class: Option<&'static str>,
+    base_mode: u8,
     token: String,
     additive: bool,
+    x_offset: i32,
+    y_offset: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -418,91 +490,11 @@ impl ClassicTables {
             .map(|b| parse_lvlprest_table(&b))
             .unwrap_or_default();
 
-        // Parse objects.txt (compiled record index -> Token + colored light properties).
-        let mut objects = HashMap::new();
-        if let Ok(bytes) = gf.read("data/global/excel/objects.txt") {
-            let text = String::from_utf8_lossy(&bytes);
-            let mut lines = text.lines();
-            if let Some(hdr) = lines.next() {
-                let cols: Vec<&str> = hdr.split('\t').collect();
-                let find = |name: &str| cols.iter().position(|h| h.eq_ignore_ascii_case(name));
-                let class_c = find("Class");
-                let token_c = find("Token");
-                let light_d_c = find("LightDiameter")
-                    .or_else(|| find("Lit0"))
-                    .or_else(|| find("Lit2"));
-                let light_d2_c = find("Lit2");
-                let light_r_c = find("LightR").or_else(|| find("Red"));
-                let light_g_c = find("LightG").or_else(|| find("Green"));
-                let light_b_c = find("LightB").or_else(|| find("Blue"));
-                let trans_c = find("Trans");
-                let mut record_idx = 0i32;
-                for line in lines {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    let row: Vec<&str> = line.split('\t').collect();
-                    if class_c
-                        .and_then(|c| row.get(c))
-                        .is_some_and(|s| s.trim().eq_ignore_ascii_case("Expansion"))
-                    {
-                        continue;
-                    }
-                    let token = token_c
-                        .and_then(|c| row.get(c))
-                        .map(|s| s.trim().to_ascii_lowercase())
-                        .unwrap_or_default();
-                    let d0 = light_d_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let d2 = light_d2_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let light_diameter = d0.max(d2);
-                    let lr = light_r_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let lg = light_g_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let lb = light_b_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<f32>().ok())
-                        .unwrap_or(0.0);
-                    let light_rgb = if lr > 0.0 || lg > 0.0 || lb > 0.0 {
-                        [
-                            (lr / 255.0).clamp(0.0, 1.0),
-                            (lg / 255.0).clamp(0.0, 1.0),
-                            (lb / 255.0).clamp(0.0, 1.0),
-                        ]
-                    } else if matches!(token.as_str(), "fl" | "fc" | "bf" | "br" | "to") {
-                        [1.0, 0.78, 0.45]
-                    } else {
-                        [1.0, 1.0, 1.0]
-                    };
-                    let trans = trans_c
-                        .and_then(|c| row.get(c))
-                        .and_then(|s| s.trim().parse::<u8>().ok())
-                        .unwrap_or(0);
-                    let additive =
-                        trans == 1 || matches!(token.as_str(), "fl" | "fc" | "bf" | "tp" | "pp");
-                    objects.insert(
-                        record_idx,
-                        ClassicObjectDef {
-                            token,
-                            light_diameter,
-                            light_rgb,
-                            additive,
-                        },
-                    );
-                    record_idx += 1;
-                }
-            }
-        }
+        // Parse objects.txt (compiled record index -> Token, per-mode animation/lighting/draw-order).
+        let objects = gf
+            .read("data/global/excel/objects.txt")
+            .map(|b| parse_objects_table(&String::from_utf8_lossy(&b)))
+            .unwrap_or_default();
 
         // Parse weapons.txt, armor.txt, misc.txt (code -> flippyfile) for ground item DC6 sprites.
         let mut item_flippies = HashMap::new();
@@ -549,6 +541,276 @@ impl ClassicTables {
             objects,
             item_flippies,
         }
+    }
+}
+
+fn parse_objects_table(text: &str) -> HashMap<i32, ClassicObjectDef> {
+    let mut objects = HashMap::new();
+    let mut lines = text.lines();
+    let Some(hdr) = lines.next() else {
+        return objects;
+    };
+    let cols: Vec<&str> = hdr.split('\t').collect();
+    let find = |name: &str| cols.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
+    let id_c = find("*ID").or_else(|| find("Id"));
+    let class_c = find("Class");
+    let name_c = find("Name");
+    let token_c = find("Token");
+    let light_d_c = find("LightDiameter");
+    let light_r_c = find("Red").or_else(|| find("LightR"));
+    let light_g_c = find("Green").or_else(|| find("LightG"));
+    let light_b_c = find("Blue").or_else(|| find("LightB"));
+    let trans_c = find("Trans");
+    let draw_under_c = find("DrawUnder");
+    let xoff_c = find("Xoffset");
+    let yoff_c = find("Yoffset");
+
+    let frame_delta_c: [Option<usize>; 8] =
+        std::array::from_fn(|m| find(&format!("FrameDelta{m}")));
+    let cycle_anim_c: [Option<usize>; 8] =
+        std::array::from_fn(|m| find(&format!("CycleAnim{m}")));
+    let start_c: [Option<usize>; 8] = std::array::from_fn(|m| find(&format!("Start{m}")));
+    let order_flag_c: [Option<usize>; 8] =
+        std::array::from_fn(|m| find(&format!("OrderFlag{m}")));
+    let lit_c: [Option<usize>; 8] = std::array::from_fn(|m| find(&format!("Lit{m}")));
+
+    let mut seq_idx = 0i32;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Vec<&str> = line.split('\t').collect();
+        let is_expansion_sep = class_c
+            .and_then(|c| row.get(c))
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("Expansion"))
+            || name_c
+                .and_then(|c| row.get(c))
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("Expansion"));
+        if is_expansion_sep {
+            continue;
+        }
+        let record_idx = id_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(seq_idx);
+
+        let token = token_c
+            .and_then(|c| row.get(c))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let light_diameter = light_d_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let lr = light_r_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let lg = light_g_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let lb = light_b_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .unwrap_or(0.0);
+        let light_rgb = if lr > 0.0 || lg > 0.0 || lb > 0.0 {
+            [
+                (lr / 255.0).clamp(0.0, 1.0),
+                (lg / 255.0).clamp(0.0, 1.0),
+                (lb / 255.0).clamp(0.0, 1.0),
+            ]
+        } else if matches!(
+            token.as_str(),
+            "fl" | "fc" | "bf" | "br" | "to" | "rb" | "t1" | "t2" | "fx" | "fy" | "fz" | "fb" | "jt"
+        ) {
+            [1.0, 0.78, 0.45]
+        } else {
+            [1.0, 1.0, 1.0]
+        };
+        let trans = trans_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(0);
+        let additive = trans == 1 || matches!(token.as_str(), "fl" | "fc" | "bf" | "tp" | "pp");
+        let draw_under = draw_under_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(0);
+        let x_offset = xoff_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+        let y_offset = yoff_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(0);
+
+        let modes = std::array::from_fn(|m| {
+            let frame_delta = frame_delta_c[m]
+                .and_then(|c| row.get(c))
+                .and_then(|s| s.trim().parse::<u32>().ok());
+            let cycle_anim = cycle_anim_c[m]
+                .and_then(|c| row.get(c))
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .map_or(true, |v| v != 0);
+            let start = start_c[m]
+                .and_then(|c| row.get(c))
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            let order_flag = order_flag_c[m]
+                .and_then(|c| row.get(c))
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(0);
+            let lit = lit_c[m]
+                .and_then(|c| row.get(c))
+                .and_then(|s| s.trim().parse::<f32>().ok());
+            ClassicObjectMode {
+                frame_delta,
+                cycle_anim,
+                start,
+                order_flag,
+                lit,
+            }
+        });
+
+        objects.insert(
+            record_idx,
+            ClassicObjectDef {
+                token,
+                light_diameter,
+                light_rgb,
+                additive,
+                draw_under,
+                x_offset,
+                y_offset,
+                modes,
+            },
+        );
+        seq_idx += 1;
+    }
+
+    objects
+}
+
+fn advance_object_frame(
+    mode_def: ClassicObjectMode,
+    anim_time_s: f32,
+    fallback_fps: f32,
+    fpd: usize,
+) -> usize {
+    let fpd = fpd.max(1);
+    let start = mode_def.start.min(fpd - 1);
+    let fps = match mode_def.frame_delta {
+        Some(0) => 0.0,
+        Some(delta) => 25.0 * (delta as f32) / 256.0,
+        None => fallback_fps,
+    };
+    if fps <= 0.0 {
+        return start;
+    }
+    let step = (anim_time_s.max(0.0) * fps) as usize;
+    if mode_def.cycle_anim {
+        (start + step) % fpd
+    } else {
+        (start + step).min(fpd - 1)
+    }
+}
+
+fn apply_pixel_offset(subtile: [f32; 2], x_offset: i32, y_offset: i32) -> (f32, f32) {
+    if x_offset == 0 && y_offset == 0 {
+        return (subtile[0], subtile[1]);
+    }
+    let (dx, dy) = iso_unproject(x_offset as f32, y_offset as f32);
+    (subtile[0] + dx, subtile[1] + dy)
+}
+
+fn resolve_anim_timing_from(anim_data: &AnimDataTable, cof_key: &str, cof: &Cof) -> (f32, usize) {
+    let cof_fpd = cof.frames_per_direction.max(1);
+    if let Some(rec) = anim_data.get(cof_key) {
+        let fps = rec.fps();
+        if fps > 0.0 {
+            let fpd = if rec.frames_per_dir > 0 {
+                (rec.frames_per_dir as usize).min(cof_fpd)
+            } else {
+                cof_fpd
+            };
+            return (fps, fpd);
+        }
+    }
+    (cof.fps(), cof_fpd)
+}
+
+fn parse_clock_start(raw: Option<&str>) -> Option<(TimeOfDay, f64)> {
+    let v = raw?;
+    let (t, f) = v.trim().split_once(',')?;
+    Some((
+        TimeOfDay::parse(t.trim()).ok()?,
+        f.trim().parse::<f64>().ok().filter(|x| x.is_finite())?,
+    ))
+}
+
+fn clock_start_from_env() -> Option<(TimeOfDay, f64)> {
+    parse_clock_start(std::env::var("D2R_CLOCK_START").ok().as_deref())
+}
+
+fn env_effect_class(class: Option<&str>, token: &str) -> Option<&'static str> {
+    if let Some(c) = class {
+        if let Some(&(env_cls, _, _)) = campfire::ENV_EFFECT_OBJECTS
+            .iter()
+            .find(|&&(env_cls, _, _)| env_cls.eq_ignore_ascii_case(c))
+        {
+            return Some(env_cls);
+        }
+    }
+    if token == "rb" {
+        return Some("RogueBonfire");
+    }
+    None
+}
+
+fn is_preset_ambient_token(token: &str) -> bool {
+    matches!(
+        token,
+        "rb" | "fl" | "fc" | "bf" | "br" | "to" | "t1" | "t2" | "fx" | "fy" | "fz" | "fb" | "jt"
+    )
+}
+
+fn preset_ambient_base_mode(token: &str, obj_def: &ClassicObjectDef) -> u8 {
+    // InitFn 8 torches/braziers and InitFn 22 fires spawn Opened (mode 2) when Lit0 is zero.
+    if matches!(token, "to" | "br" | "fb" | "jt" | "fx" | "fy" | "fz")
+        && obj_def.light_diameter_for_mode(0) <= 0.0
+        && obj_def.light_diameter_for_mode(2) > 0.0
+    {
+        2
+    } else {
+        0
+    }
+}
+
+fn resolve_ambient_object_mode(
+    env_class: Option<&str>,
+    base_mode: u8,
+    env_objects: &EnvObjects,
+) -> u8 {
+    if let Some(cls) = env_class {
+        if let Some(m) = env_objects.mode(cls) {
+            return m as u8;
+        }
+    }
+    base_mode
+}
+
+fn advance_env_clock(clock: &mut GameClock, env_objects: &mut EnvObjects, dt: f64) {
+    if !dt.is_finite() || dt <= 0.0 {
+        return;
+    }
+    let mut rem = dt.min(86_400.0);
+    while rem > 0.0 {
+        let step = rem.min(1.0);
+        clock.advance(step);
+        let _ = env_objects.step(clock, step);
+        rem -= step;
     }
 }
 
@@ -676,6 +938,8 @@ pub struct LegacyWorldView {
     tile_map: LegacyTileMap,
     preset_lights: Vec<LegacyLight>,
     preset_ambient_objects: Vec<PresetAmbientObject>,
+    env_clock: GameClock,
+    env_objects: EnvObjects,
     loaded_plan_id: usize,
     loaded_act: Option<u8>,
     pl2: Option<Arc<Pl2>>,
@@ -711,6 +975,9 @@ impl LegacyWorldView {
         let clamped = options.clone().clamped();
         let emulation = LegacyEmulation::from_option_str(&clamped.emulation);
         let aspect = aspect_from_env();
+        let clock_start = clock_start_from_env();
+        let env_clock = campfire::start_clock(clock_start);
+        let env_objects = EnvObjects::new(clock_start);
         Ok(Self {
             gamefiles: gf,
             cache,
@@ -735,6 +1002,8 @@ impl LegacyWorldView {
             tile_map: LegacyTileMap::new(),
             preset_lights: Vec::new(),
             preset_ambient_objects: Vec::new(),
+            env_clock,
+            env_objects,
             loaded_plan_id: 0,
             loaded_act: None,
             pl2: None,
@@ -1048,22 +1317,30 @@ impl LegacyWorldView {
             };
             let act_sx = (origin[0] * 5 + unit.subtile[0]) as f32;
             let act_sy = (origin[1] * 5 + unit.subtile[1]) as f32;
-            if obj_def.light_diameter > 0.0 {
-                self.preset_lights.push(LegacyLight::colored(
-                    act_sx,
-                    act_sy,
-                    (obj_def.light_diameter * 0.9).clamp(6.0, 24.0),
-                    0.95,
-                    obj_def.light_rgb,
-                ));
-            }
-            if matches!(obj_def.token.as_str(), "fl" | "fc" | "bf" | "br" | "to") {
+            let env_class = env_effect_class(unit.class.as_deref(), &obj_def.token);
+            if env_class.is_some() || is_preset_ambient_token(&obj_def.token) {
+                let base_mode = preset_ambient_base_mode(&obj_def.token, obj_def);
                 self.preset_ambient_objects.push(PresetAmbientObject {
                     subtile: [act_sx, act_sy],
                     objects_record: rec,
+                    env_class,
+                    base_mode,
                     token: obj_def.token.clone(),
                     additive: obj_def.additive,
+                    x_offset: obj_def.x_offset,
+                    y_offset: obj_def.y_offset,
                 });
+                continue;
+            }
+            let light_d = obj_def.light_diameter_for_mode(0);
+            if light_d > 0.0 {
+                self.preset_lights.push(LegacyLight::colored(
+                    act_sx,
+                    act_sy,
+                    (light_d * 0.9).clamp(6.0, 24.0),
+                    0.95,
+                    obj_def.light_rgb,
+                ));
             }
         }
 
@@ -1089,6 +1366,7 @@ impl LegacyWorldView {
         mode: &str,
         weapon_class: &str,
         equipment: &[(Component, String)],
+        exact_only: bool,
     ) -> Option<CachedComposite> {
         let mut equip_sig = String::new();
         for (c, code) in equipment {
@@ -1103,6 +1381,7 @@ impl LegacyWorldView {
             mode: mode.to_ascii_lowercase(),
             weapon_class: weapon_class.to_ascii_lowercase(),
             equip_sig,
+            exact_only,
         };
         if let Some(cached) = self.composites.get(&key) {
             return cached.clone();
@@ -1113,6 +1392,7 @@ impl LegacyWorldView {
             &key.mode,
             &key.weapon_class,
             equipment,
+            exact_only,
         );
         self.composites.insert(key, loaded.clone());
         loaded
@@ -1125,16 +1405,21 @@ impl LegacyWorldView {
         mode: &str,
         weapon_class: &str,
         equipment: &[(Component, String)],
+        exact_only: bool,
     ) -> Option<CachedComposite> {
         // Fallback chain of (mode, weapon_class) pairs so missing animation variants still render cleanly.
-        let candidates: [(&str, &str); 6] = [
-            (mode, weapon_class),
-            (mode, "hth"),
-            ("nu", weapon_class),
-            ("nu", "hth"),
-            ("tn", weapon_class),
-            ("tn", "hth"),
-        ];
+        let candidates: Vec<(&str, &str)> = if exact_only {
+            vec![(mode, weapon_class)]
+        } else {
+            vec![
+                (mode, weapon_class),
+                (mode, "hth"),
+                ("nu", weapon_class),
+                ("nu", "hth"),
+                ("tn", weapon_class),
+                ("tn", "hth"),
+            ]
+        };
         let mut resolved = None;
         for &(md, wc) in &candidates {
             let cof_path = format!("data/global/{category}/{token}/cof/{token}{md}{wc}.cof");
@@ -1241,6 +1526,7 @@ impl LegacyWorldView {
             mode,
             &plan.weapon_class,
             &equip_pairs,
+            false,
         )?;
         let mut actor = cached.actor;
         if let Some(ps) = &plan.default_palshift {
@@ -1279,43 +1565,98 @@ impl LegacyWorldView {
         result
     }
 
-    fn resolve_object_sprite(
+    fn resolve_anim_timing(&self, cof_key: &str, cof: &Cof) -> (f32, usize) {
+        resolve_anim_timing_from(&self.anim_data, cof_key, cof)
+    }
+
+    fn try_object_single_layer(
         &mut self,
         token: &str,
-        mode: u8,
+        md: &str,
         additive: bool,
     ) -> Option<LegacyActorSprite> {
-        if token.is_empty() {
-            return None;
-        }
-        let md = match mode {
-            1 => "op",
-            2 => "on",
-            3 => "s1",
-            _ => "nu",
+        let blend = if additive {
+            LegacyBlendMode::Additive
+        } else {
+            LegacyBlendMode::Opaque
         };
-        if let Some(cached) = self.load_composite_geom_cached("objects", token, md, "hth", &[]) {
-            return Some(LegacyActorSprite::Composite {
-                actor: cached.actor,
-                direction: 0,
-                frame: 0,
-            });
-        }
-        // Fallback: single-layer TR DCC (e.g. campfire flame fltrlitnuhth.dcc).
-        for try_md in [md, "nu", "on"] {
-            let dcc_path = format!("data/global/objects/{token}/tr/{token}trlit{try_md}hth.dcc");
+        for comp in ["tr", "s1", "s2", "s3", "s4", "s5"] {
+            let dcc_path =
+                format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dcc");
             if let Some(CachedSprite::Dcc(dcc)) = self.load_sprite_cached(&dcc_path) {
                 return Some(LegacyActorSprite::Dcc {
                     sprite: dcc,
                     direction: 0,
                     frame: 0,
                     palshift: None,
-                    blend: if additive {
-                        LegacyBlendMode::Additive
-                    } else {
-                        LegacyBlendMode::Opaque
-                    },
+                    blend,
                 });
+            }
+            let dc6_path =
+                format!("data/global/objects/{token}/{comp}/{token}{comp}lit{md}hth.dc6");
+            if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&dc6_path) {
+                return Some(LegacyActorSprite::Dc6 {
+                    sprite: dc6,
+                    direction: 0,
+                    frame: 0,
+                    palshift: None,
+                    blend,
+                });
+            }
+        }
+        None
+    }
+
+    fn resolve_object_sprite(
+        &mut self,
+        token: &str,
+        mode: u8,
+        additive: bool,
+    ) -> Option<(LegacyActorSprite, Option<String>)> {
+        if token.is_empty() {
+            return None;
+        }
+        let md = object_mode_code(mode);
+        if let Some(cached) =
+            self.load_composite_geom_cached("objects", token, md, "hth", &[], true)
+        {
+            let cof_key = format!("{token}{}{}", cached.loaded_mode, cached.loaded_wc);
+            return Some((
+                LegacyActorSprite::Composite {
+                    actor: cached.actor,
+                    direction: 0,
+                    frame: 0,
+                },
+                Some(cof_key),
+            ));
+        }
+        if let Some(sprite) = self.try_object_single_layer(token, md, additive) {
+            return Some((sprite, None));
+        }
+        for fallback_md in ["nu", "on"] {
+            if fallback_md == md {
+                continue;
+            }
+            if let Some(cached) =
+                self.load_composite_geom_cached("objects", token, fallback_md, "hth", &[], true)
+            {
+                let cof_key = format!("{token}{}{}", cached.loaded_mode, cached.loaded_wc);
+                return Some((
+                    LegacyActorSprite::Composite {
+                        actor: cached.actor,
+                        direction: 0,
+                        frame: 0,
+                    },
+                    Some(cof_key),
+                ));
+            }
+        }
+        for fallback_md in ["nu", "on"] {
+            if fallback_md == md {
+                continue;
+            }
+            if let Some(sprite) = self.try_object_single_layer(token, fallback_md, additive) {
+                return Some((sprite, None));
             }
         }
         None
@@ -1525,6 +1866,7 @@ impl LegacyWorldView {
         }
         if dt_s > 0.0 {
             self.missile_sim.update(&self.missile_table, dt_s);
+            advance_env_clock(&mut self.env_clock, &mut self.env_objects, f64::from(dt_s));
         }
 
         let swap_size = (swap.width(), swap.height());
@@ -1628,6 +1970,7 @@ impl LegacyWorldView {
                         sprite,
                         cast_shadow: plan.cast_shadow && alive,
                         selected: false,
+                        draw_under: false,
                     });
                 }
             }
@@ -1711,6 +2054,7 @@ impl LegacyWorldView {
                         sprite,
                         cast_shadow: plan.cast_shadow && alive,
                         selected: false,
+                        draw_under: false,
                     });
                 }
             }
@@ -1846,6 +2190,7 @@ impl LegacyWorldView {
                         sprite,
                         cast_shadow: plan.cast_shadow && alive,
                         selected: mob.selected,
+                        draw_under: false,
                     });
                 }
             }
@@ -1922,71 +2267,100 @@ impl LegacyWorldView {
                 }
             }
 
-            if def.light_diameter > 0.0 {
+            let mode = resolve_ambient_object_mode(
+                env_effect_class(None, &def.token),
+                obj.mode,
+                &self.env_objects,
+            );
+            let light_d = def.light_diameter_for_mode(mode);
+            if light_d > 0.0 {
                 lights.push(LegacyLight::colored(
                     obj.subtile[0],
                     obj.subtile[1],
-                    (def.light_diameter * 0.9).clamp(6.0, 24.0),
+                    (light_d * 0.9).clamp(6.0, 24.0),
                     0.95,
                     def.light_rgb,
                 ));
             }
-            if let Some(mut sprite) =
-                self.resolve_object_sprite(&def.token, obj.mode, def.additive)
+            let mode_def = def.mode_def(mode);
+            let draw_under = def.draw_under_for_mode(mode);
+            let (wx, wy) = apply_pixel_offset(obj.subtile, def.x_offset, def.y_offset);
+            if let Some((mut sprite, cof_key)) =
+                self.resolve_object_sprite(&def.token, mode, def.additive)
             {
                 match &mut sprite {
                     LegacyActorSprite::Composite { actor, frame, .. } => {
-                        let fpd = actor.cof.frames_per_direction.max(1);
-                        *frame = ((obj.anim_time_s.max(0.0) * actor.cof.fps()) as usize) % fpd;
+                        let (fallback_fps, fpd) = cof_key.as_deref().map_or_else(
+                            || (actor.cof.fps(), actor.cof.frames_per_direction.max(1)),
+                            |k| self.resolve_anim_timing(k, &actor.cof),
+                        );
+                        *frame = advance_object_frame(mode_def, obj.anim_time_s, fallback_fps, fpd);
                     }
                     LegacyActorSprite::Dcc {
                         sprite: dcc, frame, ..
                     } => {
                         let fpd = (dcc.frames_per_direction as usize).max(1);
-                        *frame = ((obj.anim_time_s.max(0.0) * 16.0) as usize) % fpd;
+                        *frame = advance_object_frame(mode_def, obj.anim_time_s, 16.0, fpd);
                     }
                     LegacyActorSprite::Dc6 {
                         sprite: dc6, frame, ..
                     } => {
                         let fpd = (dc6.frames_per_direction as usize).max(1);
-                        *frame = ((obj.anim_time_s.max(0.0) * 16.0) as usize) % fpd;
+                        *frame = advance_object_frame(mode_def, obj.anim_time_s, 16.0, fpd);
                     }
                 }
                 let rel = sprite.sprite_bounds().unwrap_or([-24, -48, 24, 12]);
-                object_bounds.push((
-                    obj.supplier_key,
-                    viewport.world_box_to_screen(obj.subtile[0], obj.subtile[1], rel),
-                ));
+                object_bounds.push((obj.supplier_key, viewport.world_box_to_screen(wx, wy, rel)));
                 if def.additive {
-                    if let LegacyActorSprite::Dcc {
-                        sprite: dcc,
-                        direction,
-                        frame,
-                        ..
-                    } = sprite
-                    {
-                        missiles.push(LegacyMissile {
-                            world_x: obj.subtile[0],
-                            world_y: obj.subtile[1],
-                            z_px: 0,
-                            sprite: LegacyMissileSprite::Dcc {
-                                sprite: dcc,
-                                direction,
-                                frame,
-                            },
-                            blend: LegacyBlendMode::Additive,
-                            full_bright: true,
-                        });
-                        continue;
+                    match sprite {
+                        LegacyActorSprite::Dcc {
+                            sprite: dcc,
+                            direction,
+                            frame,
+                            ..
+                        } => {
+                            missiles.push(LegacyMissile {
+                                world_x: wx,
+                                world_y: wy,
+                                z_px: 0,
+                                sprite: LegacyMissileSprite::Dcc {
+                                    sprite: dcc,
+                                    direction,
+                                    frame,
+                                },
+                                blend: LegacyBlendMode::Additive,
+                                full_bright: true,
+                            });
+                            continue;
+                        }
+                        LegacyActorSprite::Dc6 {
+                            sprite: dc6,
+                            direction,
+                            frame,
+                            ..
+                        } => {
+                            missiles.push(LegacyMissile {
+                                world_x: wx,
+                                world_y: wy,
+                                z_px: 0,
+                                sprite: LegacyMissileSprite::Dc6 {
+                                    sprite: dc6,
+                                    direction,
+                                    frame,
+                                },
+                                blend: LegacyBlendMode::Additive,
+                                full_bright: true,
+                            });
+                            continue;
+                        }
+                        LegacyActorSprite::Composite { .. } => {}
                     }
                 }
-                actors.push(LegacyActor {
-                    world_x: obj.subtile[0],
-                    world_y: obj.subtile[1],
-                    sprite,
-                    cast_shadow: !def.additive,
-                    selected: obj.selected,
-                });
+                let mut actor = LegacyActor::new(wx, wy, sprite);
+                actor.cast_shadow = !def.additive && !draw_under;
+                actor.selected = obj.selected;
+                actor.draw_under = draw_under;
+                actors.push(actor);
             } else {
                 // Still publish pickable object bounds even for light-only / tile-baked objects (e.g. waypoint pad).
                 object_bounds.push((
@@ -2007,17 +2381,38 @@ impl LegacyWorldView {
             if duplicated {
                 continue;
             }
-            if let Some(mut sprite) = self.resolve_object_sprite(&amb.token, 0, amb.additive) {
+            let mode =
+                resolve_ambient_object_mode(amb.env_class, amb.base_mode, &self.env_objects);
+            let (mode_def, draw_under) =
+                if let Some(def) = self.tables.objects.get(&amb.objects_record) {
+                    let light_d = def.light_diameter_for_mode(mode);
+                    if light_d > 0.0 {
+                        lights.push(LegacyLight::colored(
+                            amb.subtile[0],
+                            amb.subtile[1],
+                            (light_d * 0.9).clamp(6.0, 24.0),
+                            0.95,
+                            def.light_rgb,
+                        ));
+                    }
+                    (def.mode_def(mode), def.draw_under_for_mode(mode))
+                } else {
+                    (ClassicObjectMode::default(), false)
+                };
+            let (wx, wy) = apply_pixel_offset(amb.subtile, amb.x_offset, amb.y_offset);
+            if let Some((mut sprite, cof_key)) =
+                self.resolve_object_sprite(&amb.token, mode, amb.additive)
+            {
                 match &mut sprite {
                     LegacyActorSprite::Dcc {
                         sprite: dcc, frame, ..
                     } => {
                         let fpd = (dcc.frames_per_direction as usize).max(1);
-                        *frame = ((input.time_s.max(0.0) * 16.0) as usize) % fpd;
+                        *frame = advance_object_frame(mode_def, input.time_s, 16.0, fpd);
                         if amb.additive {
                             missiles.push(LegacyMissile {
-                                world_x: amb.subtile[0],
-                                world_y: amb.subtile[1],
+                                world_x: wx,
+                                world_y: wy,
                                 z_px: 0,
                                 sprite: LegacyMissileSprite::Dcc {
                                     sprite: Arc::clone(dcc),
@@ -2030,19 +2425,39 @@ impl LegacyWorldView {
                             continue;
                         }
                     }
-                    LegacyActorSprite::Composite { actor, frame, .. } => {
-                        let fpd = actor.cof.frames_per_direction.max(1);
-                        *frame = ((input.time_s.max(0.0) * actor.cof.fps()) as usize) % fpd;
+                    LegacyActorSprite::Dc6 {
+                        sprite: dc6, frame, ..
+                    } => {
+                        let fpd = (dc6.frames_per_direction as usize).max(1);
+                        *frame = advance_object_frame(mode_def, input.time_s, 16.0, fpd);
+                        if amb.additive {
+                            missiles.push(LegacyMissile {
+                                world_x: wx,
+                                world_y: wy,
+                                z_px: 0,
+                                sprite: LegacyMissileSprite::Dc6 {
+                                    sprite: Arc::clone(dc6),
+                                    direction: 0,
+                                    frame: *frame,
+                                },
+                                blend: LegacyBlendMode::Additive,
+                                full_bright: true,
+                            });
+                            continue;
+                        }
                     }
-                    _ => {}
+                    LegacyActorSprite::Composite { actor, frame, .. } => {
+                        let (fallback_fps, fpd) = cof_key.as_deref().map_or_else(
+                            || (actor.cof.fps(), actor.cof.frames_per_direction.max(1)),
+                            |k| self.resolve_anim_timing(k, &actor.cof),
+                        );
+                        *frame = advance_object_frame(mode_def, input.time_s, fallback_fps, fpd);
+                    }
                 }
-                actors.push(LegacyActor {
-                    world_x: amb.subtile[0],
-                    world_y: amb.subtile[1],
-                    sprite,
-                    cast_shadow: false,
-                    selected: false,
-                });
+                let mut actor = LegacyActor::new(wx, wy, sprite);
+                actor.cast_shadow = false;
+                actor.draw_under = draw_under;
+                actors.push(actor);
             }
         }
         self.preset_ambient_objects = preset_ambients;
@@ -2069,6 +2484,7 @@ impl LegacyWorldView {
                     sprite,
                     cast_shadow: false,
                     selected: false,
+                    draw_under: false,
                 });
             } else {
                 item_bounds.push((
@@ -2309,7 +2725,7 @@ fn push_deduped_preset_lights(
                 && (o.subtile[1] - light.world_y).abs() <= 2.5
                 && object_defs
                     .get(&o.objects_record)
-                    .is_some_and(|def| def.light_diameter > 0.0)
+                    .is_some_and(|def| def.light_diameter_for_mode(o.mode) > 0.0)
         });
         if !duplicated {
             out.push(light);
@@ -2641,6 +3057,10 @@ mod tests {
                 light_diameter: 14.0,
                 light_rgb: [1.0, 0.78, 0.45],
                 additive: true,
+                draw_under: 0,
+                x_offset: 0,
+                y_offset: 0,
+                modes: [ClassicObjectMode::default(); 8],
             },
         );
         defs.insert(
@@ -2650,6 +3070,10 @@ mod tests {
                 light_diameter: 0.0,
                 light_rgb: [1.0, 1.0, 1.0],
                 additive: false,
+                draw_under: 0,
+                x_offset: 0,
+                y_offset: 0,
+                modes: [ClassicObjectMode::default(); 8],
             },
         );
         let presets = vec![
@@ -2685,6 +3109,158 @@ mod tests {
     }
 
     #[test]
+    fn objects_table_parses_all_modes_and_dual_schema_lighting() {
+        let classic_tsv = "\
+Name\tToken\tFrameDelta0\tFrameDelta1\tFrameDelta2\tFrameDelta3\tCycleAnim0\tCycleAnim1\tCycleAnim2\tStart0\tStart1\tOrderFlag0\tOrderFlag1\tLit0\tLit1\tLit2\tRed\tGreen\tBlue\tDrawUnder\tXoffset\tYoffset\tTrans
+Campfire\tFL\t128\t256\t0\t192\t1\t0\t1\t0\t2\t0\t1\t18\t12\t0\t255\t160\t60\t0\t-4\t6\t1
+Expansion\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t
+Barrel\tBR\t0\t256\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t0\t255\t255\t255\t1\t0\t0\t0
+GroundPad\tWP\t0\t256\t128\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t14\t100\t180\t255\t2\t0\t0\t0
+RedPortal\tPP\t0\t0\t200\t0\t0\t0\t1\t0\t0\t0\t0\t0\t0\t19\t0\t0\t0\t0\t0\t0\t0
+";
+        let objs = parse_objects_table(classic_tsv);
+        let fire = &objs[&0];
+        assert_eq!(fire.token, "fl");
+        assert!(fire.additive);
+        assert_eq!((fire.x_offset, fire.y_offset), (-4, 6));
+        assert_eq!(fire.light_diameter_for_mode(0), 18.0);
+        assert_eq!(fire.light_diameter_for_mode(1), 12.0);
+        assert_eq!(fire.light_diameter_for_mode(2), 0.0);
+        assert!(!fire.draw_under_for_mode(0));
+        assert!(fire.draw_under_for_mode(1));
+        assert_eq!(advance_object_frame(fire.mode_def(0), 1.0, 16.0, 10), 2);
+        assert_eq!(advance_object_frame(fire.mode_def(1), 5.0, 16.0, 8), 7);
+        assert_eq!(advance_object_frame(fire.mode_def(2), 5.0, 16.0, 8), 0);
+
+        let barrel = &objs[&1];
+        assert!(!barrel.draw_under_for_mode(0));
+        assert!(!barrel.draw_under_for_mode(1));
+        assert!(barrel.draw_under_for_mode(2));
+
+        let wp = &objs[&2];
+        assert!(wp.draw_under_for_mode(0));
+        assert!(wp.draw_under_for_mode(1));
+        assert!(wp.draw_under_for_mode(2));
+        assert_eq!(wp.light_diameter_for_mode(0), 0.0);
+        assert_eq!(wp.light_diameter_for_mode(2), 14.0);
+
+        let pp = &objs[&3];
+        assert!(pp.additive);
+        assert_eq!(pp.light_rgb, [1.0, 1.0, 1.0]);
+
+        let modern_tsv = "\
+Class\tToken\tLightDiameter\tLightR\tLightG\tLightB\tTrans
+Torch\tTO\t16\t255\t200\t100\t0
+FallbackFire\tRB\t19\t0\t0\t0\t0
+";
+        let modern = parse_objects_table(modern_tsv);
+        assert!(!modern[&0].draw_under_for_mode(0));
+        assert_eq!(modern[&0].light_diameter_for_mode(0), 16.0);
+        assert!(modern[&0].light_rgb[0] > modern[&0].light_rgb[2]);
+        assert_eq!(modern[&1].light_rgb, [1.0, 0.78, 0.45]);
+    }
+
+    #[test]
+    fn rogue_bonfire_and_ambient_fires_follow_campfire_and_init_modes() {
+        let tsv = "\
+*ID\tClass\tToken\tFrameDelta0\tFrameDelta1\tFrameDelta2\tCycleAnim0\tCycleAnim1\tCycleAnim2\tStart0\tStart1\tStart2\tLit0\tLit1\tLit2\tRed\tGreen\tBlue\tTrans
+29\tBrazier\tBR\t200\t200\t200\t0\t0\t1\t0\t0\t0\t0\t19\t18\t255\t236\t176\t0
+37\tTikiTorch1\tTO\t200\t200\t200\t0\t0\t1\t0\t0\t0\t0\t19\t19\t255\t236\t176\t0
+39\tRogueBonfire\tRB\t128\t256\t256\t1\t1\t1\t0\t0\t0\t0\t19\t19\t255\t236\t176\t0
+48\tRogueTorch1\tT1\t256\t256\t256\t1\t1\t1\t0\t0\t0\t19\t19\t19\t255\t236\t176\t0
+162\tFireLarge\tFZ\t0\t256\t256\t0\t0\t1\t0\t0\t10\t0\t18\t19\t255\t255\t255\t0
+";
+        let objs = parse_objects_table(tsv);
+        let bonfire = &objs[&39];
+        assert_eq!(bonfire.token, "rb");
+        assert!(is_preset_ambient_token(&bonfire.token));
+        assert_eq!(
+            env_effect_class(Some("RogueBonfire"), "rb"),
+            Some("RogueBonfire")
+        );
+        assert_eq!(env_effect_class(None, "rb"), Some("RogueBonfire"));
+        assert_eq!(env_effect_class(Some("TikiTorch1"), "to"), None);
+
+        assert_eq!(preset_ambient_base_mode("to", &objs[&37]), 2);
+        assert_eq!(preset_ambient_base_mode("br", &objs[&29]), 2);
+        assert_eq!(preset_ambient_base_mode("fz", &objs[&162]), 2);
+        assert_eq!(preset_ambient_base_mode("t1", &objs[&48]), 0);
+        assert_eq!(objs[&37].light_diameter_for_mode(2), 19.0);
+        assert_eq!(objs[&29].light_diameter_for_mode(2), 18.0);
+
+        assert_eq!(
+            parse_clock_start(Some("night,0.5")),
+            Some((TimeOfDay::Night, 0.5))
+        );
+        assert_eq!(
+            parse_clock_start(Some("dusk1,0.25")),
+            Some((TimeOfDay::Dusk1, 0.25))
+        );
+        assert_eq!(parse_clock_start(None), None);
+
+        let force = campfire::Force::from_env();
+        for (slot, expected_rule_mode) in [
+            (TimeOfDay::Dawn1, 1u8),
+            (TimeOfDay::Dawn2, 1),
+            (TimeOfDay::Day, 0),
+            (TimeOfDay::Dusk1, 1),
+            (TimeOfDay::Dusk2, 1),
+            (TimeOfDay::Night, 1),
+        ] {
+            let clock = GameClock::at(slot, 0.5);
+            assert_eq!(
+                campfire::mode(campfire::Force::Rule, &clock) as u8,
+                expected_rule_mode
+            );
+            assert_eq!(campfire::mode(campfire::Force::On, &clock), 1);
+            assert_eq!(campfire::mode(campfire::Force::Off, &clock), 0);
+
+            let env = EnvObjects::new(Some((slot, 0.5)));
+            let expected = campfire::mode(force, &clock) as u8;
+            let resolved = resolve_ambient_object_mode(Some("RogueBonfire"), 0, &env);
+            assert_eq!(resolved, expected);
+            assert_eq!(
+                bonfire.light_diameter_for_mode(resolved),
+                if resolved == 1 { 19.0 } else { 0.0 }
+            );
+        }
+
+        assert_eq!(parse_clock_start(Some("day,NaN")), None);
+        assert_eq!(parse_clock_start(Some("day,inf")), None);
+        assert_eq!(parse_clock_start(Some("day,-inf")), None);
+        assert_eq!(
+            parse_clock_start(Some("day,0.25")),
+            Some((TimeOfDay::Day, 0.25))
+        );
+
+        assert_eq!(object_mode_code(1), "op");
+        assert_eq!(advance_object_frame(bonfire.mode_def(1), 0.0, 16.0, 20), 0);
+        assert_eq!(advance_object_frame(bonfire.mode_def(1), 0.4, 16.0, 20), 10);
+        assert_eq!(advance_object_frame(bonfire.mode_def(1), 1.0, 16.0, 20), 5);
+
+        if force == campfire::Force::Rule {
+            let mut clock = GameClock::at(TimeOfDay::Day, 0.99);
+            let mut env = EnvObjects::new(Some((TimeOfDay::Day, 0.99)));
+            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &env), 0);
+            advance_env_clock(&mut clock, &mut env, 20.0);
+            assert_eq!(resolve_ambient_object_mode(Some("RogueBonfire"), 0, &env), 1);
+            assert_eq!(bonfire.light_diameter_for_mode(1), 19.0);
+
+            let mut dawn_clock = GameClock::at(TimeOfDay::Dawn2, 0.99);
+            let mut dawn_env = EnvObjects::new(Some((TimeOfDay::Dawn2, 0.99)));
+            assert_eq!(
+                resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env),
+                1
+            );
+            advance_env_clock(&mut dawn_clock, &mut dawn_env, 20.0);
+            assert_eq!(
+                resolve_ambient_object_mode(Some("RogueBonfire"), 0, &dawn_env),
+                0
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "requires installed D2R game files"]
     fn casc_legacy_world_view_tables_and_palettes_load() {
         let _ = gamefiles::require();
@@ -2696,7 +3272,7 @@ mod tests {
         }
         for tok in ["am", "so", "ne", "pa", "ba", "dz", "ai"] {
             let cached = view
-                .load_composite_geom_cached("chars", tok, "tn", "hth", &[])
+                .load_composite_geom_cached("chars", tok, "tn", "hth", &[], false)
                 .unwrap_or_else(|| panic!("expected hero {tok} composite"));
             assert!(cached.actor.attached_layer_count() >= 4);
         }
