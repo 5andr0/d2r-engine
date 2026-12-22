@@ -46,6 +46,9 @@ use d2r_map::placement::MapPlan;
 
 use crate::equip::colour::{ColourItem, ColourTables};
 
+mod overlays;
+pub use overlays::{LegacyOverlayInput, LegacyOverlayTracker};
+
 /// Classic hero animation mode mapped from client locomotion / cast / life state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LegacyHeroMode {
@@ -242,6 +245,8 @@ pub struct LegacyFrameInput {
     pub missiles: Vec<LegacyMissileInput>,
     /// Newly triggered skill cast events to inject into `LegacyMissileSim` and cast overlays.
     pub skill_casts: Vec<LegacySkillCastEvent>,
+    /// Active unit overlays routed from the client's `OverlaySlots` tracker.
+    pub overlays: Vec<LegacyOverlayInput>,
 }
 
 /// Screen-space interactive picking bounds and anchors produced by one Legacy frame.
@@ -836,6 +841,16 @@ impl LegacyWorldView {
     /// Number of active simulated missiles currently alive in `LegacyMissileSim`.
     pub fn active_missile_count(&self) -> usize {
         self.missile_sim.active_count()
+    }
+
+    /// Computes the playback duration in seconds for a classic `overlay.txt` id, if its sprite exists.
+    pub fn overlay_duration_s(&mut self, overlay_id: u32) -> Option<f32> {
+        let resolver = self.overlay_resolver.as_ref()?;
+        let def = resolver.overlays().by_id(overlay_id)?;
+        let sprite = resolver.load_overlay_sprite(self.gamefiles, def).ok()??;
+        let fpd = sprite.frames_per_direction().max(1);
+        let fps = def.fps();
+        (fps > 0.0).then_some(fpd as f32 / fps)
     }
 
     /// Current indoor roof cluster opacity (`0.0` = hidden, `1.0` = opaque).
@@ -2078,8 +2093,35 @@ impl LegacyWorldView {
             }
         }
 
-        // 5b. Active one-shot skill cast overlays (`castoverlay`, `srvoverlay`, state `castoverlay`).
+        // 5b. Active unit overlays and one-shot skill cast overlays (`castoverlay`, `srvoverlay`, state `castoverlay`).
         if let Some(resolver) = self.overlay_resolver.as_ref() {
+            for ov in &input.overlays {
+                let Some(def) = resolver.overlays().by_id(ov.overlay_id) else {
+                    continue;
+                };
+                let Ok(Some(sprite)) = resolver.load_overlay_sprite(self.gamefiles, def) else {
+                    continue;
+                };
+                let fpd = sprite.frames_per_direction();
+                if fpd == 0 {
+                    continue;
+                }
+                if ov.looping && def.is_in_loop_wait(ov.elapsed_secs, fpd) {
+                    continue;
+                }
+                if !ov.looping && def.is_one_shot_finished(ov.elapsed_secs, fpd) {
+                    continue;
+                }
+                let call =
+                    resolver.build_draw_call(def, &sprite, ov.elapsed_secs, ov.dir64, ov.looping);
+                push_overlay_draw_calls(
+                    vec![call],
+                    [ov.world_x, ov.world_y],
+                    &mut overlays,
+                    &mut lights,
+                );
+            }
+
             let mut keep_overlays = Vec::with_capacity(self.active_cast_overlays.len());
             for cast_ov in self.active_cast_overlays.drain(..) {
                 let elapsed = (input.time_s - cast_ov.started_s).max(0.0);
@@ -2682,6 +2724,60 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].world_x, out[0].world_y), (140.0, 140.0));
         assert_eq!((out[1].world_x, out[1].world_y), (180.0, 180.0));
+    }
+
+    #[test]
+    fn overlay_tracker_handles_oneshots_holds_following_and_cutting() {
+        use std::time::{Duration, Instant};
+
+        use crate::world_frame::unit_overlay::{StagedOverlayOwner, StagedOverlays};
+
+        let t0 = Instant::now();
+        let mut tracker = LegacyOverlayTracker::new();
+        tracker.set_now(t0);
+        tracker.set_overlay_duration(26, 0.5);
+
+        let hero = StagedOverlayOwner::Local(42);
+        tracker.set_owner_pose(hero, [120.5, 84.25], 16);
+        let pose = tracker.overlay_pose(hero).expect("registered hero pose");
+        assert!(tracker.overlay_ready(26));
+
+        let oneshot = tracker
+            .start_overlay(26, pose)
+            .expect("start healing oneshot");
+        let hold = tracker
+            .start_aura_overlay(3, pose, Some((hero, 100)))
+            .expect("start aura hold");
+        assert!(tracker.overlay_playing(oneshot));
+        assert!(tracker.overlay_playing(hold));
+
+        let moved = {
+            tracker.set_owner_pose(hero, [125.0, 90.0], 48);
+            tracker.overlay_pose(hero).unwrap()
+        };
+        tracker.follow_overlay(hold, moved);
+
+        let t1 = t0 + Duration::from_millis(250);
+        let active_mid = tracker.collect_inputs(t1);
+        assert_eq!(active_mid.len(), 2);
+        assert!(!active_mid[0].looping);
+        assert_eq!(active_mid[0].overlay_id, 26);
+        assert_eq!(active_mid[0].dir64, 16);
+        assert!(active_mid[1].looping);
+        assert_eq!(active_mid[1].overlay_id, 3);
+        assert_eq!((active_mid[1].world_x, active_mid[1].world_y), (125.0, 90.0));
+        assert_eq!(active_mid[1].dir64, 48);
+
+        let t2 = t0 + Duration::from_millis(600);
+        let active_late = tracker.collect_inputs(t2);
+        assert_eq!(active_late.len(), 1);
+        assert_eq!(active_late[0].overlay_id, 3);
+        assert!(!tracker.overlay_playing(oneshot));
+        assert!(tracker.overlay_playing(hold));
+
+        tracker.cut_overlay(hold);
+        assert!(!tracker.overlay_playing(hold));
+        assert!(tracker.collect_inputs(t2).is_empty());
     }
 
     #[test]
