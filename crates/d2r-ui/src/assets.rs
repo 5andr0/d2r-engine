@@ -12,6 +12,7 @@
 //!   ([`FONT_FILES`]): HYPOTHESIS by the files' own `name` table family names (wiki Technical/UI fonts per face).
 //! - strings: `data/local/lng/strings/*.json`, `Key` -> `enUS` (SOURCE; `@Key` in a layout).
 use crate::jsonc::{self, Profile};
+use crate::read_ahead::{Picture, ReadAhead};
 use ab_glyph::FontArc;
 use d2_mod::{HookPoint, HookRegistry, LocalizationResolve, LocalizationResolvePayload};
 use serde_json::Value;
@@ -302,6 +303,8 @@ pub struct Assets {
     fonts: Vec<FontArc>,
     /// The `fontLoadingInfo` font name drawing each face ([`Assets::font_name`]).
     font_names: [String; Face::COUNT],
+    /// Item pictures read before their first draw (shared with `legacy`).
+    read_ahead: ReadAhead,
     /// Lazily populated classic legacy 2D UI sprite, palette, font, and SD layout cache.
     legacy: crate::legacy_assets::LegacyUiAssets,
     pub missing: RefCell<Vec<String>>,
@@ -463,6 +466,7 @@ impl Assets {
         for m in &missing {
             eprintln!("906 ui WARNING {m}");
         }
+        let read_ahead = ReadAhead::default();
         let mut assets = Assets {
             files,
             profile,
@@ -478,7 +482,8 @@ impl Assets {
             strings,
             fonts,
             font_names,
-            legacy: crate::legacy_assets::LegacyUiAssets::new(),
+            read_ahead: read_ahead.clone(),
+            legacy: crate::legacy_assets::LegacyUiAssets::with_read_ahead(read_ahead),
             missing: RefCell::new(missing),
         };
         use crate::bestiary::trial;
@@ -563,6 +568,27 @@ impl Assets {
         self.profile.resolve(&Value::String(format!("${name}")))
     }
 
+    /// Reads ahead what [`Assets::sheet`] will need for the item pictures `icons` (GameFiles only), skipping what is cached.
+    pub fn read_ahead_item_icons<'a>(&self, icons: impl IntoIterator<Item = &'a str>) {
+        let sheets = self.sheets.borrow();
+        let keys = icons.into_iter().map(sprite_path).filter(|key| !sheets.contains_key(key)).collect();
+        self.read_ahead.request(keys, || self.game_reader());
+    }
+
+    /// [`Assets::read_ahead_item_icons`] for the Legacy 2D panels, which draw `data/global/items/<invfile>.dc6`.
+    pub fn read_ahead_legacy_items<'a>(&self, invfiles: impl IntoIterator<Item = &'a str>) {
+        let keys = invfiles.into_iter()
+            .map(crate::legacy_assets::paths::item_dc6_path)
+            .filter(|key| !self.legacy.has_dc6(key))
+            .collect();
+        self.read_ahead.request(keys, || self.game_reader());
+    }
+
+    fn game_reader(&self) -> Option<crate::read_ahead::Reader> {
+        let games = d2r_assets::gamefiles::active().filter(|_| self.files.reads_game_files())?;
+        Some(Box::new(move |key: &str| games.read(key).map_err(|e| e.0)))
+    }
+
     /// Sprite sheet of a layout name (shared; `None` when the file is missing or unreadable).
     pub fn sheet(&self, name: &str) -> Option<SheetRef> {
         let fast = crate::playtest_hud::ui_hud_cache_on();
@@ -585,8 +611,12 @@ impl Assets {
             }
             return Some(s);
         }
-        let s = match self.files.read(&key).and_then(|b| Sheet::decode(&key, &b)) {
-            Ok(s) => Some(Arc::new(s)),
+        let ahead = match self.read_ahead.take(&key) {
+            Some(Picture::Sheet(sheet)) => Some(sheet),
+            _ => None,
+        };
+        let s = match ahead.map_or_else(|| self.files.read(&key).and_then(|b| Sheet::decode(&key, &b)).map(Arc::new), Ok) {
+            Ok(s) => Some(s),
             Err(e) => {
                 self.missing.borrow_mut().push(format!("sprite {name}: {e}"));
                 None
@@ -701,6 +731,7 @@ impl Assets {
                 Err(format!("{rel}: synthetic assets"))
             }
         }
+        let read_ahead = ReadAhead::default();
         Assets {
             files: Box::new(NoFiles),
             profile,
@@ -720,7 +751,8 @@ impl Assets {
                 parse_faces(fonts.into_iter().map(Ok).collect(), &Face::ALL.map(|f| f.name().to_string()), &mut Vec::new()).unwrap_or_default()
             },
             font_names: Face::ALL.map(|f| f.name().to_string()),
-            legacy: crate::legacy_assets::LegacyUiAssets::new(),
+            read_ahead: read_ahead.clone(),
+            legacy: crate::legacy_assets::LegacyUiAssets::with_read_ahead(read_ahead),
             missing: RefCell::new(Vec::new()),
         }
     }
@@ -803,6 +835,8 @@ pub fn resolve_localized_with(
     payload.text
 }
 
+#[cfg(test)]
+mod item_read_ahead_tests;
 #[cfg(test)]
 mod overlay_tests;
 
