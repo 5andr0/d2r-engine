@@ -947,7 +947,7 @@ impl NativeSet {
     /// `D2R_PARTICLE_PARALLEL=0` steps them all on the calling thread (former behaviour; CPU test
     /// `native_parallel_advance_equals_serial`).
     pub fn advance_all(&mut self, targets: &BTreeMap<u64, usize>) {
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, ADVANCE_WORKERS);
         let has_large = self.parallel
             && workers > 1
             && crate::workers::steal_on()
@@ -1147,7 +1147,7 @@ impl NativeSet {
         let errors = std::sync::Mutex::new(Vec::new());
         let mut panicked = false;
         if small.len() >= 4 {
-            let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, ADVANCE_WORKERS);
+            let workers = crate::workers::cores().saturating_sub(1).clamp(1, ADVANCE_WORKERS);
             let n = workers.min(crate::workers::capacity() + 1).min(small.len());
             if n >= 2 {
                 let next = std::sync::atomic::AtomicUsize::new(0);
