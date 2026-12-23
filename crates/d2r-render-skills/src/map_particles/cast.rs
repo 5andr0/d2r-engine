@@ -6027,7 +6027,7 @@ fn caster_follow(overlay: bool, equipment: bool, own: ([f32; 3], [f32; 3]), root
 /// the same job; the result holds those parts by cast index (`None` = drawn later by [`select`]).
 fn step_all(casts: &mut [CastFx], catalogue: &Catalogue, view: &M4, projection: &M4, now: f64) -> Vec<Option<CastDrawn>> {
     let live = casts.iter().filter(|f| !f.report.finished).count();
-    let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
+    let workers = crate::workers::cores().saturating_sub(1).clamp(1, STEP_WORKERS);
     let parallel = live >= PARALLEL_FROM && workers > 1 && sched::cast_parallel();
     if !parallel {
         for fx in casts.iter_mut() {
@@ -6551,7 +6551,7 @@ mod tests {
         }
         let serial_ms = t0.elapsed().as_secs_f64() * 1e3;
         let worst = per_tick.iter().cloned().fold(0.0, f64::max);
-        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, STEP_WORKERS);
+        let workers = crate::workers::cores().saturating_sub(1).clamp(1, STEP_WORKERS);
         let mut par: Vec<EffectInstance> = (0..64).map(|i| new(root_word_policy(&p.program, i))).collect();
         let t1 = std::time::Instant::now();
         for k in 0..ticks {
