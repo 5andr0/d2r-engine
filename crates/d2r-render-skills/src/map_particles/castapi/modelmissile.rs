@@ -32,6 +32,7 @@
 //!
 //! New work: no approval fixture covers a model missile. Human approval: none.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -158,6 +159,12 @@ static ROWS: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
 /// The thrown weapon rows that are model missiles
 /// (throwknife, javelin, ...; Double Throw's plan registers them), merged into the drawn rows by [`start_rows`].
 static THROWN: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
+static ROWS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Advances when the drawn rows may have changed, so their models need another look.
+pub fn rows_generation() -> u64 {
+    ROWS_GENERATION.load(Ordering::Acquire)
+}
 
 /// Thrown weapon missiles drawn as model missiles.
 pub fn add_thrown_rows(rows: Vec<ModelRow>) {
@@ -170,6 +177,24 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
         }
         t.insert(row.missile.clone(), row);
     }
+    ROWS_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Whether the scene can draw `missile` as a model, now or once the rows are started.
+pub fn is_registered(missile: &str) -> bool {
+    let key = missile.to_ascii_lowercase();
+    [&THROWN, &ROWS].iter().any(|rows| rows.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key)))
+}
+
+/// Registers the model row of `missile` for drawing.
+pub fn register_row(read: Read, missile: &str) -> Result<(), String> {
+    let key = missile.to_ascii_lowercase();
+    if is_registered(&key) {
+        return Ok(());
+    }
+    let (_, row) = model_rows(read, std::slice::from_ref(&key)).pop().ok_or("no row")?;
+    add_thrown_rows(vec![row?]);
+    Ok(())
 }
 
 /// One thrown weapon flight of a model missile row, born at `born` (the
@@ -233,6 +258,7 @@ pub fn start_rows(read: Read) {
     }
     if let Ok(mut g) = ROWS.lock() {
         *g = Some(good);
+        ROWS_GENERATION.fetch_add(1, Ordering::Release);
     }
 }
 
