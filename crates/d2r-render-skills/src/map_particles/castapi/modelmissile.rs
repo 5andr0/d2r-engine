@@ -180,6 +180,23 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
     ROWS_GENERATION.fetch_add(1, Ordering::Release);
 }
 
+/// Whether the scene can draw `missile` as a model, now or once the rows are started.
+pub fn is_registered(missile: &str) -> bool {
+    let key = missile.to_ascii_lowercase();
+    [&THROWN, &ROWS].iter().any(|rows| rows.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key)))
+}
+
+/// Registers the model row of `missile` for drawing.
+pub fn register_row(read: Read, missile: &str) -> Result<(), String> {
+    let key = missile.to_ascii_lowercase();
+    if is_registered(&key) {
+        return Ok(());
+    }
+    let (_, row) = model_rows(read, std::slice::from_ref(&key)).pop().ok_or("no row")?;
+    add_thrown_rows(vec![row?]);
+    Ok(())
+}
+
 /// One thrown weapon flight of a model missile row, born at `born` (the
 /// cast clock; a later birth waits undrawn). False when the row is not a drawn model row (off, or not registered).
 pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64) -> bool {
