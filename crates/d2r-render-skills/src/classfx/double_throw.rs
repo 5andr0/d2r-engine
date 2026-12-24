@@ -3,8 +3,7 @@
 //! SOURCE (D2MOO `SkillBar.cpp` `SKILLS_SrvDo074_DoubleThrow`, legacy code reconstruction of 1.14d; D2R parity
 //! HYPOTHESIS): each do frame of the skill's sequence creates one missile of the weapon the frame uses
 //! (`PLAYER_GetWeaponForSkill`): the weapons.txt `missiletype` of that item (missiles.txt `*ID`), through the classic
-//! default creation `SKILLS_CreateMissileAtOffset` (a throwing potion would take `CreateMissileFromOrigin`, a lob: not
-//! ported). The client do (`cltdofunc` 42) has no public reconstruction; the 1.14d server does not echo the caster's
+//! default creation `SKILLS_CreateMissileAtOffset` (a throwing potion takes `CreateMissileFromOrigin`, as Throw). The client do (`cltdofunc` 42) has no public reconstruction; the 1.14d server does not echo the caster's
 //! own missiles, so the local client draws them itself (as Grim Ward's client do 41).
 //!
 //! The HD clips `<pose>_doublethrow` carry two `AnimationReleasePoint` events, one per hand (combined.timelines,
@@ -14,12 +13,12 @@
 //!
 //! Each missile starts at its own hand's release bone, sampled at its release time (`cast_context` hands the
 //! offsets over, [`set_hand_rels`]). Its missiles.txt `TravelSound` plays at its start ([`push_travel`]).
-//! Open (listed in the policies): another player's weapons (not handed over: no missile),
-//! the item-specific HD missile models (missiles.json maps `throwaxe` to `missile_hand_axe` for every throwing axe;
+//! Open (listed in the policies): the item-specific HD missile models (missiles.json maps `throwaxe` to `missile_hand_axe` for every throwing axe;
 //! the installed `balanced_axe_missile` definition is not referenced by the map: UNRESOLVED). Off switch:
 //! `D2R_DOUBLE_THROW=0`.
 use super::{Read, int, json_of, tsv_rows};
 use crate::map_particles::cast::{self, Creation, MissilePlan, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT};
+use crate::map_particles::hitend::UnitFlight;
 use crate::map_particles::castapi::{unit_sub, CastInput, CastSkill, Straight, EffectUnit};
 use d2r_game::missile_collision::MissileRow;
 use d2r_game::skills::Tsv;
@@ -62,16 +61,30 @@ pub(crate) struct ModelLaunch {
     pub life_s: f32,
     /// Seconds after the cast attach (the hand's release time from the first release).
     pub delay_s: f32,
+    /// Ends the flight at the first monster (thrown weapons).
+    pub contact: Option<Box<UnitFlight>>,
 }
 static MODEL_LAUNCHES: Mutex<Vec<ModelLaunch>> = Mutex::new(Vec::new());
 
 /// Queue one model missile launch of another skill (Multiple Shot arrows, javelins) on the
 /// same frame clock. `delay_s` counts from the frame that takes the queue (the cast's attach). False when full.
 pub(crate) fn push_model_launch(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32) -> bool {
+    push_contact_launch(missile, origin, dir, speed, life_s, delay_s, None)
+}
+
+/// [`push_model_launch`] of an arrow or bolt: it ends at the monster it hits unless the caster's pierce carries it on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn push_arrow_launch(row: Option<&MissileRow>, skill: &str, skill_id: u32, missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32) -> bool {
+    let contact = row.and_then(|row| UnitFlight::weapon(row, life_s, skill, skill_id, pierce_of(context_caster(), false)));
+    push_contact_launch(missile, origin, dir, speed, life_s, delay_s, contact)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_contact_launch(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, delay_s: f32, contact: Option<Box<UnitFlight>>) -> bool {
     MODEL_LAUNCHES.lock().is_ok_and(|mut q| {
         let room = q.len() < 256;
         if room {
-            q.push(ModelLaunch { missile: missile.to_string(), origin, dir, speed, life_s, delay_s });
+            q.push(ModelLaunch { missile: missile.to_string(), origin, dir, speed, life_s, delay_s, contact });
         }
         room
     })
@@ -117,10 +130,52 @@ pub fn set_arms(right: Option<&str>, left: Option<&str>) {
     }
 }
 
+/// The other players' hand items, [right arm, left arm], by unit id.
+static OTHER_ARMS: Mutex<BTreeMap<u32, [Option<String>; 2]>> = Mutex::new(BTreeMap::new());
+
+/// The worn items (code, body location) of another player about to cast.
+pub fn set_other_worn(id: u32, worn: &[(String, String)]) {
+    let arm = |at: &str| worn.iter().find(|(_, location)| location == at).map(|(code, _)| code.trim().to_string());
+    if let Ok(mut arms) = OTHER_ARMS.lock() {
+        arms.insert(id, [arm("rarm"), arm("larm")]);
+    }
+}
+
+/// Pierce chance in percent of the local hero (None) and the other players: [any missile, more for thrown weapons].
+static PIERCE: Mutex<BTreeMap<Option<u32>, [i32; 2]>> = Mutex::new(BTreeMap::new());
+
+/// The known pierce chance of the local hero (None) or another player.
+pub fn set_pierce(player: Option<u32>, any: i32, thrown: i32) {
+    if let Ok(mut p) = PIERCE.lock() {
+        p.insert(player, [any, thrown]);
+    }
+}
+
+/// The pierce chance of a caster (`Caster::other`), 0 when it is not known.
+pub(crate) fn pierce_of(caster: Option<u32>, thrown: bool) -> i32 {
+    let [any, more] = PIERCE.lock().ok().and_then(|p| p.get(&caster.filter(|_| !local_caster(caster))).copied()).unwrap_or_default();
+    if thrown { any + more } else { any }
+}
+
+/// Forget the players that left.
+pub fn retain_other_worn(present: impl Fn(u32) -> bool) {
+    if let Ok(mut arms) = OTHER_ARMS.lock() {
+        arms.retain(|id, _| present(*id));
+    }
+}
+
+/// The hand items of a caster (`Caster::other`), [right arm, left arm].
+pub(crate) fn arms_of(caster: Option<u32>) -> [Option<String>; 2] {
+    match caster.filter(|_| !local_caster(caster)) {
+        Some(id) => OTHER_ARMS.lock().ok().and_then(|arms| arms.get(&id).cloned()).unwrap_or_default(),
+        None => arms(),
+    }
+}
+
 /// The connected local hero's unit id + 1 (0: none). The connected client draws its own hero's casts through the
 /// other-player cast path (`other_casts::local`), so the caster id alone does not say "local".
 static LOCAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-/// The caster of the last Double Throw cast context (`Caster::other`), read by its spawn.
+/// The caster of the last cast context (`Caster::other`), read by its spawn.
 static CONTEXT_CASTER: Mutex<Option<Option<u32>>> = Mutex::new(None);
 
 /// The local hero's unit id, before its cast is attached.
@@ -133,11 +188,15 @@ pub(crate) fn local_caster(other: Option<u32>) -> bool {
     other.map_or(true, |id| LOCAL.load(std::sync::atomic::Ordering::Relaxed) == u64::from(id) + 1)
 }
 
-/// The caster of the Double Throw context about to spawn.
+/// The caster of the cast context about to spawn.
 pub(crate) fn set_context_caster(other: Option<u32>) {
     if let Ok(mut c) = CONTEXT_CASTER.lock() {
         *c = Some(other);
     }
+}
+
+pub(crate) fn context_caster() -> Option<u32> {
+    CONTEXT_CASTER.lock().ok().and_then(|c| *c).unwrap_or(None)
 }
 
 /// The TravelSound cues of the local hero's thrown missiles: (seconds after the attach, sounds.txt name).
@@ -147,7 +206,7 @@ const SOUND_OFF_ENV: &str = "D2R_DOUBLE_THROW_SOUND";
 /// A thrown missile of the LOCAL hero's Double Throw was attached; it
 /// starts `after_cast_s` later. SOURCE (missiles.txt): the missile's `TravelSound` plays when the missile is created
 /// (classic missile creation starts the travel sound), so the cue is the missile row's TravelSound at its start.
-/// Another player's cast is not queued (its missiles are not drawn). The local hero's casts come through the other
+/// Another player's cast is not queued. The local hero's casts come through the other
 /// player path in the connected client, so "local" is the id of [`set_local`]. `D2R_DOUBLE_THROW_SOUND=0` off.
 pub(crate) fn push_travel(skill: u32, caster: Option<u32>, missile: &str, after_cast_s: f32) {
     if skill != ID || !local_caster(caster) {
@@ -183,7 +242,7 @@ fn text<'a>(row: &'a BTreeMap<String, String>, column: &str) -> &'a str {
 }
 
 /// weapons.txt code -> thrown missile name (missiletype -> missiles.txt `*ID`), throwing potions (`tpot`) left out.
-fn missile_of(weapons: &[BTreeMap<String, String>], missiles: &[BTreeMap<String, String>]) -> BTreeMap<String, String> {
+pub(super) fn missile_of(weapons: &[BTreeMap<String, String>], missiles: &[BTreeMap<String, String>]) -> BTreeMap<String, String> {
     let by_id: BTreeMap<i32, &str> = missiles.iter().filter_map(|r| Some((int(r, "*ID")?, text(r, "Missile")))).collect();
     weapons
         .iter()
@@ -335,14 +394,10 @@ impl CastSkill for DoubleThrow {
                 return Err("turned off by D2R_DOUBLE_THROW=0".to_string());
             }
             let source = SOURCE.lock().ok().and_then(|s| s.clone()).ok_or("Double Throw source unavailable")?;
-            // the hand weapons are the local hero's: another player's cast throws nothing (not handed over)
-            let caster = CONTEXT_CASTER.lock().ok().and_then(|c| *c).unwrap_or(None);
-            if !local_caster(caster) {
-                return Err("Double Throw: another player's hand weapons are not handed over".into());
-            }
-            let arms = ARMS.lock().map(|a| a.clone()).unwrap_or_default();
+            let caster = context_caster();
+            let arms = arms_of(caster);
             if arms.iter().all(Option::is_none) {
-                return Err("Double Throw: hand weapons not handed over (another player, or no confirmed equipment)".into());
+                return Err("Double Throw: no confirmed hand weapon".into());
             }
             let timelines = super::timelines(ID).ok_or("Double Throw release points WITHHELD")?;
             let releases = releases(&timelines, &cast.clip);
@@ -362,6 +417,13 @@ impl CastSkill for DoubleThrow {
                     skipped.push(format!("{}: no hand weapon", release.bone));
                     continue;
                 };
+                if let Some(missile) = super::throw::potion_of(code) {
+                    let delay_s = cast.release.time.max(0.) + release.time - first;
+                    let release_rel = hand_rels.get(k).copied().flatten().or(cast.release_rel);
+                    let route = format!("Double Throw {}", release.bone);
+                    launched += usize::from(super::throw::queue(super::throw::ThrowLaunch { missile, weapon: false, origin: cast.origin, target: cast.target, delay_s, release_rel, pierce: 0, route }));
+                    continue;
+                }
                 let Some(missile) = source.missile_of.get(code) else {
                     skipped.push(format!("{}: weapon {code} has no thrown missile", release.bone));
                     continue;
@@ -377,8 +439,9 @@ impl CastSkill for DoubleThrow {
                         life_s = cast::wall_range_s(contact.as_ref(), life_s);
                     }
                     let delay_s = cast.release.time.max(0.) + release.time - first;
+                    let contact = source.rows.get(missile).and_then(|row| UnitFlight::weapon(row, life_s, "Double Throw", ID, pierce_of(caster, true)));
                     if let Ok(mut q) = MODEL_LAUNCHES.lock() {
-                        q.push(ModelLaunch { missile: missile.clone(), origin: cast.origin, dir, speed, life_s, delay_s });
+                        q.push(ModelLaunch { missile: missile.clone(), origin: cast.origin, dir, speed, life_s, delay_s, contact });
                         launched += 1;
                     }
                     // Model-missile hands (throwing knives, javelins) emit no CastFx unit, so queue their
@@ -449,10 +512,21 @@ mod tests {
         let m = missile_of(&weapons, &missiles);
         assert_eq!(m.get("7b8").map(String::as_str), Some("throwaxe"));
         assert_eq!(m.get("7ja").map(String::as_str), Some("javelin"));
-        assert!(!m.contains_key("gpl"), "throwing potions are lobbed (not ported)");
+        assert!(!m.contains_key("gpl"), "throwing potions fly as Throw's");
         assert!(!m.contains_key("axe"));
         assert_eq!(hand("R_weapon_attach"), Some(0));
         assert_eq!(hand("L_weapon_attach"), Some(1));
+    }
+
+    #[test]
+    fn another_player_throws_its_own_hand_items() {
+        let id = 0x7fff_0001;
+        set_other_worn(id, &[("cap".into(), "head".into()), ("jav ".into(), "rarm".into()), ("tax".into(), "larm".into())]);
+        assert_eq!(arms_of(Some(id)), [Some("jav".into()), Some("tax".into())]);
+        set_pierce(Some(id), 30, 20);
+        assert_eq!([pierce_of(Some(id), false), pierce_of(Some(id), true)], [30, 50]);
+        retain_other_worn(|other| other != id);
+        assert_eq!(arms_of(Some(id)), [None, None]);
     }
 
     #[test]
