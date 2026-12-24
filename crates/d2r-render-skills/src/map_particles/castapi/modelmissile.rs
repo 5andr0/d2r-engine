@@ -50,11 +50,19 @@ const MISSILE_HZ: f32 = 25.0;
 pub const MODELMISSILE_POLICY: &str = "monfx model missile: missiles.json UnitDefinition without a particle program -> its ModelDefinitionComponent model (SOURCE), one shared model, one instance per path flight; unit heading (rotationOverride only with doNotInheritRotation, PORT); place = launch ground + dir x speed x age + entity offset, entity scale (SOURCE transform), hidden at the flight end (HOST POLICY); TrackReleasePoint / ModelFadeIn / missile shadow NOT ported (UNRESOLVED); new work, human approval none";
 
 pub fn modelmissile_on() -> bool {
-    std::env::var(OFF_ENV_MODELMISSILE).map_or(true, |v| v != "0")
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(OFF_ENV_MODELMISSILE).map_or(true, |v| v != "0"))
 }
 
-fn test_row() -> Option<String> {
-    std::env::var(TEST_ENV_MODELMISSILE).ok().map(|v| v.trim().to_ascii_lowercase()).filter(|v| !v.is_empty())
+fn test_row() -> Option<&'static str> {
+    static ROW: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ROW.get_or_init(|| {
+        std::env::var(TEST_ENV_MODELMISSILE)
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty())
+    })
+    .as_deref()
 }
 
 /// One model missile row (SOURCE values of its HD entity).
@@ -210,8 +218,8 @@ pub fn start_rows(read: Read) {
         }
     }
     if let Some(t) = test_row() {
-        if !names.contains(&t) {
-            names.push(t);
+        if !names.iter().any(|n| n == t) {
+            names.push(t.to_string());
         }
     }
     let mut good = BTreeMap::new();
@@ -316,10 +324,14 @@ pub fn tick(now: f64) {
     if !modelmissile_on() {
         return;
     }
+    let test = test_row();
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.is_none() && test.is_none() {
+        return;
+    }
     let st = guard.get_or_insert_with(State::default);
-    if let Some(test) = test_row() {
-        let row = ROWS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&test).cloned()));
+    if let Some(test) = test {
+        let row = ROWS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(test).cloned()));
         if let Some(row) = row {
             let units = crate::map_units::unit_clips();
             let present: std::collections::BTreeSet<u64> = units.iter().map(|u| u.id).collect();
@@ -336,6 +348,9 @@ pub fn tick(now: f64) {
                 push(st, Flight { row: row.clone(), origin: u.pos, dir, speed, life_s, born: now, shared: None });
             }
         }
+    }
+    if st.flights.is_empty() && st.worlds.is_empty() {
+        return;
     }
     let mut worlds = Vec::with_capacity(st.flights.len());
     st.flights.retain(|f| {

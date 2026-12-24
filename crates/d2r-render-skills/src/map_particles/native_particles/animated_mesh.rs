@@ -351,7 +351,7 @@ impl MeshPart {
             )?;
             let key = (age.to_bits(), mesh);
             if let std::collections::btree_map::Entry::Vacant(entry) = poses.entry(key) {
-                entry.insert(self.mesh_vertices_at(age, mesh)?);
+                entry.insert(SharedBytes::from(self.mesh_vertices_at(age, mesh)?));
             }
             frame.side.insert(OBJFX_SIDE, poses[&key].clone());
         }
@@ -404,7 +404,7 @@ impl MeshPart {
             )?;
             let key = (age.to_bits(), mesh);
             if let std::collections::btree_map::Entry::Vacant(entry) = poses.entry(key) {
-                entry.insert(self.mesh_vertices_at(age, mesh)?);
+                entry.insert(SharedBytes::from(self.mesh_vertices_at(age, mesh)?));
             }
             frame.side.insert(OBJFX_SIDE, poses[&key].clone());
         }
