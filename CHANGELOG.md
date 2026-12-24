@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Missile, hammer and cast body models load on workers as soon as their effect is bound or their rows are registered; a first use that comes earlier waits for its own load.
 - The C++ baseline (`baseline/`) moved out of the repository to a local-only copy.
   Kept: the pinned vkd3d source build (`support/shader-compiler`, SPIRV-Headers submodule at its designed path),
   `tools/ngx-nr`, `THIRD_PARTY.md` (pruned to code still built). New `NOTICE.md` holds the full
