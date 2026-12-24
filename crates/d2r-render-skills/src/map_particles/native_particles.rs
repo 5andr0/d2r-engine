@@ -188,6 +188,24 @@ pub fn native_records(program: &EffectProgram, effect: &ParticleEffect) -> Resul
     }
     Ok((out, ribbons))
 }
+/// A program with unported functions is refused as [`Error::UnportedProgram`], so a host can tell it from a fault.
+fn refuse_unported(key: &str, program: &EffectProgram) -> Result<()> {
+    if program.unresolved_functions.is_empty() {
+        return Ok(());
+    }
+    Err(Error::UnportedProgram(format!("{key}: unported functions {:?} (UNRESOLVED)", program.unresolved_functions)))
+}
+/// A bound effect joins the set; an unported program is left out with a diagnostic, any other failure propagates.
+fn admit<T>(key: &str, bound: Result<T>) -> Result<Option<T>> {
+    match bound {
+        Ok(n) => Ok(Some(n)),
+        Err(Error::UnportedProgram(why)) => {
+            println!("906 native {key}: left out of the set: {why}");
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 impl NativeEffect {
     /// True when any packed record is a view-aligned (BillboardingMode 0) ribbon whose vertex
     /// side vectors depend on the live camera eye position.
@@ -197,7 +215,7 @@ impl NativeEffect {
     pub fn load(extracted: &Path, effect: Arc<ParticleEffect>) -> Result<Self> {
         let (program, plans, configs, ribbons, direct_pvm) = if let Some(d) = &effect.direct_pvm {
             let program = d.program.clone();
-            need(program.unresolved_functions.is_empty(), &format!("{}: unported functions {:?} (UNRESOLVED)", effect.key, program.unresolved_functions))?;
+            refuse_unported(&effect.key, &program)?;
             let plans = pvm::capture::plan(&program).map_err(bad)?;
             let configs: Vec<live_particles::ConversionConfig> = d.templates.iter().map(|t| t.convert.clone()).collect();
             let ribbons: Vec<Option<u32>> = d.templates.iter().map(|t| t.ribbon).collect();
@@ -205,7 +223,7 @@ impl NativeEffect {
         } else {
             let bytes = d2r_assets::gamefiles::read_under(extracted, &effect.key).map_err(|e| bad(format!("{}: {e}", effect.key)))?;
             let program = Arc::new(EffectProgram::bind(&bytes).map_err(bad)?);
-            need(program.unresolved_functions.is_empty(), &format!("{}: unported functions {:?} (UNRESOLVED)", effect.key, program.unresolved_functions))?;
+            refuse_unported(&effect.key, &program)?;
             let plans = pvm::capture::plan(&program).map_err(bad)?;
             let (configs, ribbons) = native_records(&program, &effect)?;
             (program, plans, configs, ribbons, false)
@@ -760,6 +778,8 @@ pub struct NativeSet {
     /// [`Self::advance_all`] may spread instances over worker threads
     /// (`D2R_PARTICLE_PARALLEL=0` at start = off).
     pub(crate) parallel: bool,
+    /// Effect keys left out because their program is unported: never parsed again, never reported again.
+    unported: BTreeSet<String>,
 }
 /// A closing scene hands its effect programs and recordings to a thread that frees them. They are plain
 /// memory (bound programs, recorded frames, file bytes; no device object), and freeing the set of the character
@@ -811,7 +831,7 @@ impl NativeSet {
         // the scene for 0.6 s (join-bench profile, 2026-12-04). D2R_NATIVE_BIND_THREADS=0: one by one, as before.
         static THREADS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let threads = if *THREADS.get_or_init(|| !std::env::var("D2R_NATIVE_BIND_THREADS").is_ok_and(|v| v.trim() == "0")) { todo.len().min(8) } else { 1 };
-        let slots: Vec<std::sync::Mutex<Option<std::result::Result<NativeEffect, String>>>> = todo.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        let slots: Vec<std::sync::Mutex<Option<Result<NativeEffect>>>> = todo.iter().map(|_| std::sync::Mutex::new(None)).collect();
         if threads > 1 {
             let next = std::sync::atomic::AtomicUsize::new(0);
             let (todo, slots, next, dir) = (&todo, &slots, &next, cfg.extracted.as_path());
@@ -821,30 +841,39 @@ impl NativeSet {
                         loop {
                             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some((_, e)) = todo.get(i) else { break };
-                            let r = NativeEffect::load(dir, (*e).clone()).map_err(|e| e.to_string());
+                            let r = NativeEffect::load(dir, (*e).clone());
                             *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(r);
                         }
                     });
                 }
             });
         }
+        let mut unported = BTreeSet::new();
         for ((k, e), slot) in todo.iter().zip(slots) {
             // A slot no thread filled (no thread could start, or the one-by-one route) is bound here.
-            let n = match slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                Some(r) => r.map_err(Error::Invalid)?,
-                None => NativeEffect::load(&cfg.extracted, (*e).clone())?,
+            let bound = match slot.into_inner().unwrap_or_else(|p| p.into_inner()) {
+                Some(r) => r,
+                None => NativeEffect::load(&cfg.extracted, (*e).clone()),
             };
-            effects.insert((*k).clone(), Arc::new(n));
+            match admit(k, bound)? {
+                Some(n) => {
+                    effects.insert((*k).clone(), Arc::new(n));
+                }
+                None => {
+                    unported.insert((*k).clone());
+                }
+            }
         }
         if shared > 0 {
             println!("906 nativeshare: {shared} of {} catalogue programs shared with the cast state's binding (D2R_NATIVE_SHARE=0: bound again)", effects.len());
         }
         let report = NativeReport { seed_source: "HOST POLICY root word = FNV-1a32(source#entity@x,z) (887r A.3); native child rule parentWord+RandomSeedModifier+111 (887r A.1)".into(), slot_rule: format!("{:?}", cfg.slot_rule), ..Default::default() };
-        Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0") })
+        Ok(Self { cfg, effects, sims: BTreeMap::new(), report, eye: None, view: None, parallel: std::env::var("D2R_PARTICLE_PARALLEL").map_or(true, |v| v != "0"), unported })
     }
     /// Bind and register a lazily-loaded catalogue effect into `self.effects` if not already bound.
     pub fn ensure_registered(&mut self, key: &str, effect: Arc<ParticleEffect>) {
         if self.effects.contains_key(key)
+            || self.unported.contains(key)
             || super::experience_orbs::ORB_BUNDLES.iter().any(|(f, _)| *f == key)
             || super::skull::is_skull(key)
         {
@@ -859,14 +888,20 @@ impl NativeSet {
         } else {
             NativeEffect::load(&self.cfg.extracted, effect).map(Arc::new)
         };
-        match bound {
-            Ok(n) => {
+        match admit(key, bound) {
+            Ok(Some(n)) => {
                 self.effects.insert(key.to_owned(), n);
+            }
+            Ok(None) => {
+                self.unported.insert(key.to_owned());
             }
             Err(e) => self.error(format!("register {key}: {e}")),
         }
     }
     pub fn start(&mut self, instance: &ParticleInstance) {
+        if self.unported.contains(&instance.key) {
+            return;
+        }
         let Some(effect) = self.effects.get(&instance.key).cloned() else {
             self.error(format!("#{}: effect {} not bound", instance.serial, instance.key));
             return;
@@ -1598,5 +1633,50 @@ mod tests {
         }
         assert!(runs[0].iter().map(Vec::len).sum::<usize>() > 0);
         assert_eq!(runs[0], runs[1], "parallel advance draws the serial bytes");
+    }
+
+    #[test]
+    fn an_unported_program_is_left_out_and_other_faults_propagate() {
+        let unported: Result<NativeEffect> = Err(Error::UnportedProgram("a.particles: unported functions [\"f\"] (UNRESOLVED)".into()));
+        assert!(matches!(admit("a.particles", unported), Ok(None)));
+        assert!(matches!(admit::<NativeEffect>("b.particles", Err(Error::Invalid("records".into()))), Err(Error::Invalid(_))));
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert!(matches!(admit::<NativeEffect>("c.particles", Err(Error::Io(io))), Err(Error::Io(_))));
+    }
+
+    #[test]
+    fn an_unported_key_is_a_silent_no_op_for_register_and_start() {
+        let key = "data/hd/vfx/particles/test/unported.particles";
+        let effect = Arc::new(ParticleEffect {
+            key: key.into(),
+            bundle: PathBuf::new(),
+            duration: 1.,
+            bounds: [0.; 6],
+            records: Vec::new(),
+            geometry: Vec::new(),
+            textures: Vec::new(),
+            atlas_tiles: Vec::new(),
+            direct_pvm: None,
+        });
+        let cfg = NativeConfig::new(Path::new("/nonexistent"));
+        let mut set = NativeSet::new(cfg, &Catalogue { effects: BTreeMap::new() }).unwrap();
+        set.unported.insert(key.to_owned());
+        let instance = ParticleInstance {
+            serial: 1,
+            window: (0, 0),
+            key: key.into(),
+            world: ident(),
+            spawned: 0.,
+            entity_id: 1,
+            source: "fixture".into(),
+            owner: None,
+            world_bounds: [0.; 6],
+        };
+        for _ in 0..3 {
+            set.ensure_registered(key, effect.clone());
+            set.start(&instance);
+        }
+        assert!(set.effects.is_empty() && set.sims.is_empty());
+        assert!(set.report.errors.is_empty(), "{:?}", set.report.errors);
     }
 }
