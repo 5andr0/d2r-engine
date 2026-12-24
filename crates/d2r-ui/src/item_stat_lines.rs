@@ -676,8 +676,10 @@ fn pick<'a>(
 fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Why> {
     let rows: Vec<&StatTextRow> = members.iter().filter_map(|m| text.get(*m)).collect();
     let first = rows.first().ok_or(Why::NoRow)?;
+    // Mods leave the text of the other sign blank on some members.
+    let key = |r: &StatTextRow| if value < 0 { r.group_neg_key.clone() } else { r.group_pos_key.clone() };
     let same = |r: &&StatTextRow| {
-        (r.group_func, &r.group_pos_key, &r.group_neg_key, &r.group_str2_key) == (first.group_func, &first.group_pos_key, &first.group_neg_key, &first.group_str2_key)
+        (r.group_func, key(r), &r.group_str2_key) == (first.group_func, key(first), &first.group_str2_key)
     };
     if !rows.iter().all(same) {
         return Err(Why::Template);
@@ -1110,6 +1112,11 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
         );
         assert_eq!(snap(&[s(0, 0, 5), s(1, 0, 5), s(2, 0, 5), s(3, 0, 5)], true), ["+5 to all Attributes"]);
         assert_eq!(snap(&[s(0, 0, 5), s(2, 0, 5), s(3, 0, 5)], true), ["+5 to Strength", "+5 to Dexterity", "+5 to Vitality"]);
+        // One member without the text of negative values: positive ones still share their line.
+        let blank = StatText::parse(&ISC.replacen("AllRes\tAllRes", "AllRes\t", 1), &strings()).unwrap();
+        let shown = |v| snapshot(Some(&blank), &stat_lines(&blank, &names(), &[s(39, 0, v), s(41, 0, v), s(43, 0, v), s(45, 0, v)], true));
+        assert_eq!(shown(15), ["All Resistances +15"]);
+        assert!(shown(-15).iter().all(|line| line.starts_with('?')), "{:?}", shown(-15));
     }
 
     #[test]
