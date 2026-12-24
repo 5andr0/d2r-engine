@@ -1497,6 +1497,7 @@ impl Scene {
 
     fn build(dev: Device, mut args: SceneArgs, fact_frames: (AuthoredFrame, AuthoredFrame), window_keys: &[String], workers: &mut SceneWorkers, render_workers: &b9::WorkerFailures, preload: Option<&mut super::frontend::fx::StagePreload>, app: Option<&super::app_device::Borrowed>) -> Result<Self, Any> {
         let frontend_scene = preload.is_some(); // Front-end stages run their own spot pass
+        crate::vram_tracking::keep(&dev.device, &dev.info);
         // arrow VRAM guard (AUTHORED host limits): GPU window cap from the local budget.
         let vram_budget = crate::vram_tracking::query(dev.info.vendor, dev.info.device).map(|v| v.budget);
         // L11perf (PF3): the estimate follows the planned terrain ring edge (5904 at 4K); the peek does not freeze it.
