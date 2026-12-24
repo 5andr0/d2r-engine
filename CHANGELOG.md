@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Main memory: definition expansions of areas before the last one are dropped, and the idle source file caches are also released while the Legacy 2D view draws.
 - The C++ baseline (`baseline/`) moved out of the repository to a local-only copy.
   Kept: the pinned vkd3d source build (`support/shader-compiler`, SPIRV-Headers submodule at its designed path),
   `tools/ngx-nr`, `THIRD_PARTY.md` (pruned to code still built). New `NOTICE.md` holds the full
