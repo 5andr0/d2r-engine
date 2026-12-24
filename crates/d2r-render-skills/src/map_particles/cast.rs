@@ -3621,10 +3621,16 @@ impl CastFx {
             fx.report.missile_row = plan.all().into_iter().find(|p| p.program == program).map_or_else(String::new, |p| p.missile.clone());
             if t.weapon && i == 0 {
                 fx.unit_flight = path_flight(state, &t.missile, (fx.range_s * CLASSIC_HZ).round() as i32, "Throw", crate::classfx::throw::ID);
+                if let Some(flight) = &mut fx.unit_flight { flight.set_pierce(t.pierce); }
             }
             out.push(fx);
         }
         Ok(out)
+    }
+
+    /// The missile of a hireling or summon ends at the monster it hits.
+    pub(crate) fn end_at_monsters(&mut self, missile: &str, skill: u32) {
+        self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
     }
 
     /// The impact effects of a monster missile end: the end's hit result (client hit
@@ -3997,6 +4003,9 @@ impl CastFx {
         } else {
             path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
         };
+        if let Some(flight) = fx.unit_flight.as_mut().filter(|_| c.skill == crate::classfx::double_throw::ID) {
+            flight.set_pierce(crate::classfx::double_throw::pierce_of(crate::classfx::double_throw::context_caster(), true));
+        }
         // A motion with committed path updates tests units per update.
         if let (Some(f), Some(steps)) = (fx.unit_flight.as_mut(), fx.motion.as_ref().and_then(|m| m.unit_steps())) {
             f.use_steps(steps);
@@ -4608,6 +4617,7 @@ pub fn wall_range_s(contact: Option<&Contact>, range_s: f32) -> f32 {
 
 // `caster` = the local avatar or another player's unit.
 fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissilePlan) -> Result<super::castapi::CastInput> {
+    crate::classfx::double_throw::set_context_caster(caster.other);
     let entry_clip = caster.clip()?;
     if entry_clip.is_none() && crate::classfx::is_aura(c.skill) {
         let yaw = caster.yaw();
@@ -4675,7 +4685,6 @@ fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissileP
     if c.skill == crate::classfx::double_throw::ID
         && let Some(set) = caster.actor.map(|a| a.set())
     {
-        crate::classfx::double_throw::set_context_caster(caster.other);
         let class = crate::classfx::timelines(c.skill);
         let hands = class.as_deref().or(state.timelines.as_ref()).map(|t| crate::classfx::double_throw::hand_releases(c.skill, t, &clip)).unwrap_or_default();
         let rels = hands.iter().map(|r| {
@@ -6156,7 +6165,8 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     }
     // move HOOK (connected monster model missiles: cr_arrow1, skbowarrow1, raven1, blowgun).
     for l in super::castapi::trap::take_monster_model_launches() {
-        let _ = super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s));
+        let contact = missile_row(&l.missile).filter(|_| l.hits_monsters).and_then(|row| super::hitend::UnitFlight::weapon(&row, l.life_s, "Attack", crate::classfx::amazon::ATTACK, 0));
+        let _ = super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), contact);
     }
     super::castapi::modelmissile::tick(now); // Model missile worlds of this frame
     // The impact effects of the monster missile ends (ExplosionMissile at the end).
