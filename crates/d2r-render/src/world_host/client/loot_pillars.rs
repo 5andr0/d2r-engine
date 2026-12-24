@@ -5,8 +5,9 @@ use super::super::item_gleam::GleamOwner;
 use crate::ground_actors::GroundItemActors;
 use crate::map_particles::{
     Catalogue, ParticleStreamer,
-    cast::{CastFx, Release},
+    cast::{self, CastFx, Release},
     castapi::EffectUnit,
+    castbg,
     native_particles::NativeEffect,
 };
 use crate::prepared::packaging::{
@@ -119,9 +120,10 @@ impl Pillars {
         }
         for (key, landing) in start {
             match self.spawn(s, landing.1) {
-                Ok(id) => {
+                Ok(Some(id)) => {
                     self.live.insert(key, (landing, id));
                 }
+                Ok(None) => break, // its program is on its way; the next frame asks again
                 Err(e) => {
                     self.refused = true;
                     eprintln!("Loot pillars withheld for this scene ({PROGRAM}): {e}");
@@ -131,18 +133,26 @@ impl Pillars {
         }
     }
 
-    fn spawn(&mut self, s: &mut ParticleStreamer, anchor: [f32; 3]) -> Result<u64, String> {
+    fn spawn(&mut self, s: &mut ParticleStreamer, anchor: [f32; 3]) -> Result<Option<u64>, String> {
         let effect = match &self.effect {
             Some(e) => e.clone(),
             None => {
                 // Overlay 182 is prepared under its exact definition path. GPU
                 // records are keyed by that string, even on case-insensitive CASC.
-                let e = if s.catalogue.effects.contains_key(PROGRAM) {
-                    crate::map_particles::cast::bound_effect(PROGRAM)
-                        .ok_or("overlay 182 missing its prepared native effect")?
+                let listed = s.catalogue.effects.contains_key(PROGRAM);
+                let e = if let Some(e) = cast::bound_now(PROGRAM) {
+                    if !listed {
+                        return Ok(None);
+                    }
+                    e
+                } else if cast::effect_available(PROGRAM) || castbg::preparing().is_some() {
+                    return Ok(None);
+                } else if listed {
+                    return Err("overlay 182 missing its prepared native effect".into());
                 } else {
                     // Standalone CPU streams have no world preparation pass.
                     let e = bind()?;
+                    cast::enqueue_lazy_effect(PROGRAM.into(), e.effect.clone());
                     let mut effects = s.catalogue.effects.clone();
                     effects.insert(PROGRAM.into(), e.effect.clone());
                     s.catalogue = Arc::new(Catalogue { effects });
@@ -178,7 +188,7 @@ impl Pillars {
             .map_err(|e| e.to_string())?;
         let serial = fx.serial();
         s.casts.push(fx);
-        Ok(serial)
+        Ok(Some(serial))
     }
 }
 
@@ -318,7 +328,7 @@ mod tests {
         .unwrap();
         let mut p = Pillars::default();
         let at = [12., 3., 4.];
-        let serial = p.spawn(&mut s, at).unwrap();
+        let serial = p.spawn(&mut s, at).unwrap().expect("bound here, not deferred");
         p.live.insert(7, ((1, at), serial));
         let geometry = inspect_binding(p.effect.as_ref().unwrap());
         let mut per_record = vec![0usize; geometry.len()];
