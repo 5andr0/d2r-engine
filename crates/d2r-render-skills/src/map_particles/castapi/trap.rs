@@ -694,8 +694,8 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
 
 fn server_pose(id: u32) -> Option<([f32; 3], Option<f32>)> {
     crate::map_external_units::with_external_units(|s| {
-        s.iter()
-            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, (u.pos, u.facing))))
+        s.poses()
+            .filter_map(|(k, pose)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, pose)))
             .max_by_key(|(g, _)| *g)
             .map(|(_, p)| p)
     })
@@ -1953,14 +1953,9 @@ fn resolve_trap_aim(
         })
 }
 
-/// The external unit position of a server id (latest generation).
+/// The position of a server id (latest generation).
 fn server_pos(id: u32) -> Option<[f32; 3]> {
-    crate::map_external_units::with_external_units(|s| {
-        s.iter()
-            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u.pos)))
-            .max_by_key(|(g, _)| *g)
-            .map(|(_, p)| p)
-    })
+    server_pose(id).map(|(pos, _)| pos)
 }
 
 fn line(skill: u32, text: impl FnOnce() -> String) {
