@@ -1171,6 +1171,7 @@ pub(super) fn release_device_caches() -> Result<(), String> {
     #[cfg(not(feature = "map-shadow"))]
     let hair = Ok(());
     crate::gpumem::forget(); // The memory report's device
+    crate::vram_tracking::forget();
     // The same for the caches that compare a view or hold one object per process: the grunge unit mask
     // (keyed by the scene depth view, which a same-plan reopen recreates with the same wgpu-core id, so the mask
     // drew into the closed instance's view: "Cannot get non-existent resource TextureViewId(1805,1)",
