@@ -18,12 +18,15 @@
 //!   wall type = `tileType`;
 //! * preset DS1 path = `data/global/tiles/` + lowercased lvlprest `File{fileIndex+1}`
 //!   (the from_window_sources catalogue `source`); a missing path is a recorded gap; preset
-//!   DS1 libraries are its tile files from `data/` with `.tg1` -> `.dt1`; floor
+//!   DS1 libraries are the room DT1 list (lvltypes by lvlprest `Dt1Mask`, then the fixed files,
+//!   [`CollisionTables::preset_libs`]); the DS1 header's tile files are not read; floor
 //!   layers (type 0) and even wall layers (type = following orientation layer),
 //!   `(width-1) x (height-1)` tiles;
 //! * a source cell with zero low byte is empty; style = `packed >> 20 & 63`,
-//!   sequence = `packed >> 8 & 255`; candidates = every DT1 tile of the allowed
-//!   libraries with equal (type, style, sequence), no random variant is chosen;
+//!   sequence = `packed >> 8 & 255`; candidates = the DT1 tiles of the allowed libraries with equal
+//!   (type, style, sequence) in PickTile's buffer order (libraries in list order, tiles newest first, at most
+//!   40); only the tiles PickTile can return count for the status (zero rarity sum: the first; else rarity > 0),
+//!   no random variant is chosen;
 //!   status `invariant` (one distinct flag set), `variant-dependent` or `unresolved`;
 //! * gate: cells of every type-0 record start known; every record that is not
 //!   invariant clears `known` on its 25 cells, every other record ORs its flags
@@ -44,6 +47,7 @@ use super::assembly::join_piece;
 use super::ds1::{Ds1, LayerKind};
 use super::excel::{ExcelTable, field};
 use super::floors::PieceFloors;
+use super::special_tiles::PickTables;
 use d2r_assets::source::AssetSource;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -195,6 +199,24 @@ pub struct Dt1Library {
     by_identity: HashMap<(i32, i32, i32), Vec<u32>>,
 }
 
+/// PickTile's candidate buffer size.
+const MAX_CANDIDATES: usize = 40;
+
+/// The buffer entries (rarity, flags) PickTile can return: a zero rarity sum always returns the first entry
+/// (no draw); a positive sum draws `1..=total`, which never lands on a zero-rarity entry.
+/// Rejects negative rarities and signed `i32` sum overflow, matching the server picker.
+fn reachable_candidates(buffer: &[(i32, [u8; 25])]) -> Result<impl Iterator<Item = [u8; 25]> + '_> {
+    let total = buffer
+        .iter()
+        .try_fold(0_i32, |sum, &(rarity, _)| sum.checked_add(rarity).filter(|_| rarity >= 0))
+        .ok_or_else(|| cerr("invalid DT1 rarity sum"))?;
+    Ok(buffer
+        .iter()
+        .enumerate()
+        .filter(move |&(i, &(rarity, _))| if total == 0 { i == 0 } else { rarity > 0 })
+        .map(|(_, &(_, flags))| flags))
+}
+
 /// Immutable original tables shared by every piece.
 #[derive(Clone, Debug)]
 pub struct CollisionTables {
@@ -206,6 +228,8 @@ pub struct CollisionTables {
     preset_fill_blanks: BTreeSet<i64>,
     /// The lvlprest Defs with `Logicals` != 0 (classic `DRLGLOGIC_BuildRoomCoordList` rooms).
     preset_logicals: BTreeSet<i64>,
+    /// LvlTypes by LvlPrest `Dt1Mask` (the room DT1 list of a preset placement).
+    pick: PickTables,
 }
 
 impl CollisionTables {
@@ -233,7 +257,14 @@ impl CollisionTables {
                 preset_logicals.insert(def);
             }
         }
-        Ok(Self { wild_files, preset_files, preset_fill_blanks, preset_logicals })
+        let pick = PickTables::load(source).map_err(|e| cerr(e.0))?;
+        Ok(Self { wild_files, preset_files, preset_fill_blanks, preset_logicals, pick })
+    }
+
+    /// The room DT1 list of the placement: LvlTypes files by the LvlPrest `Dt1Mask`, then the fixed files (the DS1 header's tile files are not read).
+    fn preset_libs(&self, placement: &Value, def: i64, level_id: i64, level_type: i64) -> Result<Vec<String>> {
+        let (_, level_type) = self.pick.resolve_preset_level(placement, def, level_id, level_type);
+        self.pick.room_dt1_list(level_type, def).map_err(|e| cerr(e.0))
     }
 
     /// AUTHORED: preset DS1 path from lvlprest `File{file_index+1}`.
@@ -253,33 +284,10 @@ impl CollisionTables {
 pub(super) struct PresetDs1 {
     pub(super) width: i64,
     pub(super) height: i64,
-    libs: Vec<String>,
     /// (kind, index, values) in DS1 layer order.
     pub(super) layers: Vec<(LayerKind, usize, Vec<u32>)>,
     /// Source identity, as [`Dt1Library::sha256`].
     sha256: String,
-}
-
-/// DS1 tile file names, header walk as `inventory_ds1.py`.
-fn ds1_tile_files(b: &[u8]) -> Result<Vec<String>> {
-    let u = |at: usize| -> Result<u32> {
-        b.get(at..at + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]])).ok_or_else(|| cerr("ds1 truncated"))
-    };
-    let v = u(0)?;
-    let mut at = 12 + if v >= 8 { 4 } else { 0 } + if v >= 10 { 4 } else { 0 };
-    let n = if v >= 3 {
-        at += 4;
-        u(at - 4)?
-    } else {
-        0
-    };
-    let mut out = Vec::new();
-    for _ in 0..n {
-        let rel = b[at..].iter().position(|&x| x == 0).ok_or_else(|| cerr("ds1 name unterminated"))?;
-        out.push(String::from_utf8_lossy(&b[at..at + rel]).into_owned());
-        at += rel + 1;
-    }
-    Ok(out)
 }
 
 /// Per-thread reader caching parsed original DT1/DS1 files (Arc, immutable).
@@ -314,16 +322,9 @@ impl<'a> CollisionReader<'a> {
         }
         let a = read(self.source, path)?;
         let d = Ds1::parse(a.bytes()).map_err(|e| cerr(format!("{path}: {e}")))?;
-        let mut libs = Vec::new();
-        for name in ds1_tile_files(a.bytes())? {
-            let n = norm(&name);
-            let i = n.find("data/").ok_or_else(|| cerr(format!("tile file {name}")))?;
-            libs.push(n[i..].replace(".tg1", ".dt1"));
-        }
         let v = Arc::new(PresetDs1 {
             width: d.width as i64,
             height: d.height as i64,
-            libs,
             layers: d.layers.into_iter().map(|l| (l.kind, l.index, l.values)).collect(),
             sha256: a.identity_hex(), // deps 1209 lh-srcid: source identity, see `dt1`
         });
@@ -509,20 +510,23 @@ impl Builder<'_, '_> {
             return Ok(());
         }
         let (style, sequence) = ((value >> 20 & 63) as i64, (value >> 8 & 255) as i64);
-        let mut candidates = Vec::new();
-        let mut distinct: BTreeSet<[u8; 25]> = BTreeSet::new();
-        let mut first = None;
+        let key = (kind as i32, style as i32, sequence as i32);
+        // PickTile's candidate buffer: libraries in list order, tiles newest first, at most 40.
+        let mut candidates: Vec<(String, u32)> = Vec::new();
+        let mut buffer: Vec<(i32, [u8; 25])> = Vec::new();
         for name in libs {
             let lib = self.reader.dt1(name)?;
             self.out.receipts.entry(name.clone()).or_insert_with(|| (lib.sha256.clone(), lib.bytes));
-            let key = (kind as i32, style as i32, sequence as i32);
-            for &i in lib.by_identity.get(&key).map(|v| v.as_slice()).unwrap_or(&[]) {
-                let f = lib.tiles[i as usize].flags;
-                first.get_or_insert(f);
-                distinct.insert(f);
+            for &i in lib.by_identity.get(&key).map(|v| v.as_slice()).unwrap_or(&[]).iter().rev() {
+                if candidates.len() == MAX_CANDIDATES {
+                    break;
+                }
+                let t = &lib.tiles[i as usize];
+                buffer.push((t.rarity, t.flags));
                 candidates.push((name.clone(), i));
             }
         }
+        let distinct: BTreeSet<[u8; 25]> = reachable_candidates(&buffer)?.collect();
         let status = match distinct.len() {
             0 => Status::Unresolved,
             1 => Status::Invariant,
@@ -549,7 +553,7 @@ impl Builder<'_, '_> {
             style,
             sequence,
             status,
-            flags: if distinct.len() == 1 { first } else { None },
+            flags: if distinct.len() == 1 { distinct.first().copied() } else { None },
             candidates,
             provenance: provenance(),
             agreed,
@@ -573,6 +577,8 @@ pub fn piece_collision(
     let masks: HashMap<[i64; 2], u32> = floors.interior_rooms.iter().map(|r| (r.cell, r.dt1_mask)).collect();
     let mut b = Builder { reader, out: PieceCollision::default() };
     let empty = Vec::new();
+    let level_id = joined["levelId"].as_i64().unwrap_or(0);
+    let level_type = i64::from(super::floors::layout_level_type(&joined).map_err(|e| cerr(e.to_string()))?);
     for r in joined["interiorRooms"].as_array().unwrap_or(&empty) {
         let cell = [int(&r["x"], "room x")?, int(&r["y"], "room y")?];
         let mask = *masks.get(&cell).ok_or_else(|| cerr(format!("no step F dt1Mask for room {cell:?}")))?;
@@ -607,6 +613,7 @@ pub fn piece_collision(
             continue;
         };
         let info = b.reader.ds1(&path)?;
+        let libs = tables.preset_libs(p, def, level_id, level_type)?;
         let (w, h) = (info.width, info.height);
         let fill_blanks = tables.preset_fill_blanks.contains(&def) && blank_fill_on();
         let first_floor = info.layers.iter().find(|l| l.0 == LayerKind::Floor).map(|l| l.1);
@@ -629,12 +636,12 @@ pub fn piece_collision(
                     let ty = orientation.map_or(0, |o| o[i] as i64);
                     let provenance = || Provenance::Preset { source: path.clone(), sha256: info.sha256.clone(), layer, index: *idx };
                     if orientation.is_some() {
-                        b.wall([px + x, py + z], ty, values[i], &info.libs, provenance)?;
+                        b.wall([px + x, py + z], ty, values[i], &libs, provenance)?;
                     } else {
-                        b.tile([px + x, py + z], ty, values[i], &info.libs, provenance)?;
+                        b.tile([px + x, py + z], ty, values[i], &libs, provenance)?;
                         // The blank floor of a first-floor-layer cell without the floor bit
                         if fill_blanks && first_floor == Some(*idx) && values[i] & 0x2 == 0 {
-                            b.blank_fill([px + x, py + z], values[i], &info.libs, provenance)?;
+                            b.blank_fill([px + x, py + z], values[i], &libs, provenance)?;
                         }
                     }
                 }
@@ -805,5 +812,145 @@ mod source_identity_tests {
         let lib = CollisionReader::new(&mut src).dt1("data/global/tiles/t.dt1").unwrap();
         assert_eq!(lib.sha256, loose.sha256_hex());
         assert_eq!(lib.sha256.len(), 64);
+    }
+
+    /// Serves files by path (no game storage).
+    struct Files(HashMap<String, Vec<u8>>);
+    impl AssetSource for Files {
+        fn read(&mut self, name: &str) -> d2r_assets::Result<AssetBytes> {
+            match self.0.get(name) {
+                Some(b) => Ok(AssetBytes::new(name, b.clone())),
+                None => Err(d2r_assets::Error(format!("no file {name}"))),
+            }
+        }
+    }
+
+    /// A DT1 7.6 file with one tile per `(kind, style, sequence, rarity, flag)`, all 25 sub-tiles carrying `flag`.
+    fn dt1_with_tiles(tiles: &[(u32, u32, u32, i32, u8)]) -> Vec<u8> {
+        let mut b = empty_dt1();
+        b[268..272].copy_from_slice(&(tiles.len() as u32).to_le_bytes());
+        for &(kind, style, sequence, rarity, flag) in tiles {
+            let mut tile = vec![0u8; 96];
+            tile[20..24].copy_from_slice(&kind.to_le_bytes());
+            tile[24..28].copy_from_slice(&style.to_le_bytes());
+            tile[28..32].copy_from_slice(&sequence.to_le_bytes());
+            tile[32..36].copy_from_slice(&rarity.to_le_bytes());
+            tile[40..65].fill(flag);
+            b.extend(tile);
+        }
+        b
+    }
+
+    /// A v18 DS1 of 2x2 tiles whose single floor layer holds `cell` at (0, 0).
+    fn ds1_floor_cell(files: &[&str], cell: u32) -> Vec<u8> {
+        let mut b = Vec::new();
+        for w in [18u32, 1, 1, 0, 0, files.len() as u32] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        for f in files {
+            b.extend_from_slice(f.as_bytes());
+            b.push(0);
+        }
+        for w in [0u32, 1, cell, 0, 0, 0, 0, 0, 0, 0, 0] {
+            b.extend_from_slice(&w.to_le_bytes());
+        }
+        b
+    }
+
+    const CAVE_A: &str = "data/global/tiles/cave/a.dt1";
+    const CAVE_B: &str = "data/global/tiles/cave/b.dt1";
+    const CAVE_C: &str = "data/global/tiles/cave/c.dt1";
+
+    /// Collision of a 1x1 preset (Def 9, Dt1Mask 6 = LvlTypes 7 files 2 and 3, DS1 header listing `header`) whose floor cell has
+    /// key (0, 3, 5); `cave/b.dt1` and `cave/c.dt1` hold `b` and `c`.
+    fn try_preset_collision(header: &str, b: &[u8], c: &[u8]) -> Result<PieceCollision> {
+        let table = |s: &str| s.as_bytes().to_vec();
+        let mut files = HashMap::new();
+        files.insert(
+            "data/global/excel/lvltypes.txt".to_string(),
+            table("Id\tFile 1\tFile 2\tFile 3\n2\twild1.dt1\twild2.dt1\twild3.dt1\n7\tcave\\a.dt1\tcave\\b.dt1\tcave\\c.dt1\n"),
+        );
+        files.insert("data/global/excel/lvlprest.txt".to_string(), table("Def\tDt1Mask\tFile1\n9\t6\tp.ds1\n"));
+        files.insert("data/global/excel/levels.txt".to_string(), table("Id\tLevelType\n0\t0\n40\t7\n"));
+        files.insert("data/global/excel/lvlwarp.txt".to_string(), table("Id\tLitVersion\n"));
+        // style 3 sequence 5 floor: packed style << 20 | sequence << 8 | low byte
+        files.insert("data/global/tiles/p.ds1".to_string(), ds1_floor_cell(&[header], 3 << 20 | 5 << 8 | 1));
+        files.insert(CAVE_A.to_string(), empty_dt1());
+        files.insert(CAVE_B.to_string(), b.to_vec());
+        files.insert(CAVE_C.to_string(), c.to_vec());
+        for fixed in ["act1/outdoors/blank.dt1", "act1/barracks/inviswal.dt1", "act1/barracks/warp.dt1"] {
+            files.insert(format!("data/global/tiles/{fixed}"), empty_dt1());
+        }
+        let mut src = Files(files);
+        let tables = CollisionTables::load(&mut src).unwrap();
+        let layout = json!({"gridWidth": 1, "gridHeight": 1, "levelId": 40, "tiles": [{"def": 9, "fileIndex": 0, "x": 0, "y": 0}]});
+        piece_collision(&layout, 0, &PieceFloors::default(), &tables, &mut CollisionReader::new(&mut src))
+    }
+
+    fn preset_collision(header: &str, b: &[u8], c: &[u8]) -> PieceCollision {
+        try_preset_collision(header, b, c).unwrap()
+    }
+
+    fn lib_tile(lib: &str, index: u32) -> (String, u32) {
+        (lib.to_string(), index)
+    }
+
+    #[test]
+    fn preset_collision_takes_the_dt1_list_of_lvltypes_by_dt1_mask() {
+        let c = preset_collision("c:\\d2\\data\\global\\tiles\\cave\\a.tg1", &dt1_with_tiles(&[(0, 3, 5, 1, 0x01)]), &empty_dt1());
+        assert_eq!(c.records.len(), 1);
+        assert_eq!(c.records[0].status, Status::Invariant, "the tile lives in a mask library the DS1 header does not list");
+        assert_eq!(c.records[0].candidates, [lib_tile(CAVE_B, 0)]);
+        assert!(c.gate.as_ref().unwrap().known[0] != 0 && c.gate.as_ref().unwrap().flags[0] == 0x01);
+    }
+
+    #[test]
+    fn zero_rarity_sum_takes_the_first_candidate_of_the_list_in_reverse_tile_order() {
+        // The DS1 header lists c first; the room list is b then c, and b's tiles are taken newest first.
+        let b = dt1_with_tiles(&[(0, 3, 5, 0, 0x01), (0, 3, 5, 0, 0x02)]);
+        let c = dt1_with_tiles(&[(0, 3, 5, 0, 0x04)]);
+        let r = &preset_collision("c:\\d2\\data\\global\\tiles\\cave\\c.tg1", &b, &c).records[0];
+        assert_eq!(r.candidates, [lib_tile(CAVE_B, 1), lib_tile(CAVE_B, 0), lib_tile(CAVE_C, 0)]);
+        assert_eq!((r.status, r.flags, r.agreed), (Status::Invariant, Some([0x02; 25]), None));
+    }
+
+    #[test]
+    fn positive_rarity_sum_ignores_unreachable_zero_rarity_candidates() {
+        let header = "c:\\d2\\data\\global\\tiles\\cave\\b.tg1";
+        // Newest first: b#1 (rarity 0, blocking), b#0 and c#0 (rarity > 0, walkable).
+        let b = dt1_with_tiles(&[(0, 3, 5, 2, 0x00), (0, 3, 5, 0, 0x01)]);
+        let c = dt1_with_tiles(&[(0, 3, 5, 3, 0x00)]);
+        let r = &preset_collision(header, &b, &c).records[0];
+        assert_eq!(r.candidates.len(), 3);
+        assert_eq!((r.status, r.flags, r.agreed), (Status::Invariant, Some([0x00; 25]), None));
+        // Two reachable candidates with different flags stay variant-dependent.
+        let c = dt1_with_tiles(&[(0, 3, 5, 3, 0x04)]);
+        let r = &preset_collision(header, &b, &c).records[0];
+        assert_eq!((r.status, r.flags), (Status::VariantDependent, None));
+        assert_eq!(r.agreed, Some([None; 25]));
+    }
+
+    #[test]
+    fn candidate_list_is_capped_at_forty_newest_first() {
+        // b#5..b#44 are the 40 newest; the five oldest tiles (blocking) never enter the buffer.
+        let tiles: Vec<_> = (0..45u32).map(|i| (0, 3, 5, 1, if i < 5 { 0x01 } else { 0x00 })).collect();
+        let r = &preset_collision("", &dt1_with_tiles(&tiles), &dt1_with_tiles(&[(0, 3, 5, 1, 0x01)])).records[0];
+        assert_eq!(r.candidates.len(), MAX_CANDIDATES);
+        assert_eq!((r.candidates[0].clone(), r.candidates[39].clone()), (lib_tile(CAVE_B, 44), lib_tile(CAVE_B, 5)));
+        assert_eq!((r.status, r.flags), (Status::Invariant, Some([0x00; 25])));
+    }
+
+    #[test]
+    fn negative_rarity_is_rejected() {
+        let b = dt1_with_tiles(&[(0, 3, 5, 1, 0x00), (0, 3, 5, -1, 0x01)]);
+        let err = try_preset_collision("", &b, &empty_dt1()).unwrap_err();
+        assert!(err.to_string().contains("invalid DT1 rarity sum"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn rarity_sum_overflow_is_rejected() {
+        let b = dt1_with_tiles(&[(0, 3, 5, i32::MAX, 0x00), (0, 3, 5, 1, 0x01)]);
+        let err = try_preset_collision("", &b, &empty_dt1()).unwrap_err();
+        assert!(err.to_string().contains("invalid DT1 rarity sum"), "unexpected error: {err}");
     }
 }
