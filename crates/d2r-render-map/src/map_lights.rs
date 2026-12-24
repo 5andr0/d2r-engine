@@ -38,6 +38,8 @@ pub const MAX_SPOTS: usize = 32;
 /// T8 bytes for [`MAX_POINTS`] point records + [`MAX_SPOTS`] spot records
 /// (64 bytes each) + the unit record.
 pub const T8_BYTES: u64 = (UNIT_RECORD + POINT_RECORD * MAX_POINTS + 64 * MAX_SPOTS) as u64;
+/// Allocated bytes of every shared t8 (terrain, Standard, grass, lit particles): the lit particle PS binds 1024 float4.
+pub const T8_ALLOC_BYTES: u64 = if T8_BYTES > 16384 { T8_BYTES } else { 16384 };
 /// light1124: the original 48-byte particle light pool record of one live particle of a
 /// `GeometryLight` renderer stores +00 position, +0C Light.Power * f32 bits 0x3DA2F983, +10 Light.Color *
 /// that scaled power, +1C LightAttenuation.Range, +20 AttenuationSteepness * 8, +24 factors
@@ -1471,6 +1473,9 @@ impl TileDiff {
     }
 }
 
+/// Largest distance in rows between two changed rows that still share one upload run (2 bridges a single unchanged row).
+pub const RUN_BRIDGE_ROWS: usize = 2;
+
 /// Computes the exact upload runs of [`write_tiled`] in a single pass over `0..TILE_COUNT`.
 pub fn diff_tiled(new: &TiledLights, old: Option<&TiledLights>) -> TileDiff {
     let count_changed = old.map_or(true, |o| o.count != new.count);
@@ -1495,7 +1500,7 @@ pub fn diff_tiled(new: &TiledLights, old: Option<&TiledLights>) -> TileDiff {
         let mut last = t;
         let mut run_changed = 1u32;
         let mut u = t + 1;
-        while u < TILE_COUNT && u - last <= 4 {
+        while u < TILE_COUNT && u - last <= RUN_BRIDGE_ROWS {
             if row_changed(u) {
                 last = u;
                 run_changed += 1;
@@ -1510,6 +1515,15 @@ pub fn diff_tiled(new: &TiledLights, old: Option<&TiledLights>) -> TileDiff {
         t = last + 1;
     }
     TileDiff { count_changed, runs, changed_rows, total_bytes }
+}
+
+/// Appends a `(t4, t5, t8)` consumer set if not already present, merging `fresh` when shared.
+pub fn push_unique_light_set<T: PartialEq>(sets: &mut Vec<([T; 3], bool)>, buffers: [T; 3], fresh: bool) {
+    if let Some(existing) = sets.iter_mut().find(|(b, _)| *b == buffers) {
+        existing.1 |= fresh;
+    } else {
+        sets.push((buffers, fresh));
+    }
 }
 
 /// Writes `new` into one consumer's light buffers using a precomputed [`TileDiff`].
@@ -1531,43 +1545,10 @@ pub fn write_tiled_with_diff(queue: &wgpu::Queue, buffers: [&wgpu::Buffer; 3], n
 /// Writes a frame's tiled lists and the t8 records into one consumer's light buffers (t4, t5, t8;
 /// sized [`TILED_T4_BYTES`], [`TILED_T5_BYTES`], t8). Of t5 only the rows whose readable entries differ
 /// from `old` (what these buffers hold; None = nothing written yet) are written, as one copy per run of changed
-/// rows (rows are zero past their entries, so the bytes between two changed rows are this frame's rows too).
-/// Returns [changed rows, bytes written to t5].
+/// rows within [`RUN_BRIDGE_ROWS`] (rows are zero past their entries, so the bytes between two changed rows are this
+/// frame's rows too). Returns [changed rows, bytes written to t5].
 pub fn write_tiled(queue: &wgpu::Queue, buffers: [&wgpu::Buffer; 3], new: &TiledLights, old: Option<&TiledLights>, data: Option<&[u8]>) -> Result<[u32; 2]> {
-    need(buffers[0].size() >= TILED_T4_BYTES && buffers[1].size() >= TILED_T5_BYTES, "light buffers sized for the tiled grid")?;
-    if old.map_or(true, |o| o.count != new.count) {
-        crate::frame_upload::write(queue, buffers[0], 0, &new.count);
-    }
-    let changed = |t: &usize| {
-        let (len, at) = (new.used[*t] as usize * 4, *t * GRID_BYTES);
-        len != 0 && old.map_or(true, |o| o.used[*t] != new.used[*t] || o.rows[at..at + len] != new.rows[at..at + len])
-    };
-    // Runs of changed rows: one copy per run, a run bridges up to 4 unchanged rows (their bytes are this frame's
-    // rows too). GPU run t3on: about 31 changed rows per consumer and frame, one first-to-last copy was 457 KB.
-    let mut stats = [0u32; 2];
-    let mut t = 0;
-    while t < TILE_COUNT {
-        if !changed(&t) {
-            t += 1;
-            continue;
-        }
-        let (first, mut last, mut u) = (t, t, t + 1);
-        while u < TILE_COUNT && u - last <= 4 {
-            if changed(&u) {
-                last = u;
-            }
-            u += 1;
-        }
-        let (a, b) = (first * GRID_BYTES, last * GRID_BYTES + new.used[last] as usize * 4);
-        crate::frame_upload::write(queue, buffers[1], a as u64, &new.rows[a..b]);
-        stats = [stats[0] + (first..=last).filter(changed).count() as u32, stats[1] + (b - a) as u32];
-        t = last + 1;
-    }
-    if let Some(d) = data {
-        need(d.len() as u64 <= buffers[2].size() && d.len() % 4 == 0, "light records fit the bound t8")?;
-        crate::frame_upload::write(queue, buffers[2], 0, d);
-    }
-    Ok(stats)
+    write_tiled_with_diff(queue, buffers, new, &diff_tiled(new, old), data)
 }
 
 #[cfg(test)]
@@ -1880,7 +1861,7 @@ mod tests {
                     continue;
                 }
                 let (first, mut last, mut u) = (t, t, t + 1);
-                while u < TILE_COUNT && u - last <= 4 {
+                while u < TILE_COUNT && u - last <= RUN_BRIDGE_ROWS {
                     if changed(u) {
                         last = u;
                     }
@@ -1898,6 +1879,103 @@ mod tests {
             assert_eq!(diff.total_bytes, want_bytes);
         }
         assert!(diff_tiled(&t2, Some(&t2)).is_empty());
+    }
+
+    fn tiled_with_entries(rows: &[(usize, u16, u8)]) -> TiledLights {
+        let mut t = TiledLights::empty();
+        for &(tile, used, tag) in rows {
+            t.used[tile] = used;
+            t.rows[tile * GRID_BYTES..tile * GRID_BYTES + used as usize * 4].fill(tag);
+        }
+        t
+    }
+
+    /// Bytes of `diff` replayed on a copy of `old` (the GPU buffer), compared on every readable row of `new`.
+    fn replay_covers_every_readable_row(new: &TiledLights, old: &TiledLights, diff: &TileDiff) -> bool {
+        let mut gpu = old.rows.clone();
+        for &(a, b) in &diff.runs {
+            gpu[a..b].copy_from_slice(&new.rows[a..b]);
+        }
+        (0..TILE_COUNT).all(|t| {
+            let (at, len) = (t * GRID_BYTES, new.used[t] as usize * 4);
+            gpu[at..at + len] == new.rows[at..at + len]
+        })
+    }
+
+    #[test]
+    fn diff_tiled_bridges_at_most_one_unchanged_row_and_never_skips_a_changed_row() {
+        assert_eq!(RUN_BRIDGE_ROWS, 2);
+        // A moving combat projectile light: changed rows 100, 102 (one unchanged between), 105 (two between), 106 and 140.
+        let still: Vec<_> = [100, 101, 102, 103, 104, 105, 106, 140].iter().map(|&t| (t, 8u16, 1u8)).collect();
+        let old = tiled_with_entries(&still);
+        let moved: Vec<_> = still.iter().map(|&(t, u, tag)| (t, u, if [100, 102, 105, 106, 140].contains(&t) { 2 } else { tag })).collect();
+        let new = tiled_with_entries(&moved);
+        let diff = diff_tiled(&new, Some(&old));
+        let at = |t: usize| t * GRID_BYTES;
+        assert_eq!(diff.runs, vec![(at(100), at(102) + 32), (at(105), at(106) + 32), (at(140), at(140) + 32)]);
+        assert_eq!(diff.changed_rows, 5);
+        // Only row 101 is uploaded without a change; rows 103 and 104 are left out.
+        assert_eq!(diff.total_bytes as usize, (2 * GRID_BYTES + 32) + (GRID_BYTES + 32) + 32);
+        assert!(replay_covers_every_readable_row(&new, &old, &diff));
+    }
+
+    #[test]
+    fn diff_tiled_uploads_fewer_unchanged_rows_than_a_four_row_bridge_for_sparse_rows() {
+        let mut rng = 0x9e37_79b9u32;
+        let mut next = move |n: usize| {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            rng as usize % n
+        };
+        let (mut tight, mut wide, mut changed_total) = (0usize, 0usize, 0usize);
+        for _ in 0..200 {
+            let mut base = Vec::new();
+            for t in 0..TILE_COUNT {
+                if next(3) == 0 {
+                    base.push((t, 1 + next(32) as u16, 1u8));
+                }
+            }
+            let old = tiled_with_entries(&base);
+            let flips: std::collections::BTreeSet<usize> = (0..8).map(|_| base[next(base.len())].0).collect();
+            let moved: Vec<_> = base.iter().map(|&(t, u, tag)| (t, u, if flips.contains(&t) { 2 } else { tag })).collect();
+            let new = tiled_with_entries(&moved);
+            let diff = diff_tiled(&new, Some(&old));
+            assert!(replay_covers_every_readable_row(&new, &old, &diff), "a changed row was not uploaded");
+            assert_eq!(diff.changed_rows as usize, flips.len());
+            assert!(diff.runs.windows(2).all(|w| w[0].1 <= w[1].0), "runs overlap");
+            let legacy = legacy_run_bytes(&new, Some(&old), 4);
+            assert!(diff.total_bytes as usize <= legacy, "{} > {legacy}", diff.total_bytes);
+            tight += diff.total_bytes as usize;
+            wide += legacy;
+            changed_total += flips.len();
+        }
+        assert!(changed_total > 0 && tight < wide, "tight {tight} wide {wide}");
+    }
+
+    /// The former run merge with an explicit bridge distance, as reference bytes.
+    fn legacy_run_bytes(new: &TiledLights, old: Option<&TiledLights>, bridge: usize) -> usize {
+        let changed = |t: usize| {
+            let (len, at) = (new.used[t] as usize * 4, t * GRID_BYTES);
+            len != 0 && old.map_or(true, |o| o.used[t] != new.used[t] || o.rows[at..at + len] != new.rows[at..at + len])
+        };
+        let (mut bytes, mut t) = (0, 0);
+        while t < TILE_COUNT {
+            if !changed(t) {
+                t += 1;
+                continue;
+            }
+            let (first, mut last, mut u) = (t, t, t + 1);
+            while u < TILE_COUNT && u - last <= bridge {
+                if changed(u) {
+                    last = u;
+                }
+                u += 1;
+            }
+            bytes += last * GRID_BYTES + new.used[last] as usize * 4 - first * GRID_BYTES;
+            t = last + 1;
+        }
+        bytes
     }
 
     #[test]
@@ -2451,6 +2529,68 @@ mod tests {
             let pub_fresh = tile_lights(&one_pub, &pts, &view, &proj, [3840, 2160], true).unwrap();
             tile_into(&one_pub, &pts, &view, &proj, [3840, 2160], true, &mut scratch, &mut reused).unwrap();
             assert_eq!(reused, pub_fresh, "{label} public tile_into == tile_lights");
+        }
+    }
+
+    #[test]
+    fn push_unique_light_set_deduplicates_and_merges_fresh() {
+        let mut sets = Vec::new();
+        push_unique_light_set(&mut sets, [1u32, 2, 3], false);
+        push_unique_light_set(&mut sets, [1, 2, 3], false);
+        push_unique_light_set(&mut sets, [4, 5, 6], false);
+        push_unique_light_set(&mut sets, [1, 2, 3], true);
+        push_unique_light_set(&mut sets, [7, 8, 9], true);
+        assert_eq!(sets, vec![([1, 2, 3], true), ([4, 5, 6], false), ([7, 8, 9], true)]);
+    }
+
+    #[test]
+    fn unjittered_projection_avoids_jitter_tile_churn_while_covering_jittered_samples() {
+        let extent = [1600u32, 900u32];
+        let id = ident();
+        let tile_w = extent[0] as f32 / TILES[0] as f32;
+        let border_px = 5.0 * tile_w;
+        let half_span_px = 100.0f32;
+        let center_px = border_px + half_span_px + TILE_PAD_PX;
+        let ndc_x = center_px / extent[0] as f32 * 2.0 - 1.0;
+        let range = half_span_px / (extent[0] as f32 * 0.5) / 1.001;
+        let mut pt = light([ndc_x, 0.0, 0.0], 1);
+        pt.record[28..32].copy_from_slice(&range.to_le_bytes());
+        let pts = [pt];
+        let one = pack(&pts, None, &id).unwrap();
+
+        let jitter_proj = |dx_px: f32, dy_px: f32| -> [f32; 16] {
+            let mut p = id;
+            p[12] = dx_px * 2.0 / extent[0] as f32;
+            p[13] = -dy_px * 2.0 / extent[1] as f32;
+            p
+        };
+        let p_a = jitter_proj(-0.25, 0.25);
+        let p_b = jitter_proj(0.25, -0.25);
+
+        let mut scratch = TileScratch::default();
+        let mut t_a = TiledLights::empty();
+        let mut t_b = TiledLights::empty();
+        tile_into(&one, &pts, &id, &p_a, extent, false, &mut scratch, &mut t_a).unwrap();
+        tile_into(&one, &pts, &id, &p_b, extent, false, &mut scratch, &mut t_b).unwrap();
+        assert!(!diff_tiled(&t_b, Some(&t_a)).is_empty(), "alternating SMAA jitter churns boundary tiles");
+
+        let mut u_a = TiledLights::empty();
+        let mut u_b = TiledLights::empty();
+        tile_into(&one, &pts, &id, &id, extent, true, &mut scratch, &mut u_a).unwrap();
+        tile_into(&one, &pts, &id, &id, extent, true, &mut scratch, &mut u_b).unwrap();
+        let u_diff = diff_tiled(&u_b, Some(&u_a));
+        assert!(u_diff.is_empty() && u_diff.changed_rows == 0 && u_diff.total_bytes == 0);
+
+        for p_j in [&p_a, &p_b] {
+            for sign in [-1.0f32, 0.0, 1.0] {
+                let px_ndc = ndc_x + sign * range + p_j[12];
+                let py_ndc = p_j[13];
+                let sx = (px_ndc * 0.5 + 0.5) * extent[0] as f32;
+                let sy = (0.5 - py_ndc * 0.5) * extent[1] as f32;
+                let tx = ((sx / tile_w) as usize).min(TILES[0] as usize - 1);
+                let ty = ((sy / (extent[1] as f32 / TILES[1] as f32)) as usize).min(TILES[1] as usize - 1);
+                assert!(tile_point_entries(&u_a, ty * TILES[0] as usize + tx).contains(&0));
+            }
         }
     }
 }
