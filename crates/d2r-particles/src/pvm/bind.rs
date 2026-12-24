@@ -1076,6 +1076,21 @@ impl EffectProgram {
         routes.shrink_to_fit();
         Ok(EffectProgram { layers, routes, child_rsm: if rsm_bad { None } else { rsm }, max_tick_delta: mtd, max_tick_count: mtc, unresolved_functions: unresolved, reference_stubs: stubs, probe_host_functions: probe_host, model })
     }
+
+    /// A program without layers.
+    pub fn empty() -> Self {
+        EffectProgram {
+            layers: Vec::new(),
+            routes: Vec::new(),
+            child_rsm: None,
+            max_tick_delta: Ok(None),
+            max_tick_count: Ok(None),
+            unresolved_functions: Vec::new(),
+            reference_stubs: Vec::new(),
+            probe_host_functions: Vec::new(),
+            model: Model { version: (0, 0, 0), revision: 0, objects: Vec::new() },
+        }
+    }
     /// `isKickTarget`
     pub fn is_kick_target(&self, id: u32) -> bool {
         self.routes.iter().any(|r| r.target == id && !r.channel.is_empty())
