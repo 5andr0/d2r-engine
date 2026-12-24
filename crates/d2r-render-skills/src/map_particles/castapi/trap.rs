@@ -225,6 +225,8 @@ pub struct MonsterModelLaunch {
     pub speed: f32,
     pub life_s: f32,
     pub delay_s: f32,
+    /// The shooter fights for the players: the missile ends at the monster it hits.
+    pub hits_monsters: bool,
 }
 
 static QUEUE: Mutex<Vec<TrapCast>> = Mutex::new(Vec::new());
@@ -747,8 +749,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
         let len = dx.hypot(dz);
         let dir = if len > 1e-4 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] };
         let mon_lower = c.monstats.to_ascii_lowercase();
+        let hits_monsters = crate::classfx::amazon::is_friendly_or_trap(&mon_lower);
         let mut units: Vec<EffectUnit> = Vec::new();
         let mut models: Vec<MonsterModelLaunch> = Vec::new();
+        let mut shot: Option<(String, u32)> = None;
         match c.kind {
             MonsterProjectileKind::RangedAttack { monmode } => {
                 let Some(mon) = tables.monstats.get(&mon_lower) else { continue };
@@ -791,7 +795,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let Some(spec) = resolve_monster_missile(read, &tables, mname, "", 0.75) else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, hits_monsters });
                     }
                     MonsterMissileSpec::Particle(mut plan) => {
                         if mon_lower.starts_with("catapult") && plan.speed_world_per_s <= 0.0 {
@@ -880,7 +884,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         } else {
                             0.0
                         };
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, hits_monsters });
                     }
                     MonsterMissileSpec::Particle(plan) => match sk.srvdofunc {
                         // Nova rings (PrimeIceNova 190, MephFrostNova 346, DiabFire 195, Baal Nova 316, Frost Nova 44, Nova 48, Poison Nova 92)
@@ -1488,6 +1492,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 0.0
                             };
                             units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
+                            shot = hits_monsters.then(|| (plan.missile.clone(), skill));
                             // Mephisto Skull Missile (334) and Baal Monster Spawn (286): emit their landing impact burst
                             // (`mephistoexplosion` / `baal spawn monsters exp`) on arrival.
                             if matches!(skill, 286 | 334) && plan.speed_world_per_s > 0.0 {
@@ -1533,7 +1538,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
         let mut started = 0;
         let total = units.len();
         for unit in units {
-            if let Ok(fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+            if let Ok(mut fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+                if let Some((missile, skill)) = &shot {
+                    fx.end_at_monsters(missile, *skill);
+                }
                 s.casts.push(fx);
                 started += 1;
             }
