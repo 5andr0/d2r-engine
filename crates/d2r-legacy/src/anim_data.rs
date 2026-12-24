@@ -434,9 +434,26 @@ impl AnimDataTable {
 
 #[inline]
 fn strip_cof_extension(s: &str) -> &str {
-    if s.len() > 4 && s[s.len() - 4..].eq_ignore_ascii_case(".cof") {
-        &s[..s.len() - 4]
-    } else {
-        s
+    match s.as_bytes().get(s.len().saturating_sub(4)..) {
+        Some(tail) if s.len() > 4 && tail.eq_ignore_ascii_case(b".cof") => &s[..s.len() - 4],
+        _ => s,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_cof_extension_handles_ascii_and_multibyte_boundaries() {
+        assert_eq!(strip_cof_extension("sotnhth.cof"), "sotnhth");
+        assert_eq!(strip_cof_extension("SOTNHTH.COF"), "SOTNHTH");
+        assert_eq!(strip_cof_extension(".cof"), ".cof");
+        // Multi-byte UTF-8 where len - 4 falls inside a multi-byte character; must not panic.
+        assert_eq!(strip_cof_extension("a\u{00e9}xyz"), "a\u{00e9}xyz");
+        assert_eq!(strip_cof_extension("\u{1F600}ab"), "\u{1F600}ab");
+        let table = AnimDataTable::new();
+        assert!(table.get("a\u{00e9}xyz").is_none());
+        assert_eq!(cof_name_hash("sotnhth.cof"), cof_name_hash("SOTNHTH"));
     }
 }
