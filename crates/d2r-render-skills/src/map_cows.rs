@@ -1428,7 +1428,7 @@ struct Cow {
     /// Model-space bone worlds of the drawn pose for the attachment sockets (reset with `skinned`).
     pose_world: Option<Vec<[f32; 16]>>,
     /// Skin matrices of the drawn pose for the fur palette (reset with `skinned`).
-    pose_skin: Option<Vec<[f32; 16]>>,
+    pose_skin: Option<crate::palette_ahead::Skin>,
     /// The unit's own StandardHair state (fur shells), bound at its first staged frame.
     #[cfg(feature = "map-shadow")]
     hair: Option<crate::map_hair::HairGpu>,
@@ -2489,10 +2489,10 @@ impl KindActors {
         }
     }
 
-    /// The bound cows whose drawn pose differs from this frame's (clip, t), skinned and
+    /// The bound cows whose drawn pose differs from this frame's (clip, t) or are mid-crossfade, skinned and
     /// posed by `preskin` (same calls and bytes as the sequential path; workers pool). Empty with
     /// `D2R_COW_PARALLEL=0`. AUTHORED host scheduling; no source value changes.
-    fn preskin(&self, units: impl Iterator<Item = (UnitId, UnitMode, f32)>) -> HashMap<UnitId, crate::preskin::Done> {
+    fn preskin(&self, units: impl Iterator<Item = (UnitId, UnitMode, f32)>, fades: &HashMap<UnitId, crate::map_external_units::UnitFade>) -> HashMap<UnitId, crate::preskin::Done> {
         if !cow_parallel() {
             return HashMap::new();
         }
@@ -2506,10 +2506,31 @@ impl KindActors {
                 // The skill-bound clip, else the fallback mode's clip
                 let (mode, clip) = drawn_clip(requested_mode, over.get(&id).copied(), |c| set.duration(c).is_ok());
                 let t = cow_clip_t_for(requested_mode, mode, t, set.duration(clip).ok()?);
-                (cow.skinned != Some((clip, t.to_bits()))).then_some((id, set, clip, t))
+                let blend = self.fade_key(clip, t, fades.get(&id).copied());
+                preskin_wants(cow.skinned, clip, t, blend.as_ref()).then_some((id, set, clip, t, blend))
             })
             .collect();
         crate::preskin::preskin(&jobs)
+    }
+
+    /// The palettes `cow` rewrites for its next pose and their belt space; None if CPU-skinned or ragdoll-posed.
+    fn palettes_ahead(&self, cow: &Cow, mode: UnitMode, belt: &mut crate::upload::Belt) -> Option<crate::preskin::Ahead> {
+        if cow.physics_driven || (crate::ragdoll::is_enabled() && matches!(mode, UnitMode::Death | UnitMode::Dead)) {
+            return None;
+        }
+        let mut plan = crate::palette_ahead::Plan::default();
+        cow.gpu.as_ref().filter(|g| g.is_skin4())?.plan_palettes(&mut plan);
+        #[cfg(feature = "map-shadow")]
+        {
+            if let Some(hair) = &cow.hair {
+                hair.plan_palettes(&mut plan);
+            }
+            if let Some(caster) = cow.caster.as_ref().filter(|_| cow.admitted && crate::map_actor_shadow::unit_casters::on()) {
+                self.casters.plan_palettes(caster, &mut plan);
+            }
+        }
+        let space = belt.reserve(plan.bytes() as u64)?;
+        Some(crate::preskin::Ahead { plan, space })
     }
 
     /// Pose and stage this kind's units (`units`: per-unit staged snapshots).
@@ -2577,17 +2598,8 @@ impl KindActors {
         // A unit not bound yet is staged (bound and drawn once, clipped) while its box widened by
         // PREBIND_SCALE meets the view, so it is bound before it walks or scrolls into the view.
         let near = |pos: [f32; 3]| prebind_on() && view.map_or(true, |v| v.sees(pos, view_height * PREBIND_SCALE));
-        let mut local_pre;
-        let pre = match posted {
-            Some(p) => p,
-            None => {
-                local_pre = self.preskin(units.iter().filter(|u| seen(u.pos)).map(|u| (u.id, u.mode, u.clip_t)));
-                &mut local_pre
-            }
-        };
         let mut view_out: Vec<UnitId> = vec![];
         let mut invisible: Vec<UnitId> = vec![]; // Units hidden by the server state invis
-        crate::frame_trace::add_since(crate::frame_trace::Slot::CowPreskinNs, preskin_start);
         let mut local_shared = crate::shared_bank::Frame::default();
         let mut local_sb = Vec::new();
         let local_fades;
@@ -2601,6 +2613,15 @@ impl KindActors {
                 (&mut local_shared, None, &mut local_sb, crate::corpse::highlighted_id(), &local_fades, &local_clips, false)
             }
         };
+        let mut local_pre;
+        let pre = match posted {
+            Some(p) => p,
+            None => {
+                local_pre = self.preskin(units.iter().filter(|u| seen(u.pos)).map(|u| (u.id, u.mode, u.clip_t)), fades);
+                &mut local_pre
+            }
+        };
+        crate::frame_trace::add_since(crate::frame_trace::Slot::CowPreskinNs, preskin_start);
         if let Some(h) = highlighted {
             if units.iter().any(|u| u.id == h) {
                 crate::corpse::note_highlight(h, &self.monstats, "listed");
@@ -2797,12 +2818,12 @@ impl KindActors {
                     let events_t = if mode == UnitMode::Dead { raw_time.clamp(0.0, d) } else { t };
                     cow.layers.advance(&layers.timelines, clip, raw_time, events_t, d);
                 }
-                // A running mode crossfade poses (clip, t) blended from the outgoing clip; the preskinned
-                // (clip, t) results are not used for it and the skin is redone every frame of the fade.
+                // A running mode crossfade poses (clip, t) blended from the outgoing clip; its exact preskinned job is used, else it is redone here.
                 let fade = fades.get(&id).copied();
                 let blend = self.fade_key(clip, t, fade);
                 let pose_now = |set: &ActorSet| match &blend { Some(k) => set.pose_matrices_key(k), None => set.pose_matrices(clip, t) };
                 let mut staged_pose: Option<d2r_animation::Pose> = None;
+                let mut palettes: Option<crate::palette_ahead::Packed> = None; // Of the pose the unit ends up with
                 let Some(key) = donor(pos, cow.donor.as_deref(), windows, terrain) else { return Ok(None) };
                 let world = self.world(facing, pos)?;
                 #[cfg(feature = "map-particles")]
@@ -2857,7 +2878,7 @@ impl KindActors {
                     let pending = crate::map_actor::gpuskin::pending(); // Never wait for the worker
                     cow.awaits_skin4 = pending;
                     let skin4 = if crate::map_actor::gpuskin::on() && !pending {
-                        let pm = match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits()) { Some((.., pose)) => pose, None => self.set.pose_matrices(clip, t)? };
+                        let pm = match pre.remove(&id).filter(|p| p.is(clip, t, None)) { Some(p) => p.pose, None => self.set.pose_matrices(clip, t)? };
                         match crate::map_actor::gpuskin::bind_unit(device, pipeline, ring, &self.set, &pm.skin, sb.clone(), &first, &images, views) {
                             Ok(g) => Some((g, pm)),
                             Err(_) => None, // the session line names the reason (skin_pipeline)
@@ -2888,33 +2909,54 @@ impl KindActors {
                         && cow.physics_driven;
                     if !ragdoll_owns_corpse {
                         if let Some(k) = &blend {
-                            // The crossfade pose (key-4 palettes, or the CPU skin of the blended pose).
+                            // The crossfade pose (key-4 palettes or CPU skin): the exact preskinned job when present, else the former call.
+                            let posted_fade = pre.remove(&id).filter(|p| p.is(clip, t, Some(k)));
                             if g.is_skin4() {
-                                let pose = self.set.pose_matrices_key(k)?;
-                                g.write_palettes(up, &self.set, &pose.skin)?;
+                                let pose = match posted_fade {
+                                    Some(p) => {
+                                        palettes = p.palettes;
+                                        p.pose
+                                    }
+                                    None => self.set.pose_matrices_key(k)?,
+                                };
+                                g.stage_palettes(up, &pose.skin, palettes.as_ref())?;
                                 staged_pose = Some(pose);
                             } else {
-                                let mut raw = Vec::new();
-                                self.set.skin_into_key(k, &mut raw)?;
-                                g.write_vertices_via(up, &raw)?;
+                                match posted_fade.filter(|p| !p.raw.is_empty()) { // Empty = pose-only job
+                                    Some(p) => {
+                                        g.write_vertices_via(up, &p.raw)?;
+                                        staged_pose = Some(p.pose);
+                                    }
+                                    None => {
+                                        let mut raw = Vec::new();
+                                        self.set.skin_into_key(k, &mut raw)?;
+                                        g.write_vertices_via(up, &raw)?;
+                                    }
+                                }
                             }
                             cow.skinned = None;
                             cow.pose_world = None;
                             cow.pose_skin = None;
                         } else if cow.skinned != Some((clip, t.to_bits())) && g.is_skin4() {
                             // A key-4 unit rewrites its palettes only (the pose, posted or computed here).
-                            let pose = match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits()) { Some((.., pose)) => pose, None => self.set.pose_matrices(clip, t)? };
-                            g.write_palettes(up, &self.set, &pose.skin)?;
+                            let pose = match pre.remove(&id).filter(|p| p.is(clip, t, None)) {
+                                Some(p) => {
+                                    palettes = p.palettes;
+                                    p.pose
+                                }
+                                None => self.set.pose_matrices(clip, t)?,
+                            };
+                            g.stage_palettes(up, &pose.skin, palettes.as_ref())?;
                             staged_pose = Some(pose);
                             cow.skinned = Some((clip, t.to_bits()));
                             cow.pose_world = None;
                             cow.pose_skin = None;
                         } else if cow.skinned != Some((clip, t.to_bits())) {
                             // The preskinned bytes of this (clip, t) when present, else the former call.
-                            match pre.remove(&id).filter(|p| p.0 == clip && p.1 == t.to_bits() && !p.2.is_empty()) { // Empty = pose-only job
-                                Some((_, _, raw, pose)) => {
-                                    g.write_vertices_via(up, &raw)?; // cut 11
-                                    staged_pose = Some(pose);
+                            match pre.remove(&id).filter(|p| p.is(clip, t, None) && !p.raw.is_empty()) { // Empty = pose-only job
+                                Some(p) => {
+                                    g.write_vertices_via(up, &p.raw)?; // cut 11
+                                    staged_pose = Some(p.pose);
                                 }
                                 None => g.write_vertices_via(up, &self.set.skin(clip, t)?.0)?, // cut 11
                             }
@@ -2955,15 +2997,16 @@ impl KindActors {
                                     (p, slp)
                                 });
                                 if g.is_skin4() {
-                                    g.write_palettes(up, &self.set, &ragdoll_pose.skin)?;
+                                    g.write_palettes(up, &ragdoll_pose.skin)?;
                                 } else {
                                     let mut raw = Vec::new();
                                     self.set.skin_from_matrices(&ragdoll_pose.skin, &mut raw)?;
                                     g.write_vertices_via(up, &raw)?;
                                 }
                                 cow.pose_world = Some(ragdoll_pose.world.clone());
-                                cow.pose_skin = Some(ragdoll_pose.skin.clone());
+                                cow.pose_skin = Some(Arc::new(ragdoll_pose.skin.clone()));
                                 staged_pose = Some(ragdoll_pose);
+                                palettes = None;
                                 cow.skinned = None;
                                 cow.physics_driven = true;
                                 cow.physics_sleeping_uploaded = is_sleeping;
@@ -2997,13 +3040,14 @@ impl KindActors {
                                 });
                                 if let Some(rp) = recoiled {
                                     if g.is_skin4() {
-                                        g.write_palettes(up, &self.set, &rp.skin)?;
+                                        g.write_palettes(up, &rp.skin)?;
                                     } else {
                                         let mut raw = Vec::new();
                                         self.set.skin_from_matrices(&rp.skin, &mut raw)?;
                                         g.write_vertices_via(up, &raw)?;
                                     }
                                     staged_pose = Some(rp);
+                                    palettes = None;
                                     cow.skinned = None;
                                     cow.pose_world = None;
                                     cow.pose_skin = None;
@@ -3015,13 +3059,14 @@ impl KindActors {
                                 cow.physics_driven = false;
                                 let normal_pose = pose_now(&self.set)?;
                                 if g.is_skin4() {
-                                    g.write_palettes(up, &self.set, &normal_pose.skin)?;
+                                    g.write_palettes(up, &normal_pose.skin)?;
                                 } else {
                                     let mut raw = Vec::new();
                                     self.set.skin_from_matrices(&normal_pose.skin, &mut raw)?;
                                     g.write_vertices_via(up, &raw)?;
                                 }
                                 staged_pose = Some(normal_pose);
+                                palettes = None;
                                 cow.skinned = Some((clip, t.to_bits()));
                                 cow.pose_world = None;
                                 cow.pose_skin = None;
@@ -3035,13 +3080,14 @@ impl KindActors {
                         cow.physics_was_gethit = false;
                         let normal_pose = pose_now(&self.set)?;
                         if g.is_skin4() {
-                            g.write_palettes(up, &self.set, &normal_pose.skin)?;
+                            g.write_palettes(up, &normal_pose.skin)?;
                         } else {
                             let mut raw = Vec::new();
                             self.set.skin_from_matrices(&normal_pose.skin, &mut raw)?;
                             g.write_vertices_via(up, &raw)?;
                         }
                         staged_pose = Some(normal_pose);
+                        palettes = None;
                         cow.skinned = Some((clip, t.to_bits()));
                         cow.pose_world = None;
                         cow.pose_skin = None;
@@ -3058,7 +3104,7 @@ impl KindActors {
                 if ((!slots.is_empty() || monfx) && cow.pose_world.is_none()) || ((fur || ambient_needs_skin) && cow.pose_skin.is_none()) {
                     let pose = match staged_pose.take() { Some(p) => p, None => pose_now(&self.set)? };
                     cow.pose_world = Some(pose.world);
-                    cow.pose_skin = Some(pose.skin);
+                    cow.pose_skin = Some(Arc::new(pose.skin));
                 }
                 let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::CowPoseNs, trace_start); std::time::Instant::now() };
                 tc = crate::crowd::add(crate::crowd::Part::PoseFallback, tc); // Crowd split (timing only)
@@ -3222,7 +3268,7 @@ impl KindActors {
                             }
                             _ => false,
                         };
-                        h.stage_donor(up, &b, split_root0.as_ref().map(|r| &r.0[..]), source_bank, skin, donor_staged) // draws HOOK (cut 11); hitch HOOK (crowd cut 1): root 0 of the unit
+                        h.stage_donor(up, &b, split_root0.as_ref().map(|r| &r.0[..]), source_bank, skin, palettes.as_ref(), donor_staged) // draws HOOK (cut 11); hitch HOOK (crowd cut 1): root 0 of the unit
                     })();
                     if let Err(e) = fur_r {
                         self.hair_note = format!("fur WITHHELD ({e:?})");
@@ -3238,8 +3284,7 @@ impl KindActors {
                     && let (Some(donor), Some(views)) = (cow.donor.as_deref(), self.views.as_deref())
                 {
                     if cow.pose_skin.is_none() {
-                        cow.pose_skin = staged_pose.take().map(|p| p.skin)
-                            .or_else(|| pose_now(&self.set).ok().map(|p| p.skin));
+                        cow.pose_skin = staged_pose.take().or_else(|| pose_now(&self.set).ok()).map(|p| Arc::new(p.skin));
                     }
                     if let Some(skin) = &cow.pose_skin {
                         let hair = cow.hair.as_mut().filter(|_| self.hair_note.is_empty());
@@ -3254,7 +3299,7 @@ impl KindActors {
                 #[cfg(feature = "map-shadow")]
                 if let Some((owner, root)) = hair.filter(|_| crate::map_velocity::enabled()) {
                     if cow.pose_skin.is_none() {
-                        cow.pose_skin = Some(match staged_pose.take() { Some(p) => p.skin, None => pose_now(&self.set)?.skin });
+                        cow.pose_skin = Some(Arc::new(match staged_pose.take() { Some(p) => p.skin, None => pose_now(&self.set)?.skin }));
                     }
                     let label = if self.monstats == "hellbovine" { "cow".to_string() } else { self.monstats.clone() };
                     if let (Some(v), Some(skin)) = (self.velocity_slot.ensure(&label, owner, root, &self.set, self.views.as_deref()), cow.pose_skin.as_ref()) {
@@ -3266,7 +3311,7 @@ impl KindActors {
                     && crate::map_actor::corpse_pick::fast_cursor_hits_on()
                     && let Some(pose) = staged_pose.take()
                 {
-                    cow.pose_skin = Some(pose.skin);
+                    cow.pose_skin = Some(Arc::new(pose.skin));
                 }
                 tc = crate::crowd::add(crate::crowd::Part::Velocity, tc); // Crowd split (timing only)
                 // The unit's slice-1 caster (category-1 shadowMask 8 & 0xC) from
@@ -3289,12 +3334,12 @@ impl KindActors {
                 #[cfg(feature = "map-shadow")]
                 if let Some((owner, root)) = hair.filter(|_| admitted && crate::map_actor_shadow::unit_casters::on()) {
                     if cow.pose_skin.is_none() {
-                        cow.pose_skin = match staged_pose.take() { Some(p) => Some(p.skin), None => pose_now(&self.set).ok().map(|p| p.skin) };
+                        cow.pose_skin = staged_pose.take().or_else(|| pose_now(&self.set).ok()).map(|p| Arc::new(p.skin));
                     }
                     if let Some(skin) = cow.pose_skin.as_ref() {
                         let root0: &[u8] = match &split_root0 { Some((r0, _)) => &r0[..], None => &b[..] };
                         self.casters.stage_unit(owner, root, &self.monstats, &self.set.casters, &self.set.hair, self.views.as_deref(),
-                            &mut cow.caster, root0, skin, up, renderer_frame);
+                            &mut cow.caster, root0, skin, palettes.as_ref(), up, renderer_frame);
                     }
                 }
                 // Keep the actual pose inputs through bank admission. A bind uses the single clip even
@@ -3796,6 +3841,7 @@ impl Cows {
         });
         units.extend(external.into_iter().flatten());
         let view = self.view; // No job for a unit the frame will not stage
+        let mut belt = self.belt.as_mut();
         let jobs: Vec<crate::preskin::OwnedJob<UnitId>> = units
             .into_iter()
             .filter_map(|(ki, id, requested_mode, t, pos)| {
@@ -3812,10 +3858,12 @@ impl Cows {
                 let (mode, clip) = drawn_clip(requested_mode, over.get(&id).copied(), |c| k.set.duration(c).is_ok());
                 let d = k.set.duration(clip).ok()?;
                 let t = cow_clip_t_for(requested_mode, mode, t, d);
-                if k.fade_key(clip, t, fades.get(&id).copied()).is_some() {
-                    return None;
-                }
-                (cow.and_then(|c| c.skinned) != Some((clip, t.to_bits()))).then(|| (id, k.set.clone(), clip, t))
+                // Only a bound unit blends at its stage; a first bind takes the plain pose.
+                let blend = cow.and_then(|_| k.fade_key(clip, t, fades.get(&id).copied()));
+                preskin_wants(cow.and_then(|c| c.skinned), clip, t, blend.as_ref()).then(|| {
+                    let ahead = cow.zip(belt.as_deref_mut()).and_then(|(cow, belt)| k.palettes_ahead(cow, requested_mode, belt));
+                    (id, k.set.clone(), clip, t, blend, ahead)
+                })
             })
             .collect();
         self.posted = Some(crate::preskin::post(jobs));
@@ -4643,6 +4691,11 @@ fn fade_state_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_MONSTER_FADE_STATE").map_or(true, |v| v.trim() != "0"))
 }
 
+/// Whether a bound unit is posed ahead of its stage: mid-crossfade (skinned every frame of the fade) or its (clip, t) moved.
+fn preskin_wants(skinned: Option<(&'static str, u32)>, clip: &'static str, t: f32, blend: Option<&crate::map_actor::PoseKey>) -> bool {
+    blend.is_some() || skinned != Some((clip, t.to_bits()))
+}
+
 /// [`KindActors::fade_key`] on a state graph and the kind's clip durations.
 fn fade_pose(g: &crate::map_actor::StateGraph, duration: &dyn Fn(&str) -> Option<f32>, clip: &'static str, t: f32, f: crate::map_external_units::UnitFade) -> Option<crate::map_actor::PoseKey> {
     let (from_mode, from_clip) = drawn_clip(f.from, f.from_clip, |c| duration(c).is_some());
@@ -4653,6 +4706,18 @@ fn fade_pose(g: &crate::map_actor::StateGraph, duration: &dyn Fn(&str) -> Option
     let w_out = crate::map_actor::fade_weight(f.elapsed / seconds);
     let from_t = cow_clip_t_for(f.from, from_mode, f.from_t, duration(from_clip)?);
     (w_out > 0.).then(|| crate::map_actor::PoseKey { clip: clip.to_string(), t, from: Some((from_clip.to_string(), from_t, w_out)), run_cast_layer: None, equipment_layer: None, xr: None })
+}
+
+/// A unit mid-crossfade is posed ahead whatever it was last skinned at; a plain unit only when its pose moved.
+#[cfg(test)]
+#[test]
+fn preskin_wants_crossfading_units_and_moved_poses() {
+    let key = crate::map_actor::PoseKey { clip: "attack1".into(), t: 0.05, from: Some(("walk".into(), 0.2, 0.5)), run_cast_layer: None, equipment_layer: None, xr: None };
+    assert!(preskin_wants(None, "walk", 0.1, None), "never skinned");
+    assert!(!preskin_wants(Some(("walk", 0.1f32.to_bits())), "walk", 0.1, None), "same (clip, t)");
+    assert!(preskin_wants(Some(("walk", 0.1f32.to_bits())), "walk", 0.2, None), "time moved");
+    assert!(preskin_wants(Some(("walk", 0.1f32.to_bits())), "attack1", 0.1, None), "clip changed");
+    assert!(preskin_wants(Some(("attack1", 0.05f32.to_bits())), "attack1", 0.05, Some(&key)), "a crossfade skins every frame of the fade");
 }
 
 /// The store's skill-bound clip is drawn when the kind has it, under the requested mode's clock law; without

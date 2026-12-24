@@ -3,7 +3,8 @@
 //!
 //! Every job runs the same calls as the sequential staging would: `ActorSet::skin_into` (the same
 //! `skin_mesh` bytes as `skin`, CPU test `skin_into_equals_skin`) and `ActorSet::pose_matrices` of
-//! that (clip, t). Only where and when they run changes (AUTHORED host scheduling, no source value
+//! that (clip, t), or for a unit mid-crossfade the `ActorSet::skin_into_key` / `pose_matrices_key` of its
+//! crossfade [`PoseKey`]. Only where and when they run changes (AUTHORED host scheduling, no source value
 //! changes). A failed job is left out; the caller's sequential path then runs and reports it.
 //!
 //! Threads: the persistent workers pool, claim-based with revocation (`steal`; no thread spawn per
@@ -11,13 +12,43 @@
 //! spawned every frame on a host at 100 % CPU). `D2R_PRESKIN_POOL=0` spawns scoped
 //! threads per call instead (the draws a52d4f19 path).
 
-use crate::map_actor::ActorSet;
+use crate::map_actor::{ActorSet, PoseKey};
+use crate::palette_ahead::{Packed, Plan};
+use crate::upload::Reserved;
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// One unit's skin job: caller key, the unit's kind set, clip and time inside the clip.
-pub type Job<'a, K> = (K, &'a ActorSet, &'static str, f32);
-/// One finished job: clip, time bits, raw20 arrays (mesh order; empty for a key-4 GPU-skinned kind), pose matrices.
-pub type Done = (&'static str, u32, Vec<Vec<u8>>, d2r_animation::Pose);
+/// One unit's skin job: caller key, the unit's kind set, clip and time inside the clip, and its crossfade key (None: plain pose).
+pub type Job<'a, K> = (K, &'a ActorSet, &'static str, f32, Option<PoseKey>);
+
+/// One finished job: its pose identity, raw20 arrays (mesh order; empty for a key-4 GPU-skinned kind) and pose matrices.
+pub struct Done {
+    clip: &'static str,
+    t_bits: u32,
+    fade: Option<PoseKey>,
+    pub raw: Vec<Vec<u8>>,
+    pub pose: d2r_animation::Pose,
+    /// The unit's palettes of `pose`, already in the upload belt (posted jobs with an [`Ahead`] only).
+    pub palettes: Option<Packed>,
+}
+
+/// The palettes a posted job packs after its pose, and the belt space they go to.
+pub struct Ahead {
+    pub plan: Plan,
+    pub space: Reserved,
+}
+
+impl Done {
+    /// Whether this job posed exactly `clip` at `t` (bitwise) blended by `fade`: the pose a stage wants.
+    pub fn is(&self, clip: &str, t: f32, fade: Option<&PoseKey>) -> bool {
+        self.clip == clip
+            && self.t_bits == t.to_bits()
+            && match (&self.fade, fade) {
+                (None, None) => true,
+                (Some(done), Some(want)) => done.same_pose(want),
+                _ => false,
+            }
+    }
+}
 
 /// True unless `D2R_PRESKIN_POOL=0`.
 pub fn pool_on() -> bool {
@@ -25,15 +56,17 @@ pub fn pool_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PRESKIN_POOL").map_or(true, |v| v.trim() != "0"))
 }
 
-fn one<K>(job: &Job<'_, K>) -> Option<Done> {
-    let (_, set, clip, t) = job;
+fn one(set: &ActorSet, clip: &'static str, t: f32, fade: Option<&PoseKey>) -> Option<Done> {
     let mut raw = Vec::new();
     // item 3c: a kind drawn by the original key-4 GPU skin needs only the pose (empty raw arrays).
-    if !crate::map_actor::gpuskin::skips_cpu_skin(set) {
-        set.skin_into(clip, *t, &mut raw).ok()?;
-    }
-    let pose = set.pose_matrices(clip, *t).ok()?;
-    Some((clip, t.to_bits(), raw, pose))
+    let gpu_skinned = crate::map_actor::gpuskin::skips_cpu_skin(set);
+    let pose = match (fade, gpu_skinned) {
+        (Some(key), true) => set.pose_matrices_key(key).ok()?,
+        (Some(key), false) => set.skin_into_key_with_pose(key, &mut raw).ok()?,
+        (None, true) => set.pose_matrices(clip, t).ok()?,
+        (None, false) => set.skin_into_key_with_pose(&PoseKey::plain(clip, t), &mut raw).ok()?,
+    };
+    Some(Done { clip, t_bits: t.to_bits(), fade: fade.cloned(), raw, pose, palettes: None })
 }
 
 /// True unless `D2R_PRESKIN_POST=0` (draws cut 10: the jobs are posted to the pool before the frame's
@@ -43,13 +76,23 @@ pub fn post_on() -> bool {
     *ON.get_or_init(|| std::env::var("D2R_PRESKIN_POST").map_or(true, |v| v.trim() != "0"))
 }
 
-/// One posted job: caller key, the unit's kind set (shared), clip and time inside the clip.
-pub type OwnedJob<K> = (K, Arc<ActorSet>, &'static str, f32);
+/// One posted job: caller key, shared kind set, clip and time in it, crossfade key, palettes to pack (None: stage writes).
+pub type OwnedJob<K> = (K, Arc<ActorSet>, &'static str, f32, Option<PoseKey>, Option<Ahead>);
 
 struct Posted<K> {
-    jobs: Vec<OwnedJob<K>>,
+    jobs: Vec<PostedJob<K>>,
     next: std::sync::atomic::AtomicUsize,
     done: Mutex<Vec<(K, Done)>>,
+}
+
+/// An [`OwnedJob`] whose palette space is taken by the worker that claims it.
+struct PostedJob<K> {
+    key: K,
+    set: Arc<ActorSet>,
+    clip: &'static str,
+    t: f32,
+    fade: Option<PoseKey>,
+    ahead: Mutex<Option<Ahead>>,
 }
 
 /// draws cut 10: preskin jobs posted to the workers pool ([`post`]); [`PostedSkin::join`] returns
@@ -63,16 +106,26 @@ pub struct PostedSkin<K> {
 /// (the caller's sequential path runs, as with [`preskin`]).
 pub fn post<K: Copy + Send + Sync + Eq + std::hash::Hash + 'static>(jobs: Vec<OwnedJob<K>>) -> PostedSkin<K> {
     let n = jobs.len();
+    let jobs = jobs.into_iter().map(|(key, set, clip, t, fade, ahead)| PostedJob { key, set, clip, t, fade, ahead: Mutex::new(ahead) }).collect();
     let shared = Arc::new(Posted { jobs, next: std::sync::atomic::AtomicUsize::new(0), done: Mutex::new(Vec::with_capacity(n)) });
     if n < 2 {
         return PostedSkin { shared, ticket: None };
     }
     let s = shared.clone();
-    let work: Arc<dyn Fn() + Send + Sync> = Arc::new(move || loop {
-        let i = s.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let Some(j) = s.jobs.get(i) else { break };
-        if let Some(d) = one(&(j.0, &*j.1, j.2, j.3)) {
-            s.done.lock().unwrap_or_else(|p| p.into_inner()).push((j.0, d));
+    let work: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let mut bytes = Vec::new();
+        loop {
+            let i = s.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(j) = s.jobs.get(i) else { break };
+            // Taken even when the pose fails: no reserved space outlives the join.
+            let ahead = j.ahead.lock().unwrap_or_else(|p| p.into_inner()).take();
+            if let Some(mut d) = one(&j.set, j.clip, j.t, j.fade.as_ref()) {
+                d.palettes = ahead.map(|a| {
+                    let packed = a.plan.pack(&d.pose.skin, &mut bytes);
+                    packed.at(a.space.fill(&bytes))
+                });
+                s.done.lock().unwrap_or_else(|p| p.into_inner()).push((j.key, d));
+            }
         }
     });
     PostedSkin { shared, ticket: Some(crate::workers::post(n, work)) }
@@ -106,7 +159,7 @@ pub fn preskin<K: Copy + Send + Sync + Eq + std::hash::Hash>(jobs: &[Job<'_, K>]
         let r = crate::workers::steal(n, &|| loop {
             let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let Some(j) = jobs.get(i) else { break };
-            if let Some(d) = one(j) {
+            if let Some(d) = one(j.1, j.2, j.3, j.4.as_ref()) {
                 done.lock().unwrap_or_else(|p| p.into_inner()).push((j.0, d));
             }
         });
@@ -115,7 +168,7 @@ pub fn preskin<K: Copy + Send + Sync + Eq + std::hash::Hash>(jobs: &[Job<'_, K>]
         return out;
     }
     let n = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(2, 8).min(jobs.len());
-    let run = |i: usize| jobs.iter().skip(i).step_by(n).filter_map(|j| one(j).map(|d| (j.0, d))).collect::<Vec<_>>();
+    let run = |i: usize| jobs.iter().skip(i).step_by(n).filter_map(|j| one(j.1, j.2, j.3, j.4.as_ref()).map(|d| (j.0, d))).collect::<Vec<_>>();
     std::thread::scope(|s| {
         let handles: Vec<_> = (1..n).map(|i| s.spawn(move || run(i))).collect();
         out.extend(run(0));
@@ -126,4 +179,37 @@ pub fn preskin<K: Copy + Send + Sync + Eq + std::hash::Hash>(jobs: &[Job<'_, K>]
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fade(from: &str, from_t: f32, to: &str, t: f32, w_out: f32) -> PoseKey {
+        PoseKey { clip: to.into(), t, from: Some((from.into(), from_t, w_out)), run_cast_layer: None, equipment_layer: None, xr: None }
+    }
+
+    fn done(clip: &'static str, t: f32, fade: Option<PoseKey>) -> Done {
+        Done { clip, t_bits: t.to_bits(), fade, raw: Vec::new(), pose: d2r_animation::Pose::default(), palettes: None }
+    }
+
+    #[test]
+    fn a_finished_job_matches_only_its_exact_pose_and_blend() {
+        let plain = done("walk", 0.25, None);
+        assert!(plain.is("walk", 0.25, None));
+        assert!(!plain.is("attack1", 0.25, None) && !plain.is("walk", 0.2500001, None));
+        assert!(!plain.is("walk", 0.25, Some(&fade("neutral", 0.1, "walk", 0.25, 0.5))), "a plain pose is not a blend");
+
+        let key = fade("neutral", 0.1, "walk", 0.25, 0.5);
+        let blended = done("walk", 0.25, Some(key.clone()));
+        assert!(blended.is("walk", 0.25, Some(&key)));
+        assert!(!blended.is("walk", 0.25, None), "a blend is not the plain pose");
+        for other in [
+            fade("attack1", 0.1, "walk", 0.25, 0.5),
+            fade("neutral", 0.1000001, "walk", 0.25, 0.5),
+            fade("neutral", 0.1, "walk", 0.25, 0.4999999),
+        ] {
+            assert!(!blended.is("walk", 0.25, Some(&other)), "{other:?}");
+        }
+    }
 }
