@@ -2693,6 +2693,11 @@ impl Scene {
         self.evict(key, src);
         self.uploads.retire(key)
     }
+    /// The last video memory figures with the headroom of the ground windows' budget check (None: no budget known).
+    pub fn kind_memory(&self) -> Option<crate::map_cows::release::Memory> {
+        let headroom = self.args.vram_headroom_mib << 20;
+        self.vram.filter(|_| headroom > 0).map(|(usage, budget)| crate::map_cows::release::Memory { usage, budget, headroom })
+    }
     /// Residency counters for the run log (memory diagnosis).
     pub fn update_env_objects(&mut self) {
         // EnvEffect objects (RogueBonfire) follow the period of day, written live into ObjectState.
