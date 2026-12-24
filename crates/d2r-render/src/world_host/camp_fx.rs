@@ -1030,6 +1030,31 @@ pub fn door_frustum_fast_on() -> bool {
     *ON.get_or_init(|| std::env::var(DOOR_FRUSTUM_FAST_ENV).map_or(true, |v| v.trim() != "0"))
 }
 
+const STATIC_LAYER_SPEC: (crate::object_pick::ObjectModeLayers, bool) = (crate::object_pick::ObjectModeLayers::constant(u32::MAX), false);
+
+/// Whether the live mode of a server key can change an instance's layer mask: only through hide-when-opened or
+/// mode-varying layers. Otherwise the mask is the neutral one in every mode.
+pub(crate) fn layer_mask_needs_key(layers: &crate::object_pick::ObjectModeLayers, hide_open: bool) -> bool {
+    hide_open || layers.is_mode_varying()
+}
+
+/// Whether a camp instance's bound server key can change what is staged for it: its pose (animated part) or its
+/// layer mask. The hover highlight needs no per-instance key ([`mark_hovered`]), so every other instance skips the lookup.
+pub(crate) fn instance_needs_bound_key(animated: bool, layers: &crate::object_pick::ObjectModeLayers, hide_open: bool) -> bool {
+    animated || layer_mask_needs_key(layers, hide_open)
+}
+
+/// ORs the hover highlight into `flags` (one per staged instance, in `owners` order) for owners bound to the hovered key.
+fn mark_hovered(flags: &mut Vec<bool>, owners: impl ExactSizeIterator<Item = usize>, hovered: &[usize]) {
+    if hovered.is_empty() {
+        return;
+    }
+    flags.resize(owners.len(), false);
+    for (f, o) in flags.iter_mut().zip(owners) {
+        *f |= hovered.contains(&o);
+    }
+}
+
 pub(crate) fn camp_prop_in_clip(world: &[f32; 16], clip: &[f32; 16]) -> bool {
     let (wx, wy, wz) = (world[12], world[13], world[14]);
     crate::map_shadows::box_in_clip(
@@ -1073,6 +1098,9 @@ pub struct CampModels {
     /// Reusable scratch buffers for per-frame culled world staging.
     fw_scratch: Vec<(usize, [f32; 16])>,
     vis_idx_scratch: Vec<usize>,
+    bound_keys_scratch: Vec<Option<u64>>,
+    shared_frame: crate::shared_bank::Frame,
+    sb_scratch: Vec<u8>,
     /// The exact `worlds` subset and its owners that the last culled stage call took
     /// (loadperf XZ / frustum cull), for the bound objects' screen boxes ([`Self::bounds_input`]).
     staged_worlds: Vec<(usize, [f32; 16])>,
@@ -1262,10 +1290,14 @@ impl CampModels {
         let frustum_clip = clip.filter(|_| door_frustum_fast_on());
         let fast_door = crate::object_pick::actors::door_anim::door_anim_fast_on();
         let highlight = crate::object_pick::actors::door_anim::highlight_on();
+        let hide_open_on = crate::object_pick::hide_opened_door_on();
+        let hovered_presets = if highlight { crate::object_pick::actors::door_anim::hovered_presets() } else { Vec::new() };
         let mut entry_highlights = Vec::new();
         let mut scratch_fw: Option<Vec<(usize, [f32; 16])>> = None;
         let mut mask_src = 0u8; // drharro Batch 24: 0 every instance, 1 vis_idx_scratch, 2 cull_idx
         let mut cull_idx: Vec<usize> = Vec::new();
+        let mut bound_keys = std::mem::take(&mut self.bound_keys_scratch);
+        bound_keys.clear();
         let worlds: &[(usize, [f32; 16])] = if fast_door && (cull.is_some() || frustum_clip.is_some()) {
             // Cull by drawn-window XZ and view frustum BEFORE door_anim so
             // off-screen objects (including looping animated props like bar_patron_turner) never
@@ -1289,16 +1321,21 @@ impl CampModels {
                 }
                 fw.push(base);
                 vis_idx.push(idx);
-                any_part |= self.animated_parts.get(idx).is_some_and(Option::is_some);
+                let animated = self.animated_parts.get(idx).is_some_and(Option::is_some);
+                let (layers, hide_open) = self.layer_specs.get(idx).copied().unwrap_or(STATIC_LAYER_SPEC);
+                let key = if instance_needs_bound_key(animated, &layers, hide_open_on && hide_open) { crate::object_pick::actors::door_anim::bound_key(self.owners[idx]) } else { None };
+                bound_keys.push(key);
+                any_part |= animated;
             }
-            if highlight || any_part {
+            if any_part {
                 let entries: Vec<Option<crate::object_pick::actors::door_anim::Entry<'_>>> = vis_idx
                     .iter()
-                    .map(|&idx| {
+                    .zip(bound_keys.iter())
+                    .map(|(&idx, &key)| {
                         let o = self.owners[idx];
                         self.animated_parts[idx].as_ref().map(|(anim, model)| crate::object_pick::actors::door_anim::Entry {
                             instance: o as u64,
-                            key: crate::object_pick::actors::door_anim::bound_key(o),
+                            key,
                             anim,
                             model,
                         })
@@ -1316,15 +1353,8 @@ impl CampModels {
                     println!("906 {l}");
                 }
                 entry_highlights = flags;
-                if highlight {
-                    let still = crate::object_pick::actors::door_anim::highlight_flags(
-                        vis_idx.iter().map(|&idx| crate::object_pick::actors::door_anim::bound_key(self.owners[idx])),
-                    );
-                    for (f, s) in entry_highlights.iter_mut().zip(still) {
-                        *f |= s;
-                    }
-                }
             }
+            mark_hovered(&mut entry_highlights, vis_idx.iter().map(|&idx| self.owners[idx]), &hovered_presets);
             self.vis_idx_scratch = vis_idx;
             mask_src = 1;
             scratch_fw = Some(fw);
@@ -1347,12 +1377,7 @@ impl CampModels {
                     println!("906 {l}");
                 }
                 entry_highlights = flags;
-                if highlight {
-                    let still = crate::object_pick::actors::door_anim::highlight_flags(self.owners.iter().map(|&o| crate::object_pick::actors::door_anim::bound_key(o)));
-                    for (f, s) in entry_highlights.iter_mut().zip(still) {
-                        *f |= s;
-                    }
-                }
+                mark_hovered(&mut entry_highlights, self.owners.iter().copied(), &hovered_presets);
             }
             if let Some([x0, z0, x1, z1]) = cull {
                 let mut fw = std::mem::take(&mut self.fw_scratch);
@@ -1386,15 +1411,21 @@ impl CampModels {
         };
         // drharro Batch 24 (int-z23 merge over loadperf culling): per-instance render-layer masks, positional
         // like `entry_highlights`, so they follow the culled `worlds` subset (vis_idx / XZ cull indices) or every instance.
-        let hide_open_on = crate::object_pick::hide_opened_door_on();
         self.hidden_doors.clear();
         let mut mask_of = |(entry, j): (usize, usize)| -> u32 {
             let o = self.owners[j];
-            let key = crate::object_pick::actors::door_anim::bound_key(o);
+            let (ml, hide_open) = self.layer_specs.get(j).copied().unwrap_or(STATIC_LAYER_SPEC);
+            if !layer_mask_needs_key(&ml, hide_open_on && hide_open) {
+                return ml.neutral;
+            }
+            let key = if mask_src == 1 {
+                bound_keys[entry]
+            } else {
+                crate::object_pick::actors::door_anim::bound_key(o)
+            };
             let live_mode = key
                 .and_then(crate::object_pick::actors::door_anim::door_mode)
                 .unwrap_or(0);
-            let (ml, hide_open) = self.layer_specs.get(j).copied().unwrap_or((crate::object_pick::ObjectModeLayers::constant(u32::MAX), false));
             let animated = self.animated_parts.get(j).is_some_and(Option::is_some);
             if crate::object_pick::hides_all_mesh_in_mode(hide_open_on && hide_open, animated, live_mode) {
                 if ml.neutral != 0 && self.lifted.get(j).is_some_and(Option::is_some)
@@ -1414,6 +1445,7 @@ impl CampModels {
             2 => cull_idx.iter().copied().enumerate().map(&mut mask_of).collect(),
             _ => (0..self.owners.len()).enumerate().map(mask_of).collect(),
         };
+        self.bound_keys_scratch = bound_keys;
         let physics_worlds: Option<Vec<(usize, [f32; 16])>> = if crate::ragdoll::is_enabled() {
             let mut perturbed = Vec::with_capacity(worlds.len());
             crate::ragdoll::with_global_world_mut(|pw| {
@@ -1436,7 +1468,9 @@ impl CampModels {
             None
         };
         let stage_worlds = physics_worlds.as_deref().unwrap_or(worlds);
-        let stage_res = if own_ring_on() {
+        let stage_res = if stage_worlds.is_empty() && self.models.drawn_last_frame == 0 {
+            Ok(())
+        } else if own_ring_on() {
             if self.ring.is_none() {
                 let windows = (self.worlds.len() as u32).max(1);
                 self.ring = Some(crate::map_terrain::BankRing::new(device, 3, windows)?);
@@ -1444,18 +1478,24 @@ impl CampModels {
             }
             let ring = self.ring.as_mut().expect("camp model ring");
             ring.begin_frame(frame);
+            self.shared_frame.clear_keep_cap();
             let models = &mut self.models;
+            let shared_frame = &mut self.shared_frame;
+            let sb_scratch = &mut self.sb_scratch;
             let res = crate::object_pick::actors::door_anim::with_layer_masks(masks, || crate::object_pick::actors::door_anim::with_highlight(entry_highlights, || {
-                models.stage_terrain(device, queue, pipeline, ring, bank, windows, terrain, stage_worlds)
+                models.stage_terrain_with_shared(device, queue, pipeline, ring, bank, windows, terrain, stage_worlds, 1, shared_frame, sb_scratch, true, None)
             })); // clientportal HOOK + drharro Batch 24
             if res.is_ok() {
                 ring.flush(queue);
             }
             res
         } else {
+            self.shared_frame.clear_keep_cap();
             let models = &mut self.models;
+            let shared_frame = &mut self.shared_frame;
+            let sb_scratch = &mut self.sb_scratch;
             crate::object_pick::actors::door_anim::with_layer_masks(masks, || crate::object_pick::actors::door_anim::with_highlight(entry_highlights, || {
-                models.stage_terrain(device, queue, pipeline, shared, bank, windows, terrain, stage_worlds)
+                models.stage_terrain_with_shared(device, queue, pipeline, shared, bank, windows, terrain, stage_worlds, 1, shared_frame, sb_scratch, true, None)
             })) // clientportal HOOK + drharro Batch 24
         };
         // Keep the staged subset with its owners. `ModelInstances::drawn_last_frame`
@@ -1885,7 +1925,7 @@ fn load_models_fast(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
     }
     let grounds: Vec<[f32; 2]> = owners.iter().map(|&o| units.get(o).map_or([0.; 2], |u| [u.hd[0] as f32, u.hd[1] as f32])).collect();
     let lifted = vec![None; grounds.len()];
-    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
+    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), bound_keys_scratch: Vec::new(), shared_frame: Default::default(), sb_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
 }
 
 /// HYPOTHESES (console): root = `actor_world(rotationOverride, yaw 0, [x, 0, z])` (object heading
@@ -2140,7 +2180,7 @@ pub fn load_models(repo: &Path, units: &[PresetUnit]) -> Option<CampModels> {
     }
     let grounds: Vec<[f32; 2]> = owners.iter().map(|&o| units.get(o).map_or([0.; 2], |u| [u.hd[0] as f32, u.hd[1] as f32])).collect();
     let lifted = vec![None; grounds.len()];
-    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
+    Some(CampModels { models, worlds, owners, object_roots, presets, hidden_doors: Default::default(), ring: None, ring_full_said: false, base, animated_parts, layer_specs, doors: Default::default(), grounds, lifted, owner_lifted: BTreeMap::new(), floor_snap: None, wait: 0, fw_scratch: Vec::new(), vis_idx_scratch: Vec::new(), bound_keys_scratch: Vec::new(), shared_frame: Default::default(), sb_scratch: Vec::new(), staged_worlds: Vec::new(), staged_owners: Vec::new(), staged_subset: false, object_lights })
 }
 
 #[cfg(test)]
@@ -2153,6 +2193,47 @@ mod tests {
         assert!(camp_models_fast_for(Some("1")));
         assert!(!camp_models_fast_for(Some("0")));
         assert!(!camp_models_fast_for(Some(" 0 ")));
+    }
+
+    #[test]
+    fn bound_key_is_needed_only_for_animated_parts_or_key_dependent_layer_masks() {
+        use crate::object_pick::{hides_all_mesh_in_mode, ObjectModeLayers};
+        let flat = ObjectModeLayers::constant(0b11);
+        assert!(!instance_needs_bound_key(false, &flat, false));
+        assert!(instance_needs_bound_key(true, &flat, false));
+        assert!(instance_needs_bound_key(false, &flat, true));
+        let (layers, hide_open) = STATIC_LAYER_SPEC;
+        assert!(!instance_needs_bound_key(false, &layers, hide_open));
+        let varied = [
+            ObjectModeLayers { operating: 0b01, ..flat },
+            ObjectModeLayers { opened: 0b01, ..flat },
+            ObjectModeLayers { neutral: 0b01, ..flat },
+            ObjectModeLayers { special: [0b11, 0b11, 0b01, 0b11, 0b11], ..flat },
+            ObjectModeLayers { special: [0b01, 0b11, 0b11, 0b11, 0b11], ..flat },
+            ObjectModeLayers { special: [0b11, 0b11, 0b11, 0b11, 0b01], ..flat },
+        ];
+        for layers in varied {
+            assert!(instance_needs_bound_key(false, &layers, false), "{layers:?}");
+        }
+        // A skipped instance resolves to the neutral mask and stays drawn in every mode, so its key cannot matter.
+        for mode in 0..=7u8 {
+            assert_eq!(flat.mask_for_mode(mode), flat.neutral);
+            assert!(!hides_all_mesh_in_mode(false, false, mode));
+            assert!(!hides_all_mesh_in_mode(false, true, mode));
+        }
+    }
+
+    #[test]
+    fn hover_highlight_marks_only_owners_bound_to_the_hovered_key() {
+        let owners = [4usize, 9, 12, 9];
+        let mut flags = Vec::new();
+        mark_hovered(&mut flags, owners.iter().copied(), &[]);
+        assert!(flags.is_empty(), "no hover leaves the flags empty (all false)");
+        mark_hovered(&mut flags, owners.iter().copied(), &[9]);
+        assert_eq!(flags, [false, true, false, true]);
+        let mut animated = vec![true, false, false, false];
+        mark_hovered(&mut animated, owners.iter().copied(), &[12]);
+        assert_eq!(animated, [true, false, true, false], "animated flags are kept");
     }
 
     #[test]
