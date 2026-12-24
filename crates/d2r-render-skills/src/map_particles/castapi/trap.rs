@@ -679,9 +679,7 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
             return Some(MonsterMissileSpec::Particle(plan));
         }
         // Fallback: model-only missile (e.g. `arrow.json` -> cr_arrow*, skbowarrow*, raven1; `blowdart` -> blowgun).
-        let entity = hd_missile(&tables.missiles_json, &key.0)?;
-        let def = json_of(read, &format!("data/hd/missiles/{entity}.json")).ok()?;
-        if super::modelmissile::model_entity(&def).is_ok() {
+        if super::modelmissile::register_row(read, &key.0).is_ok() {
             let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.75 };
             let speed_world_per_s = sub * attack_scale * 2.0 * CLASSIC_HZ;
             return Some(MonsterMissileSpec::Model { missile: key.0.clone(), speed_world_per_s, range_s: range_frames / CLASSIC_HZ });
@@ -2306,6 +2304,26 @@ mod tests {
                 "expected CASC particle plan for {missile}, got {resolved:?}"
             );
         }
+    }
+
+    /// A monster missile that is a plain model is registered for drawing when it is resolved.
+    #[test]
+    fn a_monster_model_missile_is_registered() {
+        let read = |p: &str| -> Result<Vec<u8>, String> {
+            let text = match p {
+                "data/global/excel/monstats.txt" => "Id\tBaseId\n",
+                "data/global/excel/skills.txt" => "skill\t*Id\n",
+                "data/global/excel/missiles.txt" => "Missile\t*ID\tVel\tRange\ntestjavelin\t0\t24\t40\n",
+                MISSILES_JSON => r#"{"testjavelin":"m"}"#,
+                "data/hd/missiles/m.json" => r#"{"entities":[{"components":[{"type":"ModelDefinitionComponent","filename":"m.model"}]}]}"#,
+                "m.model" => "",
+                _ => return Err(format!("{p} missing")),
+            };
+            Ok(text.as_bytes().to_vec())
+        };
+        let tables = MonsterTables::load(&read).unwrap();
+        assert!(matches!(resolve_monster_missile(&read, &tables, "testjavelin", "", 0.75), Some(MonsterMissileSpec::Model { .. })));
+        assert!(super::super::modelmissile::is_registered("testjavelin"), "the scene can draw the launched model");
     }
 
     /// druid-skills3 (user verdict 2026-12-11, Spirit of Barbs video: "it should only be one fireball"): Imp Fire

@@ -6140,7 +6140,9 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     }
     // move HOOK (connected monster model missiles: cr_arrow1, skbowarrow1, raven1, blowgun).
     for l in super::castapi::trap::take_monster_model_launches() {
-        let _ = super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s));
+        if !super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s)) {
+            println!("906 monster model missile {} not drawn (model missiles off or row not registered)", l.missile);
+        }
     }
     super::castapi::modelmissile::tick(now); // Model missile worlds of this frame
     // The impact effects of the monster missile ends (ExplosionMissile at the end).
