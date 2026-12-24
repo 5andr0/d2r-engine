@@ -586,6 +586,7 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         },
         cast_shadow: true,
         selected: false,
+        color_map: None,
     });
     scene.actors.push(LegacyActor {
         world_x: -0.2,
@@ -599,6 +600,7 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         },
         cast_shadow: true,
         selected: false,
+        color_map: None,
     });
     scene.missiles.push(LegacyMissile {
         world_x: 2.0,
@@ -794,4 +796,46 @@ fn classic_direction_mapping_compass_to_dcc() {
     assert_eq!(ne, 40);
     assert_eq!(classic_dir_to_dcc(ne, 8), 2);
     assert_eq!(classic_dir_to_dcc(ne, 16), 2);
+}
+
+#[test]
+fn actor_color_map_remaps_dc6_pixels() {
+    let mut remap = [0u8; 256];
+    for (i, v) in remap.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    remap[10] = 210;
+    remap[40] = 175;
+
+    let dc6 = Arc::new(Dc6::parse(&build_synthetic_dc6(false)).expect("parse synthetic DC6"));
+    let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+    let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+        resolution: LegacyResolution::Res640x480,
+        lighting_quality: LegacyLightingQuality::Low,
+        gamma: 100,
+        contrast: 100,
+        ..LegacyRenderConfig::default()
+    });
+    let mut scene = LegacyScene::default();
+    scene.ambient_light = 31;
+    let mut actor = LegacyActor::new(
+        0.0,
+        0.0,
+        LegacyActorSprite::Dc6 {
+            sprite: dc6,
+            direction: 0,
+            frame: 0,
+            palshift: None,
+            blend: LegacyBlendMode::Opaque,
+        },
+    );
+    actor.cast_shadow = false;
+    actor.color_map = Some(remap);
+    scene.actors.push(actor);
+
+    let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
+    // build_synthetic_dc6(false): 4x3, offset_x=-2, offset_y=5 -> draw_origin=(-2, 2).
+    // Screen center (320, 240): top row y=242 has [0, 10, 10, 0] at x=318..322, bottom row y=244 has [40, 40, 40, 40].
+    assert_eq!(frame.indexed[242 * 640 + 319], 210);
+    assert_eq!(frame.indexed[244 * 640 + 318], 175);
 }

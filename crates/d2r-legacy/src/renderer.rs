@@ -202,6 +202,22 @@ pub struct LegacyActor {
     pub sprite: LegacyActorSprite,
     pub cast_shadow: bool,
     pub selected: bool,
+    /// Optional 256-entry palette remap applied after `palshift` (e.g. item color transforms).
+    pub color_map: Option<[u8; 256]>,
+}
+
+impl LegacyActor {
+    /// Creates an actor with default shadow, selection, and colormap settings.
+    pub fn new(world_x: f32, world_y: f32, sprite: LegacyActorSprite) -> Self {
+        Self {
+            world_x,
+            world_y,
+            sprite,
+            cast_shadow: true,
+            selected: false,
+            color_map: None,
+        }
+    }
 }
 
 /// A world-anchored spell, aura, curse, shrine, or state overlay sprite drawn cleanly
@@ -2461,6 +2477,7 @@ fn draw_overlay(
                     anchor_y + layer.frame.offset_y,
                     pl2,
                     layer.palshift,
+                    None,
                     overlay.blend,
                     false,
                     full_bright,
@@ -2489,6 +2506,7 @@ fn draw_overlay(
                     anchor_y + oy,
                     pl2,
                     palshift.as_ref(),
+                    None,
                     overlay.blend,
                     false,
                     full_bright,
@@ -2516,6 +2534,7 @@ fn draw_overlay(
                     anchor_y + f.offset_y,
                     pl2,
                     palshift.as_ref(),
+                    None,
                     overlay.blend,
                     false,
                     full_bright,
@@ -2537,6 +2556,7 @@ fn draw_actor(
     anchor_y: i32,
     pl2: &Pl2,
 ) {
+    let color_map = actor.color_map.as_ref();
     match &actor.sprite {
         LegacyActorSprite::Composite {
             actor: comp,
@@ -2558,6 +2578,7 @@ fn draw_actor(
                     anchor_y + layer.frame.offset_y,
                     pl2,
                     layer.palshift,
+                    color_map,
                     blend,
                     actor.selected,
                     false,
@@ -2586,6 +2607,7 @@ fn draw_actor(
                     anchor_y + oy,
                     pl2,
                     palshift.as_ref(),
+                    color_map,
                     *blend,
                     actor.selected,
                     false,
@@ -2613,6 +2635,7 @@ fn draw_actor(
                     anchor_y + f.offset_y,
                     pl2,
                     palshift.as_ref(),
+                    color_map,
                     *blend,
                     actor.selected,
                     false,
@@ -2656,6 +2679,7 @@ fn draw_missile(
                     anchor_y + oy,
                     pl2,
                     None,
+                    None,
                     missile.blend,
                     false,
                     missile.full_bright,
@@ -2681,6 +2705,7 @@ fn draw_missile(
                     anchor_y + f.offset_y,
                     pl2,
                     None,
+                    None,
                     missile.blend,
                     false,
                     missile.full_bright,
@@ -2705,6 +2730,7 @@ fn blit_indexed_sprite(
     dst_y: i32,
     pl2: &Pl2,
     palshift: Option<&LayerPalShift>,
+    color_map: Option<&[u8; 256]>,
     blend: LegacyBlendMode,
     selected: bool,
     full_bright: bool,
@@ -2735,6 +2761,9 @@ fn blit_indexed_sprite(
                 if color == 0 {
                     continue;
                 }
+            }
+            if let Some(cmap) = color_map {
+                color = cmap[color as usize];
             }
             let d_idx = dst_row + (dst_x + sx) as usize;
             if selected {
