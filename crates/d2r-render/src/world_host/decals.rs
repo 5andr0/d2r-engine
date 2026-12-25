@@ -45,6 +45,11 @@ impl Decals {
         self.model_grid = Some(model.grid.clone());
     }
 
+    /// The work that makes the shadowed decal pipeline before the first decal, for a worker.
+    pub fn pipeline_ahead(&self, device: &wgpu::Device, shadow: &ShadowTargets) -> Option<impl FnOnce() + Send + 'static> {
+        self.receiver.pipeline_ahead(device, &self.terrain, shadow)
+    }
+
     pub fn collect(&mut self, now: f64, camera: &AuthoredFrame) {
         let view = &camera.view;
         self.active = None;
