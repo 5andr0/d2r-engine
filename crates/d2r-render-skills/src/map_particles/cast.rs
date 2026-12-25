@@ -2120,6 +2120,8 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     #[cfg(feature = "map-viewer")]
     if !crate::footprint::only() { plans.extend(overlay_effects::plans(&read)); }
     drop(pack_plans);
+    super::castapi::trap::prepare_monster_tables(&read);
+    lap("monster attack tables", &mut build_timings);
     // loadperf build 58: grab shared missiles Tsv while shared_tsv/TsvScope is still active.
     let missiles = read(MISSILES_TXT).ok().map(|b| Arc::new(d2r_game::skills::Tsv::parse(&b)));
     drop(shared_tsv); // The plans are built
