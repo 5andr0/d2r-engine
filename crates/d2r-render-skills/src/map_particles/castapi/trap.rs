@@ -722,19 +722,28 @@ fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], de
     }
 }
 
+/// The monster attack tables, parsed once per process.
+fn monster_tables(read: Read) -> Result<Arc<MonsterTables>, String> {
+    let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new)).clone()
+}
+
+/// Parses the monster attack and death tables with the cast plans, not at first use on the frame thread.
+pub(crate) fn prepare_monster_tables(read: Read) {
+    if on() {
+        let _ = monster_tables(read);
+    }
+    super::andariel::prepare(read);
+    super::boss_deaths::prepare(read);
+    super::suicide::prepare(read);
+}
+
 fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
     let items: Vec<MonsterProjectile> = std::mem::take(&mut *MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
     if items.is_empty() || !on() {
         return;
     }
-    let tables = {
-        let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new));
-        match entry {
-            Ok(t) => t.clone(),
-            Err(_) => return,
-        }
-    };
+    let Ok(tables) = monster_tables(read) else { return };
     for c in items {
         let Some((origin, facing)) = server_pose(c.monster) else { continue };
         let aim = c
