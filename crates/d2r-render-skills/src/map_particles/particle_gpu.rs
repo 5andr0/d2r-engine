@@ -4625,6 +4625,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     #[ignore = "DX12 hardware, installed shader packages, translator and GPU lock"]
     fn installed_uber_normal_pipelines_dx12() {
@@ -4633,6 +4634,7 @@ mod tests {
         let uber = Uber::new(&|path| Ok(Arc::from(game.read(path)?))).unwrap();
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = wgpu::Backends::DX12;
+        desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
         let instance = wgpu::Instance::new(desc);
         let adapter = crate::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
