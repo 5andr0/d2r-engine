@@ -1218,7 +1218,7 @@ pub fn missile_pack_options(spec: &crate::prepared::packaging::EffectSpec, p: &M
         || (!omit_standard_mesh
             && is_smithhole_program(&spec.source)
             && std::env::var("D2R_STANDARD_MESH_ALBEDO").map_or(true, |v| v.trim() != "0"));
-    crate::prepared::packaging::PackOptions { host: Some(host), omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, standard_mesh_albedo, ..opt }
+    crate::prepared::packaging::PackOptions { host: Some(host), normal_mapped_atlas: true, omit_standard_mesh, omit_liquid, default_billboard_mode2, default_billboard_mode0, cinematic_fastlit_billboards, decal_receiver, standard_mesh_albedo, ..opt }
 }
 
 fn is_smithhole_program(source: &str) -> bool {

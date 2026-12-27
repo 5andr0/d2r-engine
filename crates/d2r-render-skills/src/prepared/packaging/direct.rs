@@ -1004,12 +1004,16 @@ pub fn bind_direct_effect_in(
                     convert,
                     dmesh,
                     water_tint,
+                    normal_map: None,
                 },
                 tex_modes,
             ));
         }
     }
 
+    for (r, _) in &mut renderers {
+        resolve_uber_normal(r, spec, opt, |path| d2r_assets::texture::read_texture(&s.game(path).ok()?).ok());
+    }
     // ---- emit 1 template ParticleRecord per active (layer, renderer, mesh_group) directly in memory.
     let bundle = PathBuf::from(format!("direct/{namespace}/bundles/fx-{}", spec.key));
     let mut records: Vec<Arc<ParticleRecord>> = Vec::new();
@@ -1021,7 +1025,6 @@ pub fn bind_direct_effect_in(
     let frames = 1usize;
 
     for (r, base_tex_modes) in &renderers {
-        let normal_map = std::cell::OnceCell::new();
         let lit_mesh = r.dmesh.as_ref().is_some_and(|(b, _)| b.ps.contains_key("POPCORN_LIGHTING"));
         let tangents = if lit_mesh {
             let mesh = r.props.path("General.Mesh");
@@ -1111,13 +1114,11 @@ pub fn bind_direct_effect_in(
             }
             files.insert("samplers.d12".into(), Arc::from(sp));
 
-            let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
+            let lit = r.normal_map.is_some() || (spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0));
             let capsule = r.quad && r.convert.axis_camera && r.convert.mode == 4;
             let plain_billboard = r.quad && r.atlas.is_none() && r.ribbon.is_none();
             let lit_plain_billboard = lit && plain_billboard && !capsule;
-            let normal = normal_map.get_or_init(|| uber_normal_map(r, lit, capsule, |path| {
-                d2r_assets::texture::read_texture(&s.game(path).ok()?).ok()
-            }));
+            let normal = &r.normal_map;
             let lighting = if normal.is_some() { "2" } else { "1" };
             let meditation_fog = (r.layer, r.renderer) == (4, 0)
                 && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
