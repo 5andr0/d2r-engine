@@ -79,7 +79,7 @@
 //! - descfunc 19 rows with param bits (including item_elemskill), and negative rows with distinct
 //!   templates whose signed behavior is still untraced. The hpregen sign is evidenced by Blizzard's Honor
 //!   and Malice listings and the installed ModStr2l / ModStr2w formats.
-//! - descfuncs 5, 11, 12, 22, 23 (value scaling / monster type / monstats names not traced).
+//! - descfunc 22 (monster type).
 //! - descfunc 24 argument order current / maximum (HYPOTHESIS: the classic "(current/max Charges)").
 //! - `descstr2` is joined with one space (HYPOTHESIS).
 //! - With an incomplete list, every group or pair member becomes `ListIncomplete` (its partner may follow).
@@ -263,6 +263,7 @@ pub struct ClassStrings {
 pub struct SkillNames {
     skills: BTreeMap<u16, SkillName>,
     classes: Vec<ClassStrings>,
+    monsters: HashMap<u32, String>,
 }
 
 impl SkillNames {
@@ -270,7 +271,31 @@ impl SkillNames {
         let text = |p: &str| read(p).map(|b| String::from_utf8_lossy(&b).into_owned()).map_err(|e| format!("{p}: {e}"));
         let mut strings = strings_en(&text(ITEM_MODIFIERS)?).map_err(|e| format!("{ITEM_MODIFIERS}: {e}"))?;
         strings.extend(strings_en(&text(SKILL_STRINGS)?).map_err(|e| format!("{SKILL_STRINGS}: {e}"))?);
-        Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)
+        // Some transformations use the runeword's string key in skilldesc.
+        // Optional tables must not make unrelated skill names unavailable.
+        if let Ok(runes) = text("data/local/lng/strings/item-runes.json").and_then(|s| strings_en(&s)) {
+            for (key, name) in runes {
+                strings.entry(key).or_insert(name);
+            }
+        }
+        let mut names = Self::parse(&text(SKILLS)?, &text(SKILLDESC)?, &text(PLAYERCLASS)?, &text(CHARSTATS)?, &strings)?;
+        if let Ok(table) = text(crate::monster_target::MONSTATS)
+            && let Ok(labels) = text(crate::monster_target::MONSTER_STRINGS).and_then(|s| strings_en(&s))
+        {
+            let (head, rows) = header(&table);
+            if let Some(id) = head.iter().position(|h| h.trim_start_matches('*') == "hcIdx")
+                && let Some(key) = head.iter().position(|h| *h == "NameStr")
+            {
+                for row in rows {
+                    if let Ok(index) = cell(&row, id).parse()
+                        && let Some(label) = labels.get(cell(&row, key)).filter(|s| !s.is_empty())
+                    {
+                        names.monsters.insert(index, label.clone());
+                    }
+                }
+            }
+        }
+        Ok(names)
     }
 
     /// `strings`: `item-modifiers.json` and `skills.json` text by key. charstats rows follow the playerclass order
@@ -303,7 +328,7 @@ impl SkillNames {
                 only: text(cell(&r, cols[4])),
             })
             .collect();
-        Ok(Self { skills, classes })
+        Ok(Self { skills, classes, monsters: HashMap::new() })
     }
 
     pub fn skill(&self, id: u16) -> Option<&SkillName> {
@@ -519,7 +544,16 @@ fn format_stat_lines_inner(
         {
             merged.remove(&(a, 0));
             merged.remove(&(b, 0));
-            keyed.push((prio(a).max(prio(b)), a, StatLine::Text { ids: vec![a, b], text: line }));
+            // A weapon can grant the same physical range to both grips.
+            // Preserve all contributing IDs without combining their damage.
+            let mut ids = vec![a, b];
+            if a == 21 && merged.get(&(23, 0)) == Some(&min) && merged.get(&(24, 0)) == Some(&max) {
+                merged.remove(&(23, 0));
+                merged.remove(&(24, 0));
+                ids.extend([23, 24]);
+            }
+            let priority = ids.iter().copied().map(prio).max().unwrap_or_default();
+            keyed.push((priority, a, StatLine::Text { ids, text: line }));
             continue;
         }
         let why = match (va, vb) {
@@ -803,6 +837,15 @@ fn line(text: &StatText, row: &StatTextRow, names: &SkillNames, param: u32, valu
             sprintf(template(false)?, &[Arg::Int(value), Arg::Int(level), Arg::Str(skill_name(id)?)]).ok_or(Why::Template)
         }
         Some(16) => sprintf(template(false)?, &[Arg::Int(value), Arg::Str(skill_name(param)?)]).ok_or(Why::Template),
+        Some(23) if row.stat == "item_reanimate" => {
+            let monster = names.monsters.get(&param).ok_or(Why::NoName)?;
+            // Moditemreanimas uses numbered arguments and an escaped percent.
+            let fmt = template(false)?;
+            if !fmt.contains("%0") || !fmt.contains("%1") {
+                return Err(Why::Template);
+            }
+            Ok(fmt.replace(": %1", " %1").replace("%0", &value.to_string()).replace("%%", "%").replace("%1", monster))
+        }
         Some(24) => {
             let (id, level) = (param >> 6, i64::from(param & 63));
             let (max, current) = ((value >> 8) & 0xFF, value & 0xFF);
@@ -1263,6 +1306,39 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
         let t1 = StatText::parse(&isc, &strs).unwrap();
         let got1 = snapshot(Some(&t1), &property_lines_with_level(Some(&t1), &n, &StatSource::Lists { stats: vec![s(252, 0, 5), s(113, 0, 1)], complete: true }, Some(99)));
         assert_eq!(got1, ["Repairs 1 durability in 20 seconds", "Hit Blinds Target"]);
+    }
+
+    #[test]
+    fn physical_damage_only_groups_matching_complete_ranges() {
+        let mut t = text();
+        t.socket_damage.insert("strModMinDamageRange", "Adds %d-%d damage".into());
+        let lines = |max, complete| {
+            let source = StatSource::Lists { stats: vec![s(21, 0, 3), s(22, 0, 3), s(23, 0, 3), s(24, 0, max)], complete };
+            property_lines_with_level(Some(&t), &names(), &source, None)
+        };
+        assert_eq!(lines(3, true), [StatLine::Text { ids: vec![21, 22, 23, 24], text: "Adds 3-3 damage".into() }]);
+        let distinct = snapshot(Some(&t), &lines(5, true));
+        assert_eq!(distinct.len(), 2);
+        assert!(distinct.iter().any(|s| s == "Adds 3-3 damage"));
+        assert!(distinct.iter().any(|s| s == "Adds 3-5 damage"));
+        assert!(!lines(3, false).iter().any(|l| matches!(l, StatLine::Text { .. })));
+    }
+
+    #[test]
+    fn installed_runeword_property_lines() {
+        use crate::assets::{Files, GameReader};
+        let reader = GameReader::new().expect("installed files");
+        let text = StatText::load(|p| reader.read(p)).unwrap();
+        let names = SkillNames::load(|p| reader.read(p)).unwrap();
+        let lines = |stats| {
+            let source = StatSource::Lists { stats, complete: true };
+            property_lines_with_level(Some(&text), &names, &source, Some(65))
+        };
+        let show = |stats| snapshot(Some(&text), &lines(stats));
+        assert_eq!(show(vec![s(201, 22450, 1)]), ["1% Chance to cast level 50 Delirium when struck"]);
+        assert_eq!(show(vec![s(155, 1, 10)]), ["10% Reanimate as Returned"]);
+        assert!(matches!(lines(vec![s(155, u32::MAX, 10)]).as_slice(), [StatLine::Unknown { why: Why::NoName, .. }]));
+        assert_eq!(show(vec![s(21, 0, 3), s(22, 0, 3), s(23, 0, 3), s(24, 0, 3)]), ["Adds 3-3 damage"]);
     }
 
     #[test]
