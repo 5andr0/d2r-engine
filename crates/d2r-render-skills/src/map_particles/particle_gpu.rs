@@ -1966,6 +1966,13 @@ fn direct_bcn_image(
     Ok(image)
 }
 
+fn native_material_wgpu_format(dxgi: u32) -> Option<wgpu::TextureFormat> {
+    match dxgi {
+        28 => Some(wgpu::TextureFormat::Rgba8Unorm),
+        _ => crate::map_assets::dxgi_format(dxgi).map(|f| f.0),
+    }
+}
+
 /// A prepared native material texture contains the installed block data, view tag and mip chain.
 fn native_material_image(
     device: &wgpu::Device, queue: &wgpu::Queue, path: &Path, shared: &mut SharedResources,
@@ -1976,7 +1983,7 @@ fn native_material_image(
     }
     let source = d2r_assets::texture::read_texture(&super::pack::read_image(path)?)?;
     let dxgi = source.source_view_format()?.dxgi_format();
-    let (format, _, _) = crate::map_assets::dxgi_format(dxgi)
+    let format = native_material_wgpu_format(dxgi)
         .ok_or_else(|| bad(format!("{}: unsupported native mesh material DXGI {dxgi}", path.display())))?;
     let mut blocks = Vec::with_capacity(source.mips.iter().map(|m| m.bytes.len()).sum());
     for mip in &source.mips {
@@ -5276,6 +5283,26 @@ mod tests {
         }
         assert!(ordinary > 0);
         assert_eq!(mapped, [16, 18]);
+    }
+
+    #[test]
+    fn native_material_wgpu_format_matches_direct_for_uber_normal_formats() {
+        use d2r_assets::texture::SourceViewFormat;
+        for (view, tag, srgb, expected) in [
+            (SourceViewFormat::Rgba8Unorm, 31, false, wgpu::TextureFormat::Rgba8Unorm),
+            (SourceViewFormat::Bc3RgbaUnorm, 61, false, wgpu::TextureFormat::Bc3RgbaUnorm),
+            (SourceViewFormat::Bc3RgbaUnormSrgb, 62, true, wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        ] {
+            let packed = native_material_wgpu_format(view.dxgi_format()).expect("packed format");
+            let direct = direct_bcn_wgpu_format(tag, srgb).expect("direct format");
+            assert_eq!(packed, expected);
+            assert_eq!(packed, direct);
+        }
+        assert_eq!(
+            native_material_wgpu_format(SourceViewFormat::Bc4RUnorm.dxgi_format()),
+            Some(wgpu::TextureFormat::Bc4RUnorm),
+        );
+        assert_eq!(native_material_wgpu_format(0), None);
     }
 
     #[test]
