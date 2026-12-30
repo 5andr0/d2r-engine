@@ -395,7 +395,7 @@ fn screen_moves_under_step_do_not_update() {
     assert!(!r.update(&map, [-500., -500.]), "outside every room");
 }
 
-/// Walls, then floors, then objects (STATIC room routine order) and only the player's level.
+/// Floors, then walls, then objects, and only the player's level.
 #[test]
 fn screen_kind_order_and_same_level() {
     let cells = vec![
@@ -412,10 +412,53 @@ fn screen_kind_order_and_same_level() {
     let map = AutomapGrid { cells, rooms, near, level_rooms: vec![(1, vec![0]), (2, vec![1])], ..Default::default() };
     let mut r = Reveal::with_rule(&map, RevealRule::Screen);
     assert!(r.update(&map, [40., 40.]));
-    assert_eq!(r.cell_order(), &[2, 0, 1], "wall, floor, object");
+    assert_eq!(r.cell_order(), &[0, 2, 1], "floor, wall, object");
     assert!(r.is_drawn(3), "the other level's room is drawn");
     assert_eq!(r.chosen(3), UNCHOSEN, "but not added (same-level rooms only)");
     assert_eq!(r.order(), &[0]);
+}
+
+#[test]
+fn screen_tile_rolls_match_at_init_and_on_first_visit() {
+    // The first two low words, 666 and 3365183618, both pick the first of two
+    // choices but pick different entries with three choices. Store the wall first.
+    let cells = vec![
+        Cell { tile: [2., 3.], cands: [60, 70, 0, 0], n: 2, kind: KIND_WALL, lower: false },
+        Cell { tile: [3., 2.], cands: [6, 7, 8, 0], n: 3, kind: KIND_FLOOR, lower: false },
+        Cell { tile: [3., 3.], cands: [310, 0, 0, 0], n: 1, kind: KIND_OBJECT, lower: false },
+    ];
+    for at_init in [false, true] {
+        let map = AutomapGrid {
+            cells: cells.clone(),
+            rooms: vec![room(0, 0, at_init, 0..3)],
+            near: vec![vec![0]],
+            level_rooms: vec![(1, vec![0])],
+            ..Default::default()
+        };
+        let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+        assert_eq!(r.cell_order().is_empty(), !at_init);
+        assert_eq!(r.update(&map, [30., 30.]), !at_init);
+        assert_eq!(r.cell_order(), &[1, 0, 2]);
+        assert_eq!((r.chosen(1), r.chosen(0), r.chosen(2)), (6, 60, 310));
+        let mut expected = Seed::init_low(0);
+        expected.roll();
+        expected.roll();
+        assert_eq!(r.rng, expected, "the fixed object icon consumes no tile roll");
+        assert!(!r.update(&map, [50., 30.]));
+        assert_eq!(r.rng, expected, "revisiting drawn cells must not reroll");
+    }
+}
+
+#[test]
+fn single_choice_tile_advances_the_next_roll() {
+    let mut map = row_map();
+    map.cells[0].n = 1;
+    map.cells[1].cands = [6, 7, 8, 0];
+    map.cells[1].n = 3;
+    let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+    assert_eq!(r.chosen(0), 100);
+    assert!(r.update(&map, [90., 10.]));
+    assert_eq!(r.chosen(1), 8);
 }
 
 /// OFF switch: the room rule is the zip -22 rule (`Reveal::new`), whole rooms.
@@ -448,6 +491,35 @@ fn seed3101_screen_walk_strips() {
     let m = AutomapGrid::build(&tb, &j.plan, &levels, &mut read).unwrap();
     let mut r = Reveal::with_rule(&m, RevealRule::Screen);
     let at_init = r.cell_order().len();
+    // Replay the actual camp rooms independently of the storage order of DS1 layers.
+    let mut rng = Seed::init_low(0);
+    let mut expected = Vec::new();
+    let mut single = 0;
+    let mut mixed = 0;
+    for &room in &m.level_rooms.iter().find(|(level, _)| *level == 1).unwrap().1 {
+        let mut ids: Vec<_> = m.rooms[room as usize].cells.clone().collect();
+        ids.sort_by_key(|&id| m.cells[id as usize].kind);
+        let mut floor = false;
+        let mut wall = false;
+        for id in ids {
+            let cell = &m.cells[id as usize];
+            floor |= cell.kind == KIND_FLOOR;
+            wall |= cell.kind == KIND_WALL;
+            let index = if cell.kind == KIND_OBJECT {
+                0
+            } else {
+                single += usize::from(cell.n == 1);
+                (rng.roll() as u32 % u32::from(cell.n)) as usize
+            };
+            assert_eq!(r.chosen(id), cell.cands[index], "camp room {room} cell {id}");
+            expected.push(id);
+        }
+        mixed += usize::from(floor && wall);
+    }
+    assert!(single > 0 && mixed > 0, "camp fixture needs single-choice tiles and mixed rooms");
+    assert_eq!(r.cell_order(), expected);
+    assert_eq!(r.rng, rng);
+    eprintln!("camp init: {mixed} mixed rooms, {single} single-choice tiles, {at_init} cells");
     let c = j.level_centre_tiles(2).unwrap();
     let mut counts = vec![];
     for i in 0..=200 {

@@ -56,12 +56,12 @@
 //! - Walk reveal, default ([`RevealRule::Screen`], [`Screen`]): STATIC (D2R 3.3): a tile is revealed once
 //!   the classic 800 x 600 view around the player has drawn it, added on the automap after
 //!   every 80 client pixels of movement, for the rooms near the player's room in the player's
-//!   level; walls, then floors, then objects. The capture shows gradual reveal
+//!   level; floors, then walls, then objects. The capture shows gradual reveal
 //!   of the visible area.
 //! - Room rule, `D2R_AUTOMAP_SCREEN_REVEAL=0` ([`RevealRule::Room`], HYPOTHESIS,
 //!   inconsistent with the observation): entering a room reveals it and all nearby rooms in full.
-//! - The automap candidate is rolled when the cell is added (STATIC: the client's per-tile
-//!   cell routine looks the cell up as it adds it); cells within a kind in the build order
+//! - Tile candidates are rolled when added. Objects use a fixed cel without advancing the
+//!   tile seed. Cells within a kind follow the build order
 //!   below (out room: per tile floor then wall; preset: DS1 layer order; units last): the
 //!   native tile array order is UNRESOLVED.
 //!   The exact native visiting order stays UNRESOLVED (wiki: "native reveal policy and exact
@@ -260,8 +260,7 @@ pub struct Cell {
     pub tile: [f32; 2],
     pub cands: [u16; 4],
     pub n: u8,
-    /// [`KIND_FLOOR`], [`KIND_WALL`] or [`KIND_OBJECT`] (the screen reveal visits a room's walls,
-    /// then floors, then objects).
+    /// [`KIND_FLOOR`], [`KIND_WALL`] or [`KIND_OBJECT`] in screen reveal order.
     pub kind: u8,
     /// A wall tile of type 0x10 or above (lower walls); its classic pixel key sits 0x18 lower
     /// ([`Cell::pixel`]).
@@ -290,6 +289,15 @@ pub fn classic_order_on() -> bool {
 }
 
 impl Cell {
+    /// Only tile rules use the shared random sequence, even when a rule has just one choice.
+    /// An object's AutoMap field already supplies the final cel.
+    fn choose_cel(&self, rng: &mut Seed) -> u16 {
+        if self.kind == KIND_OBJECT {
+            return self.cands[0];
+        }
+        self.cands[rng.limited(self.n as i32) as usize]
+    }
+
     /// The classic automap pixel key `[xPixel, yPixel]` (redivivus `AUTOMAP_RevealTile`: the tile through
     /// `CoordsMiniMapToScreen` ((x - y) * 80, (x + y) * 80 >> 1) / 10, +0x18 for tile type >= 0x10;
     /// `AUTOMAP_AddCellForUnit`: the object's subtile through `CoordsMapToScreen` ((x - y) * 16, (x + y) * 8) / 10,
@@ -878,7 +886,7 @@ impl RevealRule {
 /// - the automap update runs when the player has moved `(2 max + min) / 2 >= 80` client pixels
 ///   (`|dx|`, `|dy|`) since the last update; it then visits the rooms near the player's room
 ///   that lie in the player's level and adds a cell for every tile of those rooms whose drawn
-///   bit is set (walls, then floors, then the room's objects); a tile with the hidden bit
+///   bit is set (floors, then walls, then the room's objects); a tile with the hidden bit
 ///   (`MAPTILE_HIDDEN`) adds none;
 /// - objects: the classic unit draw sets a "drawn" flag on the unit; the update adds the
 ///   object's cell once.
@@ -954,7 +962,7 @@ impl Reveal {
 
     /// New session: the automap seed (D2MOO InitSeed + InitLowSeed(0)) and the rooms revealed
     /// at level init (SOURCE, preset level with AutoMap), in the level's list order. With the
-    /// screen rule each such room adds its walls, floors, objects (STATIC: the client's room
+    /// screen rule each such room adds its floors, walls, objects (STATIC: the client's room
     /// routine, called with its reveal-all argument set).
     pub fn with_rule(map: &AutomapGrid, rule: RevealRule) -> Self {
         let mut s = Self {
@@ -986,30 +994,33 @@ impl Reveal {
         if self.chosen[c as usize] != UNCHOSEN {
             return false;
         }
-        let cell = &map.cells[c as usize];
-        let k = self.rng.limited(cell.n as i32) as usize;
-        self.chosen[c as usize] = cell.cands[k.min(cell.n as usize - 1)];
+        self.chosen[c as usize] = map.cells[c as usize].choose_cel(&mut self.rng);
         self.cell_order.push(c);
         true
     }
 
-    /// The room's cells in the screen rule's visiting order: walls, floors, objects (STATIC);
-    /// within a kind in build order (the native tile array order is UNRESOLVED).
+    /// Visit floors before walls within each room. This determines who consumes each tile
+    /// roll, independently of the layer and pixel order used later for drawing.
     fn room_cells(map: &AutomapGrid, room: u32) -> impl Iterator<Item = u32> + '_ {
         let r = map.rooms[room as usize].cells.clone();
-        [KIND_WALL, KIND_FLOOR, KIND_OBJECT].into_iter().flat_map(move |k| r.clone().filter(move |&c| map.cells[c as usize].kind == k))
+        [KIND_FLOOR, KIND_WALL, KIND_OBJECT].into_iter().flat_map(move |k| r.clone().filter(move |&c| map.cells[c as usize].kind == k))
     }
 
     fn reveal_room(&mut self, map: &AutomapGrid, room: u32) -> bool {
         if std::mem::replace(&mut self.revealed[room as usize], true) {
             return false;
         }
-        let cells: Vec<u32> = match self.rule {
-            RevealRule::Room => map.rooms[room as usize].cells.clone().collect(),
-            RevealRule::Screen => Self::room_cells(map, room).collect(),
-        };
-        for c in cells {
-            self.add_cell(map, c);
+        match self.rule {
+            RevealRule::Room => {
+                for c in map.rooms[room as usize].cells.clone() {
+                    self.add_cell(map, c);
+                }
+            }
+            RevealRule::Screen => {
+                for c in Self::room_cells(map, room) {
+                    self.add_cell(map, c);
+                }
+            }
         }
         self.order.push(room);
         self.generation += 1;
@@ -1079,10 +1090,11 @@ impl Reveal {
             if map.rooms[n as usize].level != level {
                 continue;
             }
-            let cells: Vec<u32> = Self::room_cells(map, n).filter(|&c| self.drawn[c as usize]).collect();
             let mut added = false;
-            for c in cells {
-                added |= self.add_cell(map, c);
+            for c in Self::room_cells(map, n) {
+                if self.drawn[c as usize] {
+                    added |= self.add_cell(map, c);
+                }
             }
             if added && !self.revealed[n as usize] {
                 self.revealed[n as usize] = true;
@@ -1189,9 +1201,7 @@ impl Reveal {
                 if cell.n == 0 {
                     continue;
                 }
-                let k = preview_rng.limited(cell.n as i32) as usize;
-                let cel = cell.cands[k.min(cell.n as usize - 1)];
-                extra.push((c, cel));
+                extra.push((c, cell.choose_cel(&mut preview_rng)));
             }
         }
         if extra.is_empty() {
