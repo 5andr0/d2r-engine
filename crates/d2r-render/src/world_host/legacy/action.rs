@@ -66,7 +66,7 @@ impl LegacyAction {
         let step = |speed: u32, rate: Rate| {
             let pct = match rate {
                 Rate::Cast => cast_rate_pct(rates.fcr),
-                Rate::Attack => rates.attack_rate_pct.clamp(15, 175),
+                Rate::Attack => rates.attack.attack_pct(),
                 Rate::Base => 100,
             };
             (speed * pct / 100).max(1)
@@ -266,6 +266,7 @@ pub(super) fn sequence_frames(seqnum: u8, family: &str) -> Option<Vec<(M, u16)>>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::attack::AttackRates;
     use d2r_legacy::anim_data::{AnimDataRecord, AnimDataTable, ANIM_DATA_FLAGS_LEN};
 
     /// skills.txt cells of stock skills: 41 Inferno, 97 Smite, 98 Might, 133 Double Swing, 143 Leap Attack, 230 Arctic
@@ -312,7 +313,8 @@ mod tests {
             let name = cof(token, mode, wc);
             ANIMS.iter().any(|a| a.0 == name)
         };
-        LegacyAction::resolve(&tables(), token, family, skill, CastRates { fcr, attack_rate_pct }, &has)
+        let attack = AttackRates { attack: attack_rate_pct as i32, ..Default::default() };
+        LegacyAction::resolve(&tables(), token, family, skill, CastRates { fcr, attack }, &has)
     }
 
     fn mode(token: &str, family: &str, skill: u32) -> M {
