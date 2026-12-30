@@ -1026,8 +1026,34 @@ fn object_cells_follow_the_classic_class_rules() {
     }
     assert!(object_cell_allowed(402, 1, 74));
     assert!(!object_cell_allowed(402, 1, 50));
-    assert!(object_cell_allowed(366, 0, 1), "366 is kept: the static plan has no object mode (UNRESOLVED)");
+    assert!(!object_cell_allowed(366, 2, 92), "the static plan cannot establish open sewer stairs");
+    assert!(object_cell_allowed(74, 1, 40), "the ordinary trapdoor uses the same art without a mode gate");
     assert!(object_cell_allowed(100, 0, 1));
+}
+
+#[test]
+fn installed_sewer_stairs_leave_the_shared_cel_to_the_live_mode() {
+    use crate::generation::seed_pairing::UserSeed;
+    use crate::generation::seed_world::{PlanOptions, SeedGenerator};
+
+    let files = d2r_assets::gamefiles::require();
+    let mut read = |path: &str| files.read(path).map_err(|e| e.to_string());
+    let tables = AutomapTables::load(&mut read).unwrap();
+    assert_eq!(tables.object_cel(366), Some(223));
+    assert_eq!(tables.object_cel(74), Some(223));
+    let mut generator = SeedGenerator::open(files.mirror()).unwrap();
+    let mut plan = generator.level_plan(UserSeed::CommandLine(3), 0, 92, &PlanOptions::default()).unwrap().plan;
+    let stairs = plan.preset_units.iter().position(|u| u.unit_type == 2 && u.objects_record == Some(366))
+        .expect("Kurast sewer drain stairs");
+    let tile = plan.preset_units[stairs].subtile.map(|n| n as f32 / 5.);
+    let mut count = |plan: &MapPlan| {
+        let map = AutomapGrid::build(&tables, plan, &[], &mut read).unwrap();
+        map.cells.iter().filter(|c| c.kind == KIND_OBJECT && c.tile == tile && c.cands[0] == 223).count()
+    };
+    assert_eq!(count(&plan), 0, "a static stair icon would also survive a reset or full reveal");
+    // Same location and original art, changing only the object class.
+    plan.preset_units[stairs].objects_record = Some(74);
+    assert_eq!(count(&plan), 1);
 }
 
 /// The

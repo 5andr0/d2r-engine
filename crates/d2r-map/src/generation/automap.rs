@@ -22,8 +22,8 @@
 //!   `D2Client/UI/Automap.cpp` `AUTOMAP_RevealUnitsInRoom`, public legacy code reconstruction of the 1.14d client;
 //!   D2R parity HYPOTHESIS): the Bank (objects record 267, 0x10b) adds its cell only in Act III and Act IV (in
 //!   the other towns the DS1 tile `Stash_Box` draws the chest); record 402 (0x192) only in the Arcane Sanctuary.
-//!   Record 366 (0x16e) needs the live object mode Walk, which the static plan does not have: its cell is kept
-//!   (UNRESOLVED). [`object_cell_allowed`]; off switch `D2R_AUTOMAP_OBJECT_ACTS=0`.
+//!   Record 366 (0x16e) needs live object mode 2. Leave its cel to the live overlay, since
+//!   the plan has no object modes. [`object_cell_allowed`]; off switch `D2R_AUTOMAP_OBJECT_ACTS=0`.
 //! - SOURCE (D2MOO `D2C_PackedTileInformation::bHidden` = BIT(31), DrlgRoomTile: `bHidden` ->
 //!   tile flag `MAPTILE_HIDDEN`, commented "used by warps & others // aka skip automap").
 //!   HYPOTHESIS: such a tile draws no automap cell (the skip itself is client code, not in the
@@ -327,6 +327,7 @@ pub fn object_cell_allowed(record: i32, act: i32, level: i32) -> bool {
     }
     match record {
         0x10b => act == 2 || act == 3, // Bank: ACT_III / ACT_IV only
+        0x16e => false,                // Sewer stairs: the live mode gates cel 223. Trapdoor 74 shares that art.
         0x192 => level == 74,          // LEVEL_ArcaneSanctuary only
         _ => true,
     }
