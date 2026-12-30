@@ -151,6 +151,139 @@ fn cross_level_warp_links() {
     assert_eq!(near[5].iter().filter(|&&j| rooms[j as usize].level == 3).copied().collect::<Vec<_>>(), vec![7]);
 }
 
+#[test]
+fn repeated_warp_destinations_distinguish_seams_from_ordinal_exits() {
+    let dest = |x, y, warp| Room { level: 2, warp, ..room(x, y, false, 0..0) };
+    let mut rooms = [
+        Room { warp: 0x20, ..room(-10, -10, false, 0..0) },
+        dest(-2, -10, 0x10),
+        dest(-2, -2, 0x10),
+        dest(3, -18, 0x20), // gap 5, diagonally opposite the source
+        dest(4, -18, 0x10), // gap 6
+    ];
+    let near = |rooms: &[Room], warp, second_return| {
+        let links = Links::from([
+            (1, ([2, 2, 0, 0, 0, 0, 0, 0], [1, warp, -1, -1, -1, -1, -1, -1])),
+            (2, ([1, second_return, 0, 0, 0, 0, 0, 0], [-1; 8])),
+        ]);
+        near_lists(rooms, &lists(rooms), &links).remove(0)
+    };
+    // Both destinations are named twice, but only the second source bit is set.
+    // The seam re-sorts after each addition to the first successful group.
+    assert_eq!(near(&rooms, -1, 1), [0, 1, 2]);
+    assert_eq!(near(&rooms, 0, 1), [3, 0]);
+    // With no matching ordinal, a real exit takes the first flagged room in
+    // reverse creation order, even beyond the six-tile cut-off.
+    assert_eq!(near(&rooms, 0, 0), [4, 0]);
+    rooms[3].warp = 0;
+    assert_eq!(near(&rooms, 0, 1), [4, 0]);
+    rooms[3].warp = 0x20;
+    rooms[1].warp = 0;
+    rooms[2].warp = 0;
+    assert_eq!(near(&rooms, -1, 1), [3, 0], "no near room in the first slot");
+    rooms[3].rect[0] += 1;
+    assert_eq!(near(&rooms, -1, 1), [0], "gap six is excluded");
+}
+
+#[test]
+fn level_133_keeps_local_rooms_and_skips_outgoing_warp_links() {
+    let rooms = [
+        Room { level: 133, warp: 0x10, ..room(0, 0, false, 0..0) },
+        Room { level: 133, ..room(8, 0, false, 0..0) },
+        Room { level: 17, warp: 0x10, ..room(0, 8, false, 0..0) },
+    ];
+    // Supply a reciprocal link deliberately. The installed level 17 lacks one,
+    // so using its actual row alone would miss the source-level exception.
+    for warp in [-1, 8] {
+        let links = Links::from([
+            (133, ([17, 0, 0, 0, 0, 0, 0, 0], [warp, -1, -1, -1, -1, -1, -1, -1])),
+            (17, ([133, 0, 0, 0, 0, 0, 0, 0], [-1; 8])),
+        ]);
+        let near = near_lists(&rooms, &lists(&rooms), &links);
+        assert_eq!(near[0], [0, 1]);
+        assert_eq!(near[2], [0, 2]);
+    }
+}
+
+/// Check the actual installed slot arrays separately from the synthetic room
+/// flags. A reciprocal table entry alone does not put both levels in a plan.
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_warp_ordinals_and_generated_seams() {
+    use crate::generation::{acts::act_create, outdoor_official::Tables};
+    let files = d2r_assets::gamefiles::require();
+    let mut src = d2r_assets::source::ExtractedFolder::new(files.mirror()).unwrap();
+    let tables = Tables::load(&mut src).unwrap();
+    let mut authored_seams = 0;
+    let mut real_ordinals = 0;
+    for (&level, row) in &tables.levels {
+        if level <= 0 {
+            continue;
+        }
+        for (slot, &dest) in row.vis.iter().enumerate() {
+            if dest <= 0 {
+                continue;
+            }
+            let back = &tables.levels[&dest];
+            let ordinal = row.vis[..slot].iter().filter(|&&id| id == dest).count();
+            if row.warp[slot] == -1 {
+                authored_seams += 1;
+                assert_eq!(ordinal, 0, "repeated seam {level} -> {dest}");
+                continue;
+            }
+            if ordinal == 0 {
+                continue;
+            }
+            let returns: Vec<_> = (0..8).filter(|&i| back.vis[i] == level).collect();
+            let Some(&matching) = returns.get(ordinal) else { continue };
+            real_ordinals += 1;
+            // Both reciprocal rooms are available. Only the matching one
+            // should be selected, even though list order puts the other first.
+            let rooms = [
+                Room { level, warp: 0x10 << slot, ..room(0, 0, false, 0..0) },
+                Room { level: dest, warp: 0x10 << matching, ..room(80, 0, false, 0..0) },
+                Room { level: dest, warp: 0x10 << returns[0], ..room(40, 0, false, 0..0) },
+            ];
+            let links = Links::from([(level, (row.vis, row.warp)), (dest, (back.vis, back.warp))]);
+            assert_eq!(near_lists(&rooms, &lists(&rooms), &links)[0], [0, 1], "{level} slot {slot} -> {dest}");
+        }
+    }
+    assert_eq!((authored_seams, real_ordinals), (8, 18));
+    let special = &tables.levels[&133];
+    assert_eq!((special.vis[0], special.warp[0]), (17, 8));
+    assert_ne!(special.act, tables.levels[&17].act);
+    assert!(!tables.levels[&17].vis.contains(&133));
+
+    // The generator can override the authored slots. Check the same arrays
+    // act_links uses, including added walkable links in all difficulties.
+    let mut seams = 0;
+    for seed in [1, 777, 3101, 3103, 12345] {
+        for diff in 0..3 {
+            for index in 0..5 {
+                let act = act_create(&tables, seed, diff, index).unwrap();
+                for (&level, row) in &tables.levels {
+                    if level <= 0 || row.act != i32::from(index) {
+                        continue;
+                    }
+                    let vis = act.vis(level);
+                    let warp = act.warp(level);
+                    for (slot, &dest) in vis.iter().enumerate() {
+                        if dest > 0 && warp[slot] == -1 {
+                            seams += 1;
+                            assert!(!vis[..slot].contains(&dest), "seed {seed} diff {diff}: repeated seam {level} -> {dest}");
+                        }
+                    }
+                    if level == 133 {
+                        assert_eq!((vis, warp), (row.vis, row.warp));
+                    }
+                }
+            }
+        }
+    }
+    assert!(seams > 5 * 3 * authored_seams);
+    eprintln!("{authored_seams} authored seams, {real_ordinals} real exits with a matching higher ordinal, {seams} seam slots over 75 act layouts");
+}
+
 /// A different walk order changes which cell takes which roll (rolled at reveal, HYPOTHESIS).
 #[test]
 fn rolls_follow_reveal_order() {

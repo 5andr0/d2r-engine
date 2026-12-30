@@ -43,11 +43,11 @@
 //! - SOURCE (D2MOO `DRLGROOM_InitNearRooms`): a room's "rooms near" are the rooms of its level,
 //!   in list order, whose tile rect gap is below 6 tiles on both axes (itself included), sorted
 //!   by `DRLGROOM_SortRoomListByPosition` (bubble sort ported; no total order, so the list order
-//!   matters). Then, per warp bit `0x10 << k` of the room, `DRLGROOM_LinkNearRoomsByWarp` adds
-//!   the rooms of level `vis[k]` that carry the warp bit of the matching back slot (the same
-//!   occurrence of this level in the other level's vis array, else any): for an outdoor join
-//!   (`warp[k] == -1`) every such room within the same gap test, the list re-sorted after each
-//!   addition; for a real warp the first such room. Warp bits: preset rooms get the instance
+//!   matters). Except from level 133, each warp bit `0x10 << k` can link rooms of level
+//!   `vis[k]`. An outdoor join (`warp[k] == -1`) takes all nearby rooms flagged for the first
+//!   successful return slot, re-sorting after each addition. A real warp prefers the matching
+//!   occurrence in the return slots, then tries them in order, taking just the first flagged
+//!   room regardless of distance. Warp bits: preset rooms get the instance
 //!   flags (`room_flags`) plus every vis slot whose warp is -1 (`DRLGPRESET_BuildPresetArea`);
 //!   out rooms their grid0 seam bits (`wild.room_flags`). vis / warp arrays: the act link
 //!   builder (`act_create`, the generator's port of `DRLG_ActCreate` .. `ActLinkInit`) for the
@@ -784,7 +784,7 @@ pub fn near_lists(rooms: &[Room], level_rooms: &[(i32, Vec<u32>)], links: &Links
             let a = &rooms[ai];
             let mut v: Vec<u32> = list(a.level).unwrap_or(&[]).iter().copied().filter(|&j| near(a.rect, rooms[j as usize].rect)).collect();
             sort_by_position(&mut v, rooms);
-            if a.warp & WARP_MASK != 0 {
+            if a.level != 133 && a.warp & WARP_MASK != 0 {
                 if let Some((vis, warp)) = links.get(&a.level) {
                     for k in 0..8 {
                         if a.warp & (0x10 << k) == 0 || vis[k] == 0 {
@@ -813,23 +813,16 @@ pub fn near_lists(rooms: &[Room], level_rooms: &[(i32, Vec<u32>)], links: &Links
                             }
                             res
                         };
-                        let src_count = (0..k).filter(|&i| vis[i] == target).count();
-                        let mut dst_count = 0;
-                        let mut linked = false;
-                        for i in 0..8 {
-                            if dvis[i] == a.level {
-                                if src_count == dst_count {
-                                    linked = link(&mut v, i);
-                                    break;
-                                }
-                                dst_count += 1;
+                        let returns = || (0..8).filter(|&i| dvis[i] == a.level);
+                        if dir != -1 {
+                            let ordinal = vis[..k].iter().filter(|&&id| id == target).count();
+                            if returns().nth(ordinal).is_some_and(|slot| link(&mut v, slot)) {
+                                continue;
                             }
                         }
-                        if !linked {
-                            for i in 0..8 {
-                                if dvis[i] == a.level && link(&mut v, i) {
-                                    break;
-                                }
+                        for slot in returns() {
+                            if link(&mut v, slot) {
+                                break;
                             }
                         }
                     }
