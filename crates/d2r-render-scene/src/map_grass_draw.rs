@@ -499,7 +499,8 @@ impl WindowGrass {
                 LoadOp::Clear(Color::TRANSPARENT)
             };
             let colors = [att(&targets.ids, LoadOp::Clear(Color { r: f64::from(reserved), g: 0.0, b: 0.0, a: 0.0 })), att(&targets.uv, uv_load)];
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original visibility"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }), stencil_ops: None }), ..Default::default() });
+            let stamps = crate::frame_gpu::grass_stamps(crate::frame_gpu::Pass::GrassVisibility);
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original visibility"), color_attachments: &colors, depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view: depth, depth_ops: Some(Operations { load: LoadOp::Load, store: StoreOp::Store }), stencil_ops: None }), timestamp_writes: stamps.as_ref().map(|s| s.writes()), ..Default::default() });
             pass.set_pipeline(&draw.vis);
             for (i, g) in self.vis_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
             pass.draw_indirect(&placement.args, 0);
@@ -523,7 +524,8 @@ impl WindowGrass {
                 } else {
                     make()
                 };
-                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass HOST ID mask"), color_attachments: &[], depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view, depth_ops: Some(Operations { load: LoadOp::Clear(0.0), store: StoreOp::Store }), stencil_ops: None }), ..Default::default() });
+                let stamps = crate::frame_gpu::grass_stamps(crate::frame_gpu::Pass::GrassMask);
+                let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass HOST ID mask"), color_attachments: &[], depth_stencil_attachment: Some(RenderPassDepthStencilAttachment { view, depth_ops: Some(Operations { load: LoadOp::Clear(0.0), store: StoreOp::Store }), stencil_ops: None }), timestamp_writes: stamps.as_ref().map(|s| s.writes()), ..Default::default() });
                 pass.set_pipeline(pipe);
                 pass.set_bind_group(0, &g, &[]);
                 pass.draw(0..3, 0..1);
@@ -533,7 +535,8 @@ impl WindowGrass {
         };
         {
             let colors = [att(hdr, LoadOp::Load), targets.normal.as_ref().and_then(|n| att(n, LoadOp::Clear(Color::TRANSPARENT)))];
-            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original lighting, full-screen"), color_attachments: &colors, depth_stencil_attachment: mask.map(|view| RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None }), ..Default::default() });
+            let stamps = crate::frame_gpu::grass_stamps(crate::frame_gpu::Pass::GrassLighting);
+            let mut pass = encoder.begin_render_pass(&RenderPassDescriptor { label: Some("grass original lighting, full-screen"), color_attachments: &colors, depth_stencil_attachment: mask.map(|view| RenderPassDepthStencilAttachment { view, depth_ops: None, stencil_ops: None }), timestamp_writes: stamps.as_ref().map(|s| s.writes()), ..Default::default() });
             pass.set_pipeline(&full.lit);
             for (i, g) in self.lit_groups.iter().enumerate() { pass.set_bind_group(i as u32, g, &[]); }
             pass.draw(0..3, 0..1);
