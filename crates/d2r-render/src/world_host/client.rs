@@ -63,6 +63,8 @@ pub mod enchant; // Server umods -> enchant
 mod spray_dump; // CPU dump of the Fallen death sprays and the Shaman flash
 #[cfg(test)]
 mod terror_gpu;
+#[cfg(all(test, feature = "map-scene"))]
+mod grass_boundary;
 #[cfg(test)]
 mod critter_frames; // ui-critter: GPU frames of a critter taking off (before/after the drawn clip binding)
 pub use cast::{plan, Plan}; // Per-class plan for the client tests

@@ -48,6 +48,8 @@
 //! (`WindowInputs::endless`, `generation::model_import`) over the original files in
 //! `.local/extracted`; a window without stamps has no mask array
 //! (`terrain_cache` refuses it); everything listed as unresolved by the stage modules.
+#[cfg(test)]
+mod biome_tests;
 mod cache;
 mod compute;
 pub mod opening;

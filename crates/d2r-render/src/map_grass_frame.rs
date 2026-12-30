@@ -262,6 +262,26 @@ impl FrameWindow {
     }
 }
 
+/// Prefer the window that supplies the centre cell. While it streams in, keep
+/// drawing the nearest part of the ring that still has terrain. Break ties by
+/// the same key order as the texture copy, independent of bind order.
+fn ring_host<'a>(origin: [i32; 2], windows: impl Iterator<Item = (&'a str, [i32; 2])>) -> Option<&'a str> {
+    windows.filter_map(|(key, cells)| {
+        let mut distance = 0;
+        for axis in 0..2 {
+            let start = i64::from(cells[axis]) - i64::from(origin[axis]);
+            let end = start + i64::from(RING);
+            if start >= i64::from(RING) || end <= 0 {
+                return None;
+            }
+            let centre = i64::from(RING / 2);
+            let delta = centre - centre.clamp(start, end - 1);
+            distance += delta * delta;
+        }
+        Some((distance, key))
+    }).min().map(|(_, key)| key)
+}
+
 /// The frame's grass state: one placement, the frame ring, one draw set.
 pub struct FrameGrass {
     placement: pl::WindowPlacement,
@@ -295,6 +315,21 @@ impl PreparedFrameGrassBinding<'_> {
 }
 
 impl FrameGrass {
+    /// Attribute resident layer blocks to the source texture actually copied into the ring.
+    #[cfg(all(test, feature = "map-scene"))]
+    pub(crate) fn biome_coverage(&self) -> (Option<String>, std::collections::BTreeMap<String, usize>) {
+        let windows = self.windows.lock().unwrap();
+        let held = self.ring.held.lock().unwrap();
+        let host = self.host_key.lock().unwrap().as_ref().and_then(|k| windows.get(k)).map(|w| w.biome.clone());
+        let mut counts = std::collections::BTreeMap::new();
+        for (cell, source) in held.iter().flatten() {
+            if let Some(window) = windows.values().find(|w| w.holds(*cell) && w.ring[1] == *source) {
+                *counts.entry(window.biome.clone()).or_default() += 1;
+            }
+        }
+        (host, counts)
+    }
+
     /// Prepare the active host's lighting group within the caller's wgpu error scopes.
     pub fn prepare_host_binding(
         &self,
@@ -364,14 +399,11 @@ impl FrameGrass {
     pub fn status(&self) -> String {
         self.status.lock().map(|s| s.clone()).unwrap_or_default()
     }
-    /// The key of the bound window holding the player's cell for `player` (first by
-    /// key order): the window whose bank and draw set the frame uses.
+    /// Use the same resident window for both the lighting bank and the draw set.
     pub fn host_for(&self, player: [f32; 3]) -> Option<String> {
-        let pc = ring_origin([player[0], player[2]]).map(|v| v + RING / 2);
+        let origin = ring_origin([player[0], player[2]]);
         let windows = self.windows.lock().ok()?;
-        let mut hosts: Vec<_> = windows.iter().filter(|(_, w)| w.holds(pc)).map(|(k, _)| k.clone()).collect();
-        hosts.sort();
-        hosts.into_iter().next()
+        ring_host(origin, windows.iter().map(|(k, w)| (k.as_str(), w.cells))).map(str::to_owned)
     }
     /// The key of the window whose draw set the last frame used.
     pub fn host_key(&self) -> Option<String> {
@@ -433,7 +465,6 @@ impl FrameGrass {
         }
         let origin = ring_origin([player[0], player[2]]);
         let term = row47_term(player[1], bank_view_row2(bank));
-        let pc = ring_origin([player[0], player[2]]).map(|v| v + RING / 2);
         #[cfg(feature = "map-scene")]
         let mut clutter_sources = std::collections::BTreeMap::new();
         #[cfg(feature = "map-scene")]
@@ -450,9 +481,7 @@ impl FrameGrass {
                 }
                 Some(window.ring.clone())
             })?;
-            let mut hosts: Vec<_> = windows.iter().filter(|(_, w)| w.holds(pc)).map(|(k, _)| k.clone()).collect();
-            hosts.sort();
-            let host_key = hosts.into_iter().next();
+            let host_key = ring_host(origin, windows.iter().map(|(k, w)| (k.as_str(), w.cells))).map(str::to_owned);
             #[cfg(feature = "map-scene")]
             {
                 host_clutter = host_key.as_ref().and_then(|k| windows[k].clutter.clone());
@@ -646,6 +675,24 @@ mod tests {
         assert!(parse_switch(Some("")));
         assert!(!parse_switch(Some("0")));
         assert!(!parse_switch(Some(" 0 ")));
+    }
+
+    #[test]
+    fn ring_host_keeps_resident_grass_during_a_centre_miss() {
+        let origin = [295, 139];
+        let town = ("town", [305, 139]); // eight columns on the ring, 144 blocks
+        let far = ("far", [279, 139]);
+        let outside = ("outside", [313, 139]);
+        let siege = ("siege", [287, 139]);
+        let mut windows = vec![outside];
+        assert_eq!(ring_host(origin, windows.iter().copied()), None);
+        windows.extend([far, town]);
+        assert_eq!(ring_host(origin, windows.iter().copied()), Some("town"));
+        windows.push(siege);
+        assert_eq!(ring_host(origin, windows.iter().copied()), Some("siege"));
+        windows.push(("first", origin));
+        assert_eq!(ring_host(origin, windows.into_iter().rev()), Some("first"));
+        assert_eq!(ring_host([-9, -9], [("past", [-27, -9]), ("next", [-9, 9])].into_iter()), None);
     }
 
     #[test]
