@@ -620,9 +620,9 @@ impl PackSwitches {
         let stencil = if self.omit_stencil { " omit-stencil" } else { "" };
         let liqrib = if self.omit_liquid_ribbon { " omit-liqrib" } else { "" };
         let color0 = if self.dmesh_color0 { " dmesh-color0" } else { "" };
-        // Whole-pack cache hits bypass the per-effect reuse signature. Rebuild
-        // older packs once to resolve optional Uber normal maps.
-        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} uber-normal-v1")
+        // Whole-pack hits bypass the per-effect reuse signature. Both keys must
+        // describe how the shader and its distance sidecar were selected.
+        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} uber-normal-v1 {SOFT_DEPTH_REV}")
     }
     /// [`pack_params`] of these values.
     pub fn pack_params(&self) -> String {
@@ -801,6 +801,7 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
     if *lit || *normal_mapped_atlas {
         field("uber_normal_binding", if *normal_mapped_atlas { "atlas" } else { "1" });
     }
+    field("soft_depth", SOFT_DEPTH_REV);
     field("key", key);
     field("source", &source.to_ascii_lowercase());
     field("frames", &frames.to_string());
@@ -1066,6 +1067,15 @@ impl RendererProperties {
     fn num(&self, name: &str) -> u32 {
         self.num_or(name, 0)
     }
+    /// Resolve once for both the pixel shader request and its depth-fade constants.
+    fn soft_distance(&self) -> Option<f32> {
+        if source_bool(self.num("SoftParticles")) == 0 {
+            return None;
+        }
+        let distance = f32::from_bits(self.num("SoftParticles.SoftnessDistance"));
+        crate::map_particles::soft_depth_reciprocal(distance)?;
+        Some(distance)
+    }
     fn words(&self, name: &str) -> Result<&[u32]> {
         self.numeric.get(name).map(Vec::as_slice).ok_or_else(|| bad(format!("{name} absent")))
     }
@@ -1073,6 +1083,12 @@ impl RendererProperties {
         self.strings.get(name).map(|s| s.to_ascii_lowercase()).unwrap_or_default()
     }
 }
+const SOFT_DEPTH_REV: &str = "soft-depth-v1";
+
+fn soft_sidecar(distance: f32) -> Vec<u8> {
+    [&b"D2SOFT11"[..], &distance.to_le_bytes()].concat()
+}
+
 fn source_bool(w: u32) -> u32 {
     (w & 0xff != 0) as u32
 }
@@ -1224,7 +1240,8 @@ fn knight_fire_lit_billboard(source: &str, r: &Renderer) -> bool {
         && r.props.num("FullLit") == 0
         && r.props.num("NormalWrap") != 0
         && r.props.num("NormalBend") != 0
-        && ["Atlas", "SoftParticles", "TextureUVs", "FlipUVs"].into_iter().all(|p| r.props.num(p) == 0)
+        && r.props.soft_distance().is_none()
+        && ["Atlas", "TextureUVs", "FlipUVs"].into_iter().all(|p| r.props.num(p) == 0)
 }
 
 fn cinematic_fastlit_billboard(r: &Renderer, arach_spurt: bool) -> bool {
@@ -1294,7 +1311,8 @@ pub fn pack(s: &Session, spec: &EffectSpec, out: &mut Outputs) -> Result<usize> 
 fn default_pair_props(p: &RendererProperties) -> Result<()> {
     let on = |k: &str| p.numeric.get(k).is_some_and(|w| w.first().copied().unwrap_or(0) != 0);
     need(on("Diffuse") && on("MonsterFade"), "Default_Billboard mode 2: Diffuse and MonsterFade required (restore_birth)")?;
-    for k in ["Lit", "LegacyLit", "SoftParticles", "Atlas", "AlphaRemap", "Emissive", "TransformUVs"] {
+    need(p.soft_distance().is_none(), "Default_Billboard mode 2 with SoftParticles: outside the restore_birth property set")?;
+    for k in ["Lit", "LegacyLit", "Atlas", "AlphaRemap", "Emissive", "TransformUVs"] {
         need(!on(k), &format!("Default_Billboard mode 2 with {k}: outside the restore_birth property set"))?;
     }
     need(p.path("Diffuse.DiffuseMap") == "data/hd/vfx/textures/debug/white.texture", "Default_Billboard mode 2: diffuse map is not the white debug texture (restore_birth)")
@@ -1313,7 +1331,7 @@ fn default_pair0_props(p: &RendererProperties, soft: bool) -> std::result::Resul
             return Err(format!("{k} off"));
         }
     }
-    if on("SoftParticles") && !soft {
+    if p.soft_distance().is_some() && !soft {
         return Err("SoftParticles on".into());
     }
     for k in ["Lit", "LegacyLit", "Atlas", "AlphaRemap", "Emissive", "TransformUVs", "FlipUVs", "DiffuseRamp", "EmissiveRamp", "CorrectDeformation", "Distortion", "General.EnableSize2D"] {
@@ -1873,9 +1891,9 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 let mut shaders = r.shaders.clone();
                 let mut tex = r.textures.clone();
                 // package: AxisAligned handled above; soft distance for soft quads.
-                if r.props.num("SoftParticles") != 0 && (r.quad || opt.soft_all_records) && r.ribbon.is_none() {
-                    let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
-                    out.put(&format!("{folder}/source-soft11.d12"), [&b"D2SOFT11"[..], &d.to_le_bytes()].concat())?;
+                let soft_distance = r.props.soft_distance();
+                if let Some(d) = soft_distance.filter(|_| (r.quad || opt.soft_all_records) && r.ribbon.is_none()) {
+                    out.put(&format!("{folder}/source-soft11.d12"), soft_sidecar(d))?;
                 }
                 let put_stream = |name: &'static str, magic: &[u8; 8], stride: usize, out: &mut Outputs| -> Result<()> {
                     let b = st.side.get(name).ok_or_else(|| bad(format!("{name} stream")))?;
@@ -1956,7 +1974,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 let lighting = if normal.is_some() { "2" } else { "1" };
                 let meditation_fog = (r.layer, r.renderer) == (4, 0)
                     && spec.source.eq_ignore_ascii_case(crate::classfx::paladin_aura::MEDITATION)
-                    && r.convert.mode == 0 && r.props.num("SoftParticles") != 0;
+                    && r.convert.mode == 0 && soft_distance.is_some();
                 // Plane-aligned (mode 5) FastLit Uber billboards have original vertex normal/tangent
                 // generation in `plane_lit::corners` for every `source-plane5.d12` + `source-lit.d12` draw.
                 let plane5_fastlit = r.convert.mode == 5 && r.convert.plane5;
@@ -1969,7 +1987,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 }
                 // source_abi: original billboard shaders for plain quads.
                 // ancients-bloom 1212: a SoftParticles default-pair record takes the soft PS (default_pair_ps).
-                let pair = if r.default_pair { Some([s.shader_at("vs_popcorn_default_v", 37)?, s.shader_at("ps_popcorn_default_p", default_pair_ps(r.props.num("SoftParticles") != 0))?]) } else { None };
+                let pair = if r.default_pair { Some([s.shader_at("vs_popcorn_default_v", 37)?, s.shader_at("ps_popcorn_default_p", default_pair_ps(soft_distance.is_some()))?]) } else { None };
                 if let Some(pr) = &pair {
                     // The original default pair replaces the packaged VS/PS everywhere.
                     let mut v = b"D2NVB101".to_vec();
@@ -1989,7 +2007,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                     }
                     if lit_plain_billboard {
                         if source_fastlit {
-                            if spec.soft_ps && r.props.num("SoftParticles") != 0 {
+                            if spec.soft_ps && soft_distance.is_some() {
                                 f.insert("SOFT_PARTICLES".into(), "1".into());
                             }
                             if r.convert.mode == 1 {
@@ -2008,7 +2026,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                     // The unlit branch
                     // never inserted SOFT_PARTICLES, so billboard-source.d12 (which the reader prefers over the soft
                     // mesh-preview PS) drew the hard PS without t38.
-                    let soft_bb = opt.soft_billboards && spec.soft_ps && !lit_plain_billboard && r.props.num("SoftParticles") != 0;
+                    let soft_bb = opt.soft_billboards && spec.soft_ps && !lit_plain_billboard && soft_distance.is_some();
                     let soft_sel = if soft_bb {
                         let mut fs = f.clone();
                         fs.insert("SOFT_PARTICLES".into(), "1".into());
@@ -2048,7 +2066,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 // A `default_pair` ribbon gets billboard-source.d12 too: the loader takes the ribbon sidecar last, so
                 // the ribbon pair wins. Ribbons that get the lit pair below keep the former quads (no node normals).
                 let mut ribbon_soft_put = false;
-                let soft_ribbon_requested = spec.soft_ps && soft_ribbon_on() && r.props.num("SoftParticles") != 0;
+                let soft_ribbon_requested = spec.soft_ps && soft_ribbon_on() && soft_distance.is_some();
                 if r.ribbon.is_some() {
                     let lit = spec.lit && (r.props.num("FastLit") != 0 || r.props.num("FullLit") != 0);
                     // The original binder reads SoftnessDistance for every SoftParticles renderer, ribbons included.
@@ -2106,9 +2124,8 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                         Ok(None) => {}
                         Err(e) => notes.push(format!("atlas ribbon pair not selected: {}; former quads ({}/{})", e.0, r.layer, r.renderer)),
                     }
-                    if soft_put {
-                        let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
-                        out.put(&format!("{folder}/source-soft11.d12"), [&b"D2SOFT11"[..], &d.to_le_bytes()].concat())?;
+                    if let Some(d) = soft_distance.filter(|_| soft_put) {
+                        out.put(&format!("{folder}/source-soft11.d12"), soft_sidecar(d))?;
                     }
                     ribbon_soft_put = soft_put;
                 }
@@ -2116,7 +2133,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                 let mut ps_blob = shaders[1].0.clone();
                 let additive = r.additive || r.default_pair;
                 // A default-pair record already holds its soft Default PS (no Uber reselection).
-                if spec.soft_ps && !source_fastlit && r.props.num("SoftParticles") != 0 && !r.default_pair {
+                if let Some(d) = soft_distance.filter(|_| spec.soft_ps && !source_fastlit && !r.default_pair) {
                     if r.ribbon.is_none() {
                         let mut f = s.uber.decode(&shaders.iter().map(|x| x.1.clone()).collect::<Vec<_>>())?;
                         f.insert("SOFT_PARTICLES".into(), "1".into());
@@ -2132,8 +2149,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                                 if sel[0].1.sha256 == shaders[0].1.sha256 {
                                     ps_blob = sel[1].0.clone();
                                     shaders[1].1 = sel[1].1.clone();
-                                    let d = *r.props.words("SoftParticles.SoftnessDistance")?.first().ok_or_else(|| bad("SoftnessDistance payload"))?;
-                                    out.put(&format!("{folder}/source-soft11.d12"), [&b"D2SOFT11"[..], &d.to_le_bytes()].concat())?;
+                                    out.put(&format!("{folder}/source-soft11.d12"), soft_sidecar(d))?;
                                 }
                             }
                         }
@@ -2652,6 +2668,70 @@ pub fn sha1_hex(data: &[u8]) -> String {
 
 #[cfg(test)]
 mod props_tests {
+    #[test]
+    fn soft_depth_selects_shader_and_sidecar_together() {
+        let mut props = super::RendererProperties {
+            numeric: ["Diffuse", "MonsterFade", "Transparent", "SoftParticles"].map(|k| (k.to_owned(), vec![1])).into(),
+            strings: [("Diffuse.DiffuseMap".to_owned(), super::WHITE.to_owned())].into(),
+        };
+        let key = "SoftParticles.SoftnessDistance";
+        assert_eq!(props.soft_distance(), None);
+        props.numeric.insert(key.into(), vec![]);
+        assert_eq!(props.soft_distance(), None);
+        for enabled in [false, true] {
+            props.numeric.insert("SoftParticles".into(), vec![u32::from(enabled)]);
+            for d in [0.0, -0.0, -1.0, f32::INFINITY, f32::NEG_INFINITY, f32::NAN, f32::from_bits(1), 3.0] {
+                props.numeric.insert(key.into(), vec![d.to_bits()]);
+                let resolved = props.soft_distance();
+                let soft = enabled && d == 3.0;
+                assert_eq!(resolved, soft.then_some(3.0));
+                assert_eq!(super::default_pair0_props(&props, false).is_ok(), !soft);
+                assert!(super::default_pair0_props(&props, true).is_ok());
+                assert_eq!(super::default_pair_ps(resolved.is_some()), if soft { super::DEFAULT_SOFT_PS } else { super::DEFAULT_PS });
+                assert_eq!(resolved.map(super::soft_sidecar), soft.then(|| b"D2SOFT11\x00\x00\x40\x40".to_vec()));
+            }
+        }
+    }
+
+    /// Count authored soft requests separately from supported renderers. Report
+    /// unbound programs and layers so an incomplete scan stays visible.
+    #[test]
+    #[ignore = "installed game files (D2R_GAME_FILES), CPU particle property census"]
+    fn installed_soft_depth_census() {
+        let game = d2r_assets::gamefiles::require();
+        let (mut programs, mut unbound, mut skipped_layers) = (0, 0, 0);
+        let (mut renderers, mut active, mut rejected) = (0, 0, 0);
+        for path in game.paths().filter(|p| p.ends_with(".particles")) {
+            let bytes = game.read(path).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let Ok(program) = super::EffectProgram::bind(&bytes) else {
+                unbound += 1;
+                continue;
+            };
+            programs += 1;
+            for li in 0..program.layers.len() {
+                let Ok(sources) = super::renderer_props(&program, li) else {
+                    skipped_layers += 1;
+                    continue;
+                };
+                for r in sources {
+                    renderers += 1;
+                    let flag = r.props.num("SoftParticles");
+                    if let Some(distance) = r.props.soft_distance() {
+                        assert_ne!(flag & 0xff, 0);
+                        assert!(distance > 0.0 && distance.is_finite() && distance.recip().is_finite());
+                        active += 1;
+                    } else if flag != 0 {
+                        rejected += 1;
+                        let raw = r.props.numeric.get("SoftParticles.SoftnessDistance").and_then(|v| v.first()).copied().map(f32::from_bits);
+                        eprintln!("soft depth disabled {path} layer {li} renderer {} {} flag {flag:#x} distance {raw:?}", r.ri, r.feature_set);
+                    }
+                }
+            }
+        }
+        eprintln!("soft depth programs {programs}, unbound {unbound}, skipped layers {skipped_layers}, renderers {renderers}, active {active}, disabled requests {rejected}");
+        assert!(active > 0 && renderers > active);
+    }
+
     /// b15 coverage: prints the texture, mask and UV properties of every renderer of the terror-zone ash
     /// program as the installed file stores them (the same `renderer_props` the builder packs from).
     #[test]
@@ -2701,7 +2781,7 @@ mod packkey_tests {
     #[test]
     fn pack_switch_tokens_are_empty_by_default() {
         use super::PackSwitches as S;
-        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 uber-normal-v1";
+        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 uber-normal-v1 soft-depth-v1";
         let d = S::defaults();
         assert_eq!(d.pvm_params(), "");
         assert_eq!(d.flight_tag(), "");
@@ -2726,7 +2806,7 @@ mod packkey_tests {
         for (name, value, rest, pvm) in cases {
             // pvm tokens sit between the off-switch tokens and the pack revision tokens.
             let want = if pvm.is_empty() { rest.to_string() } else { format!("{pvm}{rest}") };
-            assert_eq!(set(name, value), format!("{want} uber-normal-v1"), "{name}={value}");
+            assert_eq!(set(name, value), format!("{want} uber-normal-v1 soft-depth-v1"), "{name}={value}");
         }
         // The cast entry names the tokens of the switches in effect and no pvm token the process did not switch on.
         let live = S::from_env();
