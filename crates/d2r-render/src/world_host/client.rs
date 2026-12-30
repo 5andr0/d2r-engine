@@ -825,7 +825,7 @@ impl WorldScene {
         let mut joining = None;
         if join_early && let Some(p) = pending.take() {
             let plan_stamped = plan_stamped.clone();
-            let spawned = std::thread::Builder::new().name("seed-join".into()).spawn(move || -> Result<Source, String> {
+            joining = Some(spawn_seed_join(p, move |p| -> Result<Source, String> {
                 let mut s = p.finish().map_err(|e| e.to_string())?;
                 if let Err(e) = rig::setup_generated_source(&mut s, setup_windows, &plan_stamped, plan_cap, &[]) {
                     return Err(super::scene_workers::failed(e, s.shutdown().map_err(|e| e.to_string())));
@@ -835,11 +835,8 @@ impl WorldScene {
                     return Err(super::scene_workers::failed(e, s.shutdown().map_err(|e| e.to_string())));
                 }
                 Ok(s)
-            });
-            match spawned {
-                Ok(job) => joining = Some(job),
-                Err(e) => return Err(format!("world: seed join thread: {e}")),
-            }
+            }, |work| std::thread::Builder::new().name("seed-join".into()).spawn(work),
+                |p| abandon(None, Some(p)))?);
         }
         let join_source = |job: std::thread::JoinHandle<Result<Source, String>>| job.join().unwrap_or_else(|_| Err("world: seed join thread panic".into()));
         let mut scene = match Scene::new_on(dev, args, (f0, f1), &start_keys, None, app) {
@@ -1124,8 +1121,54 @@ fn world_jobs_decision(jobs: Result<(), String>, logged_only: bool) -> Result<()
         other => other,
     }
 }
+/// The pending source already owns live seed and producer threads. Retain it on
+/// the world opener until a worker can take it, even when spawning drops the closure.
+fn spawn_seed_join<P: Send + 'static, R: Send + 'static>(
+    pending: P,
+    finish: impl FnOnce(P) -> R + Send + 'static,
+    spawn: impl FnOnce(Box<dyn FnOnce() -> R + Send>) -> std::io::Result<std::thread::JoinHandle<R>>,
+    abandon: impl FnOnce(P) -> Result<(), String>,
+) -> Result<std::thread::JoinHandle<R>, String> {
+    let owner = std::sync::Arc::new(std::sync::Mutex::new(Some(pending)));
+    let take = |slot: &std::sync::Mutex<Option<P>>| {
+        slot.lock().unwrap_or_else(|e| e.into_inner()).take().expect("pending seed source has one owner")
+    };
+    let worker = owner.clone();
+    spawn(Box::new(move || finish(take(&worker)))).map_err(|e| {
+        super::scene_workers::failed(format!("world: seed join thread: {e}"), abandon(take(&owner)))
+    })
+}
+
 #[cfg(test)]
 mod world_jobs_tests {
+    #[test]
+    fn seed_join_spawn_refusal_drains_pending_work_and_keeps_both_errors() {
+        let pending = std::thread::spawn(|| "seed finished");
+        let mut drained = false;
+        let result = super::spawn_seed_join(
+            pending,
+            |_| panic!("no worker launched"),
+            |_| Err(std::io::Error::other("refused")),
+            |job| {
+                assert_eq!(job.join().unwrap(), "seed finished");
+                drained = true;
+                Err("producer shutdown failed".into())
+            },
+        );
+        assert!(drained);
+        assert_eq!(result.err().as_deref(), Some("world: seed join thread: refused; producer shutdown failed"));
+    }
+
+    #[test]
+    fn seed_join_success_transfers_pending_work_once() {
+        let pending = std::thread::spawn(|| 37);
+        let job = super::spawn_seed_join(
+            pending, |job| job.join().unwrap(), |work| Ok(std::thread::spawn(work)),
+            |_| panic!("successful spawn cannot abandon its source"),
+        ).unwrap();
+        assert_eq!(job.join().unwrap(), 37);
+    }
+
     /// A worker failure of the closed world fails its close only where it is asked to.
     #[test]
     fn a_worker_failure_of_the_closed_world_is_logged_and_the_close_goes_on() {
