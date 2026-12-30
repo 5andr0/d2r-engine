@@ -62,6 +62,11 @@ pub enum Pass {
     GrassVisibility,
     GrassMask,
     GrassLighting,
+    /// Optional in-pass pairs. Exclude all four from gpu_sum_ms like the grass breakdown.
+    StandardProps,
+    StandardAlpha,
+    StandardFoliage,
+    StandardActors,
 }
 
 /// The first nested pass (columns from here on are not summed, `frame_trace::GPU_NESTED_FROM`).
@@ -78,7 +83,7 @@ pub fn split_on() -> bool {
         on
     })
 }
-pub const PASSES: usize = Pass::GrassLighting as usize + 1;
+pub const PASSES: usize = Pass::StandardActors as usize + 1;
 const QUERIES: u32 = 2 * PASSES as u32;
 /// Frames in flight.
 const RING: usize = 4;
@@ -97,6 +102,7 @@ struct Slot {
 }
 
 struct State {
+    in_pass: bool,
     set: wgpu::QuerySet,
     resolve: wgpu::Buffer,
     slots: Vec<Slot>,
@@ -134,7 +140,7 @@ fn make(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<State> {
             })
             .collect();
         println!("perf GPU pass timestamps on ({PASSES} passes, {RING} frames in flight)");
-        Some(State { set, resolve, slots, period: queue.get_timestamp_period(), next: 0, cur: None, resolved: None })
+        Some(State { in_pass: device.features().contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES), set, resolve, slots, period: queue.get_timestamp_period(), next: 0, cur: None, resolved: None })
     }
 }
 
@@ -179,6 +185,32 @@ pub fn grass_stamps(pass: Pass) -> Option<RenderStamps> {
     let k = st.cur?;
     let first = reserve_pair(&mut st.slots[k].written, k, pass)?;
     Some(RenderStamps { set: st.set.clone(), first })
+}
+
+/// Insert the two timestamps directly in the existing draws. In a split
+/// segment, the two passes can have separate encoders but must stay in
+/// submission order. No extra attachment loads or render passes are needed.
+pub fn standard_begin(pass: &mut wgpu::RenderPass<'_>, stage: Pass) -> Option<RenderStamps> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("D2R_STANDARD_TIMINGS").as_deref() == Ok("1")) {
+        return None;
+    }
+    let stamps = {
+        let mut g = STATE.lock().ok()?;
+        let st = g.as_mut()?;
+        if !st.in_pass { return None; }
+        let k = st.cur?;
+        let first = reserve_pair(&mut st.slots[k].written, k, stage)?;
+        RenderStamps { set: st.set.clone(), first }
+    };
+    pass.write_timestamp(&stamps.set, stamps.first);
+    Some(stamps)
+}
+
+pub fn standard_end(pass: &mut wgpu::RenderPass<'_>, stamps: Option<RenderStamps>) {
+    if let Some(s) = stamps {
+        pass.write_timestamp(&s.set, s.first + 1);
+    }
 }
 
 /// Collects finished frames and opens a slot for `frame` (not timed when every slot is in flight).
@@ -279,7 +311,8 @@ mod tests {
     use super::*;
     #[test]
     fn passes_match_trace_columns_and_fit_the_masks() {
-        assert_eq!(&trace::GPU_PASSES[Pass::GrassVisibility as usize..], &["grass_visibility", "grass_mask", "grass_lighting"]);
+        assert_eq!(&trace::GPU_PASSES[Pass::GrassVisibility as usize..=Pass::GrassLighting as usize], &["grass_visibility", "grass_mask", "grass_lighting"]);
+        assert_eq!(&trace::GPU_PASSES[Pass::StandardProps as usize..], &["standard_props", "standard_alpha", "standard_foliage", "standard_actors"]);
         assert_eq!(trace::GPU_PASSES.len(), PASSES);
         assert_eq!(trace::GPU_NESTED_FROM, NESTED_FROM);
         assert!(QUERIES <= 64, "written mask is a u64");
@@ -291,7 +324,7 @@ mod tests {
         let last = RING - 1;
         let vis = reserve_pair(&mut written, last, Pass::GrassVisibility).unwrap();
         let lit = reserve_pair(&mut written, last, Pass::GrassLighting).unwrap();
-        assert_eq!(lit + 2, RING as u32 * QUERIES);
+        assert_eq!(lit + 2, last as u32 * QUERIES + 2 * Pass::StandardProps as u32);
         assert_eq!(lit - vis, 4);
         assert_eq!(reserve_pair(&mut written, last, Pass::GrassVisibility), None);
         assert_eq!(ran_mask(written), (1 << Pass::GrassVisibility as usize) | (1 << Pass::GrassLighting as usize));

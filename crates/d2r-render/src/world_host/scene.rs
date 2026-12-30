@@ -5801,6 +5801,7 @@ impl Scene {
             }).forget_lifetime(); // The pass may end early below (split)
             // Split segment 1 at two Standard-pass boundaries (same draws, same
             // order, Load / Store attachments) so the three encoders finish on three finisher threads.
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardProps);
             let split = super::submit::split_seg();
             let draw_start = Instant::now();
             pass.set_pipeline(&self.standard_pipeline.pipeline);
@@ -5843,9 +5844,11 @@ impl Scene {
             if !extra_early {
                 self.world_extra.record(&mut pass); // Else drawn before the D0 capture (above)
             }
+            gpu_trace::standard_end(&mut pass, timing);
             // parts 2b: AlphaThreshold original key 4 (depth, colour untouched) of every window,
             // then key 1 (depth EQUAL, no write) of every window. atorder: key 4 ran before the
             // terrain unless D2R_AT_ORDER=0.
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardAlpha);
             let at_cull = at::at_cull_on();
             if !at_first {
                 let floor_only = should_record_at_floor_only_in_standard(at_early, at_prepass_dedup_on());
@@ -5871,6 +5874,7 @@ impl Scene {
                     if let Some(trace) = &mut bench { trace.alpha_colour.push((k.clone(), recorded)); }
                 }
             }
+            gpu_trace::standard_end(&mut pass, timing);
             crate::frame_trace::add_since(crate::frame_trace::Slot::EncModelsNs, draw_start);
             if split {
                 // Part 1a (terrain + Standard models + AlphaThreshold) goes to a finisher now.
@@ -5886,6 +5890,7 @@ impl Scene {
                 }).forget_lifetime();
             }
             let draw_start = Instant::now();
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardFoliage);
             // Original foliage key 4 (depth) of every drawn foliage window, then key 1
             // (opaque colour, depth EQUAL), before grass and ASSAO (D2R_FOLIAGE_OPAQUE=0 off).
             #[cfg(feature = "map-scene")]
@@ -5923,6 +5928,7 @@ impl Scene {
                     }
                 }
             }
+            gpu_trace::standard_end(&mut pass, timing);
             crate::frame_trace::add_since(crate::frame_trace::Slot::EncFoliageOpaqueNs, draw_start);
             if split {
                 // Part 1b (foliage key 4 / key 1) goes to a finisher now; units and the terrain colour
@@ -6010,6 +6016,7 @@ impl Scene {
                 if let Some(depth) = &self.caster_depth { depth.before_player(&mut encoder); }
                 pass = continue_units(&mut encoder);
             }
+            let timing = gpu_trace::standard_begin(&mut pass, gpu_trace::Pass::StandardActors);
             if !self.hide_avatar_dead && let Some(a) = &self.player_actor {
                 let capture = bench_scene_trace::capture(&mut bench, "avatar");
                 match &self.others {
@@ -6064,6 +6071,7 @@ impl Scene {
             if let Some(c) = &self.cows {
                 c.record(&mut pass); // Hell Bovines, mercs, summons & monsters
             }
+            gpu_trace::standard_end(&mut pass, timing);
             if let Some(depth) = &self.caster_depth {
                 drop(pass);
                 depth.after_player(&mut encoder);

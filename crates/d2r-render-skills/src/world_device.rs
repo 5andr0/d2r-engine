@@ -109,6 +109,12 @@ mod open {
             }
             #[cfg(windows)]
             {
+                // The DX12 backend supports in-pass timestamps. Keep the ordinary
+                // device request unchanged unless a Standard breakdown is requested.
+                let features = if std::env::var("D2R_STANDARD_TIMINGS").as_deref() == Ok("1")
+                    && std::env::var_os("D2R_FRAME_TRACE").is_some() {
+                    features | wgpu::Features::TIMESTAMP_QUERY_INSIDE_PASSES
+                } else { features };
                 let o = ps::dx12::Dx12PreciseOwner::open_with_memory(features | GHOSTLY_BLEND, limits, crate::timeline::instance_flags(), warp, /* bundles HOOK cut 5 */ ps::PreciseMode::NagaIr, memory_hints()).map_err(|e| e.to_string())?;
                 (o.instance.clone(), o.adapter.clone(), ps::PreciseOwner::Dx12(o))
             }
