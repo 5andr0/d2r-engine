@@ -2,6 +2,9 @@
 //! the seed 3101 Rogue Encampment + Blood Moor plan (installed game files).
 use super::*;
 
+#[path = "automap/visitation.rs"]
+mod visitation;
+
 fn t(s: &str) -> ExcelTable {
     ExcelTable::parse(s.replace("|", "\t").as_bytes()).unwrap()
 }
