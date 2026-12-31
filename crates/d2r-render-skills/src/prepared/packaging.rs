@@ -1099,7 +1099,22 @@ impl RendererProperties {
         self.strings.get(name).map(|s| s.to_ascii_lowercase()).unwrap_or_default()
     }
 }
-const SOFT_DEPTH_REV: &str = "soft-depth-v1";
+// Only the weighted Default Mesh adapter has verified soft variants. Opaque meshes
+// contribute to scene depth themselves. The original mesh PS replaces the provisional
+// Uber pair, so apply the depth request to the final family before resolving it.
+fn bind_weighted_mesh_depth(
+    b: &mut crate::map_particles::default_mesh::Bound,
+    props: &RendererProperties,
+    spec: &EffectSpec,
+    opt: &PackOptions,
+) {
+    if b.mode == 3 && opt.soft_all_records && spec.soft_ps && props.soft_distance().is_some() {
+        b.ps.insert("SOFT_PARTICLES".into(), "1".into());
+        b.notes.retain(|note| !note.starts_with("Default Mesh soft particles"));
+    }
+}
+
+const SOFT_DEPTH_REV: &str = "soft-depth-v2";
 
 fn soft_sidecar(distance: f32) -> Vec<u8> {
     [&b"D2SOFT11"[..], &distance.to_le_bytes()].concat()
@@ -1583,6 +1598,9 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
                             crate::map_particles::default_mesh::bind_lit_surface(
                                 &mut b, props.num("Lit"), props.path("Lit.NormalMap"), props.path("Lit.RoughMetalMap"),
                             ).map_err(bad)?;
+                        }
+                        if !quad && !is_ribbon {
+                            bind_weighted_mesh_depth(&mut b, &props, spec, opt);
                         }
                         let vs = select(&s.game(&format!("data/hd/shaders/{}.bin", FAMILIES[0]))?, FAMILIES[0], &b.vs)?;
                         let ps = select(&s.game(&format!("data/hd/shaders/{}.bin", FAMILIES[1]))?, FAMILIES[1], &b.ps)?;
@@ -2838,6 +2856,129 @@ mod uber_mesh_fresnel_tests {
 }
 
 #[cfg(test)]
+mod weighted_mesh_depth_tests {
+    use super::*;
+    use crate::map_particles::default_mesh as dm;
+
+    const ICE: &str = "data/hd/vfx/particles/missiles/ice_break_small/fx_ice_break_sml.particles";
+
+    fn spec(path: &str) -> EffectSpec {
+        EffectSpec {
+            key: "weightedsurface".into(),
+            source: path.into(),
+            frames: 1,
+            sim: InstanceConfig { allow_reference_stubs: true, ..Default::default() },
+            soft_ps: true,
+            atlas_screen_aligned: false,
+            lit: false,
+            withhold_capsule_quads: false,
+        }
+    }
+
+    fn options() -> PackOptions {
+        PackOptions {
+            soft_all_records: true, soft_billboards: true,
+            painted_meshes: true,
+            axial_quads: true,
+            default_mesh_adapter: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn weighted_mesh_depth_requires_both_requests_and_valid_distance() {
+        let mut effect = spec(ICE);
+        let mut opts = options();
+        let mut props = RendererProperties {
+            numeric: ["Diffuse", "SoftParticles"].map(|k| (k.to_owned(), vec![u32::MAX])).into(),
+            strings: [("Diffuse.DiffuseMap".to_owned(), WHITE.to_owned())].into(),
+        };
+        for mode in [1, 3, 4] {
+            for (enabled, all, soft) in [(true, true, true), (true, false, true), (true, true, false), (false, true, true)] {
+                props.numeric.insert("SoftParticles".into(), vec![u32::from(enabled)]);
+                opts.soft_all_records = all;
+                effect.soft_ps = soft;
+                for d in [0.25f32, 0., -1., f32::NAN, f32::INFINITY, f32::from_bits(1)] {
+                    props.numeric.insert("SoftParticles.SoftnessDistance".into(), vec![d.to_bits()]);
+                    let mut b = dm::bind(mode, &|n| props.num(n), &|n| props.path(n), false, false).unwrap();
+                    let vs = b.vs.clone();
+                    let mut ps = b.ps.clone();
+                    if mode == 3 && enabled && all && soft && d == 0.25 {
+                        ps.insert("SOFT_PARTICLES".into(), "1".into());
+                    }
+                    bind_weighted_mesh_depth(&mut b, &props, &effect, &opts);
+                    assert_eq!(b.vs, vs);
+                    assert_eq!(b.ps, ps);
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "installed game files and default cast options"]
+    fn installed_weighted_mesh_depth_and_opaque_control() {
+        let game = d2r_assets::gamefiles::init_from_env().unwrap().expect("D2R_GAME_FILES");
+        let session = direct::DirectSession::new(std::path::Path::new(".")).unwrap();
+        let bins = dm::FAMILIES.map(|f| game.read(&format!("data/hd/shaders/{f}.bin")).unwrap());
+        for (path, layer, ri, vs, hard, soft, distance) in [
+            (ICE, 29, 0, 4, 4, 12, Some(0.25)),
+            (dm::SAND_MAGGOT_BURROW, 1, 0, 28, 6, 14, Some(1.0)),
+            (dm::SAND_MAGGOT_BURROW, 1, 1, 28, 2, 2, None),
+        ] {
+            let effect = spec(path);
+            let mut opts = options();
+            let current = direct::bind_direct_effect(&session, &effect, &opts).unwrap();
+            opts.soft_all_records = false;
+            let reference = direct::bind_direct_effect(&session, &effect, &opts).unwrap();
+            let binding = current.direct_pvm.as_ref().unwrap();
+            let renderer = renderer_props(&binding.program, layer).unwrap().into_iter().find(|r| r.ri == ri).unwrap();
+            assert!(dm::is_family(&renderer.feature_set));
+            assert_eq!(renderer.props.soft_distance(), distance);
+            let index = binding.templates.iter().position(|t| t.convert.layer == layer && t.convert.renderer == ri).unwrap();
+            let a = &reference.records[index];
+            let b = &current.records[index];
+            assert!(b.files.contains_key(dm::SIDECAR));
+            assert!(!a.files.contains_key("source-soft11.d12"));
+            assert_eq!(b.files.get("source-soft11.d12").map(|v| v.to_vec()), distance.map(soft_sidecar));
+            assert_eq!(a.material, b.material);
+            assert_eq!(a.vs, b.vs);
+            assert_eq!(reference.textures[index], current.textures[index]);
+            for (stage, key, actual) in [(0, vs, &b.vs.2), (1, hard, &a.ps.2), (1, soft, &b.ps.2)] {
+                assert_eq!(actual, &shaders::at(&bins[stage], dm::FAMILIES[stage], key).unwrap().1.sha256);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "installed game files and default cast options"]
+    fn installed_soft_secondary_and_mask_match_source() {
+        let game = d2r_assets::gamefiles::init_from_env().unwrap().expect("D2R_GAME_FILES");
+        let session = direct::DirectSession::new(std::path::Path::new(".")).unwrap();
+        let family = "ps_popcorn_uber_mesh_p";
+        let billboard = "ps_popcorn_uber_billboard_p";
+        for (path, layer, ri, stage, key, ops) in [
+            (ICE, 53, 0, billboard, 3501, [0, 0, 0]),
+            ("data/hd/vfx/particles/missiles/meteor/vfx_meteor.particles", 2, 2, family, 1375, [3, 1, 0]),
+            ("data/hd/vfx/particles/overlays/sorceress/fire_cast_1/vfx_fire_cast_1.particles", 12, 0, family, 1375, [3, 0, 1]),
+        ] {
+            let current = direct::bind_direct_effect(&session, &spec(path), &options()).unwrap();
+            let binding = current.direct_pvm.as_ref().unwrap();
+            let renderer = renderer_props(&binding.program, layer).unwrap().into_iter().find(|r| r.ri == ri).unwrap();
+            let index = binding.templates.iter().position(|t| t.convert.layer == layer && t.convert.renderer == ri).unwrap();
+            let record = &current.records[index];
+            assert_eq!(record.ps.2, shaders::at(&game.read(&format!("data/hd/shaders/{stage}.bin")).unwrap(), stage, key).unwrap().1.sha256, "{path} L{layer} R{ri}");
+            assert_eq!(record.files["source-soft11.d12"].as_ref(), soft_sidecar(renderer.props.soft_distance().unwrap()).as_slice());
+            for (slot, field) in [(1, "Blend.TextureBlend"), (2, "BlendMask.Mask")] {
+                let source = renderer.props.path(field);
+                assert!(!source.is_empty());
+                assert_eq!(current.textures[index][slot], std::path::Path::new(&source));
+            }
+            assert_eq!([4, 5, 8].map(|i| u32::from_le_bytes(record.material[i * 4..i * 4 + 4].try_into().unwrap())), ops);
+        }
+    }
+}
+
+#[cfg(test)]
 mod props_tests {
     #[test]
     fn soft_depth_selects_shader_and_sidecar_together() {
@@ -2952,7 +3093,7 @@ mod packkey_tests {
     #[test]
     fn pack_switch_tokens_are_empty_by_default() {
         use super::PackSwitches as S;
-        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 uber-normal-v1 soft-depth-v1 uber-mesh-fresnel-v1";
+        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 uber-normal-v1 soft-depth-v2 uber-mesh-fresnel-v1";
         let d = S::defaults();
         assert_eq!(d.pvm_params(), "");
         assert_eq!(d.flight_tag(), "");
@@ -2977,7 +3118,7 @@ mod packkey_tests {
         for (name, value, rest, pvm) in cases {
             // pvm tokens sit between the off-switch tokens and the pack revision tokens.
             let want = if pvm.is_empty() { rest.to_string() } else { format!("{pvm}{rest}") };
-            assert_eq!(set(name, value), format!("{want} uber-normal-v1 soft-depth-v1 uber-mesh-fresnel-v1"), "{name}={value}");
+            assert_eq!(set(name, value), format!("{want} uber-normal-v1 soft-depth-v2 uber-mesh-fresnel-v1"), "{name}={value}");
         }
         // The cast entry names the tokens of the switches in effect and no pvm token the process did not switch on.
         let live = S::from_env();

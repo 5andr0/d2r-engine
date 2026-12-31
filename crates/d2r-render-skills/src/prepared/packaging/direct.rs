@@ -778,6 +778,9 @@ pub fn bind_direct_effect_in(
                             )
                             .map_err(bad)?;
                         }
+                        if !quad && !is_ribbon {
+                            bind_weighted_mesh_depth(&mut b, &props, spec, opt);
+                        }
                         let vs = select(&s.game_cached(&format!("data/hd/shaders/{}.bin", FAMILIES[0]))?, FAMILIES[0], &b.vs)?;
                         let ps = select(&s.game_cached(&format!("data/hd/shaders/{}.bin", FAMILIES[1]))?, FAMILIES[1], &b.ps)?;
                         Some((b, [vs, ps]))
