@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Linux: the video memory budget and usage come from `VK_EXT_memory_budget`, so the limits that depend on them work there too.
 - The C++ baseline (`baseline/`) moved out of the repository to a local-only copy.
   Kept: the pinned vkd3d source build (`support/shader-compiler`, SPIRV-Headers submodule at its designed path),
   `tools/ngx-nr`, `THIRD_PARTY.md` (pruned to code still built). New `NOTICE.md` holds the full
