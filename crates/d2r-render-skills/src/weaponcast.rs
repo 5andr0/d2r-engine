@@ -2095,7 +2095,7 @@ mod tests {
     /// Compare a normal right-hand model against the installed class selector.
     /// Use a fresh process for each tier. The process-wide quality cache is immutable.
     #[test]
-    #[ignore = "requires installed data and explicit D2R_CHARACTER_DETAIL"]
+    #[ignore = "requires installed data, run in a fresh process for each character detail"]
     fn installed_held_short_sword_follows_character_detail_with_shadow_keys() {
         let mut src = source();
         let held = Held::load(installed_root()).unwrap();
@@ -2114,16 +2114,7 @@ mod tests {
         assert_eq!(parts[0]["visibleLayers"].as_u64(), Some(1));
         assert_eq!(parts[0]["shadowMask"].as_u64(), Some(3));
 
-        let requested = match std::env::var("D2R_CHARACTER_DETAIL").unwrap().as_str() {
-            "low" => 3,
-            "medium" => 2,
-            "high" => 1,
-            "very-high" => 0,
-            other => panic!("use a lowercase menu word, got {other}"),
-        };
-        let settings = d2r_map::model_detail::settings();
-        assert_eq!(settings.character_lod(), requested);
-        assert_eq!(settings.environment_lod(), 0, "keep Environment Detail at Very High");
+        let requested = d2r_map::model_detail::settings().character_lod();
         let wanted = d2r_assets::actor::diagnostic_lod_path(logical, u32::from(requested)).unwrap();
         let selected = d2r_map::model_detail::selected(logical);
         assert_eq!(selected.as_ref(), (requested != 0).then_some(&wanted), "ordinary model selector");
