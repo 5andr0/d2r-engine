@@ -2882,12 +2882,15 @@ fn unit_schedule(
     aim_join: Option<f32>, marker_s: f32, clip_s: f32,
 ) -> Option<(f32, f32)> {
     let delay = crate::runcast::delay(release_schedule(c, marker_s), part);
-    use crate::classfx::{warlock_blades::BLADE_WARP, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+    use crate::classfx::{
+        warlock_blades::{BLADE_WARP, MIRRORED_BLADES},
+        warlock_eldritch::{ABYSS, MIASMA_CHAINS},
+    };
     // The bone has already been sampled at the authored marker. Only the
     // remaining wait and overlay lifetime depend on when the aim arrived.
     if let Some(t) = aim_join
         && matches!(owner, super::castapi::CastOwner::Peer(..))
-        && matches!(c.skill, BLADE_WARP | MIASMA_CHAINS | ABYSS)
+        && matches!(c.skill, BLADE_WARP | MIASMA_CHAINS | ABYSS | MIRRORED_BLADES)
         && matches!(part, crate::runcast::Part::All)
     {
         if !clip_s.is_finite() || !(0.0..clip_s).contains(&t) {
@@ -7622,6 +7625,26 @@ mod tests {
                 assert!(castapi::take_hit_events().is_empty());
             }
         }
+    }
+
+    #[test]
+    fn mirrored_peer_aim_uses_the_remaining_strike_delay() {
+        use super::super::castapi::CastOwner::{Local, Peer};
+        use crate::classfx::warlock_blades::MIRRORED_BLADES;
+        use crate::runcast::Part;
+        let cast = PendingCast {
+            avatar: AvatarId::Sorceress, skill: MIRRORED_BLADES,
+            origin: [20., 3., 24.], target: [28., 3., 24.], release_delay_s: 0.,
+        };
+        assert!(crate::classfx::action_projectile_class(cast.skill).is_none());
+        let marker = 10. / 30.; // bow_skill3_A1 release in clip seconds
+        let schedule = |owner, joined| unit_schedule(&cast, &Part::All, owner, joined, marker, 0.625);
+        let peer = Peer(9, Some(15));
+        assert_eq!(schedule(peer, None), Some((marker, 0.625)));
+        assert_eq!(schedule(Local(8), Some(0.125)), Some((marker, 0.625)));
+        assert_eq!(schedule(peer, Some(0.125)), Some((marker - 0.125, 0.5)));
+        assert_eq!(schedule(peer, Some(0.5)), Some((0., 0.125)));
+        assert_eq!(schedule(peer, Some(0.625)), None);
     }
 
     #[test]
