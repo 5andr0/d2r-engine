@@ -82,13 +82,8 @@ fn cheb(a: Cell, b: Cell) -> i32 {
     (a[0] - b[0]).abs().max((a[1] - b[1]).abs())
 }
 
-#[test]
-fn arcane_b29_route_reaches_the_tome() -> Result<(), Box<dyn std::error::Error>> {
+fn arcane_grid() -> Result<(d2r_map::placement::MapPlan, CollisionGrid), Box<dyn std::error::Error>> {
     let files = d2r_assets::gamefiles::require();
-    if !client_route::on() || !client_route::diagonal_pattern_on() {
-        eprintln!("skipped: D2R_CLIENT_ROUTE=0 or D2R_ROUTE_DIAGONAL_PATTERN=0");
-        return Ok(());
-    }
     let root = root();
     // The level's preset tiles come from the install storage (an offline mirror without the Arcane DS1 files fails),
     // the producer tables from the repository (`D2R_WINDOW_FIXTURE_ROOT`).
@@ -108,10 +103,21 @@ fn arcane_b29_route_reaches_the_tome() -> Result<(), Box<dyn std::error::Error>>
     let o = d2r_map::generation::world::ORIGIN_TILE;
     let wild = p.wild.units.iter().filter(|u| u.unit_type == 2).map(|u| (u.id, [(u.room[0] as i64 - o[0]) * 5 + u.subtile[0] as i64, (u.room[1] as i64 - o[1]) * 5 + u.subtile[1] as i64]));
     let (pr, _) = objcol::stamp_plan_objects(&mut grid, &read("data/global/excel/objects.txt")?, &read("data/global/excel/objpreset.txt")?, p.act as u32, presets.iter().copied(), wild)?;
+    let origin = p.origin_tiles.map(|v| v * 5);
+    println!("level 74 plan origin {origin:?}, grid {}x{}, {} preset objects blocking", grid.width, grid.height, pr.blocked);
+    Ok((p, grid))
+}
+
+#[test]
+fn arcane_b29_route_reaches_the_tome() -> Result<(), Box<dyn std::error::Error>> {
+    if !client_route::on() || !client_route::diagonal_pattern_on() {
+        eprintln!("skipped: D2R_CLIENT_ROUTE=0 or D2R_ROUTE_DIAGONAL_PATTERN=0");
+        return Ok(());
+    }
+    let (p, grid) = arcane_grid()?;
     let origin = [p.origin_tiles[0] as i32 * 5, p.origin_tiles[1] as i32 * 5];
     let plan = |a: [i32; 2]| [a[0] - origin[0], a[1] - origin[1]];
     let act = |c: Cell| [c[0] + origin[0], c[1] + origin[1]];
-    println!("level 74 plan origin {origin:?}, grid {}x{}, {} preset objects blocking", grid.width, grid.height, pr.blocked);
     // The Summoner's tome (objects.txt 357) as the b29 script aimed it.
     let tome = plan([25866, 5431]);
     let lo = [0, 0];
@@ -149,5 +155,75 @@ fn arcane_b29_route_reaches_the_tome() -> Result<(), Box<dyn std::error::Error>>
         assert!(!old_in, "{start:?}: the two-free-sides rule reaches the tome (the b29 stall is not reproduced): {line}");
         assert_eq!(arrived, walks, "{start:?}: the route walk to the tome: {line}");
     }
+    Ok(())
+}
+
+/// A wall-only floor stops walking without stopping a flying-mask line.
+/// Check the short corner on the central platform and a longer ray through
+/// the same tile. Neither endpoint may take the unknown-unit shortcut.
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_arcane_filled_void_has_no_missile_barrier() -> Result<(), Box<dyn std::error::Error>> {
+    use d2r_game::click_path::WalkPlanner;
+    use d2r_game::free_line::known;
+    use d2r_map::generation::collision::{self, parse_dt1_collision};
+
+    assert!(collision::blank_fill_on() && collision::unwalkable_wall_on());
+    let files = d2r_assets::gamefiles::require();
+    let data = files.read(collision::BLANK_DT1).map_err(|e| e.0)?;
+    let dt1 = parse_dt1_collision(&data)?;
+    let blank = |seq| {
+        let mut tiles = dt1.iter().filter(|t| (t.kind, t.style, t.sequence) == (0, 30, seq));
+        let flags = tiles.next().expect("blank floor").flags;
+        assert!(tiles.next().is_none());
+        assert!(flags.iter().all(|&b| b == flags[0]));
+        u16::from(flags[0])
+    };
+    let (ordinary, arcane) = (blank(0), blank(1));
+    assert_eq!(ordinary, path::mask::WALL | path::mask::MISSILE_BARRIER);
+    assert_eq!(arcane, path::mask::WALL);
+
+    let (p, grid) = arcane_grid()?;
+    let mut rooms = p.pieces.iter().filter(|r| (r.def, r.file) == (524, 4));
+    let [x, y] = rooms.next().expect("central platform").tile_origin().map(|n| n * 5);
+    assert!(rooms.next().is_none());
+    let local = |[u, v]: Cell| [x + u, y + v];
+    let origin = p.origin_tiles.map(|v| i64::from(v) * 5);
+    let at = |q| -> [u16; 2] { std::array::from_fn(|i| u16::try_from(origin[i] + i64::from(local(q)[i])).unwrap()) };
+    let waypoint = [25448 - origin[0] as i32, 5448 - origin[1] as i32];
+    let reached = component(&grid, waypoint, local([0, 0]), local([59, 59]));
+    for point in [[28, 17], [32, 21], [28, 14], [35, 21], [28, 21]] {
+        assert!(reached.contains(&local(point)), "unreachable {:?}", at(point));
+    }
+
+    let hit = |planner: &WalkPlanner, a, b| planner.units_line_hit(at(a), 2, at(b), 2, None);
+    let mut planner = WalkPlanner { grid: Arc::new(grid), origin };
+    let short = hit(&planner, [28, 17], [32, 21]);
+    let long = hit(&planner, [28, 14], [35, 21]);
+    assert_eq!(hit(&planner, [28, 21], [32, 21]), None);
+    let cells = (15..20).flat_map(|v| (30..35).map(move |u| local([u, v])));
+    let mut original = Vec::new();
+    for q in cells {
+        assert!(!free(&*planner.grid, q));
+        let index = q[1] as usize * planner.grid.width as usize + q[0] as usize;
+        original.push((index, known(&planner.grid, q), planner.grid.flags[index]));
+    }
+    use d2r_game::missile_collision::{BlockCause, UnknownPolicy, mask_with_size, move_test_mask};
+    let middle = local([30, 19]).map(i64::from);
+    let collision = |kind| mask_with_size(&planner.grid, middle, 1, move_test_mask(kind), UnknownPolicy::Block);
+    assert_eq!(collision(3), (0, None));
+    assert_eq!(collision(8), (path::mask::WALL, Some(BlockCause::Flags)));
+    for (resident, flags, blocked) in [(0, arcane, true), (1, ordinary, true), (1, arcane, false)] {
+        let grid = Arc::make_mut(&mut planner.grid);
+        for &(i, _, _) in &original {
+            grid.flags[i] = flags;
+            grid.known[i] = resident;
+        }
+        assert!(!free(&*grid, local([30, 19])));
+        assert_eq!(hit(&planner, [28, 17], [32, 21]), blocked.then(|| at([30, 19]).map(i64::from)));
+        assert_eq!(hit(&planner, [28, 14], [35, 21]), blocked.then(|| at([30, 16]).map(i64::from)));
+    }
+    assert_eq!((short, long), (None, None), "actual filled void blocked the flying-mask test");
+    assert!(original.iter().all(|&(_, present, flags)| present && flags == arcane));
     Ok(())
 }
