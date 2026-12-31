@@ -5847,9 +5847,9 @@ impl PlayerActor {
         } else {
             crate::map_standard::standard_guards(&b)?;
         }
-        crate::map_player::report_once(&mut self.light_reported, &b);
         g.write_root16_via(up, &b)?;
         self.staged = Some(ring.stage(&b)?);
+        crate::map_player::report_once(&mut self.light_reported, &b);
         if self.donor.as_deref().is_some_and(|d| d.starts_with(TERRAIN_DONOR)) {
             self.terrain_donor_frames += 1;
         }
@@ -6319,7 +6319,7 @@ impl PlayerActor {
             "spawn_facing": "path heading 0 (zeroed allocator default; player heading field not individually observed) -> angle pi/4 (original behaviour) -> world (0.7071, 0, 0.7071)",
             "rotation": "unit heading branch (doNotInheritRotation=false: stored override not applied)", "donor_window": self.donor, "withheld_groups": self.set.withheld,
             "frames": self.frames, "rebinds": self.rebinds, "no_donor_frames": self.no_donor_frames, "terrain_donor_frames": self.terrain_donor_frames, "skin_ms": self.skin_ms, "skin_worker": {"on": skin_worker_enabled(), "hits": self.skin_worker_hits, "frame_thread": self.skin_sync_frames}, "hair_ms": self.hair_ms, "hair": self.hair_receipt(), "caster_ms": self.caster_ms, "shadow": self.shadow_receipt(),
-            "lighting": if crate::map_player::enabled() { "face map_player::player_bank over the owner window's donor source bank: setter without unit flag, mask 5, CB1 set 1 (player lights), character adjustment CB2[18]/[19]; CB2[20].y WITHHELD (t44 attenuation pass not produced); donor images 34/35/37" } else { "D2R_PLAYER_LIGHT_BANK=0 diagnostic: MapEnvironment::bank_unit over the owner window's donor source bank (unit-light flag on); donor images 34/35/37" },
+            "lighting": if self.light_reported { "Staged a player bank (mask 5, CB1 set 1, character adjustment CB2[18]/[19], donor CB2[20].y preserved, t44 unavailable)" } else { "No player bank staged for this actor yet" },
             "authored": ["clip looped at rate 1.0 = original rate function (path velocity/256/charstats Run) at base Run9 path velocity 2304 = the host run speed 28.125 HD/s (speed-rate-proof); the clip has no root motion; speed modifiers not modelled", "idle<->run switch without the installed Run_Start/Run_Stop/Run_Turn_180 states or blending (unresolved; actorblend blends only action transitions)", "instant facing to the move direction (turn rates unresolved); heading continuous, not quantized to the 64-direction table (host movement is continuous)"],
             "substitutions": SUBSTITUTIONS.iter().filter(|x| !(x.starts_with("no shadow caster") && self.shadow_bound())).collect::<Vec<_>>()})
     }
