@@ -4070,6 +4070,9 @@ impl CastFx {
         let start = *self.start.get_or_insert(now);
         let elapsed = (now - start) as f32 - self.release_delay_s;
         if elapsed < 0.0 {
+            if let Some(flight) = self.unit_flight.as_mut() {
+                watch_targets(flight, -elapsed);
+            }
             return Ok(());
         }
         let first = self.report.live_ticks;
@@ -5876,6 +5879,13 @@ pub(super) fn advance_contact(flight: &mut super::hitend::UnitFlight, age_s: f32
     crate::map_units::with_units(|reg| flight.advance(age_s, spawn_frame, reg, at))
 }
 
+/// Lets a missile that waits for its release watch the living monsters (connected).
+pub(super) fn watch_targets(flight: &mut super::hitend::UnitFlight, wait_s: f32) {
+    if wait_s <= super::hitend::WATCH_S && crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+        flight.watch(&ExternalVisualUnits::snapshot());
+    }
+}
+
 /// Visual-only `Units`
 /// adapter over `ExternalUnits` so straight player missiles (Fire/Cold/Ice/Exploding/Immolation/Freezing Arrow,
 /// Lightning Fury, etc.) stop at live hostile monster contact and spawn their original hit VFX without dealing any
@@ -5885,7 +5895,7 @@ struct ExternalVisualUnits {
 }
 
 impl ExternalVisualUnits {
-    /// The live targets; missiles share one list until the unit store changes.
+    /// The hostile units, fallen ones with `alive` false; missiles share one list until the unit store changes.
     fn snapshot() -> Self {
         static LAST: sched::ByRevision<Vec<d2r_game::missile_unit_hit::TargetUnit>> = sched::ByRevision::new();
         let targets = crate::map_external_units::with_external_units(|store| {
@@ -5904,9 +5914,7 @@ impl ExternalVisualUnits {
         let mut targets = Vec::new();
         {
             for (key, unit) in store.iter() {
-                if matches!(unit.mode, crate::map_units::UnitMode::Death | crate::map_units::UnitMode::Dead)
-                    || unit.life <= 0.0
-                    || !unit.pos[0].is_finite()
+                if !unit.pos[0].is_finite()
                     || !unit.pos[2].is_finite()
                     || crate::classfx::amazon::is_friendly_or_trap(&unit.monstats)
                 {
@@ -5914,7 +5922,8 @@ impl ExternalVisualUnits {
                 }
                 let id = (key & 0xFFFF_FFFF) as u32;
                 let cell = cell_of(world_to_q16(unit.pos[0], unit.pos[2]));
-                targets.push(TargetUnit::monster(id, cell, 2));
+                let alive = unit.mode.live() && unit.life > 0.0;
+                targets.push(TargetUnit { alive, ..TargetUnit::monster(id, cell, 2) });
             }
         }
         targets
@@ -5930,7 +5939,10 @@ pub(super) fn visual_units_for_test(store: &crate::map_external_units::ExternalU
 
 impl super::hitend::Units for ExternalVisualUnits {
     fn targets(&self) -> Vec<d2r_game::missile_unit_hit::TargetUnit> {
-        self.targets.as_ref().clone()
+        self.targets.iter().filter(|u| u.alive).cloned().collect()
+    }
+    fn fallen(&self) -> Vec<d2r_game::missile_unit_hit::TargetUnit> {
+        self.targets.iter().filter(|u| !u.alive).cloned().collect()
     }
     fn damage(&mut self, _id: u32, _skill: &str, _missile: &str) -> bool {
         false
