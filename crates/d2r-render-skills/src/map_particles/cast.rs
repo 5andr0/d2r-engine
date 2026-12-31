@@ -863,7 +863,10 @@ struct LazyDirect {
         (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions, String),
     >,
     failed: Mutex<std::collections::HashMap<String, String>>,
+    /// Bound already, in this or an earlier world: the CPU programs depend on neither.
+    bound: Mutex<std::collections::HashMap<String, LateBound>>,
 }
+type LateBound = (Arc<ParticleEffect>, Arc<NativeEffect>);
 
 impl LazyDirect {
     fn has_spec(&self, program: &str) -> bool {
@@ -872,7 +875,18 @@ impl LazyDirect {
             && !self.failed.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&key)
     }
 
-    fn bind_one(&self, program: &str) -> std::result::Result<(Arc<ParticleEffect>, Arc<NativeEffect>), String> {
+    fn bound(&self, program: &str) -> Option<LateBound> {
+        self.bound.lock().unwrap_or_else(|p| p.into_inner()).get(&program.to_ascii_lowercase()).cloned()
+    }
+
+    fn refusal(&self, program: &str) -> Option<String> {
+        self.failed.lock().unwrap_or_else(|p| p.into_inner()).get(&program.to_ascii_lowercase()).cloned()
+    }
+
+    fn bind_one(&self, program: &str) -> std::result::Result<LateBound, String> {
+        if let Some(b) = self.bound(program) {
+            return Ok(b);
+        }
         let key = program.to_ascii_lowercase();
         if let Some(err) = self.failed.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
             return Err(err.clone());
@@ -900,144 +914,16 @@ impl LazyDirect {
                     e.records.len(),
                     t0.elapsed().as_secs_f64() * 1e3
                 );
+                self.bound.lock().unwrap_or_else(|p| p.into_inner()).insert(key, (e.clone(), n.clone()));
                 Ok((e, n))
             }
+            Err(_) if d2r_assets::stop::requested() => Err(d2r_assets::stop::STOPPED.to_string()), // no verdict on the program
             Err(err) => {
                 self.failed.lock().unwrap_or_else(|p| p.into_inner()).insert(key, err.clone());
                 Err(err)
             }
         }
     }
-}
-
-static HAS_PENDING_CATALOGUE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PENDING_CATALOGUE: Mutex<Vec<(String, Arc<ParticleEffect>)>> = Mutex::new(Vec::new());
-static HAS_PENDING_GPU: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static PENDING_GPU: Mutex<BTreeMap<String, Arc<ParticleEffect>>> = Mutex::new(BTreeMap::new());
-static PREBOUND_CLASSES: Mutex<BTreeSet<u8>> = Mutex::new(BTreeSet::new());
-
-/// Enqueue a lazily bound `ParticleEffect` so the frame thread adds it to `ParticleStreamer::catalogue`
-/// and registers its GPU pipelines/records before the frame draws.
-pub fn enqueue_lazy_effect(key: String, effect: Arc<ParticleEffect>) {
-    PENDING_CATALOGUE.lock().unwrap_or_else(|p| p.into_inner()).push((key, effect));
-    HAS_PENDING_CATALOGUE.store(true, std::sync::atomic::Ordering::Release);
-}
-
-/// Absorb any lazily bound effects into `streamer.catalogue` and queue them for GPU registration.
-pub fn absorb_lazy_catalogue(streamer: &mut ParticleStreamer) {
-    if !HAS_PENDING_CATALOGUE.load(std::sync::atomic::Ordering::Acquire) {
-        return;
-    }
-    let items: Vec<(String, Arc<ParticleEffect>)> = {
-        let mut q = PENDING_CATALOGUE.lock().unwrap_or_else(|p| p.into_inner());
-        HAS_PENDING_CATALOGUE.store(false, std::sync::atomic::Ordering::Release);
-        std::mem::take(&mut *q)
-    };
-    if items.is_empty() {
-        return;
-    }
-    let mut effects = streamer.catalogue.effects.clone();
-    let mut for_gpu = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
-    for (k, e) in items {
-        if let Some(n) = streamer.native.as_mut() {
-            n.ensure_registered(&k, e.clone());
-        }
-        effects.entry(k.clone()).or_insert_with(|| e.clone());
-        for_gpu.entry(k).or_insert(e);
-    }
-    streamer.catalogue = Arc::new(Catalogue { effects });
-    if !for_gpu.is_empty() {
-        HAS_PENDING_GPU.store(true, std::sync::atomic::Ordering::Release);
-    }
-}
-
-/// Fast atomic check for pending lazily bound effects awaiting GPU pipeline registration.
-pub fn has_lazy_gpu() -> bool {
-    HAS_PENDING_GPU.load(std::sync::atomic::Ordering::Acquire)
-}
-
-/// Drain pending lazily bound effects for `MapParticlesGpu::add_immediate`.
-pub fn take_lazy_gpu() -> BTreeMap<String, Arc<ParticleEffect>> {
-    if !HAS_PENDING_GPU.load(std::sync::atomic::Ordering::Acquire) {
-        return BTreeMap::new();
-    }
-    let mut g = PENDING_GPU.lock().unwrap_or_else(|p| p.into_inner());
-    HAS_PENDING_GPU.store(false, std::sync::atomic::Ordering::Release);
-    std::mem::take(&mut *g)
-}
-
-/// Prebind an active hero class's skills in the background when cast state is already
-/// initialized in lazy direct mode and that class has not been prebound yet.
-pub fn prebind_hero_class_if_loaded(class_id: u8) {
-    if !lazy_bind_on() {
-        return;
-    }
-    let lazy = {
-        let Ok(g) = STATE.lock() else { return };
-        let Some(state) = g.as_ref() else { return };
-        state.lazy.clone()
-    };
-    let Some(lazy) = lazy else { return };
-    {
-        let mut seen = PREBOUND_CLASSES.lock().unwrap_or_else(|p| p.into_inner());
-        if !seen.insert(class_id) {
-            return;
-        }
-    }
-    let repo = lazy.repo.clone();
-    let _ = std::thread::Builder::new().name("cast-prebind-class".into()).spawn(move || {
-        let Ok(code) = super::particle_gpu::classpre::hero_code(&repo, class_id) else { return };
-        let own = own_class(&repo, &code);
-        if own.is_empty() {
-            return;
-        }
-        let todo: Vec<String> = {
-            let Ok(g) = STATE.lock() else { return };
-            let Some(state) = g.as_ref() else { return };
-            let mut seen = BTreeSet::new();
-            let mut todo = Vec::new();
-            for skill in &own {
-                let Some(Ok(top)) = state.plans.get(skill) else { continue };
-                for p in top.all() {
-                    if !p.program.is_empty() && !state.effects.contains_key(&p.program) && seen.insert(p.program.clone()) {
-                        todo.push(p.program.clone());
-                    }
-                }
-                if let Some(c) = top.caster.as_ref()
-                    && !c.program.is_empty()
-                    && !state.effects.contains_key(&c.program)
-                    && seen.insert(c.program.clone())
-                {
-                    todo.push(c.program.clone());
-                }
-            }
-            todo
-        };
-        if todo.is_empty() {
-            return;
-        }
-        let mut bound = Vec::new();
-        for program in todo {
-            if d2r_assets::stop::requested() {
-                break;
-            }
-            if let Ok((pe, ne)) = lazy.bind_one(&program) {
-                bound.push((program, pe, ne));
-            }
-        }
-        if bound.is_empty() {
-            return;
-        }
-        if let Ok(mut g) = STATE.lock()
-            && let Some(state) = g.as_mut()
-        {
-            for (program, pe, ne) in bound {
-                state.effects.entry(program.clone()).or_insert(ne);
-                enqueue_lazy_effect(program, pe);
-            }
-        }
-        crate::workers::collect_current_thread();
-    });
 }
 
 /// Start state of the module (filled by [`extend_catalogue`]): plan or missing link per admitted skill.
@@ -1062,31 +948,32 @@ impl State {
             || self.lazy.as_ref().is_some_and(|l| l.has_spec(program))
     }
 
-    fn ensure_effect(&mut self, program: &str) -> Result<Arc<NativeEffect>> {
-        if let Some(e) = self.effects.get(program) {
-            return Ok(e.clone());
-        }
-        if let Some(lazy) = self.lazy.clone() {
-            let (pe, ne) = lazy.bind_one(program).map_err(bad)?;
-            self.effects.insert(program.to_owned(), ne.clone());
-            enqueue_lazy_effect(program.to_owned(), pe);
-            return Ok(ne);
-        }
-        Err(bad(format!("{program} not bound at start")))
+    /// The bound program: this world's, or one an earlier world bound.
+    fn bound(&mut self, program: &str) -> Option<Arc<NativeEffect>> {
+        let e = match self.effects.get(program) {
+            Some(e) => e.clone(),
+            None => {
+                let (_, e) = self.lazy.as_ref()?.bound(program)?;
+                self.effects.insert(program.to_owned(), e.clone());
+                e
+            }
+        };
+        late_bind::used(self.lazy.as_ref(), program, &e);
+        Some(e)
     }
 
-    fn try_ensure_lazy(&mut self, program: &str) -> Option<Arc<NativeEffect>> {
-        if let Some(e) = self.effects.get(program) {
-            return Some(e.clone());
+    /// `program` for a new effect; a deferred one is bound on the worker, never here.
+    fn ensure_effect(&mut self, program: &str) -> Result<late_bind::Bound> {
+        if let Some(e) = self.bound(program) {
+            return Ok(late_bind::Bound::Ready(e));
         }
-        let lazy = self.lazy.clone()?;
-        if !lazy.has_spec(program) {
-            return None;
+        match self.lazy.as_ref().filter(|l| l.has_spec(program)) {
+            Some(lazy) => Ok(late_bind::Bound::Late(late_bind::request(lazy, program, true))),
+            None => Err(bad(match self.lazy.as_ref().and_then(|l| l.refusal(program)) {
+                Some(why) => why,
+                None => format!("{program} not bound at start"),
+            })),
         }
-        let (pe, ne) = lazy.bind_one(program).ok()?;
-        self.effects.insert(program.to_owned(), ne.clone());
-        enqueue_lazy_effect(program.to_owned(), pe);
-        Some(ne)
     }
 }
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -1987,18 +1874,52 @@ mod holy_bolt_overlay;
 pub mod planswitch;
 /// The installed plans' program keys.
 pub mod census;
+/// The first use of a deferred program.
+pub(crate) mod late_bind;
+pub use late_bind::{
+    absorb_lazy_catalogue, enqueue_lazy_effect, first_use_waiting, has_lazy_gpu, prebind_hero_class_if_loaded, prewarm_epoch, prewarm_skills,
+};
 
 fn install_cast_state(s: State) {
     if let Ok(mut g) = STATE.lock() {
         holy_bolt_overlay::clear();
         *g = Some(s);
+        late_bind::installed();
     }
 }
 
-/// Share prepared immutable programs with independent preview instances.
+/// Share prepared immutable programs; waits for a deferred one, so never on the frame thread ([`bound_now`]).
 pub fn bound_effect(key: &str) -> Option<Arc<NativeEffect>> {
+    let ticket = {
+        let mut g = STATE.lock().ok()?;
+        let state = g.as_mut()?;
+        if let Some(e) = state.bound(key) {
+            return Some(e);
+        }
+        late_bind::request(state.lazy.as_ref().filter(|l| l.has_spec(key))?, key, true)
+    };
+    ticket.wait().ok()
+}
+
+/// The program `key` if it is bound; a deferred one is requested and arrives in a later frame.
+pub fn bound_now(key: &str) -> Option<Arc<NativeEffect>> {
     let mut g = STATE.lock().ok()?;
-    g.as_mut()?.try_ensure_lazy(key)
+    let state = g.as_mut()?;
+    let bound = state.bound(key);
+    if bound.is_none() && let Some(lazy) = state.lazy.as_ref().filter(|l| l.has_spec(key)) {
+        late_bind::request(lazy, key, true);
+    }
+    bound
+}
+
+/// Whether an effect of the program `key` can start: it is bound, or arrives shortly.
+pub fn effect_available(key: &str) -> bool {
+    STATE.lock().is_ok_and(|g| g.as_ref().is_some_and(|s| s.has_effect_or_lazy(key)))
+}
+
+/// The cast state's own binding of `key`, without requesting it.
+pub(super) fn shared_effect(key: &str) -> Option<Arc<NativeEffect>> {
+    STATE.lock().ok()?.as_ref()?.effects.get(key).cloned()
 }
 
 /// The prepare pass records the actual key of the bundle shared by every plan for this source program.
@@ -2127,6 +2048,8 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     #[cfg(feature = "map-viewer")]
     if !crate::footprint::only() { plans.extend(overlay_effects::plans(&read)); }
     drop(pack_plans);
+    super::castapi::trap::prepare_monster_tables(&read);
+    lap("monster attack tables", &mut build_timings);
     // loadperf build 58: grab shared missiles Tsv while shared_tsv/TsvScope is still active.
     let missiles = read(MISSILES_TXT).ok().map(|b| Arc::new(d2r_game::skills::Tsv::parse(&b)));
     drop(shared_tsv); // The plans are built
@@ -2653,12 +2576,9 @@ fn build_phased_direct(
     } else if lazy_direct {
         let mut eager_skills: BTreeSet<u32> = BTreeSet::new();
         {
-            let mut seen = PREBOUND_CLASSES.lock().unwrap_or_else(|p| p.into_inner());
-            seen.clear();
             if let Some(id) = super::castspawn::hero_class_raw() {
                 if let Ok(code) = super::particle_gpu::classpre::hero_code(repo, id) {
                     eager_skills.extend(own_class(repo, &code));
-                    seen.insert(id);
                 }
             }
         }
@@ -2688,6 +2608,7 @@ fn build_phased_direct(
             legacy: legacy.to_path_buf(),
             specs: job_specs,
             failed: Mutex::new(std::collections::HashMap::new()),
+            bound: Mutex::new(std::collections::HashMap::new()),
         }));
         lap("direct binds", &mut build_timings);
         println!(
@@ -2834,6 +2755,8 @@ pub struct CastFx {
     host_ints: Vec<(String, f32, i32)>,
     /// Missile vs unit (monster registry); None = no unit test (overlays, wall-hit effects).
     unit_flight: Option<Box<super::hitend::UnitFlight>>,
+    /// Age (s) at which a unit hit removed the missile: it rests there, whatever its motion says.
+    hit_end_s: Option<f32>,
     /// Frost Nova / Nova ring missile that follows the moving caster (None = SOURCE placement).
     nova_follow: Option<(crate::runcast::NovaFollow, f32, crate::map_avatar::AvatarId)>,
     /// The fire cast overlay split (spiral follows, glowing ground stays).
@@ -2844,6 +2767,12 @@ pub struct CastFx {
     culled: bool,
     needs_repack: bool,
     active_light_range: f32,
+    /// The program is still on its way: `effect` and `inst` are placeholders.
+    late: Option<Box<late_bind::Late>>,
+    /// Since when the first tick waits for the program or its GPU records.
+    held_since: Option<f64>,
+    /// Its program arrived late: it runs ahead to its place on its path, unseen.
+    catch_up: bool,
     pub report: CastReport,
 }
 
@@ -3002,6 +2931,7 @@ impl CastFx {
             Some(Err(e)) => return Err(bad(e)),
             None => return Err(bad(pending_reason(c.skill).unwrap_or("cast not implemented"))),
         };
+        late_bind::prefetch(state, c.skill, &plan);
         if crate::classfx::uses_delayed_release(c.skill)
             && (caster.other.is_none() || crate::classfx::connected_server_only(c.skill))
         {
@@ -3059,15 +2989,12 @@ impl CastFx {
             *part = crate::runcast::Part::All;
             return Ok(caster_fx(state, &plan, c, caster.other, caster.clip_duration(&clip)?, &clip, 1)?.into_iter().collect());
         }
-        let effect = match state.try_ensure_lazy(&plan.program) {
-            Some(e) => e,
-            None => {
-                let e = catalogue.effects.get(&plan.program).ok_or_else(|| bad(format!("{} not in the catalogue", plan.program)))?;
-                let n = Arc::new(NativeEffect::load(&repo.join(EXTRACTED), e.clone())?);
-                state.effects.insert(plan.program.clone(), n.clone());
-                n
-            }
-        };
+        if !state.has_effect_or_lazy(&plan.program) {
+            let e = catalogue.effects.get(&plan.program).ok_or_else(|| bad(format!("{} not in the catalogue", plan.program)))?;
+            let n = Arc::new(NativeEffect::load(&repo.join(EXTRACTED), e.clone())?);
+            state.effects.insert(plan.program.clone(), n);
+        }
+        let bound = state.ensure_effect(&plan.program)?;
         let dirs: Vec<[f32; 3]> = match plan.creation {
             Creation::Single => {
                 let (dx, dz) = (c.target[0] - c.origin[0], c.target[2] - c.origin[2]);
@@ -3223,7 +3150,7 @@ impl CastFx {
             use crate::classfx::bone_spear;
             let bone_spear = (c.skill == bone_spear::ID && plan.program == bone_spear::PROGRAM)
                 .then(|| Box::new(bone_spear::FlightSource::Pending { config: cfg.clone(), serial: n + 1 }));
-            let inst = new_instance(effect.program.clone(), cfg).map_err(|e| bad(e.0))?;
+            let (effect, inst, late) = late_bind::instance(bound.clone(), move |e| new_instance(e.program.clone(), cfg).map_err(|e| bad(e.0)))?;
             let report = CastReport {
                 skill: plan.skill_name.clone(),
                 program: plan.program.clone(),
@@ -3237,8 +3164,9 @@ impl CastFx {
                 missile: (i, count),
                 ..Default::default()
             };
+            let active_light_range = effect.static_light_range;
             out.push(Self {
-                effect: effect.clone(),
+                effect,
                 key: plan.program.clone(),
                 inst,
                 anchor: c.origin,
@@ -3285,6 +3213,7 @@ impl CastFx {
                     }
                     _ => None,
                 },
+                hit_end_s: None,
                 nova_follow: crate::runcast::nova_follow(c.skill, c.origin, c.avatar).filter(|_| caster.other.is_none()).map(|n| (n, plan.range_s(), c.avatar)), // runcast HOOK; clientsorc HOOK: not for another player's cast
                 other: None,
                 fire_cast: None,
@@ -3292,7 +3221,10 @@ impl CastFx {
                 bone_spear,
                 culled: false,
                 needs_repack: false,
-                active_light_range: effect.static_light_range,
+                active_light_range,
+                late,
+                held_since: None,
+                catch_up: false,
                 report,
             });
         }
@@ -3320,8 +3252,7 @@ impl CastFx {
                 native_axes: true,
                 ..Default::default()
             };
-            let effect = sub_effects[&sp.plan.program].clone();
-            let inst = new_instance(effect.program.clone(), cfg).map_err(|e| bad(e.0))?;
+            let (effect, inst, late) = late_bind::instance(sub_effects[&sp.plan.program].clone(), move |e| new_instance(e.program.clone(), cfg).map_err(|e| bad(e.0)))?;
             let report = CastReport { skill: plan.skill_name.clone(), program: sp.plan.program.clone(), missile_row: sp.plan.missile.clone(), origin: anchor, dir: sdir, release: Some(release.clone()), missile: (base + j, count), ..Default::default() };
             let active_light_range = effect.static_light_range;
             out.push(Self {
@@ -3354,7 +3285,7 @@ impl CastFx {
                 host_ints: Vec::new(),
                 // Sub-missile vs unit along its drawn track.
                 unit_flight: path_flight(state, &sp.plan.missile, sp.plan.range_frames.round() as i32, &plan.skill_name, c.skill),
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -3362,6 +3293,9 @@ impl CastFx {
             culled: false,
             needs_repack: false,
             active_light_range,
+                late,
+                held_since: None,
+                catch_up: false,
                 report,
             });
         }
@@ -3589,7 +3523,7 @@ impl CastFx {
         // Late Abyss arrivals advance their original stationary program in
         // isolation. Do not hold the catalogue lock across those silent ticks.
         drop(guard);
-        super::castapi::warlock_fire::prime_reveal(missile, life_s, &mut fx.inst).map_err(bad)?;
+        fx.then(move |fx| super::castapi::warlock_fire::prime_reveal(missile, life_s, &mut fx.inst).map_err(bad))?;
         fx.revealed_missile = Some(reveal);
         Ok(Some(fx))
     }
@@ -3605,6 +3539,7 @@ impl CastFx {
             Some(Err(e)) => return Err(bad(e.clone())),
             None => return Err(bad(format!("no plan {:#x} (missile not in the packed list)", l.plan_key))),
         };
+        late_bind::prefetch(state, l.plan_key, &plan);
         let u = super::castapi::EffectUnit {
             program: plan.program.clone(),
             anchor: l.origin,
@@ -3628,7 +3563,7 @@ impl CastFx {
         Ok(fx)
     }
 
-    /// One thrown potion of the local hero (`classfx::throw`): its
+    /// One thrown item (`classfx::throw`): its
     /// flight and range-end hit units, instances of the packed Throw plan (key 2), started `t.delay_s` from now.
     pub(crate) fn throw(t: &crate::classfx::throw::ThrowLaunch, now: f64) -> Result<Vec<Self>> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
@@ -3646,9 +3581,18 @@ impl CastFx {
             let program = u.program.clone();
             let mut fx = Self::fx_of_unit(state, u, &release, t.release_rel, i, count)?;
             fx.report.missile_row = plan.all().into_iter().find(|p| p.program == program).map_or_else(String::new, |p| p.missile.clone());
+            if t.weapon && i == 0 {
+                fx.unit_flight = path_flight(state, &t.missile, (fx.range_s * CLASSIC_HZ).round() as i32, "Throw", crate::classfx::throw::ID);
+                if let Some(flight) = &mut fx.unit_flight { flight.set_pierce(t.pierce); }
+            }
             out.push(fx);
         }
         Ok(out)
+    }
+
+    /// The missile of a hireling or summon ends at the monster it hits.
+    pub(crate) fn end_at_monsters(&mut self, missile: &str, skill: u32) {
+        self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
     }
 
     /// The impact effects of a monster missile end: the end's hit result (client hit
@@ -3740,7 +3684,7 @@ impl CastFx {
     pub fn equipment_fx(repo: &Path, catalogue: &Catalogue, u: super::castapi::EffectUnit) -> Result<Self> {
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let state = Option::as_mut(&mut *guard).ok_or_else(|| bad("cast effects not loaded"))?;
-        if state.try_ensure_lazy(&u.program).is_none() {
+        if !state.has_effect_or_lazy(&u.program) {
             let e = catalogue.effects.get(&u.program).ok_or_else(|| bad(format!("{} not in the catalogue", u.program)))?;
             let hitch_span = d2r_assets::hitch::span(format!("cast equipment effect load {}", u.program));
             // The program loaded off the frame thread at catalogue time (effect_preload), else inline.
@@ -3875,8 +3819,9 @@ impl CastFx {
     }
     /// aura-turn 1212 HOOK: simulated but not drawn: an owner's hide (`report.hidden`) or the aura turn of a
     /// tagged linked overlay (`super::aura_turn::tag_hidden`).
+    /// So is an effect that still catches up with its path.
     pub fn turn_hidden(&self) -> bool {
-        self.report.hidden || super::aura_turn::tag_hidden(self.aura_tag())
+        self.report.hidden || self.catch_up || super::aura_turn::tag_hidden(self.aura_tag())
     }
     /// ground-item-glitter probe (drharro, `D2R_ITEM_GLEAM_PROBE=1` only): the instance position and, per
     /// record drawn at the last tick, (record, sample position, scale, colour at 112, live word).
@@ -3890,15 +3835,20 @@ impl CastFx {
 
     /// One castapi unit as a live instance of its bound program (index `i` of `count`).
     fn fx_of_unit(state: &mut State, u: super::castapi::EffectUnit, release: &Release, release_rel: Option<[f32; 3]>, i: usize, count: usize) -> Result<Self> {
-        let effect = state.ensure_effect(&u.program).map_err(|e| bad(format!("{e} (list it in the skill's plan)")))?;
+        let bound = state.ensure_effect(&u.program).map_err(|e| bad(format!("{e} (list it in the skill's plan)")))?;
         let first = !state.announced.contains(&u.program);
-        let fx = Self::from_bound_unit(effect, u, release, release_rel, i, count, first)?;
+        let fx = Self::from_unit(bound, u, release, release_rel, i, count, first)?;
         state.announced.insert(fx.key.clone());
         Ok(fx)
     }
 
     /// Play one already-bound original effect without enrolling it in map collision, audio or summons.
     pub fn from_bound_unit(effect: Arc<NativeEffect>, u: super::castapi::EffectUnit,
+        release: &Release, release_rel: Option<[f32; 3]>, i: usize, count: usize, first: bool) -> Result<Self> {
+        Self::from_unit(late_bind::Bound::Ready(effect), u, release, release_rel, i, count, first)
+    }
+
+    fn from_unit(bound: late_bind::Bound, u: super::castapi::EffectUnit,
         release: &Release, release_rel: Option<[f32; 3]>, i: usize, count: usize, first: bool) -> Result<Self> {
         let curse_area = crate::classfx::necro_curse::area_profile(&u.program)
             .map_err(bad)?.map(CurseAreaFx::Pending);
@@ -3916,21 +3866,9 @@ impl CastFx {
         let mut cfg = cfg;
         super::hitend::impact_host(&u.program, &mut cfg);
         super::hitend::apply_ground_contact(&u.program, &mut cfg, u.anchor[1], u.motion.ground_y());
-        let mut inst = new_instance(effect.program.clone(), cfg).map_err(|e| bad(e.0))?;
-        // ce-pool 1211 HOOK: a missile resident after its Range (Corpse Explosion guts) keeps isRunning to its residence.
-        if let (Some(r), Some((_, hz))) = (u.motion.residence_s(), u.missile_frames) {
-            inst.set_missile_residence(Some(r * hz));
-        }
-        // Pvm update context on the Enchant program (Enchant PORT, D2R_ENCHANT=0 off).
-        let enchant = super::enchant::host(&u.program, &mut inst);
+        let (effect, inst, late) = late_bind::instance(bound, move |e| new_instance(e.program.clone(), cfg).map_err(|e| bad(e.0)))?;
+        let residence = u.motion.residence_s().zip(u.missile_frames).map(|(r, (_, hz))| r * hz);
         let dir = u.motion.path(0.0).1;
-        // Native19 update context on the lightning hit overlay (D2R_HIT_CONTEXT=0 off).
-        let mut inst = inst;
-        super::castapi::units::hit_context(&u.program, &mut inst);
-        // The entity model the object effect is spawned on is its context.
-        if u.motion.object_context() {
-            inst.set_object_context(true);
-        }
         let report = CastReport {
             skill: u.label.clone(),
             program: u.program.clone(),
@@ -3938,13 +3876,13 @@ impl CastFx {
             dir,
             release: Some(release.clone()),
             release_rel,
-            policies: if first { u.policies.iter().cloned().chain(enchant).collect() } else { Vec::new() },
+            policies: if first { u.policies.clone() } else { Vec::new() },
             first: first && i == 0,
             missile: (i, count),
             ..Default::default()
         };
         let active_light_range = effect.static_light_range;
-        Ok(Self {
+        let mut fx = Self {
             effect,
             key: u.program.clone(),
             inst,
@@ -3973,7 +3911,7 @@ impl CastFx {
             light: u.light,
             host_ints: u.host_ints,
             unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area,
@@ -3981,8 +3919,30 @@ impl CastFx {
             culled: false,
             needs_repack: false,
             active_light_range,
+            late,
+            held_since: None,
+            catch_up: false,
             report,
-        })
+        };
+        fx.then(move |fx| {
+            // ce-pool 1211 HOOK: a missile resident after its Range (Corpse Explosion guts) keeps isRunning to its residence.
+            if residence.is_some() {
+                fx.inst.set_missile_residence(residence);
+            }
+            // Pvm update context on the Enchant program (Enchant PORT, D2R_ENCHANT=0 off).
+            let enchant = super::enchant::host(&fx.key, &mut fx.inst);
+            if first {
+                fx.report.policies.extend(enchant);
+            }
+            // Native19 update context on the lightning hit overlay (D2R_HIT_CONTEXT=0 off).
+            super::castapi::units::hit_context(&fx.key, &mut fx.inst);
+            // The entity model the object effect is spawned on is its context.
+            if fx.motion.as_ref().is_some_and(|m| m.object_context()) {
+                fx.inst.set_object_context(true);
+            }
+            Ok(())
+        })?;
+        Ok(fx)
     }
 
     /// castapi: the units a skill's `spawn` returned, each a live instance of its bound program, then the
@@ -4025,6 +3985,9 @@ impl CastFx {
         } else {
             path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
         };
+        if let Some(flight) = fx.unit_flight.as_mut().filter(|_| c.skill == crate::classfx::double_throw::ID) {
+            flight.set_pierce(crate::classfx::double_throw::pierce_of(crate::classfx::double_throw::context_caster(), true));
+        }
         // A motion with committed path updates tests units per update.
         if let (Some(f), Some(steps)) = (fx.unit_flight.as_mut(), fx.motion.as_ref().and_then(|m| m.unit_steps())) {
             f.use_steps(steps);
@@ -4036,7 +3999,7 @@ impl CastFx {
     /// (`orb_sample`), else straight along `dir` up to the Range.
     fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
         if let Some(m) = &self.motion {
-            return m.path(t);
+            return m.path(self.hit_end_s.map_or(t, |end| t.min(end)));
         }
         if let (Some(first), Some(last)) = (self.ticks.first(), self.ticks.last()) {
             return orb_sample(&self.ticks, t).unwrap_or_else(|| (q16_world(last.after, first.before), q12_world(last.direction)));
@@ -4115,6 +4078,9 @@ impl CastFx {
 
     pub(crate) fn tick_cull_eligible(&self) -> bool {
         if !self.is_persistent()
+            || self.late.is_some()
+            || self.held_since.is_some() && self.report.live_ticks == 0
+            || self.catch_up
             || self.report.finished
             || self.report.ended_by_cast
             || self.unit_flight.is_some()
@@ -4231,24 +4197,32 @@ impl CastFx {
             self.range_s = self.range_s.min(self.report.live_ticks as f32 / 60.0);
             self.running_for_life |= !self.overlay;
         }
+        if !self.first_use_ready(now)? {
+            return Ok(());
+        }
         let start = *self.start.get_or_insert(now);
         let elapsed = (now - start) as f32 - self.release_delay_s;
         if elapsed < 0.0 {
+            if let Some(flight) = self.unit_flight.as_mut() {
+                watch_targets(flight, -elapsed);
+            }
             return Ok(());
         }
         let first = self.report.live_ticks;
         let (last, clipped) = ticks_due(elapsed, first);
         if clipped {
             self.report.clipped_frames += 1;
-            if self.report.clipped_frames == 1 && self.report.missile.0 == 0 {
+            if !self.catch_up && self.report.clipped_frames == 1 && self.report.missile.0 == 0 {
                 println!("906 cast {} catch-up cap: more than {MAX_TICKS_PER_FRAME} ticks due in one frame, the effect runs behind the viewer clock (AUTHORED cap)", self.report.skill);
             }
             // Drop unplayed stall time beyond the catch-up cap instead of replaying
             // the backlog at 8 ticks/frame (up to 16x real-time) across subsequent visible frames.
-            if super::castspawn::clock_clamp_on() && last > 0 {
+            // An effect whose program arrived late catches up with its path instead.
+            if !self.catch_up && super::castspawn::clock_clamp_on() && last > 0 {
                 self.start = Some(now - ((last - 1) as f64 / 60.0 + f64::from(self.release_delay_s)));
             }
         }
+        self.catch_up &= clipped;
         if last <= first {
             let repack_reentry = self.needs_repack && self.frames.is_empty() && first > 0 && !self.turn_hidden();
             let ribbon_check = !repack_reentry
@@ -4343,6 +4317,7 @@ impl CastFx {
                 for st in strikes {
                     if st.removed && st.age_s < self.range_s {
                         self.range_s = st.age_s;
+                        self.hit_end_s = Some(st.age_s);
                         self.running_for_life = true;
                     }
                     let outcome = match (f.skill_id, st.dealt) {
@@ -4471,7 +4446,7 @@ impl CastFx {
             if let Some((name, v, ty)) = self.motion.as_ref().and_then(|m| m.host_float3_at(t)) {
                 self.inst.set_host_float3(name, v, ty).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
             }
-            if self.overlay {
+            if self.overlay && self.hit_end_s.is_none() {
                 self.inst.set_effect_running(t < self.range_s);
             } else if self.running_for_life && t >= self.range_s && !self.inst.is_stopped() {
                 // The missile ends at its hit tick (soft stop; wins over the missile clock).
@@ -4535,7 +4510,9 @@ impl CastFx {
     /// is shown: (program key, bound effect, instance, draw world = translate(anchor)). None
     /// before the first step and once finished or hidden (the light goes with the missile).
     pub fn light_input(&self) -> Option<(&str, &NativeEffect, &EffectInstance, M4)> {
-        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden())
+        (self.light && !self.report.finished && self.report.live_ticks > 0 && !self.turn_hidden()
+            && (!self.frames.is_empty() || self.effect.has_light_renderers())
+            && !late_bind::undrawable(&self.key))
             .then(|| (self.key.as_str(), &*self.effect, &self.inst, translate(self.light_anchor())))
     }
 
@@ -4642,7 +4619,10 @@ impl CastFx {
 
     /// This frame's instance and its drawn records.
     pub fn draw(&mut self, catalogue: &Catalogue) -> Option<Vec<(ParticleInstance, Vec<(usize, ParticleFrame)>)>> {
-        let effect = catalogue.effects.get(&self.key)?;
+        let Some(effect) = catalogue.effects.get(&self.key) else {
+            self.missing();
+            return None;
+        };
         let anchor_world = translate(self.anchor);
         // A held shrine buff overlay attached to a
         // moving actor (`self.overlay && self.equipment`) advances its actor pose every render frame while its
@@ -4786,6 +4766,7 @@ pub fn wall_range_s(contact: Option<&Contact>, range_s: f32) -> f32 {
 
 // `caster` = the local avatar or another player's unit.
 fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissilePlan) -> Result<super::castapi::CastInput> {
+    crate::classfx::double_throw::set_context_caster(caster.other);
     let entry_clip = caster.clip()?;
     if entry_clip.is_none() && crate::classfx::is_aura(c.skill) {
         let yaw = caster.yaw();
@@ -4853,7 +4834,6 @@ fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissileP
     if c.skill == crate::classfx::double_throw::ID
         && let Some(set) = caster.actor.map(|a| a.set())
     {
-        crate::classfx::double_throw::set_context_caster(caster.other);
         let class = crate::classfx::timelines(c.skill);
         let hands = class.as_deref().or(state.timelines.as_ref()).map(|t| crate::classfx::double_throw::hand_releases(c.skill, t, &clip)).unwrap_or_default();
         let rels = hands.iter().map(|r| {
@@ -4886,7 +4866,7 @@ fn caster_fx(state: &mut State, plan: &MissilePlan, c: &PendingCast, owner: Opti
 
 fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 3]; 2], life_s: f32, stage: &str, count: usize) -> Result<Option<CastFx>> {
     let Some(cp) = plan.caster.as_ref() else { return Ok(None) };
-    let effect = state.ensure_effect(&cp.program).map_err(|e| bad(format!("caster {e}")))?;
+    let bound = state.ensure_effect(&cp.program).map_err(|e| bad(format!("caster {e}")))?;
     let facing = {
         let (dx, dz) = (target[0] - origin[0], target[2] - origin[2]);
         let l = (dx * dx + dz * dz).sqrt();
@@ -4894,7 +4874,7 @@ fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 
     };
     let n = CAST_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let cfg = InstanceConfig { seed: SeedPolicy::Native { root_word: root_word_policy(&cp.program, n) }, slot_rule: SlotRule::Native, effect_id: 1 + (n % 1_000_000) as i32, native_axes: true, ..Default::default() };
-    let inst = new_instance(effect.program.clone(), cfg).map_err(|e| bad(e.0))?;
+    let (effect, inst, late) = late_bind::instance(bound, move |e| new_instance(e.program.clone(), cfg).map_err(|e| bad(e.0)))?;
     let first = state.announced.insert(cp.program.clone());
     let mut policies = if plan.skill == crate::classes::BIND_DEMON {
         vec![
@@ -4910,12 +4890,9 @@ fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 
     };
     policies.push(crate::runcast::follow_policy());
     policies.push("light: the program's own Light layers (light1124 hook)".into());
-    // fire_cast_2: the spiral follows, the glowing ground stays at the cast start.
-    let fire_cast = crate::runcast::fire_cast(&cp.program, &effect, origin);
-    policies.extend(fire_cast.as_ref().map(crate::runcast::fire_cast_policy));
     let report = CastReport { skill: format!("{} caster", plan.skill_name), program: cp.program.clone(), origin, dir: facing, release: None, policies, first, missile: (count, count), ..Default::default() };
     let active_light_range = effect.static_light_range;
-    Ok(Some(CastFx {
+    let mut fx = CastFx {
         effect,
         key: cp.program.clone(),
         inst,
@@ -4943,16 +4920,26 @@ fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 
         light: true,
         host_ints: Vec::new(),
         unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
-            fire_cast,
+            fire_cast: None,
             curse_area: None,
             bone_spear: None,
             culled: false,
             needs_repack: false,
             active_light_range,
+            late,
+            held_since: None,
+            catch_up: false,
         report,
-    }))
+    };
+    // fire_cast_2: the spiral follows, the glowing ground stays at the cast start.
+    fx.then(move |fx| {
+        fx.fire_cast = crate::runcast::fire_cast(&fx.key, &fx.effect, origin);
+        fx.report.policies.extend(fx.fire_cast.as_ref().map(crate::runcast::fire_cast_policy));
+        Ok(())
+    })?;
+    Ok(Some(fx))
 }
 
 /// The live gameplay configuration for a missile's particle program.
@@ -6076,6 +6063,22 @@ fn lifecycle(casts: &mut [CastFx]) {
     super::castapi::publish_missiles(events, live);
 }
 
+/// Runs a model missile's monster contacts up to `age_s` (connected: visual only).
+pub(super) fn advance_contact(flight: &mut super::hitend::UnitFlight, age_s: f32, born: f64, at: &dyn Fn(f32) -> [f32; 3]) -> Vec<super::hitend::Strike> {
+    let spawn_frame = (born * CLASSIC_HZ as f64).floor().max(0.0) as u64;
+    if crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+        return flight.advance(age_s, spawn_frame, &mut ExternalVisualUnits::snapshot(), at);
+    }
+    crate::map_units::with_units(|reg| flight.advance(age_s, spawn_frame, reg, at))
+}
+
+/// Lets a missile that waits for its release watch the living monsters (connected).
+pub(super) fn watch_targets(flight: &mut super::hitend::UnitFlight, wait_s: f32) {
+    if wait_s <= super::hitend::WATCH_S && crate::map_player_hit::server_owned_resources() && sched::client_missile_hit_fx() {
+        flight.watch(&ExternalVisualUnits::snapshot());
+    }
+}
+
 /// Visual-only `Units`
 /// adapter over `ExternalUnits` so straight player missiles (Fire/Cold/Ice/Exploding/Immolation/Freezing Arrow,
 /// Lightning Fury, etc.) stop at live hostile monster contact and spawn their original hit VFX without dealing any
@@ -6085,7 +6088,7 @@ struct ExternalVisualUnits {
 }
 
 impl ExternalVisualUnits {
-    /// The live targets; missiles share one list until the unit store changes.
+    /// The hostile units, fallen ones with `alive` false; missiles share one list until the unit store changes.
     fn snapshot() -> Self {
         static LAST: sched::ByRevision<Vec<d2r_game::missile_unit_hit::TargetUnit>> = sched::ByRevision::new();
         let targets = crate::map_external_units::with_external_units(|store| {
@@ -6104,9 +6107,7 @@ impl ExternalVisualUnits {
         let mut targets = Vec::new();
         {
             for (key, unit) in store.iter() {
-                if matches!(unit.mode, crate::map_units::UnitMode::Death | crate::map_units::UnitMode::Dead)
-                    || unit.life <= 0.0
-                    || !unit.pos[0].is_finite()
+                if !unit.pos[0].is_finite()
                     || !unit.pos[2].is_finite()
                     || crate::classfx::amazon::is_friendly_or_trap(&unit.monstats)
                 {
@@ -6114,7 +6115,8 @@ impl ExternalVisualUnits {
                 }
                 let id = (key & 0xFFFF_FFFF) as u32;
                 let cell = cell_of(world_to_q16(unit.pos[0], unit.pos[2]));
-                targets.push(TargetUnit::monster(id, cell, 2));
+                let alive = unit.mode.live() && unit.life > 0.0;
+                targets.push(TargetUnit { alive, ..TargetUnit::monster(id, cell, 2) });
             }
         }
         targets
@@ -6130,7 +6132,10 @@ pub(super) fn visual_units_for_test(store: &crate::map_external_units::ExternalU
 
 impl super::hitend::Units for ExternalVisualUnits {
     fn targets(&self) -> Vec<d2r_game::missile_unit_hit::TargetUnit> {
-        self.targets.as_ref().clone()
+        self.targets.iter().filter(|u| u.alive).cloned().collect()
+    }
+    fn fallen(&self) -> Vec<d2r_game::missile_unit_hit::TargetUnit> {
+        self.targets.iter().filter(|u| !u.alive).cloned().collect()
     }
     fn damage(&mut self, _id: u32, _skill: &str, _missile: &str) -> bool {
         false
@@ -6414,7 +6419,7 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     for l in crate::classfx::double_throw::take_model_launches() {
-        if !super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s)) {
+        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), l.contact) {
             println!("906 double throw: thrown model missile {} not drawn (model missiles off or row not registered)", l.missile);
         }
     }
@@ -6425,7 +6430,10 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
         }
     }
     for l in super::castapi::trap::take_monster_model_launches() {
-        let _ = super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s));
+        let contact = missile_row(&l.missile).filter(|_| l.hits_monsters).and_then(|row| super::hitend::UnitFlight::weapon(&row, l.life_s, "Attack", crate::classfx::amazon::ATTACK, 0));
+        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), contact) {
+            println!("906 monster model missile {} not drawn (model missiles off or row not registered)", l.missile);
+        }
     }
     super::castapi::modelmissile::tick(now);
     for e in crate::map_monster_missile::take_ends() {
@@ -8927,6 +8935,9 @@ mod shape_frame_tests {
                 culled: false,
                 needs_repack: false,
                 active_light_range: light_range,
+                late: None,
+                held_since: None,
+                catch_up: false,
                 report: CastReport::default(),
             }
         };

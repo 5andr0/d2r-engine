@@ -588,7 +588,7 @@ impl WorldScene {
             let hair = release_world_caches();
             let plan = generated::close_plan();
             let idle = acquired.as_ref().map_or(Ok(()), finish_render_device);
-            super::scene_workers::failed(error, super::scene_workers::outcomes([jobs, hair, plan, idle, owner.uploads_after_poll()]))
+            super::scene_workers::failed(error, super::scene_workers::outcomes([jobs, hair, plan, idle, owner.uploads_after_poll(|| acquired.as_ref().map_or(Ok(()), poll_render_device))]))
         })?;
         world.entry = entry;
         world.host_scope = Some(owner);
@@ -934,16 +934,17 @@ impl WorldScene {
         let objects_source = match d2r_assets::source::ExtractedFolder::new(o.root.join(".local/extracted")) {
             Ok(s) => {
                 use crate::object_pick::actors::{RING_WINDOWS, ServerObjects};
-                scene.objects = Some(
-                    ServerObjects::new(RING_WINDOWS).with_bank_visibility(scene.camp_models_enabled),
-                );
+                let mut objects = ServerObjects::new(RING_WINDOWS).with_bank_visibility(scene.camp_models_enabled);
                 // Server ground items load from the same storage.
                 let mut ground = crate::ground_actors::GroundItemActors::new(crate::ground_actors::RING_WINDOWS);
-                // hitch-prewarm: new ground item kinds load on workers from their own storage reader.
+                // hitch-prewarm: new object and ground item kinds load on workers from their own storage reader.
                 let worker_root = o.root.join(".local/extracted");
-                ground.set_worker_source(std::sync::Arc::new(move || {
+                let worker_source: crate::ground_actors::WorkerSource = std::sync::Arc::new(move || {
                     d2r_assets::source::ExtractedFolder::new(&worker_root).ok().map(|s| Box::new(s) as Box<dyn d2r_assets::source::AssetSource + Send>)
-                }));
+                });
+                objects.set_worker_source(worker_source.clone());
+                ground.set_worker_source(worker_source);
+                scene.objects = Some(objects);
                 scene.ground_item_actors = Some(ground);
                 Some(s)
             }
@@ -1103,7 +1104,7 @@ impl WorldScene {
         let hair = release_world_caches();
         let forgot = generated::close_plan();
         let idle = finish_render_device(&device);
-        let result=super::scene_workers::outcomes([shut, workers, jobs, hair, forgot, idle, owner.as_ref().map_or(Ok(()), |g| g.uploads_after_poll())]);
+        let result=super::scene_workers::outcomes([shut, workers, jobs, hair, forgot, idle, owner.as_ref().map_or(Ok(()), |g| g.uploads_after_poll(|| poll_render_device(&device)))]);
         match app {Some(a)=>a.finish(result),None=>result}
     }
 }
@@ -1259,9 +1260,20 @@ fn release_world_caches() -> Result<(), String> {
     hair
 }
 
+/// Waits for all submitted work. A slow card gets [`RETIRE_LIMIT`](crate::host_jobs::upload_epoch::RETIRE_LIMIT) with log lines.
 pub(super) fn finish_render_device(device: &wgpu::Device) -> Result<(), String> {
-    device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(30)) })
-        .map(|_| ()).map_err(|e| format!("renderer retirement device poll: {e:?}"))
+    use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
+    poll_until("the graphics card's submitted work", RETIRE_LIMIT, |step| {
+        match device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(step) }) {
+            Ok(_) => Ok(true),
+            Err(wgpu::PollError::Timeout) => Ok(false),
+            Err(e) => Err(format!("{e:?}")),
+        }
+    }).map_err(|e| format!("renderer retirement device poll: {e}"))
+}
+
+pub(super) fn poll_render_device(device: &wgpu::Device) -> Result<(), String> {
+    device.poll(wgpu::PollType::Poll).map(|_| ()).map_err(|e| format!("renderer retirement device poll: {e:?}"))
 }
 
 pub(super) fn release_device_caches() -> Result<(), String> {
@@ -1281,6 +1293,7 @@ pub(super) fn release_device_caches() -> Result<(), String> {
     #[cfg(not(feature = "map-shadow"))]
     let hair = Ok(());
     crate::gpumem::forget(); // The memory report's device
+    crate::vram_tracking::forget();
     // The same for the caches that compare a view or hold one object per process: the grunge unit mask
     // (keyed by the scene depth view, which a same-plan reopen recreates with the same wgpu-core id, so the mask
     // drew into the closed instance's view: "Cannot get non-existent resource TextureViewId(1805,1)",
@@ -1825,6 +1838,22 @@ impl WorldFrameHost for WorldScene {
                     states.entry(monstats).or_insert_with(std::collections::BTreeMap::new).insert(entity_path, ready);
                 }
             }
+            // Kinds and idle item models nothing near the hero needs leave through the dropper.
+            if crate::map_cows::release::on() {
+                let memory = scene.kind_memory();
+                let tile = generated::tile_of(*focus);
+                if let Some(c) = scene.cows.as_mut().or(cows_waiting.as_mut())
+                    && let Some(released) = c.release_unused(tile, memory, Some(&scene.ahead_views))
+                {
+                    scene.dropper.drop_after_frame(*frame, released);
+                }
+                let pressed = scene.cows.as_ref().is_some_and(|c| c.memory_pressed());
+                if let Some(g) = scene.ground_item_actors.as_mut()
+                    && let Some(released) = g.release_idle(pressed, &scene.ahead_views)
+                {
+                    scene.dropper.drop_after_frame(*frame, released);
+                }
+            }
             if scene.cows.is_none() && cows_waiting.as_ref().is_some_and(|c| !c.kind_names().is_empty()) {
                 scene.cows = cows_waiting.take();
             }
@@ -2047,6 +2076,7 @@ impl WorldFrameHost for WorldScene {
         }
         if let (Some(o), Some(s)) = (scene.objects.as_mut(), objects_source.as_mut()) {
             let presets = scene.camp_models.as_ref().map(|c| c.presets.as_slice());
+            o.set_may_wait(!covered);
             for (key, why) in o.rebind(presets, s) {
                 println!("world server object {key:#x} WITHHELD ({why})");
             }
@@ -3206,6 +3236,21 @@ impl WorldScene {
         use crate::map_cows::KindState;
         let Some(c) = self.scene.cows.as_mut().or(self.cows_waiting.as_mut()) else { return 0 };
         kinds.iter().filter(|(monstats, entity_path)| matches!(c.preload_kind(monstats, entity_path), KindState::Ready | KindState::Loading)).count()
+    }
+
+    /// The kinds the server can spawn in each level of the open plan, in the order of [`generated::plan_levels`].
+    /// The kinds near the hero load as he comes near (`preload`), the others are released
+    /// (`map_cows::release`). False with that switched off, without a monster renderer, or when `kinds` does not
+    /// match the plan: the caller then preloads every kind ([`Self::preload_kinds`]).
+    pub fn set_level_kinds(&mut self, kinds: Vec<Vec<(String, String)>>, preload: bool) -> bool {
+        use crate::map_cows::release::{on, LevelKinds};
+        let levels = generated::plan_levels();
+        let Some(c) = self.scene.cows.as_mut().or(self.cows_waiting.as_mut()) else { return false };
+        if !on() || levels.is_empty() || levels.len() != kinds.len() {
+            return false;
+        }
+        c.set_level_kinds(levels.iter().zip(kinds).map(|((_, rect), kinds)| LevelKinds { rect: *rect, kinds }).collect(), preload);
+        true
     }
 
     /// The state of each named kind in the monster renderer (`Cows::kind_state`), without requesting anything.

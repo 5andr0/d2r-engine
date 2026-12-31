@@ -640,6 +640,8 @@ fn compositor_overlays_z_order_and_single_pass_actor_shadows() {
         },
         cast_shadow: true,
         selected: false,
+        color_map: None,
+        draw_under: false,
     });
     scene.overlays.push(LegacyOverlaySprite {
         pre_draw: true,
@@ -729,6 +731,8 @@ fn compositor_overlays_z_order_and_single_pass_actor_shadows() {
         },
         cast_shadow: false,
         selected: false,
+        color_map: None,
+        draw_under: false,
     });
     let frame_depth = renderer.render(&scene, &pl2, 0.0, 0.0);
     // South actor spans y = 256 - 30 = 226..256, covering (320, 230) in front of north front overlay!
@@ -1053,6 +1057,8 @@ fn casc_colored_lights_overlays_and_shadows_in_rogue_camp() {
         },
         cast_shadow: true,
         selected: false,
+        color_map: None,
+        draw_under: false,
     });
 
     if gf.contains("data/global/objects/fl/tr/fltrlitnuhth.dcc") {

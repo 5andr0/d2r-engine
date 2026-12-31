@@ -246,6 +246,185 @@ impl OwnedShaderResource {
     }
 }
 
+/// A resource's permutations compressed: equal DXBC containers once, in blocks that inflate independently.
+#[derive(Clone)]
+pub struct PackedShaderResource {
+    pub symbols: Vec<Symbol>,
+    /// Zlib blocks with their inflated length.
+    blocks: Vec<(Box<[u8]>, usize)>,
+    /// Block, offset and length of each distinct container.
+    shaders: Vec<(u32, u32, u32)>,
+    /// The container of each permutation; [`Self::INVALID`] = the original lookup refuses it.
+    permutations: Vec<u32>,
+}
+
+impl PackedShaderResource {
+    const BLOCK: usize = 256 << 10;
+    const INVALID: u32 = u32::MAX;
+
+    pub fn pack(r: &OwnedShaderResource) -> Result<Self> {
+        fn close(raw: &mut Vec<u8>, blocks: &mut Vec<(Box<[u8]>, usize)>) -> Result<()> {
+            use std::io::Write;
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(6));
+            z.write_all(raw).map_err(|e| bad(&format!("pack: {e}")))?;
+            blocks.push((z.finish().map_err(|e| bad(&format!("pack: {e}")))?.into_boxed_slice(), raw.len()));
+            raw.clear();
+            Ok(())
+        }
+        let (mut blocks, mut raw) = (Vec::new(), Vec::with_capacity(Self::BLOCK));
+        let (mut shaders, mut permutations) = (Vec::new(), Vec::with_capacity(r.prm_header.count));
+        let mut seen = std::collections::HashMap::<(&[u8], &[u8]), u32>::new();
+        for key in 0..r.prm_header.count as u32 {
+            if crate::stop::requested() {
+                return Err(bad(crate::stop::STOPPED));
+            }
+            let Ok((prefix, code)) = btcd(&r.data, r.prm, r.prm_header, key) else {
+                permutations.push(Self::INVALID);
+                continue;
+            };
+            if let Some(&i) = seen.get(&(prefix, code)) {
+                permutations.push(i);
+                continue;
+            }
+            if !raw.is_empty() && raw.len() + PREFIX + code.len() > Self::BLOCK {
+                close(&mut raw, &mut blocks)?;
+            }
+            let i = shaders.len() as u32;
+            shaders.push((blocks.len() as u32, raw.len() as u32, code.len() as u32));
+            raw.extend_from_slice(prefix);
+            raw.extend_from_slice(code);
+            seen.insert((prefix, code), i);
+            permutations.push(i);
+        }
+        if !raw.is_empty() {
+            close(&mut raw, &mut blocks)?;
+        }
+        Ok(Self { symbols: r.symbols.clone(), blocks, shaders, permutations })
+    }
+
+    pub fn key(&self, request: &[(&str, &str)]) -> Result<u32> {
+        key_of(&self.symbols, request)
+    }
+
+    pub fn dxbc(&self, key: u32) -> Result<Vec<u8>> {
+        self.read(key, |_, code| Ok(code.to_vec()))
+    }
+
+    /// Keep the binding metadata paired with its own code, including when
+    /// two permutations have identical DXBC but different resource masks.
+    pub fn with_shader_code<T>(&self, key: u32, read: impl FnOnce(pmDxShaderCode<'_>) -> Result<T>) -> Result<T> {
+        self.read(key, |prefix, code| read(pmDxShaderCode::decode(prefix, code)?))
+    }
+
+    fn read<T>(&self, key: u32, read: impl FnOnce(&[u8], &[u8]) -> Result<T>) -> Result<T> {
+        use std::io::Read;
+        let shader = self.permutations.get(key as usize).ok_or_else(|| bad(&format!("permutation {key} outside 0..{}", self.permutations.len())))?;
+        let &(block, at, len) = self.shaders.get(*shader as usize).ok_or_else(|| bad(&format!("permutation {key} is not a DXBC record")))?;
+        let (packed, size) = &self.blocks[block as usize];
+        let mut raw = Vec::with_capacity(*size);
+        flate2::read::ZlibDecoder::new(&packed[..]).read_to_end(&mut raw).map_err(|e| bad(&format!("unpack: {e}")))?;
+        let start = at as usize;
+        let code = start + PREFIX;
+        let span = raw.get(start..code + len as usize).ok_or_else(|| bad("packed DXBC span"))?;
+        read(&span[..PREFIX], &span[PREFIX..])
+    }
+
+    /// Heap bytes held.
+    pub fn bytes(&self) -> usize {
+        self.blocks.iter().map(|(b, _)| b.len()).sum::<usize>() + self.shaders.len() * 12 + self.permutations.len() * 4
+    }
+}
+
+#[cfg(test)]
+mod packed_tests {
+    use super::*;
+
+    fn chunk(tag: &[u8; 4], a: u32, count: u32, table: &[u8], payload: &[u8]) -> Vec<u8> {
+        let (t, p) = (28, 28 + table.len() as u32);
+        let mut v = tag.to_vec();
+        for w in [a, count, 0, t, p, p + payload.len() as u32] {
+            v.extend(w.to_le_bytes());
+        }
+        v.extend(table);
+        v.extend(payload);
+        v
+    }
+
+    fn dxbc(fill: u8, len: usize) -> Vec<u8> {
+        let mut v = b"DXBC".to_vec();
+        v.resize(len, fill);
+        v[24..28].copy_from_slice(&(len as u32).to_le_bytes());
+        v
+    }
+
+    /// One symbol `S` with the values 0..n; `None` = a damaged record.
+    fn resource(codes: &[Option<Vec<u8>>]) -> Vec<u8> {
+        let words = |w: &[u32]| w.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut names = vec!["S".to_string()];
+        names.extend((0..codes.len()).map(|i| i.to_string()));
+        let (mut offs, mut text) = (Vec::new(), Vec::new());
+        for n in &names {
+            offs.push(text.len() as u32);
+            text.extend(n.as_bytes());
+            text.push(0);
+        }
+        let txt = chunk(b"TXT[", 0, names.len() as u32, &words(&offs), &text);
+        let sym = chunk(b"SYM ", 0, codes.len() as u32, &[], &words(&(1..=codes.len() as u32).collect::<Vec<_>>()));
+        let syms = chunk(b"SYM[", 0, 1, &[], &sym);
+        let (mut at, mut records) = (Vec::new(), Vec::new());
+        for c in codes {
+            at.push(records.len() as u32);
+            let code = c.clone().unwrap_or_else(|| dxbc(0, 64));
+            records.extend(if c.is_some() { b"BTCD" } else { b"XXXX" });
+            records.extend(words(&[0, 0, 0, 0, 28, 28 + (PREFIX + code.len()) as u32]));
+            let mut prefix = [0u8; PREFIX];
+            prefix[48..52].copy_from_slice(&(code.len() as u32).to_le_bytes());
+            records.extend(prefix);
+            records.extend(code);
+        }
+        let prm = chunk(b"PRM[", 0, codes.len() as u32, &words(&at), &records);
+        chunk(b"SHAD", 0, 3, &[], &[txt, syms, chunk(b"SHMD", 0, 1, &[], &prm)].concat())
+    }
+
+    #[test]
+    fn packed_binding_masks_are_per_permutation() {
+        let c = Some(dxbc(1, 100));
+        let mut bytes = resource(&[c.clone(), c]);
+        let at: Vec<_> = bytes.windows(4).enumerate().filter_map(|(i, x)| (x == b"BTCD").then_some(i + 28)).collect();
+        assert_eq!(at.len(), 2);
+        for &i in &at {
+            bytes[i] = 3;
+            bytes[i + 52] = 4;
+        }
+        bytes[at[1] + 18] = 1 << 4;
+        bytes[at[1] + 32] = 1;
+        let raw = OwnedShaderResource::parse(bytes.into()).unwrap();
+        let packed = PackedShaderResource::pack(&raw).unwrap();
+        for key in 0..2 {
+            let code = raw.shader_code(key).unwrap();
+            packed.with_shader_code(key, |actual| {
+                assert_eq!(code.code, actual.code);
+                assert_eq!(actual.uses_srv(20) && actual.uses_sampler(0), key == 1);
+                Ok(())
+            }).unwrap();
+        }
+    }
+
+    #[test]
+    fn packed_lookups_equal_the_original_ones() {
+        let big = PackedShaderResource::BLOCK;
+        let codes = [Some(dxbc(1, 100)), Some(dxbc(2, big - 50)), Some(dxbc(1, 100)), None, Some(dxbc(3, big + 9)), Some(dxbc(4, 40))];
+        let raw = OwnedShaderResource::parse(resource(&codes).into()).unwrap();
+        let packed = PackedShaderResource::pack(&raw).unwrap();
+        assert_eq!((packed.shaders.len(), packed.blocks.len()), (4, 4), "equal containers are kept once");
+        assert_eq!(packed.key(&[("S", "4")]).unwrap(), raw.key(&[("S", "4")]).unwrap());
+        for key in 0..=codes.len() as u32 {
+            assert_eq!(packed.dxbc(key).ok(), raw.dxbc(key).ok().map(<[u8]>::to_vec), "permutation {key}");
+        }
+        assert!(packed.dxbc(3).is_err() && packed.dxbc(6).is_err());
+    }
+}
+
 #[cfg(test)]
 mod storage_tests {
     use super::{OwnedShaderResource, ShaderResource};

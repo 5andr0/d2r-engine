@@ -413,6 +413,53 @@ impl Pl2 {
     pub fn highlight_selected(&self, color: u8) -> u8 {
         self.selected_unit_shift[color as usize]
     }
+
+    /// Returns the inventory/UI color-variation colormap at `index` (`0..16`).
+    #[inline]
+    pub fn inv_color_map(&self, index: usize) -> Option<&[u8; 256]> {
+        self.inv_color_variations.get(index)
+    }
+
+    /// Returns the hue-variation colormap at `index` (`0..111`).
+    #[inline]
+    pub fn hue_map(&self, index: usize) -> Option<&[u8; 256]> {
+        self.hue_variations.get(index)
+    }
+
+    /// Returns the auxiliary color-variation colormap at `index` (`0..14`).
+    #[inline]
+    pub fn extra_color_map(&self, index: usize) -> Option<&[u8; 256]> {
+        self.extra_color_variations.get(index)
+    }
+
+    /// Maps a classic `colors.txt` index (`0..=20`) onto a matching `Pl2` colormap.
+    #[inline]
+    pub fn item_transform_map(&self, color_index: usize) -> Option<&[u8; 256]> {
+        match color_index {
+            0 => self.inv_color_map(6),
+            1 => self.hue_map(73),
+            2 => self.hue_map(72),
+            3 => self.light_level_variations.get(6),
+            4 => self.extra_color_map(0),
+            5 => self.hue_map(39),
+            6 => self.hue_map(106),
+            7 => self.hue_map(109),
+            8 => self.hue_map(24),
+            9 => self.hue_map(99),
+            10 => self.hue_map(102),
+            11 => self.hue_map(30),
+            12 => self.hue_map(103),
+            13 => self.hue_map(101),
+            14 => self.hue_map(28),
+            15 => self.hue_map(27),
+            16 => self.hue_map(26),
+            17 => self.hue_map(108),
+            18 => self.hue_map(42),
+            19 => self.hue_map(100),
+            20 => self.inv_color_map(15),
+            _ => None,
+        }
+    }
 }
 
 /// Monster/champion/unique palette-shift tables (`palshift.dat`, 256 bytes per shift table).
@@ -475,4 +522,48 @@ pub fn gamma_contrast_lut(gamma: i64, contrast: i64) -> [u8; 256] {
         *dst = (y * 255.0).round().clamp(0.0, 255.0) as u8;
     }
     lut
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pl2_colormap_accessors_and_item_transforms() {
+        let mut pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        for (i, row) in pl2.inv_color_variations.iter_mut().enumerate() {
+            row[1] = (10 + i) as u8;
+        }
+        for (i, row) in pl2.hue_variations.iter_mut().enumerate() {
+            row[1] = (40 + i) as u8;
+        }
+        for (i, row) in pl2.extra_color_variations.iter_mut().enumerate() {
+            row[1] = (200 + i) as u8;
+        }
+
+        assert_eq!(pl2.inv_color_map(0).unwrap()[1], 10);
+        assert_eq!(pl2.inv_color_map(15).unwrap()[1], 25);
+        assert!(pl2.inv_color_map(16).is_none());
+
+        assert_eq!(pl2.hue_map(0).unwrap()[1], 40);
+        assert_eq!(pl2.hue_map(110).unwrap()[1], 150);
+        assert!(pl2.hue_map(111).is_none());
+
+        assert_eq!(pl2.extra_color_map(0).unwrap()[1], 200);
+        assert_eq!(pl2.extra_color_map(13).unwrap()[1], 213);
+        assert!(pl2.extra_color_map(14).is_none());
+
+        for color_idx in 0..=20 {
+            assert!(
+                pl2.item_transform_map(color_idx).is_some(),
+                "colors.txt index {color_idx} must resolve"
+            );
+        }
+        assert_eq!(pl2.item_transform_map(0), pl2.inv_color_map(6));
+        assert_eq!(pl2.item_transform_map(4), pl2.extra_color_map(0));
+        assert_eq!(pl2.item_transform_map(9), pl2.hue_map(99));
+        assert_eq!(pl2.item_transform_map(20), pl2.inv_color_map(15));
+        assert!(pl2.item_transform_map(21).is_none());
+        assert!(pl2.item_transform_map(usize::MAX).is_none());
+    }
 }

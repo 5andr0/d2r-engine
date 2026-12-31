@@ -32,11 +32,13 @@
 //!
 //! New work: no approval fixture covers a model missile. Human approval: none.
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
-use super::super::cast::{hd_missile, int, json_of, tsv_rows, Read, MISSILES_JSON, MISSILES_TXT};
+use super::super::hitend::{push_unit_hit, UnitFlight, UnitHitEvent};
+use super::super::cast::{advance_contact, hd_missile, int, json_of, tsv_rows, Read, MISSILES_JSON, MISSILES_TXT};
 
 /// Off switch of the model missiles.
 pub const OFF_ENV_MODELMISSILE: &str = "D2R_MONFX_MODELMISSILE";
@@ -166,6 +168,12 @@ static ROWS: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
 /// The thrown weapon rows that are model missiles
 /// (throwknife, javelin, ...; Double Throw's plan registers them), merged into the drawn rows by [`start_rows`].
 static THROWN: Mutex<Option<BTreeMap<String, ModelRow>>> = Mutex::new(None);
+static ROWS_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Advances when the drawn rows may have changed, so their models need another look.
+pub fn rows_generation() -> u64 {
+    ROWS_GENERATION.load(Ordering::Acquire)
+}
 
 /// Thrown weapon missiles drawn as model missiles.
 pub fn add_thrown_rows(rows: Vec<ModelRow>) {
@@ -178,11 +186,29 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
         }
         t.insert(row.missile.clone(), row);
     }
+    ROWS_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// Whether the scene can draw `missile` as a model, now or once the rows are started.
+pub fn is_registered(missile: &str) -> bool {
+    let key = missile.to_ascii_lowercase();
+    [&THROWN, &ROWS].iter().any(|rows| rows.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|m| m.contains_key(&key)))
+}
+
+/// Registers the model row of `missile` for drawing.
+pub fn register_row(read: Read, missile: &str) -> Result<(), String> {
+    let key = missile.to_ascii_lowercase();
+    if is_registered(&key) {
+        return Ok(());
+    }
+    let (_, row) = model_rows(read, std::slice::from_ref(&key)).pop().ok_or("no row")?;
+    add_thrown_rows(vec![row?]);
+    Ok(())
 }
 
 /// One thrown weapon flight of a model missile row, born at `born` (the
 /// cast clock; a later birth waits undrawn). False when the row is not a drawn model row (off, or not registered).
-pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64) -> bool {
+pub(crate) fn launch_weapon(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64, contact: Option<Box<UnitFlight>>) -> bool {
     if !modelmissile_on() {
         return false;
     }
@@ -201,7 +227,7 @@ pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32,
     };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
-    push(st, Flight { row, origin, dir, speed, life_s, born, shared: None });
+    push(st, Flight { row, origin, dir, speed, life_s, born, shared: None, contact });
     true
 }
 
@@ -241,6 +267,7 @@ pub fn start_rows(read: Read) {
     }
     if let Ok(mut g) = ROWS.lock() {
         *g = Some(good);
+        ROWS_GENERATION.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -261,6 +288,7 @@ struct Flight {
     life_s: f32,
     born: f64,
     shared: Option<Arc<crate::map_monster_missile::FlightShared>>,
+    contact: Option<Box<UnitFlight>>,
 }
 
 #[derive(Default)]
@@ -295,7 +323,7 @@ pub fn launch(l: &crate::map_monster_missile::Launch, now: f64) -> bool {
     let Some(row) = ROWS.lock().ok().and_then(|g| g.as_ref().and_then(|m| m.get(&l.missile.to_ascii_lowercase()).cloned())) else { return false };
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let st = guard.get_or_insert_with(State::default);
-    push(st, Flight { row, origin: l.origin, dir: l.dir, speed: l.speed_world_per_s, life_s: l.life_s, born: now, shared: Some(l.shared.clone()) });
+    push(st, Flight { row, origin: l.origin, dir: l.dir, speed: l.speed_world_per_s, life_s: l.life_s, born: now, shared: Some(l.shared.clone()), contact: None });
     true
 }
 
@@ -345,7 +373,7 @@ pub fn tick(now: f64) {
                 let speed = crate::map_monster_missile::speed_world_per_s(row.vel);
                 let life_s = row.range as f32 / MISSILE_HZ;
                 let dir = [u.facing.cos(), 0.0, u.facing.sin()];
-                push(st, Flight { row: row.clone(), origin: u.pos, dir, speed, life_s, born: now, shared: None });
+                push(st, Flight { row: row.clone(), origin: u.pos, dir, speed, life_s, born: now, shared: None, contact: None });
             }
         }
     }
@@ -353,8 +381,17 @@ pub fn tick(now: f64) {
         return;
     }
     let mut worlds = Vec::with_capacity(st.flights.len());
-    st.flights.retain(|f| {
+    st.flights.retain_mut(|f| {
         let t = (now - f.born) as f32;
+        if let Some(contact) = f.contact.as_mut().filter(|_| t >= 0.0) {
+            let at = |age: f32| std::array::from_fn(|j| f.origin[j] + f.dir[j] * f.speed * age.min(f.life_s));
+            for strike in advance_contact(contact, t.min(f.life_s), f.born, &at) {
+                if strike.removed {
+                    f.life_s = f.life_s.min(strike.age_s);
+                }
+                push_unit_hit(UnitHitEvent { skill_id: contact.skill_id, skill: contact.skill.clone(), missile: contact.row.name.clone(), strike, dir: f.dir });
+            }
+        }
         let stop = f.shared.as_ref().and_then(|s| s.end_s()).unwrap_or(f.life_s).min(f.life_s);
         match flight_world(&f.row, f.origin, f.dir, f.speed, stop, t) {
             Some(w) => {

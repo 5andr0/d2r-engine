@@ -976,6 +976,7 @@ impl WorldUnits {
     pub fn stage(&self, now_s: f64, kind: &dyn Fn(&str, &str) -> KindReady, ground: &dyn Fn(f32, f32) -> Option<f32>, store: &mut external_units::ExternalUnits) -> UnitStage {
         let mut out = UnitStage::default();
         let mut drawn = std::collections::BTreeSet::new();
+        let mut undrawn = std::collections::BTreeMap::new();
         let trace = monster_admission::enabled();
         for (&key, t) in &self.units {
             let u = &t.unit;
@@ -1068,7 +1069,12 @@ impl WorldUnits {
                 }
             }
             match held {
-                Err(why) => *out.held.entry(why).or_default() += 1,
+                Err(why) => {
+                    *out.held.entry(why).or_default() += 1;
+                    if let Some(y) = ground(at[0], at[1]) {
+                        undrawn.insert(key, (crate::unit_ray::feet(at, y), t.drawn_facing(now_s)));
+                    }
+                }
                 Ok((facing, mode, y)) => {
                     // The resolved draw (a skill state clip, or the state kept on a miss, with its own clock).
                     let draw_state = t.draw_state().unwrap_or(crate::sq_state::Drawn { mode, since: t.mode_since, clip: None });
@@ -1131,6 +1137,7 @@ impl WorldUnits {
         for k in stale {
             store.remove(k);
         }
+        store.set_undrawn(undrawn);
         out
     }
 
@@ -1963,6 +1970,11 @@ mod tests {
         let s = w.stage(0.5, &kind(ready), &flat, &mut store);
         assert_eq!((s.drawn, s.held.get(&UnitHeld::KindLoading)), (1, Some(&2)), "no stand-in kind while loading");
         assert!(store.iter().all(|(_, u)| u.monstats == "fallen1"));
+        let mut points: Vec<_> = store.poses().map(|(key, (pos, _))| (key, pos)).collect();
+        points.sort_by_key(|p| p.0);
+        let at = |x, z| crate::unit_ray::feet([x, z], flat(x, z).unwrap());
+        let expected = [(server_key(1, 1).unwrap(), at(0., 0.)), (server_key(1, 2).unwrap(), at(50., 0.)), (server_key(1, 3).unwrap(), at(100., 200.))];
+        assert_eq!(points, expected, "a loading unit keeps its server point for the shots it fires");
         // Before the load completes the server removes one and reuses id 2.
         w.apply(vec![WorldUnitCommand::Remove { server_id: 1, generation: 1 }, WorldUnitCommand::Remove { server_id: 2, generation: 1 }, WorldUnitCommand::Spawn(zombie(2, 2, 80.))], 1.);
         assert_eq!(w.stage(1.5, &kind(ready), &flat, &mut store).held.get(&UnitHeld::KindLoading), Some(&1));
@@ -1971,6 +1983,7 @@ mod tests {
         ready = true;
         let s = w.stage(2.5, &kind(ready), &flat, &mut store);
         assert_eq!((s.drawn, s.held.len()), (3, 0));
+        assert_eq!(store.poses().count(), 3);
         assert!(store.get(server_key(1, 2).unwrap()).is_none() && store.get(server_key(1, 1).unwrap()).is_none());
         let reused = store.get(server_key(2, 2).unwrap()).unwrap();
         assert_eq!((reused.monstats.as_str(), reused.pos, reused.clip_t), ("zombie1", [80., 5., 0.], 1.5), "its clip runs from its own spawn");

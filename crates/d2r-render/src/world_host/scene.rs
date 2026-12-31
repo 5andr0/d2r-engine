@@ -178,7 +178,7 @@ pub fn memory_hints() -> wgpu::MemoryHints {
 // world step 2 HOOK (monster): the host limits (upload ledger, VRAM guard, idle keep), the terrain ring order and
 // the frame watchdog live in the engine (crate::world_limits, moved unchanged with their tests); same names here.
 pub use crate::world_limits::{
-    LEDGER_ENTRIES_PER_WINDOW, upload_ledger_hint, window_resource_limit, VRAM_WINDOW_EST, vram_window_est, vram_window_est_at, VRAM_BASE_RESERVE, VRAM_WINDOWS_MIN, UPLOAD_STALL_S, FRAME_HANG_S, GPU_IDLE_KEEP_WINDOWS, GPU_IDLE_KEEP_HEADROOM, gpu_idle_keep, idle_evictions, vram_window_cap, heartbeat_waiting, FRAME_HOLD_S, WatchdogHold, TERRAIN_RING_MIN, TERRAIN_RING_MAX, terrain_ring_windows, TerrainDrawOrder, terrain_draw_order, eye_of,
+    LEDGER_ENTRIES_PER_WINDOW, upload_ledger_hint, window_resource_limit, VRAM_WINDOW_EST, vram_window_est, vram_window_est_at, VRAM_BASE_RESERVE, VRAM_WINDOWS_MIN, UPLOAD_STALL_S, FRAME_HANG_S, GPU_IDLE_KEEP_WINDOWS, GPU_IDLE_KEEP_HEADROOM, gpu_idle_keep, idle_evictions, vram_window_cap, window_admitted, yields_slot, heartbeat_waiting, FRAME_HOLD_S, WatchdogHold, TERRAIN_RING_MIN, TERRAIN_RING_MAX, terrain_ring_windows, TerrainDrawOrder, terrain_draw_order, eye_of,
 };
 
 pub struct SceneArgs {
@@ -1185,12 +1185,23 @@ pub const NPH: usize = 16;
 fn schedule_lazy_cache_release() {
     use std::sync::atomic::{AtomicU64, Ordering};
     static GEN: AtomicU64 = AtomicU64::new(0);
-    let ticket = GEN.fetch_add(1, Ordering::AcqRel) + 1;
-    let _ = std::thread::Builder::new().name("lazy-cache-trim".into()).spawn(move || {
-        std::thread::sleep(std::time::Duration::from_secs(5));
-        if GEN.load(Ordering::Acquire) != ticket || d2r_assets::stop::requested() {
-            return;
+    static WAITS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    GEN.fetch_add(1, Ordering::AcqRel);
+    if WAITS.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("lazy-cache-trim".into()).spawn(move || {
+        loop {
+            let ticket = GEN.load(Ordering::Acquire);
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            if d2r_assets::stop::requested() {
+                return;
+            }
+            if GEN.load(Ordering::Acquire) == ticket {
+                break;
+            }
         }
+        WAITS.store(false, Ordering::Release);
         let pairs = crate::map_particles::pair_cache::release_memory();
         let actor = crate::actor_prepare_cache::release_memory();
         let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
@@ -1208,6 +1219,9 @@ fn schedule_lazy_cache_release() {
             crate::workers::trim_abandoned_and_purge();
         }
     });
+    if spawned.is_err() {
+        WAITS.store(false, Ordering::Release);
+    }
 }
 
 pub fn particles_select(p_streamer: &mut mp::ParticleStreamer, mut st: mp::ParticleFrameStats, env: &envm::MapEnvironment, root: &Path, f: &AuthoredFrame, now: f64, unit_at: Option<[f32; 3]>) -> (Vec<mp::ParticleDraw>, mp::ParticleFrameStats) {
@@ -1260,15 +1274,8 @@ pub fn particles_cpu(
         }
         None => particles_select(p_streamer, sync_stats.clone(), env, root, f, now, unit_at),
     };
-    if mp::cast::has_lazy_gpu() && p_gpu.late_idle() {
-        let newly = mp::cast::take_lazy_gpu();
-        if !newly.is_empty() {
-            if let Err(e) = p_gpu.add_immediate(device, queue, root, newly, &f.projection) {
-                eprintln!("map_particles: lazy GPU registration skipped ({e})");
-            } else {
-                schedule_lazy_cache_release();
-            }
-        }
+    if p_gpu.start_first_use(device, queue, root, &f.projection) {
+        schedule_lazy_cache_release();
     }
     let trace_start = Instant::now();
     if p_gpu.lit() {
@@ -1451,14 +1458,15 @@ pub struct Scene {
     pub cast_clock: f64, // diablo avatars (bounded block): play seconds for D2R_CAST
     /// Skull head cores (original undeadmissile models, recorded 168 core streams, reused world list).
     pub skull_cores: Option<(crate::map_actor::ModelInstances, mp::skull::CoreFrames, Vec<(usize, [f32; 16])>)>,
-    /// Model missiles (arrow.json): shared models (loaded on the first flight), tried flag, reused world list.
-    pub model_missiles: (Option<crate::map_actor::ModelInstances>, bool, Vec<(usize, [f32; 16])>),
+    /// Model missiles: shared models (loaded again when registered rows bring new ones), reused world list.
+    pub model_missiles: mp::model_ahead::MissileModels,
     pub hammer_body112: Option<Result<crate::map_actor::ModelInstances, String>>,
     /// The Standard model bodies of the Druid elemental programs, one model set
-    /// per installed model (loaded on its first cast).
+    /// per installed model (loaded ahead by `models_ahead`, else on its first cast).
     pub standard_bodies: Vec<(&'static str, Result<crate::map_actor::ModelInstances, String>)>,
     vine_death_ahead: mp::standard_body::VineDeathAhead,
     rock_ahead: mp::standard_body::RockAhead,
+    models_ahead: mp::model_ahead::SetsAhead,
     /// Dedicated PopcornStencil mask pass and terrain cutout state (lazily initialized).
     stencil_mesh: mp::stencil_mesh::StencilMeshGpu,
     /// Static object models of the plan's DS1 objects (torches, stash, waypoint, flagpoles).
@@ -1658,9 +1666,15 @@ pub struct Scene {
     pub vram_at: u64,
     pub vram_holds: u64,
     pub vram_evictions: u64,
-    /// arrow VRAM guard: bound + pending window cap from the local budget, holds at the
-    /// cap, and the last time a window bound or nothing was pending (upload stall check).
+    /// Upload owners allowed for windows not in view: `vram_base`, lowered by the descriptor heap (descheap).
     pub vram_cap: usize,
+    /// The cap from the current local budget at `window_est` bytes per window.
+    pub vram_base: usize,
+    /// Upload owners allowed for windows in view: the upload ledger, lowered by the descriptor heap only.
+    pub view_cap: usize,
+    pub window_est: u64,
+    /// The idle keep before the cap lowers it.
+    pub idle_wish: usize,
     pub vram_cap_holds: u64,
     /// arrow B5 (c): peak DXGI local usage seen (bytes) and peak count of GPU-anchored bound
     /// windows (the anchor's VRAM cost is the A/B of D2R_GPU_ANCHOR).
@@ -1761,6 +1775,7 @@ impl Scene {
 
     fn build(dev: Device, mut args: SceneArgs, fact_frames: (AuthoredFrame, AuthoredFrame), window_keys: &[String], workers: &mut SceneWorkers, render_workers: &b9::WorkerFailures, preload: Option<&mut super::frontend::fx::StagePreload>, app: Option<&super::app_device::Borrowed>) -> Result<Self, Any> {
         let frontend_scene = preload.is_some(); // Front-end stages run their own spot pass
+        crate::vram_tracking::keep(&dev.device, &dev.info);
         // arrow VRAM guard (AUTHORED host limits): GPU window cap from the local budget.
         let vram_budget = crate::vram_tracking::query(dev.info.vendor, dev.info.device).map(|v| v.budget);
         // L11perf (PF3): the estimate follows the planned terrain ring edge (5904 at 4K); the peek does not freeze it.
@@ -1771,13 +1786,12 @@ impl Scene {
         let estimated_cap = vram_budget
             .map_or(args.gpu_windows.max(VRAM_WINDOWS_MIN), |b| vram_window_cap(b, window_est))
             .min(gpu::MAX_UPLOAD_WINDOWS);
-        // An app device retains one physical ledger. Its current scene can admit fewer windows.
-        let ledger_windows = if app.is_some() { estimated_cap } else { args.gpu_windows.min(estimated_cap) };
+        // The ledger only counts, so it always covers MAX_UPLOAD_WINDOWS: an app device keeps it for the whole session.
         let requested_limits = gpu::Limits {
             destination_bytes: args.upload_dest_mib << 20,
             staging_bytes: 256 << 20,
-            resources: window_resource_limit(ledger_windows),
-            windows: estimated_cap,
+            resources: window_resource_limit(gpu::MAX_UPLOAD_WINDOWS),
+            windows: gpu::MAX_UPLOAD_WINDOWS,
             chunk_bytes: 4 << 20,
             batch_copies: upload_batch_copies(),
             copy_estimate_ns: 150_000,
@@ -1788,8 +1802,9 @@ impl Scene {
         };
         let vram_cap = estimated_cap.min(limits.windows);
         println!(
-            "906 VRAM guard (AUTHORED host limits): local budget {} -> at most {vram_cap} GPU upload owners including retirements (requested {}, so {} rule; estimate {:.2} GiB each{}, {:.0} GiB reserve; DXGI usage guard holds non-visible uploads); upload stall exit after {UPLOAD_STALL_S} s, frame watchdog {FRAME_HANG_S} s",
+            "906 VRAM guard (AUTHORED host limits): local budget {} -> at most {vram_cap} GPU upload owners including retirements, up to {} for windows in view (requested {}, so {} rule; estimate {:.2} GiB each{}, {:.0} GiB reserve; DXGI usage guard holds non-visible uploads); upload stall exit after {UPLOAD_STALL_S} s, frame watchdog {FRAME_HANG_S} s",
             vram_budget.map_or("unavailable".to_string(), |b| format!("{:.2} GiB", b as f64 / (1u64 << 30) as f64)),
+            limits.windows,
             args.gpu_windows,
             args.gpu_windows.min(vram_cap),
             window_est as f64 / (1u64 << 30) as f64,
@@ -1802,8 +1817,9 @@ impl Scene {
             },
             VRAM_BASE_RESERVE as f64 / (1u64 << 30) as f64
         );
-        args.gpu_windows = args.gpu_windows.min(vram_cap);
-        let idle_keep = gpu_idle_keep(std::env::var("D2R_GPU_IDLE_KEEP").ok().as_deref(), vram_cap);
+        args.gpu_windows = args.gpu_windows.min(limits.windows);
+        let idle_wish = gpu_idle_keep(std::env::var("D2R_GPU_IDLE_KEEP").ok().as_deref(), limits.windows);
+        let idle_keep = idle_wish.min(vram_cap.saturating_sub(GPU_IDLE_KEEP_HEADROOM));
         println!("906 GPU idle keep (AUTHORED host limit GPU_IDLE_KEEP_WINDOWS {GPU_IDLE_KEEP_WINDOWS}, env D2R_GPU_IDLE_KEEP): idle windows stay bound up to {idle_keep} bound+pending (cap {vram_cap} minus {GPU_IDLE_KEEP_HEADROOM}); evict after {} idle frames above it", args.evict_after);
         crate::world_limits::start_frame_watchdog_checked(super::scene_hooks::frame_hang)?; // world step 5d-2 HOOK (viewer: settle the stdout relay, exit 3)
         let health = match app { Some(a) => a.health(&dev)?, None => Health::install(&dev) };
@@ -2200,7 +2216,7 @@ impl Scene {
             Some(lease) => lease.uploads(&dev, limits, scope)?,
             None => unsafe { gpu::UploadQueue::new_scoped(device.clone(), queue.clone(), 1, health.clone(), limits, scope)? },
         };
-        let uploads = Uploads::new(queue_owner.for_attached_host()?, vram_cap)?;
+        let uploads = Uploads::new(queue_owner.for_attached_host()?, limits.windows)?;
         // loadperf build 57: fill the staging ring during Scene::new off the frame thread so
         // Frame 1 never stalls waiting on `prewarm_staging` (D2R_PREWARM_ASYNC=0: Frame 1 sync).
         if prewarm_async_on() {
@@ -2594,6 +2610,24 @@ impl Scene {
             bg.early(device, queue, &args.root, &mut p_streamer, &mut p_gpu, &fact_frames.0.projection);
             bg
         });
+        let mut decals = super::decals::Decals::new(&args.root, pipeline.clone()).map(|mut d| {
+            if let Some(m) = &model_decals { d.share_model(m); }
+            d
+        });
+        if generated.is_some() {
+            let decal_pipeline = decals.as_mut().and_then(|d| d.pipeline_ahead(device, &shadow_targets));
+            let (device, standard) = (device.clone(), standard_pipeline.clone());
+            workers.spawner().spawn("first-use pipelines".into(), move |_| {
+                #[cfg(feature = "iridia-adapter")]
+                if let Err(e) = crate::map_standard::warm_threshold_pipelines(&device, &standard) {
+                    println!("906 threshold pipelines not made ahead ({e})");
+                }
+                if let Some(make) = decal_pipeline {
+                    make();
+                }
+                Ok(())
+            })?;
+        }
         let device_limits = device.limits(); // diablo startup: player program prewarm (B12)
         // Clear any transient previous-act warp lights and indoor weather mask state on scene open.
         super::warp_light::clear_state();
@@ -2629,10 +2663,7 @@ impl Scene {
             shadow_slice0_cache: sh::Slice0CacheState::default(),
             shadow_slice1_cache: sh::Slice1CacheState::default(),
             shadow_static_casters_gen: 0,
-            decals: super::decals::Decals::new(&args.root, pipeline.clone()).map(|mut d| {
-                if let Some(m) = &model_decals { d.share_model(m); }
-                d
-            }),
+            decals,
             model_decals,
             model_decals_logged: false,
             model_decals_traced: Default::default(),
@@ -2733,11 +2764,12 @@ impl Scene {
             lava,
             glass,
             world_extra,
-            model_missiles: (None, false, Vec::new()),
+            model_missiles: Default::default(),
             hammer_body112: None,
             standard_bodies: Vec::new(),
             vine_death_ahead: Default::default(),
             rock_ahead: Default::default(),
+            models_ahead: Default::default(),
             stencil_mesh: Default::default(),
             skull_cores: if args.live_orbs && std::env::var("D2R_SKULL_CORE").map_or(true, |v| v != "off") {
                 let load = || -> Result<_, Any> {
@@ -2827,6 +2859,10 @@ impl Scene {
             vram_holds: 0,
             vram_evictions: 0,
             vram_cap,
+            vram_base: vram_cap,
+            view_cap: limits.windows,
+            window_est,
+            idle_wish,
             vram_cap_holds: 0,
             vram_peak: 0,
             anchor_bound_peak: 0,
@@ -2966,6 +3002,11 @@ impl Scene {
         self.evict(key, src);
         self.uploads.retire(key)
     }
+    /// The last video memory figures with the headroom of the ground windows' budget check (None: no budget known).
+    pub fn kind_memory(&self) -> Option<crate::map_cows::release::Memory> {
+        let headroom = self.args.vram_headroom_mib << 20;
+        self.vram.filter(|_| headroom > 0).map(|(usage, budget)| crate::map_cows::release::Memory { usage, budget, headroom })
+    }
     /// Residency counters for the run log (memory diagnosis).
     pub fn update_env_objects(&mut self) {
         // EnvEffect objects (RogueBonfire) follow the period of day, written live into ObjectState.
@@ -3028,6 +3069,70 @@ impl Scene {
 
     pub fn hybrid_gpu_cap(&self) -> usize {
         self.args.gpu_windows.min(self.vram_cap)
+    }
+
+    /// Releases the file caches of the window production once `settled` and unused for the idle time.
+    fn release_idle_sources(&mut self, frame: u64, settled: bool) {
+        if let Some(line) = d2r_map::generation::window_packets::source_cache_idle_tick(settled) {
+            println!("906 SRCCACHE frame {frame}: {line}");
+            self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
+            let epoch = d2r_map::generation::window_packets::source_cache_use_epoch();
+            let monitor = crate::host_jobs::WorkerOwner::capture().monitor();
+            let _ = crate::host_jobs::Builder::new().name("srccache-trim".into()).spawn(move || {
+                let stopped = match monitor.as_ref() {
+                    Some(m) => m.wait(std::time::Duration::from_millis(200)),
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        false
+                    }
+                };
+                if stopped
+                    || crate::host_jobs::closing()
+                    || d2r_map::generation::window_packets::source_cache_use_epoch() != epoch
+                {
+                    return;
+                }
+                let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
+                let producer = d2r_map::generation::window_producer::release_idle_caches();
+                let pairs = crate::map_particles::pair_cache::release_memory();
+                let actor = crate::actor_prepare_cache::release_memory();
+                let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
+                let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
+                let total = grass + producer + pairs + actor + direct + gamefiles;
+                if total >= (1 << 20) {
+                    println!(
+                        "906 SRCCACHE idle release: {:.1} MiB (producer {:.1}, grass {:.1}, pairs {:.1}, actor {:.1}, direct {:.1}, gamefiles {:.1})",
+                        total as f64 / (1u64 << 20) as f64,
+                        producer as f64 / (1u64 << 20) as f64,
+                        grass as f64 / (1u64 << 20) as f64,
+                        pairs as f64 / (1u64 << 20) as f64,
+                        actor as f64 / (1u64 << 20) as f64,
+                        direct as f64 / (1u64 << 20) as f64,
+                        gamefiles as f64 / (1u64 << 20) as f64,
+                    );
+                }
+                d2r_assets::mem_hooks::request_worker_collect();
+                let stopped_after = match monitor.as_ref() {
+                    Some(m) => m.wait(std::time::Duration::from_millis(60)),
+                    None => {
+                        std::thread::sleep(std::time::Duration::from_millis(60));
+                        false
+                    }
+                };
+                if !stopped_after && !crate::host_jobs::closing() {
+                    crate::workers::trim_abandoned_and_purge();
+                }
+            });
+        }
+    }
+
+    /// The memory upkeep of [`Self::frame`] while the 2D view draws in its place: nothing waits for the HD windows
+    /// then, so the idle rules count from the last use alone.
+    pub fn idle_upkeep_for_legacy_2d(&mut self) {
+        if self.uploads.pending_count() == 0 {
+            self.uploads.queue().idle_tick(true);
+        }
+        self.release_idle_sources(0, true);
     }
 
     pub fn hybrid_gpu_load(&self) -> usize {
@@ -3664,7 +3769,9 @@ impl Scene {
         let _ = nr_mode;
         let mut r = FrameStats::default();
         self.frame_now = frame;
-        crate::descheap::apply(&mut self.vram_cap, &mut self.idle_keep, self.bound.len(), GPU_IDLE_KEEP_HEADROOM);
+        (self.vram_cap, self.view_cap) = crate::descheap::apply(self.vram_base, self.limits.windows, self.bound.len());
+        self.idle_keep = self.idle_wish.min(self.vram_cap.saturating_sub(GPU_IDLE_KEEP_HEADROOM));
+        let active_cap = self.hybrid_gpu_cap();
         let mut lap = Instant::now();
         let mut lap_c = b9::thread_cycles();
         macro_rules! mark {
@@ -3818,7 +3925,7 @@ impl Scene {
         // 80-64 lost 37 frames of upload and was begun again 117 frames later). A pending upload whose
         // window was wanted within UPLOAD_KEEP_FRAMES keeps its progress while the window count has
         // room. D2R_UPLOAD_KEEP=0: off.
-        if upload_keep_on() && self.bound.len() + self.uploads.pending_count() < self.args.gpu_windows {
+        if upload_keep_on() && self.bound.len() + self.uploads.pending_count() < active_cap {
             for (k, &at) in &self.gpu_last_wanted {
                 if at + UPLOAD_KEEP_FRAMES >= frame && !class_of.contains_key(k) && self.uploads.is_owned(k) && !self.uploads.is_resident(k) && !self.bound.contains_key(k) {
                     if let Some(p) = src.prepared.get(k) {
@@ -3840,6 +3947,9 @@ impl Scene {
                 self.vram_bar = crate::vram_tracking::query_bar_for(key);
                 self.vram = self.vram_bar.filter(|b| b.os_budget).map(|b| (b.usage, b.budget));
                 self.vram_at = frame;
+                if let Some((_, budget)) = self.vram {
+                    self.vram_base = vram_window_cap(budget, self.window_est).min(self.limits.windows);
+                }
                 self.vram_peak = self.vram_peak.max(self.vram.map_or(0, |v| v.0));
                 self.anchor_bound_peak = self.anchor_bound_peak.max(self.bound.keys().filter(|k| src.gpu_anchored(k)).count());
                 if self.vram.is_some_and(|(u, b)| u + (self.args.vram_headroom_mib << 20) > b) {
@@ -3864,7 +3974,6 @@ impl Scene {
         if self.uploads.owned_count() >= self.vram_cap {
             self.uploads.reap_retired()?;
         }
-        let active_cap = self.args.gpu_windows.min(self.vram_cap);
         // loadperf build 14 (see `prime_wait_ms`): on the first priming frame the admission below is repeated
         // while visible start windows are still in preparation. Every window begins its upload when its preparation
         // ends; the upload threads work on the admitted windows meanwhile.
@@ -3895,7 +4004,9 @@ impl Scene {
             if self.upload_first.as_ref().is_some_and(|f| *f != k && !self.bound.contains_key(f) && !self.uploads.is_resident(f)) {
                 continue; // The shown stage's window uploads alone first
             }
+            let tier = crate::map_viewer::demand_tier(c.1, c.2);
             while self.uploads.resident_count() + self.uploads.pending_count() >= active_cap {
+                let held = self.uploads.resident_count() + self.uploads.pending_count();
                 // Victim: never velocity lookahead; prefer unwanted, then ring, then the
                 // all-yaw disc, least recently wanted first; only for a request of strictly
                 // higher priority. orbfly B5 (AUTHORED host policy): a Visible request
@@ -3907,7 +4018,7 @@ impl Scene {
                 // re-production (1-1.7 s). Merge: carried as a high offset on the last-wanted frame.
                 const GPU_ONLY_LATER: u64 = 1 << 48;
                 // arrow B5 (c): anchored windows are never GPU-evicted.
-                let bound_now = self.bound.keys().filter(|b| !src.gpu_anchored(b)).map(|b| (b.as_str(), class_of.get(b).copied(), self.gpu_last_wanted.get(b).copied().unwrap_or(0) + if src.gpu_only(b) { GPU_ONLY_LATER } else { 0 }));
+                let bound_now = self.bound.keys().filter(|b| !src.gpu_anchored(b) && yields_slot(class_of.get(*b).copied(), held, self.view_cap)).map(|b| (b.as_str(), class_of.get(b).copied(), self.gpu_last_wanted.get(b).copied().unwrap_or(0) + if src.gpu_only(b) { GPU_ONLY_LATER } else { 0 }));
                 let victim = crate::map_viewer::room_victim(bound_now, (c.1, c.2)).map(str::to_string);
                 let Some(vk) = victim else { break };
                 self.evict_for_upload(&vk, src)?;
@@ -3915,11 +4026,11 @@ impl Scene {
             }
             // arrow B: an off-screen footprint corner (Visible by the box, failing the draw test) is
             // held like a non-visible window by the DXGI guard and the window count.
-            if (over(self.uploads.pending_count()) || self.uploads.resident_count() + self.uploads.pending_count() >= active_cap) && crate::map_viewer::demand_tier(c.1, c.2) != 0 {
+            if (over(self.uploads.pending_count()) || self.uploads.resident_count() + self.uploads.pending_count() >= active_cap) && tier != 0 {
                 break;
             }
-            // arrow VRAM guard: the budget cap holds Visible windows too (a missing frame, never an over-commit).
-            if self.uploads.owned_count() >= self.vram_cap {
+            // A window in view passes the budget cap: the driver may page, but a world without its ground never opens.
+            if !window_admitted(tier, self.uploads.owned_count(), self.vram_cap, self.view_cap) {
                 self.vram_cap_holds += 1;
                 break;
             }
@@ -3991,57 +4102,7 @@ impl Scene {
         // models) released once every desired window is bound (the near_set_bound rule, every frame)
         // and no production used them for D2R_SRCCACHE_IDLE_S (5 s); D2R_SRCCACHE_RELEASE=0 keeps them.
         let settled = !src.first_frame && !src.desired.is_empty() && src.desired.keys().all(|k| self.bound.contains_key(k) && src.gpu_only(k));
-        if let Some(line) = d2r_map::generation::window_packets::source_cache_idle_tick(settled) {
-            println!("906 SRCCACHE frame {frame}: {line}");
-            self.events.push(json!({"frame":frame,"event":"srccache_release","line":line}));
-            let epoch = d2r_map::generation::window_packets::source_cache_use_epoch();
-            let monitor = crate::host_jobs::WorkerOwner::capture().monitor();
-            let _ = crate::host_jobs::Builder::new().name("srccache-trim".into()).spawn(move || {
-                let stopped = match monitor.as_ref() {
-                    Some(m) => m.wait(std::time::Duration::from_millis(200)),
-                    None => {
-                        std::thread::sleep(std::time::Duration::from_millis(200));
-                        false
-                    }
-                };
-                if stopped
-                    || crate::host_jobs::closing()
-                    || d2r_map::generation::window_packets::source_cache_use_epoch() != epoch
-                {
-                    return;
-                }
-                let grass = d2r_map::generation::window_packets::grass::release_idle_caches();
-                let producer = d2r_map::generation::window_producer::release_idle_caches();
-                let pairs = crate::map_particles::pair_cache::release_memory();
-                let actor = crate::actor_prepare_cache::release_memory();
-                let direct = crate::prepared::packaging::direct::DirectSession::release_shared_idle();
-                let gamefiles = d2r_assets::gamefiles::trim_mem_cache(16 << 20);
-                let total = grass + producer + pairs + actor + direct + gamefiles;
-                if total >= (1 << 20) {
-                    println!(
-                        "906 SRCCACHE idle release: {:.1} MiB (producer {:.1}, grass {:.1}, pairs {:.1}, actor {:.1}, direct {:.1}, gamefiles {:.1})",
-                        total as f64 / (1u64 << 20) as f64,
-                        producer as f64 / (1u64 << 20) as f64,
-                        grass as f64 / (1u64 << 20) as f64,
-                        pairs as f64 / (1u64 << 20) as f64,
-                        actor as f64 / (1u64 << 20) as f64,
-                        direct as f64 / (1u64 << 20) as f64,
-                        gamefiles as f64 / (1u64 << 20) as f64,
-                    );
-                }
-                d2r_assets::mem_hooks::request_worker_collect();
-                let stopped_after = match monitor.as_ref() {
-                    Some(m) => m.wait(std::time::Duration::from_millis(60)),
-                    None => {
-                        std::thread::sleep(std::time::Duration::from_millis(60));
-                        false
-                    }
-                };
-                if !stopped_after && !crate::host_jobs::closing() {
-                    crate::workers::trim_abandoned_and_purge();
-                }
-            });
-        }
+        self.release_idle_sources(frame, settled);
         { let _h = d2r_assets::hitch::span("upload pump_first"); self.uploads.pump_first(&mut budget, &first)?; } // Span
         if loading {
             // More pump rounds per priming frame (PRIMING_POLL_ROUNDS, AUTHORED).
@@ -4147,13 +4208,14 @@ impl Scene {
                     continue;
                 }
                 if !self.uploads.is_owned(&k) {
+                    let tier = class_of.get(&k).map_or(u8::MAX, |c| crate::map_viewer::demand_tier(c.0, c.1));
                     // Make room using the same active and last-use ownership limits as normal admission.
                     while self.uploads.resident_count() + self.uploads.pending_count() >= active_cap {
                         let victim = self.bound.keys().filter(|b| !wanted.contains(*b) && !src.gpu_anchored(b)).min_by_key(|b| self.gpu_last_wanted.get(*b).copied().unwrap_or(0)).cloned();
                         let Some(vk) = victim else { break };
                         self.evict_for_upload(&vk, src)?;
                     }
-                    while self.uploads.owned_count() >= self.vram_cap && self.uploads.retiring_count() > 0 {
+                    while !window_admitted(tier, self.uploads.owned_count(), self.vram_cap, self.view_cap) && self.uploads.retiring_count() > 0 {
                         if e0.elapsed() > Duration::from_secs(40) {
                             return Err(format!("synchronous escalation: no retirement slot for {k} within 40 s").into());
                         }
@@ -4161,7 +4223,7 @@ impl Scene {
                         self.uploads.reap_retired()?;
                         std::thread::sleep(Duration::from_millis(1));
                     }
-                    if self.uploads.owned_count() >= self.vram_cap {
+                    if !window_admitted(tier, self.uploads.owned_count(), self.vram_cap, self.view_cap) {
                         self.vram_cap_holds += 1;
                         continue;
                     }
@@ -4211,7 +4273,7 @@ impl Scene {
                 if prewarm_async_on() {
                     let q = self.uploads.queue().clone();
                     let c = c.clone();
-                    let copies = self.args.gpu_windows;
+                    let copies = active_cap;
                     self.workers.spawner().spawn("prewarm-buffers".into(), move |_| {
                         let _ = q.prewarm_buffers(&[&c], copies, None);
                         let _ = q.prewarm_staging();
@@ -4219,7 +4281,7 @@ impl Scene {
                     })?;
                     self.events.push(json!({"frame":frame,"event":"prewarm","async":true}));
                 } else {
-                    let buffers = self.uploads.queue().prewarm_buffers(&[c], self.args.gpu_windows, None)?;
+                    let buffers = self.uploads.queue().prewarm_buffers(&[c], active_cap, None)?;
                     let staging = self.uploads.queue().prewarm_staging()?;
                     self.events.push(json!({"frame":frame,"event":"prewarm","buffers":buffers,"staging_bytes":staging}));
                 }
@@ -5192,29 +5254,11 @@ impl Scene {
             }
         }
         {
-            // Model missiles (arrow.json) of path's flights, one shared model, one instance per flight.
-            use crate::map_particles::castapi::modelmissile as mm;
-            let (models, tried, worlds) = &mut self.model_missiles;
-            let inst = mm::worlds();
-            if models.is_none() && !*tried && !inst.is_empty() {
-                *tried = true;
-                let paths = mm::model_paths();
-                let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
-                let load = || -> Result<_, Any> {
-                    let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                    Ok(crate::map_actor::ModelInstances::load(&mut src, &refs)?)
-                };
-                match load() {
-                    Ok(m) => {
-                        println!("906 monfx model missiles: {} shared models {:?}", paths.len(), paths);
-                        *models = Some(m);
-                    }
-                    Err(e) => println!("906 monfx model missiles WITHHELD ({e})"),
-                }
-            }
+            // Model missiles: shared models loaded on a worker, one instance per flight.
+            let inst = crate::map_particles::castapi::modelmissile::worlds();
+            self.model_missiles.update(&self.args.root, &self.ahead_views, &inst);
+            let mp::model_ahead::MissileModels { models, worlds, .. } = &mut self.model_missiles;
             if let Some(m) = models.as_mut() {
-                worlds.clear();
-                worlds.extend(inst.iter().filter_map(|(p, w)| m.index(p).map(|i| (i, *w))));
                 let env = &self.env;
                 let bank = |b: &[u8]| env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
                 if let Err(e) = m.stage_terrain(&device, &queue, &self.standard_pipeline, &mut self.ring_m, &bank, &self.bound_models, &self.bound, worlds) {
@@ -5316,16 +5360,11 @@ impl Scene {
         // The hammer body keeps its own model set; the other Standard bodies stage below.
         let (hammer_bodies, standard_body_instances): (Vec<_>, Vec<_>) = hammer_bodies.into_iter()
             .partition(|(path, _)| *path == crate::classfx::blessed_hammer::BODY_LOD0);
+        self.models_ahead.poll(&self.args.root, &self.ahead_views);
         if let Some((path, _)) = hammer_bodies.first() && self.hammer_body112.is_none() {
-            let load = || -> Result<_, Any> {
-                let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                let mut models = crate::map_actor::ModelInstances::load(&mut src, &[*path])?;
-                models.apply_material_blocks(&mut src)?;
-                Ok(models)
-            };
-            self.hammer_body112 = Some(load().map_err(|e| {
+            let loaded = self.models_ahead.take(path).unwrap_or_else(|| mp::model_ahead::load(&self.args.root, path));
+            self.hammer_body112 = Some(loaded.map(|(models, ..)| models).inspect_err(|e| {
                 println!("906 Blessed Hammer Standard body WITHHELD ({e})");
-                e.to_string()
             }));
         }
         if let Some(Ok(models)) = self.hammer_body112.as_mut() {
@@ -5351,18 +5390,15 @@ impl Scene {
         let cached = self.standard_bodies.len();
         for (path, _, _) in &standard_body_instances {
             if !self.standard_bodies.iter().any(|(p, _)| p == path) {
-                let loaded = if let Some(ready) = self.vine_death_ahead.take(path).or_else(|| self.rock_ahead.take(path)) {
+                let ahead = self.models_ahead.take(path).or_else(|| self.vine_death_ahead.take(path).or_else(|| self.rock_ahead.take(path)).map(Ok));
+                let loaded = if let Some(ready) = ahead {
                     if trace {
-                        println!("906 standard-body CPU adopt {path} variants={} frame {frame}", ready.1);
+                        println!("906 standard-body CPU adopt {path} variants={} frame {frame}", ready.as_ref().map_or(0, |r| r.1));
                     }
-                    Ok(ready)
+                    ready
                 } else {
-                    let load = || -> Result<_, Any> {
-                        let mut src = d2r_assets::source::ExtractedFolder::new(self.args.root.join(".local/extracted"))?;
-                        Ok(mp::standard_body::load_set(&mut src, path)?)
-                    };
                     let start = trace.then(Instant::now);
-                    let loaded = load();
+                    let loaded = mp::model_ahead::load(&self.args.root, path);
                     if let Some(t) = start {
                         let elapsed = ms(t.elapsed());
                         let variants = loaded.as_ref().map_or(0, |(_, n, _)| *n);
@@ -5377,10 +5413,7 @@ impl Scene {
                         println!("906 standard-body {line}");
                     }
                     models
-                }).map_err(|e| {
-                    println!("906 standard-body {path} WITHHELD ({e})");
-                    e.to_string()
-                });
+                }).inspect_err(|e| println!("906 standard-body {path} WITHHELD ({e})"));
                 if models.is_ok() {
                     println!("906 standard-body {path}: model with its own material");
                 }
@@ -6299,7 +6332,7 @@ impl Scene {
                     if let Some((cores, _, _)) = &self.skull_cores {
                         cores.record(&mut pass); // Skull cores
                     }
-                    if let Some(m) = &self.model_missiles.0 {
+                    if let Some(m) = &self.model_missiles.models {
                         m.record(&mut pass); // Model missiles
                     }
                     if let Some(Ok(m)) = &self.hammer_body112 {
@@ -7308,6 +7341,7 @@ impl Scene {
         r.uploads_pending = self.uploads.pending_count();
         r.cpu_scene_ms = ms(start.elapsed());
         mark!(15);
+        d2r_assets::hitch::record("scene frame outside its phases", r.cpu_scene_ms - r.phases.iter().sum::<f64>());
         crate::frame_trace::end_frame(frame); // perf trace row (D2R_FRAME_TRACE=<csv>; timing only)
         let _ = (lap, lap_c);
         self.support_submitted = support.and_then(|s| s.submitted(self, src, frame, r.onscreen_missing));
@@ -8155,21 +8189,15 @@ impl Scene {
     }
 
     fn drain_checked(&mut self) -> Result<(), String> {
-        let mut polled = Ok(());
-        let t0 = Instant::now();
-        while !self.coverages.iter().all(|c| c.0.completed() && c.1.completed()) && t0.elapsed() < Duration::from_secs(10) {
-            if let Err(e) = self.dev.device.poll(wgpu::PollType::Poll) {
-                polled = Err(format!("coverage poll: {e:?}"));
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        use crate::host_jobs::upload_epoch::{RETIRE_LIMIT, poll_until};
         // The render device finishes its submitted work before the scene is dropped
         // (bounded wait; a device that does not finish is reported, never killed).
-        let idle = self.dev.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(Duration::from_secs(30)) })
-            .map(|_| ()).map_err(|e| format!("render device final coverage poll: {e:?}"));
-        let covered = self.coverages.iter().all(|c| c.0.completed() && c.1.completed());
-        super::scene_workers::outcomes([polled, idle, covered.then_some(()).ok_or_else(|| "coverage callbacks incomplete".into())])
+        super::client::finish_render_device(&self.dev.device)?;
+        poll_until("the frame completion callbacks", RETIRE_LIMIT, |step| {
+            if self.coverages.iter().all(|c| c.0.completed() && c.1.completed()) { return Ok(true); }
+            std::thread::sleep(step.min(Duration::from_millis(1)));
+            super::client::poll_render_device(&self.dev.device).map(|()| false)
+        })
     }
 }
 
@@ -8676,7 +8704,7 @@ impl Scene {
             ahead_views, health, args, env, light_sources, camp, sanctuary, emitter_anchor,
             env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail, warlock_outline: _, warlock_outline_withheld: _,
             others, player_actor, hide_avatar_dead, unit_at, cast_clock, skull_cores, model_missiles, hammer_body112, standard_bodies,
-            vine_death_ahead, rock_ahead, stencil_mesh,
+            vine_death_ahead, rock_ahead, models_ahead, stencil_mesh,
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,
             weapons, water_materials, water_deferred, water_job, lava, world_extra, pipeline, ring, standard_pipeline,
             ring_m, grass_dom, uploads, limits, display, atmosphere, smaa, assao,
@@ -8691,7 +8719,7 @@ impl Scene {
             missing_open, missing_stage_frames, missing_intervals, upload_walls, upload_seeded, prime_waited, upload_first, facts_tx, facts_rx,
             extra_tx, extra_rx, extra_received, fact_frames, coverages, coverage_submissions, pending_gpu, gpu_times, events,
             gpu_evictions, cached_reuploads, refusals, submit_before_present, upload_keeps, bind_refused, evicted_ever, prewarmed,
-            vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_cap_holds,
+            vram, vram_bar, vram_key, vram_at, vram_holds, vram_evictions, vram_cap, vram_base, view_cap, window_est, idle_wish, vram_cap_holds,
             vram_peak, anchor_bound_peak, idle_keep, prime_no_draw, hole_last, visible_missing_last, upload_probe_print, upload_progress_at, shadow_unfitted_frames,
             terrain_ring_overflow_logged, ring_m_full_since, shadow_unfitted_since, near_set_done: _, copy_probe_tex, receipt, workers, roof: _, glass: _, roof_ghost: _, world_spot: _,
             model_decals: _, model_decals_logged: _, model_decals_traced: _, model_decals_boxed: _, // receives_decals / lightmask
@@ -8709,7 +8737,7 @@ impl Scene {
             })*};
         }
         // Retire the scene token before either drop path starts tearing down workers.
-        timed!(vine_death_ahead rock_ahead);
+        timed!(vine_death_ahead rock_ahead models_ahead);
         let par_drop = std::env::var("D2R_CLOSE_PAR_DROP").map_or(true, |v| v.trim() != "0");
         if par_drop {
             // loadperf Report 73: stop/drop worker threads first, then release the 4 heaviest
@@ -8769,7 +8797,7 @@ impl Scene {
                 upload_seeded prime_waited upload_first facts_tx facts_rx extra_tx extra_rx
                 extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
                 refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar
-                vram_key vram_at vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak
+                vram_key vram_at vram_holds vram_evictions vram_cap vram_base view_cap window_est idle_wish vram_cap_holds vram_peak anchor_bound_peak
                 idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print upload_progress_at
                 shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since
                 receipt dev
@@ -8796,7 +8824,7 @@ impl Scene {
             gpu_last_wanted upload_started missing_open missing_stage_frames missing_intervals upload_walls upload_seeded prime_waited upload_first facts_tx facts_rx
             extra_tx extra_rx extra_received fact_frames coverages coverage_submissions pending_gpu gpu_times events gpu_evictions cached_reuploads
             refusals submit_before_present upload_keeps bind_refused evicted_ever prewarmed vram vram_bar vram_key vram_at
-            vram_holds vram_evictions vram_cap vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
+            vram_holds vram_evictions vram_cap vram_base view_cap window_est idle_wish vram_cap_holds vram_peak anchor_bound_peak idle_keep prime_no_draw hole_last visible_missing_last upload_probe_print
             upload_progress_at shadow_unfitted_frames terrain_ring_overflow_logged ring_m_full_since shadow_unfitted_since receipt workers
         );
         reset_session_render_state(super::client::keep_device_caches_live());

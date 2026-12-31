@@ -590,6 +590,8 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         },
         cast_shadow: true,
         selected: false,
+        color_map: None,
+        draw_under: false,
     });
     scene.actors.push(LegacyActor {
         world_x: -0.2,
@@ -603,6 +605,8 @@ fn legacy_renderer_depth_sort_shadows_roof_cutaway_lighting_and_blends() {
         },
         cast_shadow: true,
         selected: false,
+        color_map: None,
+        draw_under: false,
     });
     scene.missiles.push(LegacyMissile {
         world_x: 2.0,
@@ -798,4 +802,110 @@ fn classic_direction_mapping_compass_to_dcc() {
     assert_eq!(ne, 40);
     assert_eq!(classic_dir_to_dcc(ne, 8), 2);
     assert_eq!(classic_dir_to_dcc(ne, 16), 2);
+}
+
+#[test]
+fn actor_color_map_remaps_dc6_pixels() {
+    let mut remap = [0u8; 256];
+    for (i, v) in remap.iter_mut().enumerate() {
+        *v = i as u8;
+    }
+    remap[10] = 210;
+    remap[40] = 175;
+
+    let dc6 = Arc::new(Dc6::parse(&build_synthetic_dc6(false)).expect("parse synthetic DC6"));
+    let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+    let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+        resolution: LegacyResolution::Res640x480,
+        lighting_quality: LegacyLightingQuality::Low,
+        gamma: 100,
+        contrast: 100,
+        ..LegacyRenderConfig::default()
+    });
+    let mut scene = LegacyScene::default();
+    scene.ambient_light = 31;
+    let mut actor = LegacyActor::new(
+        0.0,
+        0.0,
+        LegacyActorSprite::Dc6 {
+            sprite: dc6,
+            direction: 0,
+            frame: 0,
+            palshift: None,
+            blend: LegacyBlendMode::Opaque,
+        },
+    );
+    actor.cast_shadow = false;
+    actor.color_map = Some(remap);
+    scene.actors.push(actor);
+
+    let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
+    // build_synthetic_dc6(false): 4x3, offset_x=-2, offset_y=5 -> draw_origin=(-2, 2).
+    // Screen center (320, 240): top row y=242 has [0, 10, 10, 0] at x=318..322, bottom row y=244 has [40, 40, 40, 40].
+    assert_eq!(frame.indexed[242 * 640 + 319], 210);
+    assert_eq!(frame.indexed[244 * 640 + 318], 175);
+}
+
+#[test]
+fn draw_under_actor_sorts_behind_same_depth_normal_actor() {
+    // Two sprites at identical subtile (0, 0): the normal actor is added first, the draw_under actor second.
+    // Because DrawUnderActor has tie-breaker 0 < Actor tie-breaker 3, the normal actor must paint on top.
+    let mut raw_a = build_synthetic_dc6(false);
+    let mut raw_b = build_synthetic_dc6(false);
+    // Replace pixel value 40 in bottom row of raw_a with 120, and raw_b with 200.
+    for b in &mut raw_a {
+        if *b == 40 {
+            *b = 120;
+        }
+    }
+    for b in &mut raw_b {
+        if *b == 40 {
+            *b = 200;
+        }
+    }
+    let dc6_normal = Arc::new(Dc6::parse(&raw_a).expect("parse normal dc6"));
+    let dc6_under = Arc::new(Dc6::parse(&raw_b).expect("parse draw_under dc6"));
+
+    let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+    let mut renderer = LegacyRenderer::new(LegacyRenderConfig {
+        resolution: LegacyResolution::Res640x480,
+        lighting_quality: LegacyLightingQuality::Low,
+        gamma: 100,
+        contrast: 100,
+        ..LegacyRenderConfig::default()
+    });
+    let mut scene = LegacyScene::default();
+    scene.ambient_light = 31;
+    let mut normal = LegacyActor::new(
+        0.0,
+        0.0,
+        LegacyActorSprite::Dc6 {
+            sprite: dc6_normal,
+            direction: 0,
+            frame: 0,
+            palshift: None,
+            blend: LegacyBlendMode::Opaque,
+        },
+    );
+    normal.cast_shadow = false;
+    scene.actors.push(normal);
+
+    let mut under = LegacyActor::new(
+        0.0,
+        0.0,
+        LegacyActorSprite::Dc6 {
+            sprite: dc6_under,
+            direction: 0,
+            frame: 0,
+            palshift: None,
+            blend: LegacyBlendMode::Opaque,
+        },
+    );
+    under.cast_shadow = false;
+    under.draw_under = true;
+    scene.actors.push(under);
+
+    let frame = renderer.render(&scene, &pl2, 0.0, 0.0);
+    // Bottom row at y=244, x=318: normal actor (120) must overwrite draw_under actor (200).
+    assert_eq!(frame.indexed[244 * 640 + 318], 120);
 }

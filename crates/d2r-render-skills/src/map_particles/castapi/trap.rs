@@ -225,6 +225,8 @@ pub struct MonsterModelLaunch {
     pub speed: f32,
     pub life_s: f32,
     pub delay_s: f32,
+    /// The shooter fights for the players: the missile ends at the monster it hits.
+    pub hits_monsters: bool,
 }
 
 static QUEUE: Mutex<Vec<TrapCast>> = Mutex::new(Vec::new());
@@ -684,9 +686,7 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
             return Some(MonsterMissileSpec::Particle(plan));
         }
         // Fallback: model-only missile (e.g. `arrow.json` -> cr_arrow*, skbowarrow*, raven1; `blowdart` -> blowgun).
-        let entity = hd_missile(&tables.missiles_json, &key.0)?;
-        let def = json_of(read, &format!("data/hd/missiles/{entity}.json")).ok()?;
-        if super::modelmissile::model_entity(&def).is_ok() {
+        if super::modelmissile::register_row(read, &key.0).is_ok() {
             let sub = if vel > 0 { classic_subtiles_per_frame(vel) } else { 0.75 };
             let speed_world_per_s = sub * 2.0 * CLASSIC_HZ;
             return Some(MonsterMissileSpec::Model { missile: key.0.clone(), speed_world_per_s, range_s: range_frames / CLASSIC_HZ });
@@ -699,8 +699,8 @@ fn resolve_monster_missile(read: Read, tables: &MonsterTables, missile_name: &st
 
 fn server_pose(id: u32) -> Option<([f32; 3], Option<f32>)> {
     crate::map_external_units::with_external_units(|s| {
-        s.iter()
-            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, (u.pos, u.facing))))
+        s.poses()
+            .filter_map(|(k, pose)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, pose)))
             .max_by_key(|(g, _)| *g)
             .map(|(_, p)| p)
     })
@@ -727,19 +727,28 @@ fn monster_straight_unit(plan: &MissilePlan, origin: [f32; 3], dir: [f32; 3], de
     }
 }
 
+/// The monster attack tables, parsed once per process.
+fn monster_tables(read: Read) -> Result<Arc<MonsterTables>, String> {
+    let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
+    g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new)).clone()
+}
+
+/// Parses the monster attack and death tables with the cast plans, not at first use on the frame thread.
+pub(crate) fn prepare_monster_tables(read: Read) {
+    if on() {
+        let _ = monster_tables(read);
+    }
+    super::andariel::prepare(read);
+    super::boss_deaths::prepare(read);
+    super::suicide::prepare(read);
+}
+
 fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: &std::path::Path, read: Read) {
     let items: Vec<MonsterProjectile> = std::mem::take(&mut *MONSTER_QUEUE.lock().unwrap_or_else(|e| e.into_inner()));
     if items.is_empty() || !on() {
         return;
     }
-    let tables = {
-        let mut g = MONSTER_TABLES.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = g.get_or_insert_with(|| MonsterTables::load(read).map(Arc::new));
-        match entry {
-            Ok(t) => t.clone(),
-            Err(_) => return,
-        }
-    };
+    let Ok(tables) = monster_tables(read) else { return };
     for c in items {
         let Some((origin, facing)) = server_pose(c.monster) else { continue };
         let aim = c
@@ -752,8 +761,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
         let len = dx.hypot(dz);
         let dir = if len > 1e-4 { [dx / len, 0.0, dz / len] } else { [0.0, 0.0, 1.0] };
         let mon_lower = c.monstats.to_ascii_lowercase();
+        let hits_monsters = crate::classfx::amazon::is_friendly_or_trap(&mon_lower);
         let mut units: Vec<EffectUnit> = Vec::new();
         let mut models: Vec<MonsterModelLaunch> = Vec::new();
+        let mut shot: Option<(String, u32)> = None;
         match c.kind {
             MonsterProjectileKind::RangedAttack { monmode } => {
                 let Some(mon) = tables.monstats.get(&mon_lower) else { continue };
@@ -796,7 +807,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                 let Some(spec) = resolve_monster_missile(read, &tables, mname, "") else { continue };
                 match spec {
                     MonsterMissileSpec::Model { missile, speed_world_per_s, range_s } => {
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, hits_monsters });
                     }
                     MonsterMissileSpec::Particle(mut plan) => {
                         if mon_lower.starts_with("catapult") && plan.speed_world_per_s <= 0.0 {
@@ -885,7 +896,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                         } else {
                             0.0
                         };
-                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s });
+                        models.push(MonsterModelLaunch { missile, origin, dir, speed: speed_world_per_s, life_s: range_s, delay_s, hits_monsters });
                     }
                     MonsterMissileSpec::Particle(plan) => match sk.srvdofunc {
                         // Nova rings (PrimeIceNova 190, MephFrostNova 346, DiabFire 195, Baal Nova 316, Frost Nova 44, Nova 48, Poison Nova 92)
@@ -1493,6 +1504,7 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
                                 0.0
                             };
                             units.push(monster_straight_unit(&plan, origin, dir, delay_s, format!("mon {} {}", c.monster, sk.name)));
+                            shot = hits_monsters.then(|| (plan.missile.clone(), skill));
                             // Mephisto Skull Missile (334) and Baal Monster Spawn (286): emit their landing impact burst
                             // (`mephistoexplosion` / `baal spawn monsters exp`) on arrival.
                             if matches!(skill, 286 | 334) && plan.speed_world_per_s > 0.0 {
@@ -1538,7 +1550,10 @@ fn monster_projectiles_frame(s: &mut super::super::ParticleStreamer, root_path: 
         let mut started = 0;
         let total = units.len();
         for unit in units {
-            if let Ok(fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+            if let Ok(mut fx) = super::super::cast::CastFx::equipment_fx(root_path, &s.catalogue, unit) {
+                if let Some((missile, skill)) = &shot {
+                    fx.end_at_monsters(missile, *skill);
+                }
                 s.casts.push(fx);
                 started += 1;
             }
@@ -1958,14 +1973,9 @@ fn resolve_trap_aim(
         })
 }
 
-/// The external unit position of a server id (latest generation).
+/// The position of a server id (latest generation).
 fn server_pos(id: u32) -> Option<[f32; 3]> {
-    crate::map_external_units::with_external_units(|s| {
-        s.iter()
-            .filter_map(|(k, u)| crate::world_frame::server_unit(k).filter(|(sid, _)| *sid == id).map(|(_, g)| (g, u.pos)))
-            .max_by_key(|(g, _)| *g)
-            .map(|(_, p)| p)
-    })
+    server_pose(id).map(|(pos, _)| pos)
 }
 
 fn line(skill: u32, text: impl FnOnce() -> String) {
@@ -2313,6 +2323,26 @@ mod tests {
         }
     }
 
+    /// A monster missile that is a plain model is registered for drawing when it is resolved.
+    #[test]
+    fn a_monster_model_missile_is_registered() {
+        let read = |p: &str| -> Result<Vec<u8>, String> {
+            let text = match p {
+                "data/global/excel/monstats.txt" => "Id\tBaseId\n",
+                "data/global/excel/skills.txt" => "skill\t*Id\n",
+                "data/global/excel/missiles.txt" => "Missile\t*ID\tVel\tRange\ntestjavelin\t0\t24\t40\n",
+                MISSILES_JSON => r#"{"testjavelin":"m"}"#,
+                "data/hd/missiles/m.json" => r#"{"entities":[{"components":[{"type":"ModelDefinitionComponent","filename":"m.model"}]}]}"#,
+                "m.model" => "",
+                _ => return Err(format!("{p} missing")),
+            };
+            Ok(text.as_bytes().to_vec())
+        };
+        let tables = MonsterTables::load(&read).unwrap();
+        assert!(matches!(resolve_monster_missile(&read, &tables, "testjavelin", ""), Some(MonsterMissileSpec::Model { .. })));
+        assert!(super::super::modelmissile::is_registered("testjavelin"), "the scene can draw the launched model");
+    }
+
     /// A monster missile flies at its missiles.txt velocity with the classic 75 % scale applied once, as a particle
     /// program and as a model; a model row without a velocity keeps the 0.75 subtile fallback.
     #[test]
@@ -2325,6 +2355,7 @@ mod tests {
                 MISSILES_JSON => r#"{"speedtestmodel":"m","speedtestparticle":"p","speedteststill":"m"}"#,
                 "data/hd/missiles/m.json" => r#"{"entities":[{"components":[{"type":"ModelDefinitionComponent","filename":"m.model"}]}]}"#,
                 "data/hd/missiles/p.json" => r#"{"dependencies":{"particles":[{"path":"p.particles"}]},"entities":[{"components":[{"type":"VfxDefinitionComponent","filename":"p.particles"}]}]}"#,
+                "m.model" => "",
                 _ => return Err(format!("{p} missing")),
             };
             Ok(text.as_bytes().to_vec())

@@ -2,7 +2,7 @@
 //! (artifacts/research/shaders/shader-metadata.json order) read from the installed shader resources with
 //! the original PRM selection (`d2r_assets::shader_container`): key = sum of value ordinals (value
 //! `features[name]`, default "0") times the SYM multipliers.
-use d2r_assets::shader_container::{OwnedShaderResource, ShaderResource};
+use d2r_assets::shader_container::{OwnedShaderResource, PackedShaderResource, ShaderResource, Symbol};
 use d2r_assets::{Error, Result};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,16 +27,49 @@ pub fn at(bytes: &[u8], family: &str, index: u32) -> Result<(Vec<u8>, Selected)>
     Ok((b, Selected { family: family.into(), index, sha256: sha }))
 }
 
+enum Resource {
+    /// The installed bytes, for the many lookups of a world load.
+    Raw(OwnedShaderResource),
+    /// Compressed, for the few lookups after it.
+    Packed(PackedShaderResource),
+}
+impl Resource {
+    fn symbols(&self) -> &[Symbol] {
+        match self {
+            Self::Raw(r) => &r.symbols,
+            Self::Packed(r) => &r.symbols,
+        }
+    }
+    fn key(&self, request: &[(&str, &str)]) -> Result<u32> {
+        match self {
+            Self::Raw(r) => r.key(request),
+            Self::Packed(r) => r.key(request),
+        }
+    }
+    fn with_shader_code<T>(&self, key: u32, read: impl FnOnce(d2r_assets::shader_container::pmDxShaderCode<'_>) -> Result<T>) -> Result<T> {
+        match self {
+            Self::Raw(r) => read(r.shader_code(key)?),
+            Self::Packed(r) => r.with_shader_code(key, read),
+        }
+    }
+    fn dxbc(&self, key: u32) -> Result<Vec<u8>> {
+        match self {
+            Self::Raw(r) => r.dxbc(key).map(<[u8]>::to_vec),
+            Self::Packed(r) => r.dxbc(key),
+        }
+    }
+}
+
 /// Shader resources by family (`data/hd/shaders/<family>.bin`), loaded and parsed once per session.
 pub struct Uber {
-    files: BTreeMap<String, OwnedShaderResource>,
+    files: BTreeMap<String, Resource>,
 }
 impl Uber {
     pub fn new(read: &dyn Fn(&str) -> Result<Arc<[u8]>>) -> Result<Self> {
         let mut files = BTreeMap::new();
         for f in MESH.iter().chain(&BILLBOARD) {
             let bytes = read(&format!("data/hd/shaders/{f}.bin"))?;
-            files.insert(f.to_string(), OwnedShaderResource::parse(bytes)?);
+            files.insert(f.to_string(), Resource::Raw(OwnedShaderResource::parse(bytes)?));
         }
         Ok(Self { files })
     }
@@ -61,11 +94,31 @@ impl Uber {
         let mut files = BTreeMap::new();
         for r in results {
             let (f, parsed) = r?;
-            files.insert(f.to_string(), parsed);
+            files.insert(f.to_string(), Resource::Raw(parsed));
         }
         Ok(Self { files })
     }
-    fn resource(&self, family: &str) -> Result<&OwnedShaderResource> {
+    /// Whether [`Self::packed`] would save memory.
+    pub fn is_raw(&self) -> bool {
+        self.files.values().any(|r| matches!(r, Resource::Raw(_)))
+    }
+    /// The same selections from compressed resources (about 6 MiB for the installed 115 MiB).
+    pub fn packed(&self) -> Result<Self> {
+        let mut files = BTreeMap::new();
+        for (f, r) in &self.files {
+            let packed = match r {
+                Resource::Raw(r) => PackedShaderResource::pack(r)?,
+                Resource::Packed(r) => r.clone(),
+            };
+            files.insert(f.clone(), Resource::Packed(packed));
+        }
+        Ok(Self { files })
+    }
+    /// Heap bytes of the packed resources.
+    pub fn packed_bytes(&self) -> usize {
+        self.files.values().map(|r| if let Resource::Packed(r) = r { r.bytes() } else { 0 }).sum()
+    }
+    fn resource(&self, family: &str) -> Result<&Resource> {
         self.files.get(family).ok_or_else(|| Error(format!("shader family {family}")))
     }
     /// `shader(features, billboard)`: (DXBC, selection) for the VS and PS family.
@@ -73,16 +126,17 @@ impl Uber {
         let fam = if billboard { BILLBOARD } else { MESH };
         let one = |family: &str| -> Result<(Vec<u8>, Selected)> {
             let r = self.resource(family)?;
-            let req: Vec<(&str, &str)> = r.symbols.iter().map(|s| (s.name.as_str(), stage_value(features, &s.name, family == fam[0]))).collect();
+            let req: Vec<(&str, &str)> = r.symbols().iter().map(|s| (s.name.as_str(), stage_value(features, &s.name, family == fam[0]))).collect();
             let key = r.key(&req)?;
             let b = if family == fam[1] && features.get("POPCORN_LIGHTING").is_some_and(|v| v == "2") {
-                let shader = r.shader_code(key)?;
-                if !shader.uses_srv(20) || !shader.uses_sampler(0) {
-                    return Err(Error(format!("{family} key {key} lacks the normal map binding")));
-                }
-                shader.code.to_vec()
+                r.with_shader_code(key, |shader| {
+                    if !shader.uses_srv(20) || !shader.uses_sampler(0) {
+                        return Err(Error(format!("{family} key {key} lacks the normal map binding")));
+                    }
+                    Ok(shader.code.to_vec())
+                })?
             } else {
-                r.dxbc(key)?.to_vec()
+                r.dxbc(key)?
             };
             let sha = d2r_assets::prepared::sha256_hex(&b);
             Ok((b, Selected { family: family.into(), index: key, sha256: sha }))
@@ -96,7 +150,7 @@ impl Uber {
         for s in selected {
             let r = self.resource(&s.family)?;
             let mut idx = s.index;
-            for sym in &r.symbols {
+            for sym in r.symbols() {
                 let n = sym.values.len().max(1) as u32;
                 let vertex_lighting = sym.name == "POPCORN_LIGHTING" && s.family == BILLBOARD[0];
                 if !vertex_lighting || !out.contains_key(&sym.name) {
@@ -137,11 +191,13 @@ mod tests {
     fn installed_normal_mapped_uber_round_trip() {
         let game = d2r_assets::gamefiles::init_from_env().unwrap().unwrap();
         let uber = Uber::new(&|path| Ok(Arc::from(game.read(path)?))).unwrap();
+        let packed = uber.packed().unwrap();
         for billboard in [true, false] {
             let mut f = Features::from([("POPCORN_LIGHTING".into(), "1".into()), ("SOFT_PARTICLES".into(), "1".into())]);
             let plain = uber.select(&f, billboard).unwrap();
             f.insert("POPCORN_LIGHTING".into(), "2".into());
             let normal = uber.select(&f, billboard).unwrap();
+            assert_eq!(packed.select(&f, billboard).unwrap(), normal);
             assert_eq!(plain[0].0, normal[0].0);
             assert_ne!(plain[1].1.sha256, normal[1].1.sha256);
             let decoded = uber.decode(&[normal[0].1.clone(), normal[1].1.clone()]).unwrap();
