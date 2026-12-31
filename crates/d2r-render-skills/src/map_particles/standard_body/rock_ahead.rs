@@ -6,7 +6,7 @@ use d2r_assets::source::ExtractedFolder;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 
-const MODEL: &str =
+pub(in crate::map_particles) const MODEL: &str =
     "data/hd/vfx/meshes/lit_mesh/armageddon_rock/fx_mesh_armageddon_rock_lod0.model";
 type Loaded = (crate::map_actor::ModelInstances, usize, Vec<String>);
 
