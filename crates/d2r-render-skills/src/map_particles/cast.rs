@@ -1473,6 +1473,8 @@ pub fn cast_workers(items: usize) -> usize {
 /// another). A worker starts job `i` only while `i` < the next job to write + the worker count, so at
 /// most about two packs per worker wait in memory.
 type Job = (crate::prepared::packaging::EffectSpec, crate::prepared::packaging::PackOptions);
+mod bundle_names;
+
 /// Each job packs inside a `JobScope` on its thread; `done` also gets that
 /// record (what the job read and named) and the outputs, after the job's pack is written.
 fn pack_jobs(packed: bool, s: &crate::prepared::packaging::Session<'_, '_>, jobs: &[Job], out: &mut d2r_assets::prepared::Outputs, mut done: impl FnMut(usize, d2r_assets::Result<usize>, &d2r_assets::prepared::JobReads, &mut d2r_assets::prepared::Outputs)) -> d2r_assets::Result<()> {
@@ -1628,7 +1630,9 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             .then(super::castapi::revealed_missiles::fire_params);
         #[cfg(not(feature = "map-viewer"))]
         let revealed = None;
-        let shape = shape + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
+        // Whole-catalogue hits would retain refused programs that shared a filename.
+        // Leave the per-effect environment unchanged for reuse of unaffected packs.
+        let shape = shape + " unique-bundle-names-v1" + &cast_plan_params(&self.0, crate::classfx::on(), revealed);
         let shape = format!("{shape}{}", super::castapi::state::barb_state::params());
         let shape = format!("{shape}{}", super::castapi::state::dust::params());
         let shape = format!("{shape} bare-generate-inf{} fb-ground{}", crate::classfx::assassin::fireblast_sa_params(), super::castapi::amazon::params()); // Bare Generate filters a +Inf offset (Frenzy row 163; an older entry holds its packaging refusal) + move Fire Blast screen-aligned explosion & ground bomb Standard body
@@ -1807,6 +1811,7 @@ impl d2r_assets::prepared::Preparer for CastSorc {
             rows.push(json!({"skill": p.skill, "caster": c.overlay, "key": spec.key, "source": spec.source}));
             jobs.push((spec, opt));
         }
+        bundle_names::assign(&mut jobs, &mut rows);
         // The bundles an unfinished conversion of this entry wrote are taken, the
         // rest checked against prior published entries (`Reuse`, D2R_CAST_REUSE=0 off), then packed;
         // the report rows stay in job order.
@@ -2180,13 +2185,14 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
                 }
                 for p in top.all() {
                     if !p.program.is_empty() && !refused(&p.program) && seen.insert(p.program.clone()) {
-                        let key = prepared_program_key(report, &p.program).map(str::to_string)
-                            .or_else(|| keys.get(&p.program).cloned()).unwrap_or_else(|| p.bundle_key());
+                        let Some(key) = bundle_names::resolve(report, &p.program, || {
+                            keys.get(&p.program).cloned().unwrap_or_else(|| p.bundle_key())
+                        }) else { continue };
                         jobs.push((p.program.clone(), entry.dir.join("bundles").join(format!("fx-{key}")), entry.dir.clone()));
                     }
                 }
                 if let Some(c) = top.caster.as_ref().filter(|c| !refused(&c.program) && seen.insert(c.program.clone())) {
-                    let key = report.iter().find(|r| r["source"] == c.program.as_str()).and_then(|r| r["key"].as_str()).map(str::to_string).unwrap_or_else(|| c.bundle_key());
+                    let Some(key) = bundle_names::resolve(report, &c.program, || c.bundle_key()) else { continue };
                     jobs.push((c.program.clone(), entry.dir.join("bundles").join(format!("fx-{key}")), entry.dir.clone()));
                 }
             }
@@ -2231,7 +2237,12 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
             let potion = top.skill == crate::classfx::throw::ID && top.subs.iter().any(|sp| std::ptr::eq(&sp.plan, p));
             let what = if potion { "potion program" } else { "wall-hit explosion" };
             let wall = potion || top.subs.iter().any(|sp| sp.role == SubRole::WallHit && std::ptr::eq(&sp.plan, p));
-            if let Some(why) = report.iter().find(|r| r["source"] == p.program.as_str()).and_then(|r| r["refused"].as_str()) {
+            let key = bundle_names::resolve(report, &p.program, || {
+                keys.get(&p.program).cloned().unwrap_or_else(|| p.bundle_key())
+            });
+            let Some(key) = key else {
+                let why = report.iter().find(|r| r["source"] == p.program.as_str())
+                    .and_then(|r| r["refused"].as_str()).unwrap_or("no matching prepared bundle");
                 if wall {
                     println!("906 cast {} {what} WITHHELD ({})", top.skill_name, format!("{}: {why}", p.missile));
                     dropped.push(p.missile.clone());
@@ -2239,9 +2250,7 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
                 }
                 *plan = Err(format!("{}: {why}", p.missile));
                 break;
-            }
-            let key = prepared_program_key(report, &p.program).map(str::to_string)
-                .or_else(|| keys.get(&p.program).cloned()).unwrap_or_else(|| p.bundle_key());
+            };
             let bundle = entry.dir.join("bundles").join(format!("fx-{key}"));
             let (e, bound) = match super::take_ahead(ahead, &p.program, &bundle, &entry.dir) {
                 Ok(e) => e,
@@ -2300,7 +2309,8 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
             if let Some(why) = report.iter().find(|r| r["source"] == c.program.as_str()).and_then(|r| r["refused"].as_str()) {
                 return Err(why.to_string());
             }
-            let key = report.iter().find(|r| r["source"] == c.program.as_str()).and_then(|r| r["key"].as_str()).map(str::to_string).unwrap_or_else(|| c.bundle_key());
+            let key = bundle_names::resolve(report, &c.program, || c.bundle_key())
+                .ok_or_else(|| format!("no prepared bundle for {}", c.program))?;
             let bundle = entry.dir.join("bundles").join(format!("fx-{key}"));
             let (e, bound) = super::take_ahead(ahead, &c.program, &bundle, &entry.dir).map_err(|e| format!("bundle load: {e}"))?;
             // sorccold HOOK; start: a bind made ahead holds only while the withhold left the effect as loaded.
