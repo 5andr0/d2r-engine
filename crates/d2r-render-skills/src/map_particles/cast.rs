@@ -6744,7 +6744,7 @@ mod tests {
     }
 
     #[test]
-    fn light_only_direct_cast_emits_light_input_without_mesh_records() {
+    fn empty_direct_cast_does_not_invent_a_light_without_a_renderer() {
         use d2r_particles::pvm::{EffectProgram, asset::{Model, Object}, bind::LayerProgram};
 
         let mut program = EffectProgram::from_layers_and_model(
@@ -6800,7 +6800,7 @@ mod tests {
         fx.step_at(&id, 10.0).unwrap();
         assert!(fx.frames.is_empty());
         assert!(fx.report.live_ticks > 0 && !fx.report.finished);
-        assert!(fx.light_input().is_some(), "light-only cast must expose light_input once ticked");
+        assert!(fx.light_input().is_none(), "requesting lights cannot add a missing light renderer");
         let parts = fx.draw(&cat).expect("zero-record catalogue entry draws cleanly");
         assert_eq!(parts.len(), 1);
         assert!(parts[0].1.is_empty());
@@ -6979,7 +6979,10 @@ mod tests {
         };
 
         let mut fx = make_fx(true);
+        assert!(fx.light_input().is_none(), "no light before the first simulation tick");
         fx.step_at(&id, 10.0).unwrap();
+        assert!(fx.frames.is_empty());
+        assert!(fx.light_input().is_some(), "a light renderer works without mesh records");
         fx.inst.pools[0].particles[0].life_ratio = 0.0;
         fx.inst.pools[0].ext[0] = Rv::scalar(1.0 / 0.5);
         step_to(&mut fx, 10.0, 0.25);
