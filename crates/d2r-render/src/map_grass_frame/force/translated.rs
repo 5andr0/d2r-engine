@@ -9,6 +9,9 @@ const MODEL_PROFILE: &str = "grass-force-model";
 
 #[path = "history.rs"]
 mod history;
+#[cfg(all(windows, feature = "iridia-adapter"))]
+#[path = "contributors.rs"]
+mod contributors;
 
 /// (texture, sampler, array layer present) in the translated program. These
 /// pairs have no function-parameter resources or comparison samples.
