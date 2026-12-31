@@ -2049,6 +2049,71 @@ mod tests {
         assert_eq!(rig.fade_now().unwrap().seconds, ITEM_DEFAULT_CROSSFADE);
     }
 
+    /// Compare a normal right-hand model against the installed class selector.
+    /// Use a fresh process for each tier. The process-wide quality cache is immutable.
+    #[test]
+    #[ignore = "requires installed data and explicit D2R_CHARACTER_DETAIL"]
+    fn installed_held_short_sword_follows_character_detail_with_shadow_keys() {
+        let mut src = source();
+        let held = Held::load(installed_root()).unwrap();
+        let row = item_row(&held.weapons, &held.armor, &held.items, "ssd").unwrap();
+        assert_eq!(row.component, 5);
+        assert_eq!(row.unit, "data/hd/items/weapon/sword/short_sword.json");
+        let unit = src.read(&row.unit).unwrap().bytes().to_vec();
+        let def: Value = serde_json::from_slice(&unit).unwrap();
+        let parts: Vec<_> = def["entities"].as_array().unwrap().iter()
+            .flat_map(|e| e["components"].as_array().into_iter().flatten())
+            .filter(|c| c["type"] == "ModelDefinitionComponent")
+            .collect();
+        assert_eq!(parts.len(), 1);
+        let logical = parts[0]["filename"].as_str().unwrap();
+        assert_eq!(logical, "data/hd/items/weapon/sword/short_sword/short_sword.model");
+        assert_eq!(parts[0]["visibleLayers"].as_u64(), Some(1));
+        assert_eq!(parts[0]["shadowMask"].as_u64(), Some(3));
+
+        let requested = match std::env::var("D2R_CHARACTER_DETAIL").unwrap().as_str() {
+            "low" => 3,
+            "medium" => 2,
+            "high" => 1,
+            "very-high" => 0,
+            other => panic!("use a lowercase menu word, got {other}"),
+        };
+        let settings = d2r_map::model_detail::settings();
+        assert_eq!(settings.character_lod(), requested);
+        assert_eq!(settings.environment_lod(), 0, "keep Environment Detail at Very High");
+        let wanted = d2r_assets::actor::diagnostic_lod_path(logical, u32::from(requested)).unwrap();
+        let selected = d2r_map::model_detail::selected(logical);
+        assert_eq!(selected.as_ref(), (requested != 0).then_some(&wanted), "ordinary model selector");
+        let expected = vec![wanted.clone()];
+        let item = held.load_item("ssd").unwrap();
+        let paths = crate::map_cows::item_models(&unit).unwrap();
+        let inputs = crate::held_casters::read_inputs(&mut src, &row.unit, &paths).unwrap();
+        assert_eq!(item.paths, paths);
+        assert_eq!(item.shadow_masks, inputs.masks);
+        assert_eq!(item.double_sided, inputs.double_sided);
+        assert!(!inputs.double_sided.is_empty());
+        for path in &paths {
+            assert_eq!(inputs.masks.get(path), Some(&3), "current item mask for {path}");
+        }
+        // Exercise the alternate geometry and real material lookup before comparing paths.
+        // Changing geometry alone would fall through the mask lookup in both caster paths.
+        let candidate = crate::held_casters::read_inputs(&mut src, &row.unit, &expected).unwrap();
+        let asset = src.read(&wanted).unwrap();
+        let model = d2r_assets::model::read_model(&mut d2r_assets::gr2::Reader::new(asset.bytes()).unwrap()).unwrap();
+        assert!(!model.meshes.is_empty());
+        assert!(!candidate.double_sided.is_empty());
+        for mesh in &model.meshes {
+            eprintln!("mesh={} vertices={} indices={} skin={}", mesh.name, mesh.vertices.len(), mesh.indices.len(), mesh.skinned);
+            for group in &mesh.groups {
+                assert!(candidate.double_sided.contains_key(&(wanted.clone(), mesh.name.clone(), group.first_index)));
+            }
+        }
+        eprintln!("wanted={wanted} held={paths:?} masks={:?} candidate_mask={:?}",
+            inputs.masks, candidate.masks.get(&wanted));
+        assert_eq!((paths, candidate.masks.get(&wanted).copied()), (expected, Some(3)),
+            "the held geometry and shadow mask must both follow the selected ordinary model");
+    }
+
     #[test]
     #[ignore = "loads installed item models and shadow materials (D2R_GAME_FILES)"]
     fn installed_item_models_load() {
