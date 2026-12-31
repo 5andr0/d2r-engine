@@ -651,6 +651,12 @@ pub fn piece_collision(
         let special = p.get("specialTilePicks").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]);
         let variant = p.get("variantTilePicks1150").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]);
         for pk in special.iter().chain(variant) {
+            if pk["via"] == super::special_tiles::FARM_FALLBACK {
+                let owner = p["levelId"].as_i64().unwrap_or_else(|| layout["levelId"].as_i64().unwrap_or(0));
+                if !super::special_tiles::farm_source(owner, def, &path) || pk["collisionOnly"] != true {
+                    continue;
+                }
+            }
             let tile = [px + int(&pk["tile"][0], "pick x")?, py + int(&pk["tile"][1], "pick y")?];
             let layer = pk["layer"].as_u64().unwrap_or(0) as usize;
             apply_tile_pick(&mut b, tile, pk, &path, |p| matches!(p, Provenance::Preset { layer: "floor", index, .. } if *index == layer))?;
@@ -687,6 +693,18 @@ fn apply_tile_pick(b: &mut Builder<'_, '_>, tile: [i64; 2], pk: &Value, source: 
         Some(r) if (i64::from(kind), i64::from(style), i64::from(sequence)) == (0, r.style, r.sequence) => {
             r.flags = Some(flags);
             r.status = Status::Invariant;
+            r.candidates = vec![(lib, idx as u32)];
+        }
+        Some(r) if pk["via"] == super::special_tiles::FARM_FALLBACK
+            && (kind, style, sequence) == (10, 0, 0)
+            && lib == "data/global/tiles/act1/barracks/warp.dt1"
+            && flags == [0; 25]
+            && super::special_tiles::farm_overlay(r.packed)
+            && r.status == Status::Invariant
+            && matches!(&r.provenance, Provenance::Preset { source: path, layer: "floor", index: 1, .. } if path == source)
+            && matches!(r.candidates.as_slice(), [(path, _)] if path == "data/global/tiles/expansion/siege/temptile.dt1")
+            && r.flags.is_some_and(|f| f.iter().all(|&v| v <= 1)) => {
+            r.flags = Some(flags);
             r.candidates = vec![(lib, idx as u32)];
         }
         Some(_) => b.out.gaps.push(json!({"reason": "special tile pick has another key than the floor record", "pick": pk, "source": source})),

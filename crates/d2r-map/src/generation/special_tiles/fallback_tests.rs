@@ -259,3 +259,149 @@ fn installed_summit_hidden_wall_compares_mask_and_ds1_sources() {
         assert_eq!(coverage(&alternate, [x, y]), (25, 10));
     }
 }
+
+#[test]
+fn farm_floor_fallback_requires_the_verified_missing_key_and_zero_head() {
+    let path = "data/global/tiles/expansion/siege/farm1.ds1";
+    assert!(farm_source(112, 939, path));
+    assert!(!farm_source(111, 939, path));
+    assert!(!farm_source(112, 938, path));
+    assert!(!farm_source(112, 939, "data/global/tiles/expansion/siege/farm2.ds1"));
+    let tile = |kind, style, sequence| Dt1Tile {
+        index: 0,
+        kind,
+        style,
+        sequence,
+        rarity: 1,
+        material_flags: 0,
+        flags: [0; 25],
+    };
+    let mut list = vec![
+        (
+            tiles_path("expansion/siege/building.dt1"),
+            Arc::new(vec![tile(0, 7, 0)]),
+        ),
+        (tiles_path(FIXED_FILES[2]), Arc::new(vec![tile(10, 0, 0)])),
+    ];
+    let (base, raw) = (0x1070_00c2, 0x8300_27c2);
+    assert!(farm_floor_fallback(&list, &Dt1Index::build(&list), base, raw).is_some());
+    for bad in [raw & 0x7fff_ffff, raw | 0x4, raw | 0x2_0000, raw ^ 3, 0x8300_23c2] {
+        assert!(farm_floor_fallback(&list, &Dt1Index::build(&list), base, bad).is_none());
+    }
+    assert!(farm_floor_fallback(&list, &Dt1Index::build(&list), base | 0x2_0000, raw).is_none());
+    Arc::make_mut(&mut list[1].1).push(Dt1Tile {
+        flags: [1; 25],
+        ..tile(10, 0, 0)
+    });
+    assert!(
+        farm_floor_fallback(&list, &Dt1Index::build(&list), base, raw).is_none(),
+        "last record is the first candidate"
+    );
+    Arc::make_mut(&mut list[1].1).pop();
+    Arc::make_mut(&mut list[0].1).push(tile(0, 48, 39));
+    assert!(farm_floor_fallback(&list, &Dt1Index::build(&list), base, raw).is_none(), "an exact key wins");
+}
+
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_farm_floor_fallback_matches_legacy_walk_and_retains_the_wall() {
+    use crate::generation::{
+        floors::{FloorReader, FloorTables, piece_floors},
+        seed_pairing::UserSeed,
+        seed_world::{PlanOptions, SeedGenerator},
+        world::ORIGIN_TILE,
+    };
+    let mut src = source();
+    let tables = PickTables::load(&mut src).unwrap();
+    let cols = CollisionTables::load(&mut src).unwrap();
+    let floors = FloorTables::load(&mut src).unwrap();
+    let rows = src.read("data/global/excel/lvlprest.txt").unwrap();
+    let presets = PresetFiles::from_lvlprest_txt(&String::from_utf8_lossy(rows.bytes())).unwrap();
+    let mut generator = SeedGenerator::open(d2r_assets::gamefiles::require().mirror()).unwrap();
+    let mut reader = PickReader::default();
+    assert!(enabled() && variant_picks_on() && collision::unwalkable_wall_on());
+    for (seed, file, draws) in [(3101, 2, 5388), (3104, 0, 5541), (3102, 1, 5705)] {
+        let plan = generator
+            .level_plan(UserSeed::CommandLine(seed), 0, 112, &PlanOptions::default())
+            .unwrap()
+            .plan;
+        let sites: Vec<_> = plan.pieces.iter().filter(|p| p.def == 939).collect();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].file, file);
+        let mut layout = serde_json::to_value(plan.to_layout(generator.tables()).unwrap()).unwrap();
+        let stats = annotate_layout(
+            &mut layout,
+            &tables,
+            &presets,
+            &mut reader,
+            &mut src,
+            BorderPolicy::default(),
+        )
+        .unwrap();
+        assert_eq!(stats.draws, draws, "seed {seed}");
+        assert!(stats.skipped.is_empty());
+        // Remove only the new collision picks. Every random choice, special
+        // preset and underlying floor must still be identical.
+        let mut control = layout.clone();
+        let mut hits = 0;
+        for t in control["tiles"].as_array_mut().unwrap() {
+            if let Some(picks) = t.get_mut("variantTilePicks1150").and_then(Value::as_array_mut) {
+                let n = picks.len();
+                picks.retain(|p| p["via"] != FARM_FALLBACK);
+                hits += n - picks.len();
+            }
+        }
+        assert_eq!(hits, if file == 1 { 0 } else { 4 });
+        let floor = piece_floors(&layout, 0, ORIGIN_TILE, &floors, &mut FloorReader::new(&mut src)).unwrap();
+        let mut gate = |l: &Value| {
+            let mut p = collision::piece_collision(l, 0, &floor, &cols, &mut CollisionReader::new(&mut src)).unwrap();
+            collision::open_agreed_cells(&mut p, 0, l).unwrap();
+            (p.gate.unwrap(), p.gaps)
+        };
+        let (old, gaps) = gate(&control);
+        let (new, actual_gaps) = gate(&layout);
+        assert_eq!(gaps, actual_gaps);
+        assert!(new.known == old.known);
+        if file == 1 {
+            assert!(old == new);
+            continue;
+        }
+        let mut stale = layout.clone();
+        for t in stale["tiles"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .filter(|t| t["def"] == 939)
+        {
+            t["levelId"] = json!(111);
+        }
+        assert!(gate(&stale).0 == old, "a different owner cannot consume the fallback");
+        let mut opened = 0;
+        for (&a, &b) in old.flags.iter().zip(&new.flags) {
+            if a != b {
+                assert_eq!((a, b), (1, 0));
+                opened += 1;
+            }
+        }
+        assert_eq!(opened, 33);
+        let [ox, oy] = sites[0].tile_origin().map(|n| n as usize * 5);
+        let free = |g: &PieceGate, x: usize, y: usize| {
+            let w = g.width as usize;
+            let i = (oy + y) * w + ox + x;
+            [i, i - 1, i + 1, i - w, i + w]
+                .into_iter()
+                .all(|j| g.known[j] != 0 && g.flags[j] & 9 == 0)
+        };
+        // The player occupies the center and its four cardinal neighbors.
+        for (x, y) in [(8, 7), (8, 24)]
+            .into_iter()
+            .chain((8..=23).flat_map(|y| [(7, y), (8, y)]))
+        {
+            assert!(!free(&old, x, y) && free(&new, x, y), "file {file}, player at {x},{y}");
+        }
+        for y in [8, 12, 23, 24] {
+            assert!(free(&old, 6, y) && free(&new, 6, y));
+            assert!(!free(&old, 9, y) && !free(&new, 9, y));
+        }
+    }
+}

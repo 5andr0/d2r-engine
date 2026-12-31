@@ -548,6 +548,46 @@ pub struct PickReport {
 /// The `rule` of a written pick.
 pub const PICK_RULE: &str = "PickTile on the room seed: the D2R preset tile build matches 1.14d (original behaviour); DT1 list = mask files then Blank, InvisWal, Warp in slot order (original behaviour); bit-2 border path by BorderPolicy (room activation order UNRESOLVED)";
 
+// The Barricade farm's second floor references TempTile in its DS1, but
+// the room mask omits it. The legacy room stamps the first (10,0,0) tile
+// on a miss, without a rarity draw. Only the walkable Building edge has
+// been verified. Do not apply this to walls, border links or other levels.
+pub(super) const FARM_FALLBACK: &str = "farm-floor-fallback";
+
+pub(super) fn farm_source(level: i64, def: i64, path: &str) -> bool {
+    level == 112
+        && def == 939
+        && matches!(
+            path,
+            "data/global/tiles/expansion/siege/farm1.ds1" | "data/global/tiles/expansion/siege/farm1a.ds1"
+        )
+}
+
+pub(super) fn farm_overlay(raw: u32) -> bool {
+    // Hidden style 48 floor. The corner, side and end of the edge.
+    matches!(raw, 0x8300_27c2 | 0x8300_26c2 | 0x8300_31c2)
+}
+
+fn farm_floor_fallback<'a>(list: &'a [(String, Arc<Vec<Dt1Tile>>)], index: &Dt1Index, base: u32, raw: u32) -> Option<Candidate<'a>> {
+    if !farm_overlay(raw) || base & !0xff00 != 0x1070_00c2 {
+        return None;
+    }
+    let head = |key| {
+        let &(fi, ti) = index.by_key.get(&key)?.0.first()?;
+        Some(Candidate { file: &list[fi].0, tile: &list[fi].1[ti] })
+    };
+    if head((0, 48, ((raw >> 8) & 255) as i32)).is_some() {
+        return None;
+    }
+    let floor = head((0, 7, ((base >> 8) & 255) as i32))?;
+    let fallback = head((10, 0, 0))?;
+    (floor.file == "data/global/tiles/expansion/siege/building.dt1"
+        && floor.tile.flags == [0; 25]
+        && fallback.file == "data/global/tiles/act1/barracks/warp.dt1"
+        && fallback.tile.flags == [0; 25])
+        .then_some(fallback)
+}
+
 struct TilePickOut {
     apply: bool,
     picks: Vec<Value>,
@@ -596,7 +636,7 @@ fn annotate_preset_tile(
             }
         }
     }
-    let (_, tile_level_type) = tables.resolve_preset_level(t, def, level_id, level_type);
+    let (tile_level, tile_level_type) = tables.resolve_preset_level(t, def, level_id, level_type);
     let list: Vec<(String, Arc<Vec<Dt1Tile>>)> = match tables.room_dt1_list(tile_level_type, def) {
         Ok(l) => l.into_iter().map(|p| reader.dt1(src, &p).map(|v| (p, v))).collect::<Result<_>>()?,
         Err(e) => {
@@ -607,6 +647,9 @@ fn annotate_preset_tile(
     let dt1_idx = pick_tile_index_on().then(|| reader.dt1_index(&list));
     let fast_stone = stone_fast_on() && dt1_idx.is_some();
     let has_special = hd["specialTiles"].as_object().is_some_and(|o| !o.is_empty());
+    let farm_index = (tile_level_type == 31 && farm_source(tile_level, def, &ds1_path)
+        && ps == [8, 8] && !has_special && variant_picks_on())
+        .then(|| dt1_idx.clone().unwrap_or_else(|| reader.dt1_index(&list)));
     let pick_fn = |o: i32, cell: u32, rng: &mut Rng, need_cands: bool| -> (Option<Candidate<'_>>, Vec<Candidate<'_>>) {
         match &dt1_idx {
             Some(idx) => pick_tile_indexed(&list, idx, o, cell, rng, need_cands),
@@ -630,6 +673,16 @@ fn annotate_preset_tile(
                     let Some(&raw) = values.get((z * gw + x) as usize) else { continue };
                     let border = i == 0 || i == w || j == 0 || j == h;
                     let inside = i < w && j < h;
+                    if let Some(idx) = farm_index.as_deref().filter(|_| f == 1 && inside && !border) {
+                        let base = floors[0].get((z * gw + x) as usize).copied().unwrap_or_default();
+                        if let Some(chosen) = farm_floor_fallback(&list, idx, base, raw) {
+                            out.collision_picks.push(json!({
+                                "tile": [x, z], "layer": f, "dt1": chosen.file, "index": chosen.tile.index,
+                                "room": [rx, ry], "drawsBefore": rng.draws, "via": FARM_FALLBACK,
+                                "candidates": 0, "collisionOnly": true,
+                            }));
+                        }
+                    }
                     let mut cell = if border { raw | 0x84 } else { raw };
                     let (m, s) = (cell >> 20 & 0x3F, cell >> 8 & 0xFF);
                     let hidden = m == 30 && s <= 1;
