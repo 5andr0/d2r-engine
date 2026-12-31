@@ -536,10 +536,11 @@ pub struct PackSwitches {
     pub omit_stencil: bool,
     pub omit_liquid_ribbon: bool,
     pub dmesh_color0: bool,
+    pub uber_mesh_fresnel: bool,
 }
 impl PackSwitches {
     /// The variables of the switches, in field order.
-    pub const ENVS: [&'static str; 13] = [
+    pub const ENVS: [&'static str; 14] = [
         d2r_particles::pvm::asset::SHAPE_V29_ENV,
         d2r_particles::pvm::UpdateContext::ENV,
         d2r_particles::pvm::typed_integer_events::ENV,
@@ -553,6 +554,7 @@ impl PackSwitches {
         OMIT_STENCIL_MESH_ENV,
         OMIT_LIQUID_RIBBON_ENV,
         crate::map_particles::default_mesh::VERTEX_ALPHA_ENV,
+        UBER_MESH_FRESNEL_ENV,
     ];
     /// The values the pack uses in this process.
     pub fn from_env() -> Self {
@@ -570,11 +572,12 @@ impl PackSwitches {
             omit_stencil: omit_stencil_mesh_on(),
             omit_liquid_ribbon: omit_liquid_ribbon_on(),
             dmesh_color0: crate::map_particles::default_mesh::vertex_alpha_on(),
+            uber_mesh_fresnel: uber_mesh_fresnel_on(),
         }
     }
     /// The values the readers decide when `var(name)` gives each variable (`None` = unset).
     pub fn from_vars(var: impl Fn(&str) -> Option<String>) -> Self {
-        let [shape, update, typed, atlas, flight, turb, soft, necro, liq, mips, stencil, liqrib, color0] = Self::ENVS.map(|name| var(name));
+        let [shape, update, typed, atlas, flight, turb, soft, necro, liq, mips, stencil, liqrib, color0, fresnel] = Self::ENVS.map(|name| var(name));
         Self {
             shape_v29: d2r_particles::pvm::asset::shape_v29_from(shape.as_deref()),
             update_context: d2r_particles::pvm::UpdateContext::from_var(update.as_deref()) != d2r_particles::pvm::UpdateContext::Off,
@@ -589,6 +592,7 @@ impl PackSwitches {
             omit_stencil: omit_stencil_mesh_from(stencil.as_deref()),
             omit_liquid_ribbon: omit_liquid_ribbon_from(liqrib.as_deref()),
             dmesh_color0: crate::map_particles::default_mesh::vertex_alpha_from(color0.as_deref()),
+            uber_mesh_fresnel: uber_mesh_fresnel_from(fresnel.as_deref()),
         }
     }
     /// The default configuration: every switch variable unset.
@@ -620,9 +624,10 @@ impl PackSwitches {
         let stencil = if self.omit_stencil { " omit-stencil" } else { "" };
         let liqrib = if self.omit_liquid_ribbon { " omit-liqrib" } else { "" };
         let color0 = if self.dmesh_color0 { " dmesh-color0" } else { "" };
-        // Whole-pack hits bypass the per-effect reuse signature. Both keys must
-        // describe how the shader and its distance sidecar were selected.
-        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} uber-normal-v1 {SOFT_DEPTH_REV}")
+        // Whole-pack hits bypass the per-effect reuse signature. Both keys
+        // must account for changes to material constants and shader inputs.
+        let fresnel = if self.uber_mesh_fresnel { UBER_MESH_FRESNEL_TAG } else { "" };
+        format!("{turb}{soft}{necro}{liq}{mips}{stencil}{liqrib}{color0} uber-normal-v1 {SOFT_DEPTH_REV}{fresnel}")
     }
     /// [`pack_params`] of these values.
     pub fn pack_params(&self) -> String {
@@ -646,6 +651,8 @@ impl std::fmt::Debug for SimulationHost {
 pub struct PackOptions {
     /// Use the original Uber material writer's 0/1 Fresnel Boolean words.
     pub uber_fresnel_bools: bool,
+    /// Keep a program's explicit raw-material comparison independent of the global switch.
+    pub raw_uber_mesh_fresnel: bool,
     /// druid softbb: an unlit SoftParticles plain billboard selects its billboard-source pair with
     /// SOFT_PARTICLES=1 (the original binder reads SoftnessDistance for every SoftParticles renderer), as the fastlit
     /// branch and the soft ribbons do. A soft pair the uber set cannot select keeps the hard pair (pack note).
@@ -746,6 +753,10 @@ pub struct PackOptions {
 /// Returns `None` if `host` or any `capacity_hosts` does not declare [`EffectSimulation::complete_label`]
 /// (such jobs are always packed fresh). Exhaustive destructuring ensures any new field must be hashed.
 pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
+    job_sig_with_fresnel(spec, opt, uber_mesh_fresnel_on())
+}
+
+fn job_sig_with_fresnel(spec: &EffectSpec, opt: &PackOptions, fresnel: bool) -> Option<String> {
     use sha2::{Digest, Sha256};
     let EffectSpec {
         key,
@@ -759,6 +770,7 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
     } = spec;
     let PackOptions {
         uber_fresnel_bools,
+        raw_uber_mesh_fresnel,
         soft_billboards,
         normal_mapped_atlas,
         context_mesh_override,
@@ -802,6 +814,10 @@ pub fn job_sig(spec: &EffectSpec, opt: &PackOptions) -> Option<String> {
         field("uber_normal_binding", if *normal_mapped_atlas { "atlas" } else { "1" });
     }
     field("soft_depth", SOFT_DEPTH_REV);
+    if fresnel && !*uber_fresnel_bools && !*raw_uber_mesh_fresnel {
+        // Explicit raw and normalized requests retain their original job signatures.
+        field("uber_mesh_fresnel", UBER_MESH_FRESNEL_TAG);
+    }
     field("key", key);
     field("source", &source.to_ascii_lowercase());
     field("frames", &frames.to_string());
@@ -1092,6 +1108,39 @@ fn soft_sidecar(distance: f32) -> Vec<u8> {
 fn source_bool(w: u32) -> u32 {
     (w & 0xff != 0) as u32
 }
+
+const UBER_MESH_FRESNEL_ENV: &str = "D2R_UBER_MESH_FRESNEL";
+const UBER_MESH_FRESNEL_TAG: &str = " uber-mesh-fresnel-v1";
+
+fn uber_mesh_fresnel_from(value: Option<&str>) -> bool {
+    value.is_none_or(|s| s.trim() != "0")
+}
+
+fn uber_mesh_fresnel_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| uber_mesh_fresnel_from(std::env::var(UBER_MESH_FRESNEL_ENV).ok().as_deref()))
+}
+
+impl PackOptions {
+    /// Preserve the program-specific material policy even when the general comparison is enabled.
+    pub(crate) fn set_uber_mesh_fresnel_override(&mut self, normalize: bool) {
+        self.uber_fresnel_bools |= normalize;
+        self.raw_uber_mesh_fresnel = !self.uber_fresnel_bools;
+    }
+
+    fn apply_uber_mesh_fresnel(&self, ps: &mut [u32; 28], feature_set: &str, general: bool) {
+        if self.uber_fresnel_bools && feature_set.ends_with("/Diablo_Uber_Mesh.pkma") {
+            for word in &mut ps[13..=15] {
+                *word = source_bool(*word);
+            }
+        } else if general && !self.raw_uber_mesh_fresnel && feature_set == "vfx/materials/Diablo_Uber_Mesh.pkma" && ps[15] == u32::MAX {
+            // The Uber mesh PS compares CB4[3].w (DoubleSided) to the integer 1
+            // before selecting |N.V|. The baked Boolean true is all bits set.
+            ps[15] = 1;
+        }
+    }
+}
+
 /// Only a loaded image carrying both alpha and green can supply the
 /// Uber normal. BC5 lacks the alpha used by this shader.
 fn resolve_uber_normal(
@@ -1595,13 +1644,7 @@ pub fn pack_with_context(s: &Session, spec: &EffectSpec, opt: &PackOptions, cont
             for (ix, n) in [(7, "AlphaMask.AlphaOnly"), (8, "BlendMask.Invert"), (9, "AlphaMask.Invert")] {
                 ps[ix] = source_bool(props.num(n));
             }
-            if opt.uber_fresnel_bools && feature_set.ends_with("/Diablo_Uber_Mesh.pkma") {
-                // The source material reader tests the payload's low byte. The writer
-                // emits its cached Boolean as 0/1, and PS1374 compares DoubleSided to 1.
-                for ix in 13..=15 {
-                    ps[ix] = source_bool(ps[ix]);
-                }
-            }
+            opt.apply_uber_mesh_fresnel(&mut ps, &feature_set, uber_mesh_fresnel_on());
             let physical = source_bool(props.num("Exposure")) & source_bool(props.num("Exposure.PhysicalExposure"));
             ps[3] = physical;
             if physical != 0 {
@@ -2667,6 +2710,134 @@ pub fn sha1_hex(data: &[u8]) -> String {
 }
 
 #[cfg(test)]
+mod uber_mesh_fresnel_tests {
+    use super::*;
+
+    const MESH: &str = "vfx/materials/Diablo_Uber_Mesh.pkma";
+    const FIRE_CAST: &str = "data/hd/vfx/particles/overlays/sorceress/fire_cast_1/vfx_fire_cast_1.particles";
+    const BONE_SPIRIT: &str = "data/hd/vfx/particles/missiles/bone_spirit/vfx_bone_spirit.particles";
+    const METEOR: &str = "data/hd/vfx/particles/missiles/meteor/vfx_meteor.particles";
+
+    fn spec(path: &str) -> EffectSpec {
+        EffectSpec {
+            key: "fresnel".into(),
+            source: path.into(),
+            frames: 1,
+            sim: InstanceConfig { allow_reference_stubs: true, ..Default::default() },
+            soft_ps: true,
+            atlas_screen_aligned: false,
+            lit: false,
+            withhold_capsule_quads: false,
+        }
+    }
+
+    #[test]
+    fn only_double_sided_true_in_the_uber_mesh_family_changes() {
+        let options = PackOptions::default();
+        for family in [MESH, "vfx/materials/Diablo_Default_Mesh.pkma", "vfx/materials/Diablo_Uber_Billboard.pkma"] {
+            for word in [0, 1, 0x100, 1f32.to_bits(), u32::MAX] {
+                for enabled in [false, true] {
+                    let mut ps = [u32::MAX; 28];
+                    ps[15] = word;
+                    let mut expected = ps;
+                    if enabled && family == MESH && word == u32::MAX {
+                        expected[15] = 1;
+                    }
+                    options.apply_uber_mesh_fresnel(&mut ps, family, enabled);
+                    assert_eq!(ps, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn program_override_precedes_general_switch_and_keeps_cache_identity() {
+        let defaults = PackSwitches::defaults();
+        let original = PackSwitches::from_vars(|k| (k == UBER_MESH_FRESNEL_ENV).then(|| "0".into()));
+        assert_eq!(defaults.pack_rev_tag(), original.pack_rev_tag() + UBER_MESH_FRESNEL_TAG);
+        assert_eq!(defaults.pack_params(), original.pack_params() + UBER_MESH_FRESNEL_TAG);
+        for value in ["", "0", "1", "true"] {
+            let switch = PackSwitches::from_vars(|k| (k == UBER_MESH_FRESNEL_ENV).then(|| value.to_owned()));
+            let expected = if value == "0" { &original } else { &defaults };
+            assert_eq!(switch.pack_rev_tag(), expected.pack_rev_tag());
+            assert_eq!(switch.pack_params(), expected.pack_params());
+        }
+        let spec = spec(BONE_SPIRIT);
+        let sig = |opt: &PackOptions, enabled| job_sig_with_fresnel(&spec, opt, enabled).unwrap();
+        let mut opt = PackOptions::default();
+        let raw = sig(&opt, false);
+        let general = sig(&opt, true);
+        assert_ne!(raw, general);
+        assert_eq!(job_sig(&spec, &opt).unwrap(), sig(&opt, uber_mesh_fresnel_on()));
+
+        // Armageddon explicitly requests raw words on opt-out and all three Boolean words on opt-in.
+        for normalize in [false, true] {
+            opt.set_uber_mesh_fresnel_override(normalize);
+            assert_eq!(sig(&opt, false), sig(&opt, true));
+            assert_ne!(sig(&opt, true), general);
+            assert_eq!(sig(&opt, true) == raw, !normalize);
+            for enabled in [false, true] {
+                let mut ps = [u32::MAX; 28];
+                opt.apply_uber_mesh_fresnel(&mut ps, MESH, enabled);
+                assert_eq!(&ps[13..=15], &[if normalize { 1 } else { u32::MAX }; 3]);
+            }
+        }
+        // An existing explicit normalization request still wins.
+        opt.set_uber_mesh_fresnel_override(false);
+        assert!(opt.uber_fresnel_bools && !opt.raw_uber_mesh_fresnel);
+    }
+
+    #[test]
+    #[ignore = "installed game files (D2R_GAME_FILES)"]
+    fn installed_uber_mesh_fresnel_preserves_shader_pairs_masks_and_soft_depth() {
+        let game = d2r_assets::gamefiles::init_from_env().unwrap().expect("D2R_GAME_FILES");
+        let session = direct::DirectSession::new(std::path::Path::new(".")).unwrap();
+        let opt = PackOptions {
+            soft_all_records: true,
+            painted_meshes: true,
+            axial_quads: true,
+            default_mesh_adapter: true,
+            ..Default::default()
+        };
+        let mut raw = opt.clone();
+        raw.set_uber_mesh_fresnel_override(false);
+        let yes = u32::MAX;
+        for (path, layer, ri, vs, ps, flags, soft) in [
+            (BONE_SPIRIT, 2, 0, 1550, 1358, [yes, yes, yes], false),
+            (METEOR, 2, 1, 1544, 1160, [0, yes, 0], false),
+            (METEOR, 2, 2, 1743, 1375, [yes, yes, yes], true),
+            (FIRE_CAST, 12, 0, 1743, 1375, [yes, yes, yes], true),
+        ] {
+            let spec = spec(path);
+            let effect = direct::bind_direct_effect(&session, &spec, &opt).unwrap();
+            let baseline = direct::bind_direct_effect(&session, &spec, &raw).unwrap();
+            let binding = effect.direct_pvm.as_ref().unwrap();
+            let renderer = renderer_props(&binding.program, layer).unwrap().into_iter().find(|r| r.ri == ri).unwrap();
+            assert_eq!(renderer.class, 2);
+            assert_eq!(renderer.feature_set, MESH);
+            let names = ["Fresnel.ApplyToColor", "Fresnel.ApplyToAlpha", "Fresnel.DoubleSided"];
+            assert_eq!(names.map(|name| renderer.props.num(name)), flags);
+            let index = binding.templates.iter().position(|t| t.convert.layer == layer && t.convert.renderer == ri).unwrap();
+            let record = &effect.records[index];
+            let reference = &baseline.records[index];
+            assert_eq!(record.vs, reference.vs);
+            assert_eq!(record.ps, reference.ps);
+            for ((family, key), sha) in shaders::MESH.into_iter().zip([vs, ps]).zip([&record.vs.2, &record.ps.2]) {
+                let bytes = game.read(&format!("data/hd/shaders/{family}.bin")).unwrap();
+                assert_eq!(sha, &shaders::at(&bytes, family, key).unwrap().1.sha256);
+            }
+            assert_eq!(record.files.contains_key("source-soft11.d12"), soft);
+            let mut expected = reference.material;
+            assert_eq!(&expected[52..64], &flags.map(u32::to_le_bytes).concat()[..]);
+            if flags[2] == yes && uber_mesh_fresnel_on() {
+                expected[60..64].copy_from_slice(&1u32.to_le_bytes());
+            }
+            assert_eq!(record.material, expected);
+        }
+    }
+}
+
+#[cfg(test)]
 mod props_tests {
     #[test]
     fn soft_depth_selects_shader_and_sidecar_together() {
@@ -2781,7 +2952,7 @@ mod packkey_tests {
     #[test]
     fn pack_switch_tokens_are_empty_by_default() {
         use super::PackSwitches as S;
-        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 uber-normal-v1 soft-depth-v1";
+        const DEFAULT_REV: &str = " turb-native soft-ribbon lit-mesh-maggot omit-liq nat-mips omit-stencil omit-liqrib dmesh-color0 uber-normal-v1 soft-depth-v1 uber-mesh-fresnel-v1";
         let d = S::defaults();
         assert_eq!(d.pvm_params(), "");
         assert_eq!(d.flight_tag(), "");
@@ -2806,7 +2977,7 @@ mod packkey_tests {
         for (name, value, rest, pvm) in cases {
             // pvm tokens sit between the off-switch tokens and the pack revision tokens.
             let want = if pvm.is_empty() { rest.to_string() } else { format!("{pvm}{rest}") };
-            assert_eq!(set(name, value), format!("{want} uber-normal-v1 soft-depth-v1"), "{name}={value}");
+            assert_eq!(set(name, value), format!("{want} uber-normal-v1 soft-depth-v1 uber-mesh-fresnel-v1"), "{name}={value}");
         }
         // The cast entry names the tokens of the switches in effect and no pvm token the process did not switch on.
         let live = S::from_env();

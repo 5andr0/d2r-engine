@@ -852,11 +852,7 @@ pub fn bind_direct_effect_in(
             for (ix, n) in [(7, "AlphaMask.AlphaOnly"), (8, "BlendMask.Invert"), (9, "AlphaMask.Invert")] {
                 ps[ix] = source_bool(props.num(n));
             }
-            if opt.uber_fresnel_bools && feature_set.ends_with("/Diablo_Uber_Mesh.pkma") {
-                for ix in 13..=15 {
-                    ps[ix] = source_bool(ps[ix]);
-                }
-            }
+            opt.apply_uber_mesh_fresnel(&mut ps, &feature_set, uber_mesh_fresnel_on());
             let physical = source_bool(props.num("Exposure")) & source_bool(props.num("Exposure.PhysicalExposure"));
             ps[3] = physical;
             match selector {

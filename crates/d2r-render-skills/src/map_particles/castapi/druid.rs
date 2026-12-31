@@ -607,7 +607,7 @@ pub fn armageddon_pack_options(plan: &MissilePlan, spec: &crate::prepared::packa
         return opt;
     }
     opt.capacity_hosts.extend(armageddon_capacity_hosts(plan, spec));
-    opt.uber_fresnel_bools |= armageddon_fresnel_on();
+    opt.set_uber_mesh_fresnel_override(armageddon_fresnel_on());
     opt.capacity_ribbons |= armageddon_ribbon_on();
     opt
 }
