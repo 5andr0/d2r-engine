@@ -1864,7 +1864,17 @@ impl Drop for Deferred {
 const DEFERRED_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 /// The cast effects' pairs and records, on their thread (own error scopes).
 #[allow(clippy::too_many_arguments)]
-fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, to_build: BTreeMap<usize, ShaderPair>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, mut shared: SharedResources, mut ahead: AheadImages) -> DeferredOut {
+fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, to_build: BTreeMap<usize, ShaderPair>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, shared: SharedResources, ahead: AheadImages) -> DeferredOut {
+    build_registration(device, queue, effects, jobs, to_build, known, compare, shared, ahead, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_registration(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<String, Arc<ParticleEffect>>, jobs: Vec<((String, usize), usize)>, to_build: BTreeMap<usize, ShaderPair>, known: BTreeMap<usize, ([Vec<BindingManifestEntry>; 2], bool)>, compare: wgpu::CompareFunction, mut shared: SharedResources, mut ahead: AheadImages, immediate: Option<&crate::host_jobs::WorkerOwner>) -> DeferredOut {
+    let mut prepared = match immediate {
+        Some(owner) => pipes::build_immediate(device, &to_build, compare, owner).map_err(|e| e.to_string())?,
+        None => BTreeMap::new(),
+    };
+    let stopped = || immediate.is_some_and(|o| d2r_assets::stop::requested() || o.closed());
     let t = std::time::Instant::now();
     let n0 = shared.images.len();
     let scopes = [device.push_error_scope(wgpu::ErrorFilter::Validation), device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Internal)];
@@ -1873,12 +1883,17 @@ fn build_deferred(device: &wgpu::Device, queue: &wgpu::Queue, effects: BTreeMap<
         let mut bind = known;
         let mut built = Vec::new();
         for (i, p) in &to_build {
-            let g = pair_gpu(device, p, compare, &mut laps)?;
+            need(!stopped(), d2r_assets::stop::STOPPED)?;
+            let g = match prepared.remove(i) {
+                Some(gpu) => gpu,
+                None => pair_gpu(device, p, compare, &mut laps)?,
+            };
             bind.insert(*i, (g.bindings.clone(), g.lit));
             built.push((*i, g));
         }
         let mut records = BTreeMap::new();
         for ((key, r), pair) in jobs {
+            need(!stopped(), d2r_assets::stop::STOPPED)?;
             let (b, lit) = bind.get(&pair).ok_or_else(|| bad("cast record pair absent"))?;
             let rg = record_gpu(device, queue, &effects[&key], r, pair, b, *lit, &mut shared, &mut ahead, &mut laps)?;
             records.insert((key, r), rg);
@@ -2771,6 +2786,8 @@ impl MapParticlesGpu {
             return Ok(());
         }
         need(self.late_idle(), "add_immediate requires idle late builder")?;
+        let owner = crate::host_jobs::WorkerOwner::capture();
+        need(!d2r_assets::stop::requested() && !owner.closed(), d2r_assets::stop::STOPPED)?;
         let compare = crate::map_terrain::depth_convention(projection)?.compare();
         if super::liquid::ahead_on() && super::liquid::on()
             && let Some(batch) = liquid_ahead::late_batch(&effects, super::castspawn::hero_class(), super::liquid::rest_on())
@@ -2802,7 +2819,7 @@ impl MapParticlesGpu {
         let (pairs, of_record) = late_pairs_until(&effects, repo, base, &known, &cancel)?;
         let jobs: Vec<((String, usize), usize)> = of_record.into_iter().collect();
         let to_build: BTreeMap<usize, ShaderPair> = pairs.into_iter().enumerate().map(|(i, p)| (base + i, p)).collect();
-        let (built, records, _images, _ms, shared) = build_deferred(
+        let (built, records, _images, _ms, shared) = build_registration(
             device,
             queue,
             effects,
@@ -2812,15 +2829,17 @@ impl MapParticlesGpu {
             compare,
             self.shared.clone(),
             AheadImages::new(),
+            Some(&owner),
         )
         .map_err(bad)?;
-        self.absorb(shared);
         if built.iter().any(|(_, g)| g.lit) && self.lit.is_none() {
             return Err(bad("lazy effect requires lit inputs unavailable on this scene"));
         }
         if built.iter().any(|(_, g)| g.soft) && self.soft.is_none() {
             return Err(bad("lazy effect requires soft depth unavailable on this scene"));
         }
+        need(!d2r_assets::stop::requested() && !owner.closed(), d2r_assets::stop::STOPPED)?;
+        self.absorb(shared);
         for (i, g) in built {
             if self.pairs.len() <= i {
                 self.pairs.resize_with(i + 1, || None);
