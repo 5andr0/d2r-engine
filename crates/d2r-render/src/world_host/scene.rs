@@ -4604,22 +4604,24 @@ impl Scene {
                 // Each draw's placement `model.lightMask` (from the window's caster rules,
                 // the producer's `bankDraws`) gives its unit light and decal gate bits (D2R_MODEL_LIGHTMASK=0 off).
                 let masks = sm::lightmask_on() && !crate::grass_probe::on("nolightmask");
-                if masks && !m.has_light_masks() {
+                if masks && !m.masks_bound() && crate::model_decals::trace() {
                     let rules = self.caster_pipe.gate.rules(k).map(|r| r.into_owned()).unwrap_or_default();
-                    let census = m.install_light_masks(&rules);
-                    if crate::model_decals::trace() {
-                        println!("1210 lightmask window {k}: rules {} draws {:?}", rules.len(), census);
-                        // The draws without the unit light bit (mask & 2 == 0): source and the NDC of their AABB centre.
-                        if let Some(bounds) = self.caster_bounds.get(k) {
-                            for (i, (mesh, standard, mask)) in m.draw_masks().into_iter().enumerate() {
-                                let (Some(mask), Some(b)) = (mask, bounds.get(i)) else { continue };
-                                if mask & 2 != 0 { continue; }
-                                let c = std::array::from_fn(|a| (b[0][a] + b[1][a]) * 0.5);
-                                let r = rules.get(mesh - 1);
-                                println!("1210 no-unit-light draw window {k} mesh {mesh} std {standard} mask {mask} {} {} aabb {:?} ndc {:?}",
-                                    r.map_or("", |r| r.source.as_str()), r.map_or("", |r| r.part.as_str()), b,
-                                    crate::world_host::preset_decals::ndc(c, &f.view, &f.projection));
-                            }
+                    let draws = m.draw_masks();
+                    let mut census = BTreeMap::new();
+                    for &(_, _, mask) in &draws {
+                        *census.entry(mask).or_insert(0usize) += 1;
+                    }
+                    println!("1210 lightmask window {k}: rules {} draws {:?}", rules.len(), census);
+                    // The draws without the unit light bit (mask & 2 == 0): source and the NDC of their AABB centre.
+                    if let Some(bounds) = self.caster_bounds.get(k) {
+                        for (i, (mesh, standard, mask)) in draws.into_iter().enumerate() {
+                            let (Some(mask), Some(b)) = (mask, bounds.get(i)) else { continue };
+                            if mask & 2 != 0 { continue; }
+                            let c = std::array::from_fn(|a| (b[0][a] + b[1][a]) * 0.5);
+                            let r = rules.get(mesh - 1);
+                            println!("1210 no-unit-light draw window {k} mesh {mesh} std {standard} mask {mask} {} {} aabb {:?} ndc {:?}",
+                                r.map_or("", |r| r.source.as_str()), r.map_or("", |r| r.part.as_str()), b,
+                                crate::world_host::preset_decals::ndc(c, &f.view, &f.projection));
                         }
                     }
                 }
