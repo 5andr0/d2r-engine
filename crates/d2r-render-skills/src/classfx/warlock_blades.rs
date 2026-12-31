@@ -97,6 +97,7 @@ struct WarpConfig {
 #[derive(Clone, Debug)]
 struct CleaveSweep {
     program: String,
+    follows_root: bool,
     time: f32,
     duration: f32,
 }
@@ -543,7 +544,9 @@ impl CastSkill for BladeWarpFx {
             offset: plan.offset,
             track,
             missile_frames: Some((travel_frames, CLASSIC_HZ)),
-            motion: Arc::new(WarpFlight { dir, speed, travel_s }),
+            // The one-tick lifetime schedules the arrival. Stop motion sooner
+            // when the aimed point is closer than one velocity step.
+            motion: Arc::new(WarpFlight { dir, speed, travel_s: dist / speed }),
             running_for_life: true,
             hide_at_end: true,
             light: true,
@@ -611,6 +614,8 @@ fn load_cleave_sweeps(read: Read) -> Result<CleaveConfig, String> {
                 by_clip.insert(
                     clip.to_owned(),
                     CleaveSweep {
+                        follows_root: fx.kind == "SpawnVFX" && fx.bone == "root" && fx.translation_offset == [0.; 3]
+                            && cleave_attached(&timelines["timelines"][clip]),
                         program: fx.program,
                         time: fx.time,
                         duration: duration.max(0.4),
@@ -625,6 +630,36 @@ fn load_cleave_sweeps(read: Read) -> Result<CleaveConfig, String> {
         .cloned()
         .ok_or("no Warlock Cleave SpawnVFX clips in combined.timelines")?;
     Ok(CleaveConfig { by_clip, default_sweep })
+}
+
+fn cleave_attached(timeline: &Value) -> bool {
+    let Some(events) = timeline["animationEvents"].as_array() else { return false };
+    let mut effects = events.iter().filter(|e| e["type"] == "SpawnVFX");
+    let Some(params) = effects.next().and_then(|e| e["eventParams"].as_array()) else { return false };
+    effects.next().is_none() && params.iter().any(|p| p["parameterName"] == "attachToEntity" && p["value"] == true)
+}
+
+// The sweep is its own program, separate from the caster overlay. Follow only
+// the drawn assignment at spawn and keep the last position on loss of its root.
+struct CleaveMotion {
+    root: crate::map_particles::cast::player_caster::TrackedRoot,
+    origin: [f32; 3],
+    dir: [f32; 3],
+    last: std::sync::Mutex<[f32; 3]>,
+}
+
+impl EffectMotion for CleaveMotion {
+    fn path(&self, _t: f32) -> ([f32; 3], [f32; 3]) {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = self.root.position() {
+            *last = std::array::from_fn(|i| at[i] - self.origin[i]);
+        }
+        (*last, self.dir)
+    }
+
+    fn speed_at(&self, _t: f32) -> f32 {
+        0.
+    }
 }
 
 struct CleaveFx;
@@ -688,15 +723,35 @@ impl CastSkill for CleaveFx {
         Ok(plan)
     }
 
-    fn spawn(&self, _plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+    fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        _plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Cleave origin".into()));
         }
         let Some(cfg) = CLEAVE_CONFIG.get() else {
             return Some(Err("Cleave config not loaded".into()));
         };
-        let sweep = cfg.by_clip.get(&cast.clip).unwrap_or(&cfg.default_sweep);
+        let binding = cfg.by_clip.get(&cast.clip);
+        let sweep = binding.unwrap_or(&cfg.default_sweep);
         let (dir, _) = horizontal_dir(cast.origin, cast.target, cast.facing);
+        let root = match owner {
+            CastOwner::Local(id) | CastOwner::Peer(id, _) if binding.is_some_and(|s| s.follows_root) => {
+                crate::map_particles::cast::player_caster::TrackedRoot::capture(id)
+            }
+            _ => None,
+        };
+        let motion: Arc<dyn EffectMotion> = match root {
+            Some(root) => Arc::new(CleaveMotion { root, origin: cast.origin, dir, last: Default::default() }),
+            None => Arc::new(Fixed { dir }),
+        };
         let _arc_slices = cleave_arc_slices(local_level_opt(CLEAVE).unwrap_or(1));
         let delay_s = cast.release.time.max(0.0);
 
@@ -708,7 +763,7 @@ impl CastSkill for CleaveFx {
             offset: [0.0; 3],
             track: None,
             missile_frames: None,
-            motion: Arc::new(Fixed { dir }),
+            motion,
             running_for_life: true,
             hide_at_end: false,
             light: true,
@@ -946,6 +1001,56 @@ mod tests {
         }
     }
 
+    #[test]
+    #[ignore = "installed Cleave timelines and an isolated connected root publisher"]
+    fn installed_cleave_sweeps_follow_one_drawn_assignment() {
+        use crate::map_particles::cast::player_caster::RootPublisher;
+        let cleave = skill(CLEAVE).unwrap();
+        let plan = cleave.plan(&read).unwrap();
+        let timelines = json_of(&read, WARLOCK_TIMELINES).unwrap();
+        let publisher = RootPublisher::default();
+        let root = |id, generation, at| (id, Some(generation), at, glam::Mat4::IDENTITY.to_cols_array());
+        for family in ["1hs", "1ht", "2hs", "2ht", "stf"] {
+            for attack in [1, 2] {
+                let clip = format!("{family}_skill4_A{attack}");
+                let (effects, duration) = clip_fx(&timelines, &clip).unwrap();
+                let [sweep] = effects.as_slice() else { panic!("expected one sweep for {clip}") };
+                assert_eq!((sweep.kind.as_str(), sweep.bone.as_str()), ("SpawnVFX", "root"));
+                assert!(sweep.played() && sweep.translation_offset == [0.; 3]);
+                let marker = release(CLEAVE, &clip, duration).unwrap().0;
+                assert_eq!(marker.time, sweep.time);
+                let mut input = test_cast([2., 3., 4.], [6., 3., 4.], &clip, marker.time);
+                input.clip_s = duration;
+                input.release = marker;
+                let local = |at| root(8, 0, at);
+                let peer = |at| root(9, 3, at);
+                publisher.publish([local(input.origin), peer(input.origin)]);
+                let spawn = |owner| {
+                    let mut units = cleave.spawn_for(&plan, &input, owner).unwrap().unwrap();
+                    assert_eq!(units.len(), 1);
+                    let u = units.pop().unwrap();
+                    assert_eq!(u.program, sweep.program);
+                    assert_eq!(u.delay_s, sweep.time);
+                    assert_eq!(u.motion.path(0.).0, [0.; 3]);
+                    u
+                };
+                let own = spawn(CastOwner::Local(8));
+                let other = spawn(CastOwner::Peer(9, None));
+                let viewer = spawn(CastOwner::Avatar);
+                publisher.publish([local([6., 3., 4.]), peer([2., 4., 7.])]);
+                assert_eq!(own.motion.path(0.05).0, [4., 0., 0.]);
+                assert_eq!(other.motion.path(0.05).0, [0., 1., 3.]);
+                assert_eq!(viewer.motion.path(0.05).0, [0.; 3]);
+                // A missing root and a same-frame reassignment both break continuity.
+                publisher.publish([root(9, 4, [90.; 3])]);
+                publisher.publish([local([88.; 3]), peer([99.; 3])]);
+                assert_eq!(own.motion.path(0.1).0, [4., 0., 0.]);
+                assert_eq!(other.motion.path(0.1).0, [0., 1., 3.]);
+            }
+        }
+        publisher.publish(std::iter::empty());
+    }
+
     static LEVEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
@@ -977,6 +1082,50 @@ mod tests {
         assert_eq!((peer, peer_fan, unknown), (5, 1, 1));
         assert_eq!(local, 5);
         assert_eq!(remote, 2, "an unknown peer rank only supports the base overlays");
+    }
+
+    #[test]
+    #[ignore = "installed Blade Warp program and one isolated sound queue"]
+    fn installed_blade_warp_stops_at_its_burst_even_inside_one_tick() {
+        use crate::map_particles::castapi::take_hit_events;
+        let warp = skill(BLADE_WARP).unwrap();
+        let plan = warp.plan(&read).unwrap();
+        let timelines = json_of(&read, WARLOCK_TIMELINES).unwrap();
+        let clip = "1hs_cast";
+        let marker = cast::clip_release(&timelines, clip).unwrap();
+        let speed = plan.speed_world_per_s;
+        let tick = 1. / CLASSIC_HZ;
+        let step = speed * tick;
+        assert!(step > 2. && step < 4.);
+        let origin = [14., 3., 20.];
+        assert!(take_hit_events().is_empty());
+        for owner in [CastOwner::Local(8), CastOwner::Peer(9, None)] {
+            for dx in [4., speed * plan.range_s() + 2., 2.] {
+                let mut input = test_cast(origin, [origin[0] + dx, origin[1], origin[2]], clip, marker.time);
+                input.release = marker.clone();
+                let units = warp.spawn_for(&plan, &input, owner).unwrap().unwrap();
+                let [flight, burst] = units.as_slice() else { panic!("expected one flight and one arrival") };
+                let distance = dx.min(speed * plan.range_s());
+                let duration = (distance / speed).max(tick);
+                assert_eq!(flight.delay_s, marker.time);
+                assert!((flight.life_s - duration).abs() < 1e-5);
+                assert!((burst.delay_s - marker.time - duration).abs() < 1e-5);
+                assert_eq!(burst.anchor, [origin[0] + distance, origin[1], origin[2]]);
+                let events = take_hit_events();
+                let [sound] = events.as_slice() else { panic!("expected one arrival cue") };
+                assert_eq!(sound.world, burst.anchor);
+                assert_eq!(sound.after_cast_s, burst.delay_s);
+                for t in [0., tick * 0.25, 2. / 60., duration, duration + tick] {
+                    let delta = flight.motion.path(t).0;
+                    let want = (speed * t).min(distance);
+                    assert!((delta[0] - want).abs() < 1e-4, "{owner:?} dx={dx} t={t} displacement={delta:?}");
+                    assert_eq!([delta[1], delta[2]], [0., 0.]);
+                }
+                if dx < step {
+                    assert_eq!(flight.motion.speed_at(2. / 60.), 0.);
+                }
+            }
+        }
     }
 
     #[test]

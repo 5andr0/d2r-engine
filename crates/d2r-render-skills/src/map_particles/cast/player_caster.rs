@@ -36,6 +36,8 @@ pub struct Caster<'a> {
     /// a clip that began on an earlier frame). The wall-clock release rule counts from the clip start, i.e. this much
     /// before now. 0 for the local avatar.
     pub joined: f32,
+    /// Drawn clip time when a missing peer aim became available.
+    pub(super) aim_join: Option<f32>,
 }
 
 impl<'a> Caster<'a> {
@@ -54,18 +56,19 @@ impl<'a> Caster<'a> {
             local: true,
             peer_level: None,
             joined: 0.0,
+            aim_join: None,
         }
     }
 
     /// Another player's drawn unit `id` casting `skill`: its actor, its model-to-world transform (`world`, from
     /// `Others::cast_anchor`) and the clip its cast pose plays (`clip`).
     pub fn other(id: u32, actor: &'a crate::map_actor::PlayerActor, world: [f32; 16], clip: &str, skill: u32) -> Self {
-        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0 }
+        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
     }
 
     /// A shape-shifted player `id` casting `skill` while drawn through `Cows` (`shapeshift`).
     pub fn shaped(id: u32, world: [f32; 16], clip: &str, clip_s: f32, yaw: f32, skill: u32) -> Self {
-        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0 }
+        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
     }
 
     /// Only a live negotiated session can supply the rank for this opening.
@@ -93,6 +96,11 @@ impl<'a> Caster<'a> {
     pub fn joined_at(mut self, t: f32) -> Self {
         self.joined = if t.is_finite() { t.max(0.0) } else { 0.0 };
         self
+    }
+
+    pub fn joined_after_aim(mut self, t: f32) -> Self {
+        self.aim_join = Some(t);
+        self.joined_at(t)
     }
 
     pub(super) fn clip(&self) -> Result<Option<String>> {

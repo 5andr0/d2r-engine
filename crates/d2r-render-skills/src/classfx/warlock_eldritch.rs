@@ -49,7 +49,7 @@ pub const ABYSS: u32 = 402;
 const ENHANCED_ENTROPY: u32 = 397;
 
 const OFF_ENV: &str = "D2R_WARLOCK_ELDRITCH";
-const ROOT: [f32; 4] = [0.0, 0.3826834, 0.0, 0.9238795];
+pub(crate) const ROOT: [f32; 4] = [0.0, 0.3826834, 0.0, 0.9238795];
 const WARLOCK_DEMONS: [&str; 3] = ["wargoatman", "warbighead", "warputriddefiler"];
 const TARGET_ATTR: &str = "__a_Target";
 const FLOAT3_TYPE: u32 = 33;

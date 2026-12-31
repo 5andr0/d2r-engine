@@ -2877,6 +2877,27 @@ fn release_schedule(c: &PendingCast, hd_marker_s: f32) -> f32 {
     }
 }
 
+fn unit_schedule(
+    c: &PendingCast, part: &crate::runcast::Part, owner: super::castapi::CastOwner,
+    aim_join: Option<f32>, marker_s: f32, clip_s: f32,
+) -> Option<(f32, f32)> {
+    let delay = crate::runcast::delay(release_schedule(c, marker_s), part);
+    use crate::classfx::{warlock_blades::BLADE_WARP, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+    // The bone has already been sampled at the authored marker. Only the
+    // remaining wait and overlay lifetime depend on when the aim arrived.
+    if let Some(t) = aim_join
+        && matches!(owner, super::castapi::CastOwner::Peer(..))
+        && matches!(c.skill, BLADE_WARP | MIASMA_CHAINS | ABYSS)
+        && matches!(part, crate::runcast::Part::All)
+    {
+        if !clip_s.is_finite() || !(0.0..clip_s).contains(&t) {
+            return None;
+        }
+        return Some(((delay - t).max(0.), clip_s - t));
+    }
+    Some((delay, clip_s))
+}
+
 /// A deferred ticker starts at the same release as its units. Subtracting elapsed
 /// time from the HD marker instead can make Chain Lightning wait a second time.
 /// Press-time tickers retain their own timeline, and the bone still uses the HD marker.
@@ -2956,7 +2977,9 @@ impl CastFx {
                 // The unit count is known at the release only; 1 keeps the overlay out of the missile-0 finish line.
                 return Ok(caster_fx(state, &plan, c, caster.other, cast.clip_s, &cast.clip, 1)?.into_iter().collect());
             }
-            cast.release.time = crate::runcast::delay(release_schedule(c, cast.release.time), part); // Release - time since the press (All: the same bits)
+            (cast.release.time, cast.clip_s) = unit_schedule(
+                c, part, caster.owner(), caster.aim_join, cast.release.time, cast.clip_s,
+            ).ok_or_else(|| bad("peer cast clip expired before aim"))?;
             // Another player's cast charges nothing locally.
             let cost = if caster.other.is_none() && action_projectile && (part.release() || crate::classfx::action_projectile_ticker(c.skill)) {
                 // With server-owned resources the local charge changes nothing, so
@@ -7511,6 +7534,35 @@ mod tests {
         // SrvHit13's freeze length (glacialspike EType frze, sHitPar2 0, auralencalc at level 1, Blizzard blvl 1).
         assert_eq!(super::super::hitend::area_length(55), Some(super::super::hitend::AreaLength { freeze: true, length: Ok(51) }));
     }
+    #[test]
+    fn delayed_peer_aim_preserves_the_drawn_release_and_clip_end() {
+        use super::super::castapi::CastOwner::{Avatar, Local, Peer};
+        use crate::classfx::{warlock_blades::{BLADE_WARP, CLEAVE}, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+        use crate::runcast::Part;
+        let schedule = |skill, owner, joined, part, action| {
+            let cast = PendingCast {
+                avatar: AvatarId::Sorceress, skill, origin: [0.; 3], target: [2.; 3], release_delay_s: action,
+            };
+            unit_schedule(&cast, &part, owner, joined, 0.375, 0.625)
+        };
+        let peer = Peer(9, None);
+        let full = Some((0.375, 0.625));
+        for skill in [BLADE_WARP, MIASMA_CHAINS, ABYSS] {
+            assert!(crate::classfx::action_projectile_class(skill).is_none());
+            assert_eq!(schedule(skill, peer, None, Part::All, 0.), full);
+            assert_eq!(schedule(skill, peer, Some(0.), Part::All, 0.), full);
+            assert_eq!(schedule(skill, Local(8), Some(0.25), Part::All, 0.125), Some((0.125, 0.625)));
+            assert_eq!(schedule(skill, Avatar, Some(0.25), Part::All, 0.), full);
+            assert_eq!(schedule(skill, peer, Some(0.25), Part::All, 0.), Some((0.125, 0.375)));
+            assert_eq!(schedule(skill, peer, Some(0.375), Part::All, 0.), Some((0., 0.25)));
+            assert_eq!(schedule(skill, peer, Some(0.5), Part::All, 0.), Some((0., 0.125)));
+            for t in [0.625, 0.75, f32::NAN, f32::INFINITY, -0.25] {
+                assert!(schedule(skill, peer, Some(t), Part::All, 0.).is_none());
+            }
+        }
+        assert_eq!(schedule(CLEAVE, peer, Some(0.25), Part::All, 0.), full);
+    }
+
     #[test]
     fn fire_bolt_deferred_schedule_uses_classic_action_with_the_hd_marker_as_fallback() {
         let hd = 0.333333343;

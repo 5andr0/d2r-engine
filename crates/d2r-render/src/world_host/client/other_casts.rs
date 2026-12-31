@@ -41,8 +41,8 @@ pub struct OtherCasts {
     roots: RootPublisher,
     /// Unit id -> the last serial whose effect started or was withheld.
     done: BTreeMap<u32, u32>,
-    /// Unit id -> (serial, seconds waited) of a cast whose clip does not play yet.
-    waiting: BTreeMap<u32, (u32, f32)>,
+    /// Unit id -> (serial, seconds waited, drawn clip blocked by missing aim).
+    waiting: BTreeMap<u32, (u32, f32, bool)>,
     /// The local hero's unit id while its effects run (its root follows like an other player's).
     local: Option<u32>,
     pub(super) strikes: super::warlock::strikes::Tracks,
@@ -61,10 +61,26 @@ pub enum Step {
     Start,
 }
 
+// An unresolved unit target can acquire its point while the clip is playing.
+// Ground effects must not inherit the caster's position while that point is missing.
+fn peer_cast_ready(skill: u32, target_hd: Option<[f32; 2]>, playing: bool) -> bool {
+    use crate::classfx::{warlock_blades::BLADE_WARP, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+    playing && (target_hd.is_some() || !matches!(skill, BLADE_WARP | ABYSS | MIASMA_CHAINS))
+}
+
 impl OtherCasts {
     /// Invalidate outstanding motion targets on a world change within this host.
     pub(super) fn reset_tracked_roots(&mut self) {
         self.roots = RootPublisher::default();
+    }
+
+    fn peer_step(&mut self, id: u32, serial: Option<u32>, ready: bool, drawn: bool, dt: f32) -> (Step, bool) {
+        let waited = ready && self.waiting.get(&id).is_some_and(|&(s, _, held)| Some(s) == serial && held);
+        let step = self.step(id, serial, ready, dt);
+        if step == Step::Wait && drawn && let Some(w) = self.waiting.get_mut(&id) {
+            w.2 = true;
+        }
+        (step, waited)
     }
 
     /// The rule for unit `id` with cast `serial` (None: no cast pose) whose clip plays now (`playing`).
@@ -81,9 +97,9 @@ impl OtherCasts {
             self.waiting.remove(&id);
             return Step::Start;
         }
-        let w = self.waiting.entry(id).or_insert((serial, 0.));
+        let w = self.waiting.entry(id).or_insert((serial, 0., false));
         if w.0 != serial {
-            *w = (serial, 0.);
+            *w = (serial, 0., false);
         }
         w.1 += dt;
         if w.1 > WAIT_S {
@@ -179,10 +195,12 @@ impl OtherCasts {
                 None
             };
             let serial_n = serial.unwrap_or(0);
-            match self.step(p.id, serial, play.is_some() || shaped.is_some(), dt) {
+            let ready = peer_cast_ready(skill, target_hd, play.is_some() || shaped.is_some());
+            let (step, waited) = self.peer_step(p.id, serial, ready, play.is_some(), dt);
+            match step {
                 Step::Idle | Step::Wait => continue,
                 Step::Withhold => {
-                    println!("world other player {} cast serial {serial_n}: skill {skill} effect WITHHELD (the unit played no clip of it within {WAIT_S} s)", p.id);
+                    println!("world other player {} cast serial {serial_n}: skill {skill} effect WITHHELD (clip or required aim unavailable within {WAIT_S} s)", p.id);
                     continue;
                 }
                 Step::Start => {}
@@ -228,7 +246,9 @@ impl OtherCasts {
             let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin: a.at, target, release_delay_s: 0. };
             println!("world other player {} cast serial {serial_n}: skill {skill} effect from {:?} to {:?} (pose clip {} at {:.3} of {:.3} s; the release follows the drawn clip time)", p.id, a.at, target, play.clip, play.t, play.duration);
             crate::classfx::double_throw::set_other_worn(p.id, &p.worn);
-            attach_other(streamer, &root, &Caster::other(p.id, actor, a.world, &play.clip, skill).with_mirrored_level(mirrored).joined_at(play.t), &c);
+            let caster = Caster::other(p.id, actor, a.world, &play.clip, skill).with_mirrored_level(mirrored);
+            let caster = if waited { caster.joined_after_aim(play.t) } else { caster.joined_at(play.t) };
+            attach_other(streamer, &root, &caster, &c);
         }
         self.local = local;
         // Due releases build their missiles from the unit root of this tick (while the unit still plays the clip).
@@ -357,4 +377,65 @@ fn installed_chains_root_requires_the_current_ready_assignment() {
     assert_eq!(generation(&actors, 4), Some(4));
     let stale = generation(&actors, 3);
     assert_eq!((absent, stale), (None, None));
+}
+
+#[test]
+fn peer_blade_warp_waits_for_its_aim_without_consuming_the_serial() {
+    use crate::classfx::warlock_blades::BLADE_WARP;
+    let mut host = OtherCasts::default();
+    let step = |host: &mut OtherCasts, serial, target, playing, dt| {
+        host.step(9, Some(serial), peer_cast_ready(BLADE_WARP, target, playing), dt)
+    };
+    let aim = Some([16., 22.]);
+    assert!(peer_cast_ready(48, None, true)); // A self-centred Nova needs no aim.
+    assert_eq!(step(&mut host, 1, None, true, 0.01), Step::Wait);
+    assert_eq!(step(&mut host, 1, aim, true, 0.01), Step::Start);
+    assert_eq!(step(&mut host, 1, aim, true, 0.01), Step::Idle);
+    assert_eq!(step(&mut host, 2, None, true, WAIT_S + 0.01), Step::Withhold);
+    assert_eq!(step(&mut host, 2, aim, true, 0.01), Step::Idle);
+    assert_eq!(step(&mut host, 3, aim, false, 0.01), Step::Wait);
+    assert_eq!(step(&mut host, 4, aim, true, 0.01), Step::Start);
+}
+
+#[test]
+fn peer_abyss_and_chains_wait_for_an_aim_before_release() {
+    use crate::classfx::warlock_eldritch::{ABYSS, MIASMA_CHAINS};
+    for skill in [ABYSS, MIASMA_CHAINS] {
+        let mut host = OtherCasts::default();
+        let mut step = |serial, target, playing, dt| {
+            host.step(9, Some(serial), peer_cast_ready(skill, target, playing), dt)
+        };
+        let point = Some([16., 22.]);
+        assert_eq!(step(1, None, true, 0.01), Step::Wait, "skill {skill}");
+        assert_eq!(step(1, point, true, 0.01), Step::Start);
+        assert_eq!(step(1, point, true, 0.01), Step::Idle);
+        assert_eq!(step(2, None, true, WAIT_S + 0.01), Step::Withhold);
+        assert_eq!(step(2, point, true, 0.01), Step::Idle);
+        assert_eq!(step(3, None, true, 0.01), Step::Wait);
+        assert_eq!(step(4, point, false, 0.01), Step::Wait);
+        assert_eq!(step(4, point, true, 0.01), Step::Start);
+    }
+}
+
+#[test]
+fn delayed_peer_aim_only_joins_its_own_playing_clip() {
+    use crate::classfx::warlock_blades::BLADE_WARP;
+    let mut host = OtherCasts::default();
+    let mut sample = |serial, target, drawn| {
+        let ready = peer_cast_ready(BLADE_WARP, target, drawn);
+        host.peer_step(9, serial, ready, drawn, 0.01)
+    };
+    let point = Some([16., 22.]);
+    assert_eq!(sample(Some(1), point, true), (Step::Start, false));
+    assert_eq!(sample(Some(2), point, false), (Step::Wait, false));
+    assert_eq!(sample(Some(2), point, true), (Step::Start, false));
+    assert_eq!(sample(Some(3), None, true), (Step::Wait, false));
+    assert_eq!(sample(Some(3), point, true), (Step::Start, true));
+    assert_eq!(sample(Some(3), point, true), (Step::Idle, false));
+    assert_eq!(sample(Some(4), None, true), (Step::Wait, false));
+    assert_eq!(sample(Some(5), point, true), (Step::Start, false));
+    assert_eq!(sample(Some(6), None, true), (Step::Wait, false));
+    assert_eq!(sample(Some(6), point, false), (Step::Wait, false));
+    assert_eq!(sample(None, point, false), (Step::Idle, false));
+    assert_eq!(sample(Some(7), point, true), (Step::Start, false));
 }
