@@ -4,6 +4,8 @@ use super::*;
 
 #[path = "automap/visitation.rs"]
 mod visitation;
+#[path = "automap/wagon.rs"]
+mod wagon;
 
 fn t(s: &str) -> ExcelTable {
     ExcelTable::parse(s.replace("|", "\t").as_bytes()).unwrap()
@@ -641,7 +643,7 @@ fn seed3101_screen_walk_strips() {
             let cell = &m.cells[id as usize];
             floor |= cell.kind == KIND_FLOOR;
             wall |= cell.kind == KIND_WALL;
-            let index = if cell.kind == KIND_OBJECT {
+            let index = if cell.kind == KIND_OBJECT || m.fixed_wall_cells.contains(&id) {
                 0
             } else {
                 single += usize::from(cell.n == 1);

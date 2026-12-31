@@ -353,6 +353,9 @@ pub type Links = BTreeMap<i32, ([i32; 8], [i32; 8])>;
 #[derive(Clone, Debug, Default)]
 pub struct AutomapGrid {
     pub cells: Vec<Cell>,
+    /// Sorted cell IDs of fixed wall partners added for already revealed presets.
+    /// These extra pictures have no independent tile roll.
+    pub fixed_wall_cells: Vec<u32>,
     pub rooms: Vec<Room>,
     /// D2MOO rooms near (sorted by position), per room.
     pub near: Vec<Vec<u32>>,
@@ -396,7 +399,37 @@ pub fn act_links(plan: &MapPlan, levels: &[i32], read: &mut dyn FnMut(&str) -> R
 /// `[name, [x, y, w, h]]` plan-tile rect of each level of a joined plan (viewer `plan_levels`).
 pub type PlanLevels<'a> = &'a [(String, [i64; 4])];
 
+/// A type-3 wall can also build a type-4 face (floor_writer_room::add_others).
+/// Only supplement rooms revealed in full at init. Elsewhere the second face's
+/// visibility is unknown. A hidden or merged wall cannot establish ownership.
+fn fixed_partner(tables: &AutomapTables, level_type: usize, at_init: bool, d: &Ds1, i: usize, value: u32) -> Option<(u16, i32, i32)> {
+    if !at_init || value & (0x8000_0000 | 4 | 1) != 1 {
+        return None;
+    }
+    let style = ((value >> 20) & 63) as i32;
+    let seq = ((value >> 8) & 255) as i32;
+    if tables.candidates(level_type, 3, style, seq).is_some() {
+        return None;
+    }
+    let &[cel] = tables.candidates(level_type, 4, style, seq)? else { return None };
+    for wall in d.layers.iter().filter(|l| l.kind == LayerKind::Wall && l.index % 2 == 0) {
+        if wall.values[i] != 0 && d.layer(LayerKind::Wall, wall.index + 1)?.values[i] == 4 {
+            return None;
+        }
+    }
+    Some((cel, style, seq))
+}
+
 impl AutomapGrid {
+    fn choose_cell(&self, id: u32, rng: &mut Seed) -> u16 {
+        let cell = &self.cells[id as usize];
+        if self.fixed_wall_cells.binary_search(&id).is_ok() {
+            cell.cands[0]
+        } else {
+            cell.choose_cel(rng)
+        }
+    }
+
     /// Build every room and cell of `plan`. `levels` names the joined plan's level rects (empty
     /// for a single-level plan: `plan.level` / `plan.level_type` then hold for every room).
     pub fn build(tables: &AutomapTables, plan: &MapPlan, levels: PlanLevels<'_>, read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>) -> AutomapResult<Self> {
@@ -445,6 +478,9 @@ impl AutomapGrid {
         };
         // Preset pieces: their DRLG rooms (8x8 rooms over the instance, or one room).
         let mut ds1s: BTreeMap<String, Ds1> = BTreeMap::new();
+        let mut partners: BTreeMap<usize, Vec<Cell>> = BTreeMap::new();
+        let pick_tables = std::cell::OnceCell::new();
+        let mut picker = super::special_tiles::PickReader::default();
         for piece in &plan.pieces {
             let def = piece.def as i32;
             let Some((files, size, automap)) = tables.presets.get(&def) else {
@@ -504,7 +540,24 @@ impl AutomapGrid {
                         let rx = ox + x.min(size[0].saturating_sub(1));
                         let ry = oy + z.min(size[1].saturating_sub(1));
                         let Some(ri) = room_of(&rooms, rx, ry) else { continue };
-                        push(&mut rooms[ri], tx as f32, ty as f32, types.map_or(0, |l| l.values[i]), layer.values[i], &mut hidden);
+                        let kind = types.map_or(0, |l| l.values[i]);
+                        push(&mut rooms[ri], tx as f32, ty as f32, kind, layer.values[i], &mut hidden);
+                        if kind != 3 || tx != rx || ty != ry {
+                            continue;
+                        }
+                        let Some((cel, style, seq)) = fixed_partner(tables, level_type, at_init, d, i, layer.values[i]) else { continue };
+                        // Validate against the room's masked libraries, not the DS1 file list.
+                        // Missing data only withholds this optional picture.
+                        let mut src = ReadSrc(read);
+                        let Some(picks) = pick_tables.get_or_init(|| super::special_tiles::PickTables::load(&mut src).ok()) else { continue };
+                        let Ok(paths) = picks.room_dt1_list(level_type as i64, def as i64) else { continue };
+                        if paths.iter().any(|path| picker.dt1(&mut src, path).is_ok_and(|tiles| {
+                            tiles.iter().any(|t| (t.kind, t.style, t.sequence) == (4, style, seq))
+                        })) {
+                            partners.entry(ri).or_default().push(Cell {
+                                tile: [tx as f32, ty as f32], cands: [cel, 0, 0, 0], n: 1, kind: KIND_WALL, lower: false,
+                            });
+                        }
                     }
                 }
             }
@@ -574,9 +627,17 @@ impl AutomapGrid {
         } else {
             out.cross_level = "one level".into();
         }
-        for p in rooms {
+        for (ri, p) in rooms.into_iter().enumerate() {
             let start = out.cells.len() as u32;
             out.cells.extend(p.cells);
+            if let Some(extra) = partners.remove(&ri) {
+                for cell in extra {
+                    if !out.cells[start as usize..].iter().any(|c| c.kind == KIND_WALL && c.tile == cell.tile) {
+                        out.fixed_wall_cells.push(out.cells.len() as u32);
+                        out.cells.push(cell);
+                    }
+                }
+            }
             let mut warp = p.flags & WARP_MASK;
             if p.preset {
                 if let Some((vis, w)) = out.links.get(&p.level) {
@@ -988,7 +1049,7 @@ impl Reveal {
         if self.chosen[c as usize] != UNCHOSEN {
             return false;
         }
-        self.chosen[c as usize] = map.cells[c as usize].choose_cel(&mut self.rng);
+        self.chosen[c as usize] = map.choose_cell(c, &mut self.rng);
         self.cell_order.push(c);
         true
     }
@@ -1195,7 +1256,7 @@ impl Reveal {
                 if cell.n == 0 {
                     continue;
                 }
-                extra.push((c, cell.choose_cel(&mut preview_rng)));
+                extra.push((c, map.choose_cell(c, &mut preview_rng)));
             }
         }
         if extra.is_empty() {
