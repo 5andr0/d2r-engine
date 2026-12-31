@@ -2882,15 +2882,11 @@ fn unit_schedule(
     aim_join: Option<f32>, marker_s: f32, clip_s: f32,
 ) -> Option<(f32, f32)> {
     let delay = crate::runcast::delay(release_schedule(c, marker_s), part);
-    use crate::classfx::{
-        warlock_blades::{BLADE_WARP, MIRRORED_BLADES},
-        warlock_eldritch::{ABYSS, MIASMA_CHAINS},
-    };
     // The bone has already been sampled at the authored marker. Only the
     // remaining wait and overlay lifetime depend on when the aim arrived.
     if let Some(t) = aim_join
         && matches!(owner, super::castapi::CastOwner::Peer(..))
-        && matches!(c.skill, BLADE_WARP | MIASMA_CHAINS | ABYSS | MIRRORED_BLADES)
+        && crate::classfx::warlock_peer_needs_aim(c.skill)
         && matches!(part, crate::runcast::Part::All)
     {
         if !clip_s.is_finite() || !(0.0..clip_s).contains(&t) {

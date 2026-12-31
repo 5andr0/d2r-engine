@@ -67,7 +67,8 @@ fn human_cast_anchor(
     others: &crate::world_host::others::Others, player: &OtherPlayer, skill: u32, serial: Option<u32>,
 ) -> Option<crate::world_host::others::OtherCastAnchor> {
     let serial = serial?;
-    if skill == crate::classfx::warlock_blades::MIRRORED_BLADES
+    if (player.class == 7 || skill == crate::classfx::warlock_blades::MIRRORED_BLADES)
+        && crate::classfx::warlock_peer_needs_aim(skill)
         && (player.generation == 0 || player.corpse_of.is_some()
             || others.unit_overlay_pose(player.id, player.generation).is_none())
     {
@@ -227,11 +228,7 @@ fn installed_mirrored_peer_aim_requires_a_drawn_assignment() {
 // An unresolved unit target can acquire its point while the clip is playing.
 // Ground effects must not inherit the caster's position while that point is missing.
 fn peer_cast_ready(skill: u32, target_hd: Option<[f32; 2]>, playing: bool) -> bool {
-    use crate::classfx::{
-        warlock_blades::{BLADE_WARP, MIRRORED_BLADES},
-        warlock_eldritch::{ABYSS, MIASMA_CHAINS},
-    };
-    playing && (target_hd.is_some() || !matches!(skill, BLADE_WARP | ABYSS | MIASMA_CHAINS | MIRRORED_BLADES))
+    playing && (target_hd.is_some() || !crate::classfx::warlock_peer_needs_aim(skill))
 }
 
 impl OtherCasts {

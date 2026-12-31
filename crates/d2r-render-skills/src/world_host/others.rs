@@ -858,11 +858,12 @@ impl Others {
             let Some((look, actor)) = unit.actor.as_mut() else { continue };
             actor.set_heading64(crate::heading64::on()); // The 64-step facing
             // Keep drawing the resident actor while its replacement loads. Apply only
-            // the stand for a new peer strike so the old family cannot consume its serial.
+            // the stand for a new peer cast so the old family cannot consume its serial.
             let pose = match p.pose {
-                OtherPlayerPose::Cast { skill: crate::classfx::warlock_blades::MIRRORED_BLADES, stand, .. }
+                OtherPlayerPose::Cast { skill, stand, .. }
                     if p.class == 7 && p.generation != 0 && p.corpse_of.is_none()
-                        && unit.request != request && cast::starts(p.pose, unit.pose)
+                        && unit.request != request && crate::classfx::warlock_peer_needs_hands(skill)
+                        && cast::starts(p.pose, unit.pose)
                         && requested_hands(&unit.request).ne(requested_hands(&request)) => OtherPlayerPose::Loco(stand),
                 pose => pose,
             };
