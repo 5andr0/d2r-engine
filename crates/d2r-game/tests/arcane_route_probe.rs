@@ -21,6 +21,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 fn root() -> PathBuf {
+    // Install the file provider before the plan opens any tables, even in an isolated run.
+    d2r_assets::gamefiles::require();
     PathBuf::from(std::env::var("D2R_WINDOW_FIXTURE_ROOT").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/../../..").into()))
 }
 
@@ -83,7 +85,6 @@ fn cheb(a: Cell, b: Cell) -> i32 {
 }
 
 fn arcane_grid() -> Result<(d2r_map::placement::MapPlan, CollisionGrid), Box<dyn std::error::Error>> {
-    let files = d2r_assets::gamefiles::require();
     let root = root();
     // The level's preset tiles come from the install storage (an offline mirror without the Arcane DS1 files fails),
     // the producer tables from the repository (`D2R_WINDOW_FIXTURE_ROOT`).
@@ -97,15 +98,21 @@ fn arcane_grid() -> Result<(d2r_map::placement::MapPlan, CollisionGrid), Box<dyn
         let gate = engine.piece_gate(0)?;
         Ok((p, CollisionGrid::from_bmcol(&gate.to_bmcol())?))
     })();
-    let (p, mut grid) = built.map_err(|e| format!("the level 74 plan did not build on the installed game files: {e}"))?;
+    let (p, grid) = built.map_err(|e| format!("the level 74 plan did not build on the installed game files: {e}"))?;
+    let grid = with_objects(&p, grid)?;
+    Ok((p, grid))
+}
+
+fn with_objects(p: &d2r_map::placement::MapPlan, mut grid: CollisionGrid) -> Result<CollisionGrid, Box<dyn std::error::Error>> {
+    let files = d2r_assets::gamefiles::require();
     let read = |rel: &str| -> Result<Vec<u8>, String> { files.read(rel).map(|b| b.to_vec()).map_err(|e| format!("{rel}: {}", e.0)) };
     let presets: Vec<_> = p.preset_units.iter().filter(|u| u.unit_type == 2).filter_map(|u| u.objects_record.map(|r| (r, u.subtile))).collect();
     let o = d2r_map::generation::world::ORIGIN_TILE;
     let wild = p.wild.units.iter().filter(|u| u.unit_type == 2).map(|u| (u.id, [(u.room[0] as i64 - o[0]) * 5 + u.subtile[0] as i64, (u.room[1] as i64 - o[1]) * 5 + u.subtile[1] as i64]));
     let (pr, _) = objcol::stamp_plan_objects(&mut grid, &read("data/global/excel/objects.txt")?, &read("data/global/excel/objpreset.txt")?, p.act as u32, presets.iter().copied(), wild)?;
     let origin = p.origin_tiles.map(|v| v * 5);
-    println!("level 74 plan origin {origin:?}, grid {}x{}, {} preset objects blocking", grid.width, grid.height, pr.blocked);
-    Ok((p, grid))
+    println!("plan origin {origin:?}, grid {}x{}, {} preset objects blocking", grid.width, grid.height, pr.blocked);
+    Ok(grid)
 }
 
 #[test]
@@ -225,5 +232,132 @@ fn installed_arcane_filled_void_has_no_missile_barrier() -> Result<(), Box<dyn s
     }
     assert_eq!((short, long), (None, None), "actual filled void blocked the flying-mask test");
     assert!(original.iter().all(|&(_, present, flags)| present && flags == arcane));
+    Ok(())
+}
+
+/// Ordinary blanks and Arcane blanks both stop walking. Only a confirmed
+/// Arcane void can supply coverage for a line crossing otherwise empty space.
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_arcane_void_coverage_preserves_walking() -> Result<(), Box<dyn std::error::Error>> {
+    use d2r_map::generation::{
+        collision::{self, CollisionReader, CollisionTables},
+        floors::{FloorReader, piece_floors},
+        special_tiles::{BorderPolicy, PickReader, PickTables, annotate_layout},
+        window_producer::PieceProvider,
+        world::ORIGIN_TILE,
+    };
+    assert!(collision::blank_fill_on() && collision::unwalkable_wall_on() && collision::agreed_cells_on());
+    let root = root();
+    let mut generator = SeedGenerator::open(&root)?;
+    for seed in [3101, 3105, 518106277, 0x28ee_54ff, 0x5210_aa70] {
+        for difficulty in 0..3 {
+            let inputs = ProducerInputs::from_window_sources(&root, WorldConfig::default(), Arc::new(NoTerrain))?;
+            let opts = PlanOptions { variation: variation_factory(inputs.source.clone()) };
+            let joined = generator.joined_plan(UserSeed::CommandLine(seed), difficulty, &[74], &opts)?;
+            let engine = WindowEngine::new(inputs.with_plan(joined.plan)?, EngineConfig::default());
+            let actual = engine.piece_gate(0)?;
+            let inputs = engine.inputs();
+            let PieceProvider::Plan(plan) = &inputs.pieces else { unreachable!() };
+            let mut src = (inputs.source)()?;
+            let picks = PickTables::load(&mut *src)?;
+            let mut layout = plan.layout.clone();
+            let report = annotate_layout(&mut layout, &picks, &inputs.assembly.presets, &mut PickReader::default(), &mut *src, BorderPolicy::default())?;
+            assert!(report.skipped.is_empty());
+            let floors = piece_floors(&layout, 0, ORIGIN_TILE, &inputs.floors, &mut FloorReader::new(&mut *src))?;
+            let tables = CollisionTables::load(&mut *src)?;
+            let mut reader = CollisionReader::new(&mut *src);
+            let mut current = collision::piece_collision(&layout, 0, &floors, &tables, &mut reader)?;
+            collision::open_agreed_cells(&mut current, 0, &layout)?;
+            assert!(current.gate.as_ref() == Some(&actual));
+
+            // Keep the room libraries, layout, floor picks and object stamps fixed.
+            // A neutral placement owner requests the ordinary blank floor.
+            for tile in layout["tiles"].as_array_mut().unwrap() {
+                let (owner, ty) = picks.resolve_preset_level(tile, tile["def"].as_i64().unwrap(), 74, 0);
+                assert_eq!(owner, 74);
+                tile["levelType"] = ty.into();
+                tile["levelId"] = 0.into();
+            }
+            let mut control = collision::piece_collision(&layout, 0, &floors, &tables, &mut reader)?;
+            collision::open_agreed_cells(&mut control, 0, &layout)?;
+            assert!(current.records == control.records && current.wall3_partners == control.wall3_partners);
+            assert_eq!(current.gaps, control.gaps);
+            assert_eq!(current.blank_fills.len(), control.blank_fills.len());
+            let mut footprint = HashSet::new();
+            for (a, b) in current.blank_fills.iter().zip(&control.blank_fills) {
+                assert_eq!(a.tile, b.tile);
+                assert_eq!((a.packed ^ b.packed, a.sequence, b.sequence), (1 << 8, 1, 0));
+                assert_eq!((a.flags, b.flags), (Some([1; 25]), Some([5; 25])));
+                footprint.insert(a.tile);
+            }
+
+            let grid = with_objects(&plan.plan, CollisionGrid::from_bmcol(&actual.to_bmcol())?)?;
+            let old = with_objects(&plan.plan, CollisionGrid::from_bmcol(&control.gate.unwrap().to_bmcol())?)?;
+            assert_eq!((grid.width, grid.height), (old.width, old.height));
+            let (mut gained, mut changed, mut retained, mut unresolved) = (0, 0, 0, 0);
+            let width = grid.width as usize;
+            for (i, (&a, &b)) in grid.flags.iter().zip(&old.flags).enumerate() {
+                let (now, before) = (grid.known[i], old.known[i]);
+                assert_eq!(now != 0 && a & path::mask::PLAYER_PATH == 0, before != 0 && b & path::mask::PLAYER_PATH == 0, "walk at {i}");
+                if now != before || a != b {
+                    assert!(footprint.contains(&[((i % width) / 5) as i64, ((i / width) / 5) as i64]));
+                    assert_ne!(a & path::mask::WALL, 0);
+                    assert_eq!(a | path::mask::MISSILE_BARRIER, b);
+                }
+                if now != before {
+                    assert_eq!((now, before), (1, 0));
+                    gained += 1;
+                }
+                if a != b {
+                    changed += 1;
+                    unresolved += usize::from(now == 0);
+                } else if now != 0 && a & path::mask::MISSILE_BARRIER != 0 {
+                    retained += 1;
+                }
+            }
+            println!("seed={seed} difficulty={difficulty} gained={gained} changed={changed} retained={retained} unresolved={unresolved}");
+            assert!(changed > 0 && gained > 0 && retained > 0);
+        }
+    }
+    Ok(())
+}
+
+/// Walk the southern Summit entrance with the generated collision and
+/// object footprints. The neighboring rock extends farther on Arreat.
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_summit_southern_entrance_walk() -> Result<(), Box<dyn std::error::Error>> {
+    assert!(client_route::on() && client_route::diagonal_pattern_on());
+    let root = root();
+    for (level, origin) in [(120, [10000, 12540]), (137, [25000, 10000])] {
+        let inputs = ProducerInputs::from_window_sources(&root, WorldConfig::default(), Arc::new(NoTerrain))?;
+        let opts = PlanOptions { variation: variation_factory(inputs.source.clone()) };
+        let mut generator = SeedGenerator::open(&root)?;
+        let plan = generator.joined_plan(UserSeed::CommandLine(3101), 0, &[level], &opts)?.plan;
+        assert_eq!(plan.origin_tiles.map(|n| n as i32 * 5), origin);
+        let engine = WindowEngine::new(inputs.with_plan(plan.clone())?, EngineConfig::default());
+        let gate = engine.piece_gate(0)?;
+        let grid = with_objects(&plan, CollisionGrid::from_bmcol(&gate.to_bmcol())?)?;
+        let mut at = [61, 128];
+        assert!(free(&grid, at));
+        for goal in [
+            [60, 128], [59, 128], [58, 128], [58, 129], [58, 130], [59, 130], [59, 129],
+            [60, 129], [60, 128], [60, 127], [60, 126], [60, 125], [59, 125], [59, 124],
+            [58, 124], [59, 124], [59, 125], [59, 126], [59, 127], [58, 127], [58, 128],
+            [59, 128], [60, 128], [61, 128],
+        ] {
+            assert!(free(&grid, goal), "level {level} blocked at {goal:?}");
+            let route = client_route(&grid, at, goal);
+            for leg in client_route::route_legs(&grid, &route) {
+                at = server_walk(&grid, at, leg);
+            }
+            assert_eq!(at, goal, "level {level}");
+        }
+        assert!(!free(&grid, [65, 128]));
+        for q in [[57, 128], [58, 125]] {
+            assert_eq!(free(&grid, q), level == 137, "level {level} at {q:?}");
+        }
+    }
     Ok(())
 }
