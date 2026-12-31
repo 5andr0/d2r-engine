@@ -2954,7 +2954,7 @@ impl CastFx {
                     release_s: release_schedule(c, cast.release.time),
                 };
                 // The unit count is known at the release only; 1 keeps the overlay out of the missile-0 finish line.
-                return Ok(caster_fx(state, &plan, c, caster.other, caster.clip_duration(&cast.clip)?, &cast.clip, 1)?.into_iter().collect());
+                return Ok(caster_fx(state, &plan, c, caster.other, cast.clip_s, &cast.clip, 1)?.into_iter().collect());
             }
             cast.release.time = crate::runcast::delay(release_schedule(c, cast.release.time), part); // Release - time since the press (All: the same bits)
             // Another player's cast charges nothing locally.
@@ -3958,9 +3958,10 @@ impl CastFx {
         for (i, u) in units.into_iter().enumerate() {
             out.push(Self::skill_unit(state, c, plan, cast, u, i, count)?);
         }
+        // The context already resolved the action duration. A selected aura has no clip to look up.
         if !overlay {
             // The release-tick build of a run + cast (overlay started at the press).
-        } else if let Some(fx) = caster_fx(state, plan, c, caster.other, caster.clip_duration(&cast.clip)?, &cast.clip, count)? {
+        } else if let Some(fx) = caster_fx(state, plan, c, caster.other, cast.clip_s, &cast.clip, count)? {
             out.push(fx);
         }
         Ok(out)

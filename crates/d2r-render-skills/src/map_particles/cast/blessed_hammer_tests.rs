@@ -31,7 +31,13 @@ impl Preparer for HammerPack {
             default_mesh_adapter: true, variant_seeds: variant_seeds(), ..Default::default()
         };
         let spec = missile_pack_spec(&self.0);
-        packaging::pack_with(&session, &spec, &missile_pack_options(&spec, &self.0, options), out)?;
+        // This isolated cast pack is outside the installed core catalogue. Publish the
+        // actual files that the cast loader opens, including small aura bundles.
+        let mut files = Outputs::default();
+        packaging::pack_with(&session, &spec, &missile_pack_options(&spec, &self.0, options), &mut files)?;
+        for (name, data) in files.into_files() {
+            out.put_streamed(&name, data)?;
+        }
         Ok(())
     }
 }
