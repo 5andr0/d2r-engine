@@ -78,6 +78,7 @@ struct MiasmaConfig {
     cloud_base_frames: u32,
     cloud_per_level: u32,
     maker_sound: Option<String>,
+    maker_life_s: Option<f32>,
 }
 
 #[derive(Clone, Debug)]
@@ -641,11 +642,16 @@ impl CastSkill for MiasmaChainsFx {
         let cloud_base_frames = int(cloud_row, "Param2").filter(|&v| v > 0).unwrap_or(50) as u32;
         let cloud_per_level = int(cloud_row, "Param3").filter(|&v| v >= 0).unwrap_or(5) as u32;
         let maker_sound = miasma_maker_sound(s, &missiles);
+        let maker_life_s = missile_row(&missiles, "miasmachainsmaker").ok()
+            .filter(|row| int(row, "Vel") == Some(0))
+            .and_then(|row| int(row, "Range")).filter(|&frames| frames > 0)
+            .map(|frames| frames as f32 / CLASSIC_HZ);
         let _ = MIASMA_CONFIG.set(MiasmaConfig {
             cloud: cloud.clone(),
             cloud_base_frames,
             cloud_per_level,
             maker_sound,
+            maker_life_s,
         });
         plan.subs.push(unit_sub(cloud));
         attach_caster(read, &mut plan, s, &overlays);
@@ -831,7 +837,7 @@ impl CastSkill for MiasmaChainsFx {
             seed: None,
             policies: Vec::new(),
         };
-        if let Some(sound) = &cfg.maker_sound {
+        if standalone && let Some(sound) = &cfg.maker_sound {
             push_hit(HitEvent {
                 skill: "Miasma Chains".into(),
                 missile: "miasmachainsmaker".into(),
@@ -843,6 +849,18 @@ impl CastSkill for MiasmaChainsFx {
         }
         Some(Ok(vec![link_unit, cloud_unit]))
     }
+}
+
+/// The stationary maker starts at the source. Its travel cue belongs to
+/// the release, independent of where the travelling chain makes contact.
+pub(crate) fn chain_maker_travel(link: &crate::map_particles::castapi::LifeEvent) {
+    use crate::map_particles::castapi::{LifeEvent, push_life};
+    let Some(cfg) = MIASMA_CONFIG.get() else { return };
+    let Some(life_s) = cfg.maker_life_s.filter(|_| cfg.maker_sound.is_some()) else { return };
+    push_life(LifeEvent {
+        skill: MIASMA_CHAINS, missile: "miasmachainsmaker".into(), program: String::new(),
+        after_cast_s: link.after_cast_s, life_s, world: link.world, live_end: false,
+    });
 }
 
 /// Resolves `missiles.txt` `TravelSound` for Miasma Chains' invisible `srvmissilea` maker row

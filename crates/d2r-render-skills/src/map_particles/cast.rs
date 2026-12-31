@@ -5285,6 +5285,16 @@ fn attach_part(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &Pendi
     attach_stamped_part(s, repo, caster, c, part, now, None);
 }
 
+fn publish_cast_life(owner: super::castapi::CastOwner, life: super::castapi::LifeEvent) {
+    if life.skill == crate::classfx::warlock_eldritch::MIASMA_CHAINS
+        && life.missile == "miasmachains"
+        && !matches!(owner, super::castapi::CastOwner::Avatar)
+    {
+        crate::classfx::warlock_eldritch::chain_maker_travel(&life);
+    }
+    super::castapi::push_life(life);
+}
+
 fn attach_stamped_part(
     s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast,
     mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
@@ -5342,7 +5352,7 @@ fn attach_stamped_part(
             for f in all.iter().filter(|f| !f.overlay && f.report.aura.is_none()) {
                 let missile = if f.report.missile_row == f.report.skill { String::new() } else { f.report.missile_row.clone() };
                 crate::classfx::double_throw::push_travel(c.skill, caster.other, &missile, f.release_delay_s); // The local thrown weapon's TravelSound
-                super::castapi::push_life(super::castapi::LifeEvent { skill: c.skill, missile, program: f.key.clone(), after_cast_s: f.release_delay_s, life_s: f.range_s, world: f.anchor, live_end: f.motion.as_ref().is_some_and(|m| m.live_range_s().is_some()) });
+                publish_cast_life(caster.owner(), super::castapi::LifeEvent { skill: c.skill, missile, program: f.key.clone(), after_cast_s: f.release_delay_s, life_s: f.range_s, world: f.anchor, live_end: f.motion.as_ref().is_some_and(|m| m.live_range_s().is_some()) });
             }
             // Frozen Armor ends its running state at the paid release, not at the press.
             let ends_now = crate::classfx::ends_running_now(c.skill, &part);
@@ -7534,6 +7544,86 @@ mod tests {
         // SrvHit13's freeze length (glacialspike EType frze, sHitPar2 0, auralencalc at level 1, Blizzard blvl 1).
         assert_eq!(super::super::hitend::area_length(55), Some(super::super::hitend::AreaLength { freeze: true, length: Ok(51) }));
     }
+    #[test]
+    #[ignore = "installed Warlock programs and isolated cast audio queues"]
+    fn installed_connected_chain_audio_uses_maker_release() {
+        use super::super::castapi::{self, CastInput, CastOwner, LifeEvent};
+        use crate::classfx::warlock_eldritch::{self as fx, ABYSS, MIASMA_CHAINS};
+        let files = d2r_assets::gamefiles::require();
+        let read = |path: &str| files.read(path).map_err(|e| e.to_string());
+        castapi::register_warlock_flights(|| true);
+        let rows = tsv_rows(&read(MISSILES_TXT).unwrap());
+        let row = |id| rows.iter().find(|r| int(r, "*ID") == Some(id)).unwrap();
+        let maker = row(711);
+        assert_eq!(maker["SubMissile1"], row(712)["Missile"]);
+        assert_eq!(row(712)["HitSubMissile1"], row(713)["Missile"]);
+        assert_eq!(row(713)["SubMissile1"], row(696)["Missile"]);
+        assert_eq!(int(maker, "Vel"), Some(0));
+        assert_eq!(int(maker, "Range"), Some(1));
+        assert!(!maker["TravelSound"].is_empty() && row(713)["TravelSound"].is_empty());
+        for id in [711, 712, 713, 696, 709, 715] {
+            assert!(row(id)["HitSound"].is_empty(), "{id}");
+        }
+        let timelines = json_of(&read, "data/hd/character/player/warlock/animation/combined.timelines").unwrap();
+        let clip = "hth_cast";
+        let mut input = CastInput {
+            origin: [4., 1., 6.], target: [4., 2., 14.], facing: [0., 0., 1.],
+            clip: clip.into(), clip_s: 0.6, release: clip_release(&timelines, clip).unwrap(),
+            release_rel: None, caster: None, grid: None,
+        };
+        assert!(castapi::take_hit_events().is_empty() && castapi::take_life_events().is_empty());
+        for id in [ABYSS, MIASMA_CHAINS] {
+            let skill = fx::skill(id).unwrap();
+            let plan = skill.plan(&read).unwrap();
+            input.caster = plan.caster.clone();
+            for owner in [CastOwner::Avatar, CastOwner::Local(8), CastOwner::Peer(9, None)] {
+                let units = skill.spawn_for(&plan, &input, owner).unwrap().unwrap();
+                let [main, child] = units.as_slice() else { panic!("expected two authored programs") };
+                assert_eq!(main.delay_s, input.release.time);
+                assert!(child.delay_s > main.delay_s);
+                let hits = castapi::take_hit_events();
+                if id == MIASMA_CHAINS && owner == CastOwner::Avatar {
+                    let [hit] = hits.as_slice() else { panic!("missing standalone cue") };
+                    assert_eq!(hit.hit_sound.as_ref(), Some(&maker["TravelSound"]));
+                    assert_eq!(hit.after_cast_s, child.delay_s);
+                } else {
+                    assert!(hits.is_empty(), "{id} {owner:?} claimed contact {hits:?}");
+                }
+                // A failed build never reaches the attached unit's travel queue.
+                assert!(castapi::take_life_events().is_empty());
+                for unit in &units {
+                    let p = plan.all().into_iter().find(|p| p.program == unit.program).unwrap();
+                    publish_cast_life(owner, LifeEvent {
+                        skill: id, missile: p.missile.clone(), program: unit.program.clone(),
+                        world: unit.anchor, after_cast_s: unit.delay_s, life_s: unit.life_s, live_end: false,
+                    });
+                }
+                let notes = castapi::take_life_events();
+                let ids: &[i32] = match (id, owner) {
+                    (ABYSS, _) => &[709, 715],
+                    (_, CastOwner::Avatar) => &[712, 696],
+                    _ => &[711, 712, 696],
+                };
+                assert_eq!(notes.len(), ids.len());
+                for (note, &row_id) in notes.iter().zip(ids) {
+                    assert_eq!(note.missile, row(row_id)["Missile"]);
+                    assert_eq!(note.skill, id);
+                    if row_id == 711 {
+                        assert_eq!(note.world, input.origin);
+                        assert_eq!(note.after_cast_s, main.delay_s);
+                        assert_eq!(note.life_s, 1. / CLASSIC_HZ);
+                        assert!(note.program.is_empty() && !note.live_end);
+                    } else {
+                        let unit = if matches!(row_id, 709 | 712) { main } else { child };
+                        assert_eq!((note.after_cast_s, note.life_s), (unit.delay_s, unit.life_s));
+                        assert_eq!(note.program, unit.program);
+                    }
+                }
+                assert!(castapi::take_hit_events().is_empty());
+            }
+        }
+    }
+
     #[test]
     fn delayed_peer_aim_preserves_the_drawn_release_and_clip_end() {
         use super::super::castapi::CastOwner::{Avatar, Local, Peer};
