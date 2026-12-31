@@ -886,6 +886,9 @@ mod tests {
 }
 
 #[cfg(test)]
+mod texture_tests;
+
+#[cfg(test)]
 mod behavior_tests {
     use super::*;
 
