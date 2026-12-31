@@ -3813,6 +3813,9 @@ pub(crate) mod pathkey;
 /// imageshare (perfb PF4, integrated by hitch): opt-in image reuse between particle caches of one device.
 pub mod imageshare;
 
+#[cfg(all(test, windows))]
+mod soft_rogue;
+
 #[cfg(test)]
 mod tests {
     /// Crash regression (replaces the leak slot test). Exercise N cast lifecycles through the
