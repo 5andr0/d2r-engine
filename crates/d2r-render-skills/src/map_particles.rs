@@ -1411,6 +1411,8 @@ pub struct ParticleStreamer {
     pub skulls: Vec<skull::SkullDraw>,
     /// Played Sorceress casts (`cast::attach`).
     pub casts: Vec<cast::CastFx>,
+    #[cfg(feature = "map-viewer")]
+    armageddon_pending: bool,
     /// Live skull flights (`attach_skulls_live`); None = recorded 168 frames.
     pub skulls_live: Option<live_skull::LiveSkulls>,
 }
@@ -1419,7 +1421,7 @@ impl ParticleStreamer {
         for p in placements.values().flatten() {
             need(catalogue.effects.contains_key(&p.effect_key()), "placement without loaded original effect")?;
         }
-        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default() })
+        Ok(Self { catalogue, placements, instances: BTreeMap::new(), by_window: BTreeMap::new(), bench: bench_placements::Trace::requested(), serial: 0, #[cfg(test)] live: None, owners: BTreeMap::new(), native: None, orbs: None, orbs_run: true, diablo: None, skulls: Vec::new(), casts: Vec::new(), #[cfg(feature = "map-viewer")] armageddon_pending: false, skulls_live: None, #[cfg(feature = "map-viewer")] footprints: Default::default() })
     }
     /// Add object-attached effects (objects-domain hook, `object_effects`).
     pub fn add_objects(&mut self, objects: Vec<ObjectEffect>) -> Result<()> {

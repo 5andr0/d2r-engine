@@ -1190,6 +1190,7 @@ pub struct Scene {
     /// per installed model (loaded on its first cast).
     pub standard_bodies: Vec<(&'static str, Result<crate::map_actor::ModelInstances, String>)>,
     vine_death_ahead: mp::standard_body::VineDeathAhead,
+    rock_ahead: mp::standard_body::RockAhead,
     /// Dedicated PopcornStencil mask pass and terrain cutout state (lazily initialized).
     stencil_mesh: mp::stencil_mesh::StencilMeshGpu,
     /// Static object models of the plan's DS1 objects (torches, stash, waypoint, flagpoles).
@@ -1468,6 +1469,7 @@ impl Scene {
         self.water_deferred.take();
         if let Some(g) = self.generated.as_mut() { g.scene.stop_piece_ingress(); }
         self.p_streamer.footprints.jobs.cancel();
+        self.rock_ahead.cancel();
         self.workers.close_inputs();
     }
 
@@ -2453,6 +2455,7 @@ impl Scene {
             hammer_body112: None,
             standard_bodies: Vec::new(),
             vine_death_ahead: Default::default(),
+            rock_ahead: Default::default(),
             stencil_mesh: Default::default(),
             skull_cores: if args.live_orbs && std::env::var("D2R_SKULL_CORE").map_or(true, |v| v != "off") {
                 let load = || -> Result<_, Any> {
@@ -4214,6 +4217,7 @@ impl Scene {
         // (select worker, chained particle worker or this thread); one scope now runs from the select to the
         // particle join after the hair pass (the former select scope and bundles overlap scope).
         let chain = select_early && early_particles::on(crate::frame_trace::frame_epoch());
+        self.rock_ahead.request(&self.args.root, &mut self.p_streamer, frame);
         let mut ps: Option<&mut mp::ParticleStreamer> = Some(&mut self.p_streamer);
         let (particles, mut selected_particles, mut encoder, t_enc, ts_slot, mut worker, fitted_record) = std::thread::scope(|scope| -> Result<_, Any> {
         // The scope's workers run on persistent threads; a thread per job with
@@ -5009,7 +5013,7 @@ impl Scene {
         let cached = self.standard_bodies.len();
         for (path, _, _) in &standard_body_instances {
             if !self.standard_bodies.iter().any(|(p, _)| p == path) {
-                let loaded = if let Some(ready) = self.vine_death_ahead.take(path) {
+                let loaded = if let Some(ready) = self.vine_death_ahead.take(path).or_else(|| self.rock_ahead.take(path)) {
                     if trace {
                         println!("906 standard-body CPU adopt {path} variants={} frame {frame}", ready.1);
                     }
@@ -8261,7 +8265,7 @@ impl Scene {
             ahead_views, health, args, env, light_sources, camp, sanctuary, emitter_anchor,
             env_objects, light_bytes, light_tiles, light_tile_scratch, light_tiles_next, light_points, light_tile_writes, connected_hero, frontend, frontend_detail, warlock_outline: _, warlock_outline_withheld: _,
             others, player_actor, hide_avatar_dead, unit_at, cast_clock, skull_cores, model_missiles, hammer_body112, standard_bodies,
-            vine_death_ahead, stencil_mesh,
+            vine_death_ahead, rock_ahead, stencil_mesh,
             camp_models, camp_models_enabled, hydra_heads, diab_prisons, cows, objects, ground_items, ground_item_actors,
             weapons, water_materials, water_deferred, water_job, lava, world_extra, pipeline, ring, standard_pipeline,
             ring_m, grass_dom, uploads, limits, display, atmosphere, smaa, assao,
@@ -8294,7 +8298,7 @@ impl Scene {
             })*};
         }
         // Retire the scene token before either drop path starts tearing down workers.
-        timed!(vine_death_ahead);
+        timed!(vine_death_ahead rock_ahead);
         let par_drop = std::env::var("D2R_CLOSE_PAR_DROP").map_or(true, |v| v.trim() != "0");
         if par_drop {
             // loadperf Report 73: stop/drop worker threads first, then release the 4 heaviest

@@ -2965,6 +2965,13 @@ impl CastFx {
     /// missile plan only, from the caster root of that tick; the ticker started at the press).
     // `caster` = the local avatar (`Caster::avatar`) or another player's unit.
     pub fn start_part(repo: &Path, catalogue: &Catalogue, caster: &Caster, c: &PendingCast, part: &mut crate::runcast::Part) -> Result<Vec<Self>> {
+        Self::start_part_inner(repo, catalogue, caster, c, part, &mut false)
+    }
+
+    fn start_part_inner(
+        repo: &Path, catalogue: &Catalogue, caster: &Caster, c: &PendingCast,
+        part: &mut crate::runcast::Part, armageddon_pending: &mut bool,
+    ) -> Result<Vec<Self>> {
         // The press of a Chain Lightning cast remembers the connected targets
         // published now; the cast's ticker keeps those the server kills during the cast as drawn candidates.
         if c.skill == super::castapi::chainlightning::SKILL_CHAIN && !part.release() {
@@ -2976,7 +2983,7 @@ impl CastFx {
         let start = crate::runcast::ticker_now(part, crate::runcast::units_at_release(c.skill)
             || crate::classfx::action_projectile_ticker(c.skill));
         if start || !part.release() {
-            start_ticker(caster, c, part, start);
+            start_ticker(caster, c, part, start, armageddon_pending);
         }
         Ok(out)
     }
@@ -5100,7 +5107,11 @@ fn attach_stamped_part(
     mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
 ) {
     let name = caster.name.clone();
-    match CastFx::start_part(repo, &s.catalogue, caster, c, &mut part) {
+    #[cfg(feature = "map-viewer")]
+    let pending = &mut s.armageddon_pending;
+    #[cfg(not(feature = "map-viewer"))]
+    let pending = &mut false;
+    match CastFx::start_part_inner(repo, &s.catalogue, caster, c, &mut part, pending) {
         Ok(mut all) => {
             for f in all.iter_mut() {
                 f.other = caster.other;
@@ -5345,6 +5356,17 @@ fn druid_state_refresh(skill: u32) -> bool {
 /// Bind an already active state at the drawn root. There is no action clip
 /// or future release marker to replay, including on entry halfway through.
 pub fn bind_druid(player: u32, skill: u32) {
+    bind_druid_state(player, skill, &mut false);
+}
+
+/// Scene owners can request CPU preparation for a newly confirmed state.
+/// The state alone never authorizes emitting a rock.
+#[cfg(feature = "map-viewer")]
+pub fn bind_druid_in_scene(streamer: &mut ParticleStreamer, player: u32, skill: u32) {
+    bind_druid_state(player, skill, &mut streamer.armageddon_pending);
+}
+
+fn bind_druid_state(player: u32, skill: u32, _pending: &mut bool) {
     use super::castapi::druid_state as ds;
     if !ds::state_skill(skill) || !ds::held(player, skill) {
         return;
@@ -5361,6 +5383,11 @@ pub fn bind_druid(player: u32, skill: u32) {
     let pending = PendingCast { avatar, skill, origin, target: origin, release_delay_s: 0.0 };
     let cast = druid_context(origin);
     let Some(ticker) = k.ticker(&plan, &cast) else { return };
+    #[cfg(feature = "map-viewer")]
+    if skill == super::castapi::druid::ARMAGEDDON && ds::no_pending_rock(player) {
+        let bound = guard.as_ref().and_then(|state| state.effects.get(&plan.program));
+        *_pending |= super::standard_body::rock_ahead::bound(&plan.program, bound.map(Arc::as_ref));
+    }
     ds::trace_active(player, skill, "start", format_args!("root={origin:?}"));
     list.push(Ticking {
         skill, pending, name: plan.skill_name.clone(), avatar, other: Some(player),
@@ -5385,7 +5412,7 @@ pub fn reset_druid() {
     ds::reset();
 }
 
-fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, start: bool) {
+fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, start: bool, _pending: &mut bool) {
     use super::castapi::druid_state as ds;
     // Keep cast poses and overlays. A press or a replay (including a refused
     // recast) must neither start nor reset the confirmed emitter.
@@ -5393,6 +5420,8 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
         return;
     }
     let Some(k) = super::castapi::lookup_skill(c.skill) else { return };
+    #[cfg(feature = "map-viewer")]
+    let mut preload = false;
     let made = (|| -> std::result::Result<Option<Ticking>, String> {
         if !start {
             return Ok(None);
@@ -5402,6 +5431,14 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
         let Some(Ok(plan)) = state.plans.get(&c.skill).cloned() else { return Ok(None) };
         let mut cast = cast_context(state, caster, c, &plan).map_err(|e| e.to_string())?;
         cast.release.time = ticker_release(c, cast.release.time, part);
+        #[cfg(feature = "map-viewer")]
+        if c.skill == super::castapi::druid::ARMAGEDDON && !k.turned_off() && k.withheld().is_none()
+            && super::standard_body::rock_ahead::local_lead(caster.other, ds::local(), cast.release.time)
+        {
+            preload = super::standard_body::rock_ahead::bound(
+                &plan.program, state.effects.get(&plan.program).map(Arc::as_ref),
+            );
+        }
         Ok(k.ticker(&plan, &cast).map(|ticker| Ticking { skill: c.skill, pending: c.clone(), name: plan.skill_name.clone(), avatar: c.avatar, other: caster.other, caster_pos: cast.origin, plan, cast, ticker, start: None, done: 0, units: 0, caster_active: false, held_since: None, clipped: false }))
     })();
     let Ok(mut list) = TICKERS.lock() else { return };
@@ -5443,6 +5480,9 @@ fn start_ticker(caster: &Caster, c: &PendingCast, part: &crate::runcast::Part, s
         Ok(Some(t)) => {
             println!("906 cast {} ticker started (castapi CastTicker, 25 Hz game frames on the cast clock){}", t.name, if part.release() { format!(" at the run + cast release tick from the caster root {:?}, release time {:.4} s", t.cast.origin, t.cast.release.time) } else { String::new() });
             list.push(t);
+            // Publish only after this ticker was actually admitted.
+            #[cfg(feature = "map-viewer")]
+            { *_pending |= preload; }
         }
         Ok(None) => {}
         Err(e) => println!("906 cast skill {} ticker WITHHELD ({e})", c.skill),
@@ -6628,6 +6668,28 @@ mod tests {
         assert_eq!(t.done, 0);
     }
 
+    #[cfg(feature = "map-viewer")]
+    #[test]
+    #[ignore = "installed Armageddon direct binding and actor assets"]
+    fn installed_armageddon_prebound_standard_body_controls_ahead() {
+        use super::super::castapi::{CastSkill, druid::{ARMAGEDDON, ARMAGEDDON_SKILL}};
+        use super::super::standard_body::{routed, rock_ahead};
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|error| error.to_string());
+        let plan = ARMAGEDDON_SKILL.plan(&read).unwrap();
+        let program = plan.program.clone();
+        let mut catalogue = Catalogue { effects: BTreeMap::new() };
+        let state = build_phased_direct(
+            &mut catalogue, game.mirror(), game.mirror(), BTreeMap::from([(ARMAGEDDON, Ok(plan))]),
+            None, None, &read, false, None, false, std::time::Instant::now(), Vec::new(),
+        ).unwrap();
+        let bound = state.effects.get(&program).map(Arc::as_ref);
+        assert!(bound.is_some());
+        assert_eq!(rock_ahead::bound(&program, bound), routed(&program));
+        assert!(!rock_ahead::bound(&program, None));
+        assert!(!rock_ahead::bound("unrelated", bound));
+    }
+
     #[test]
     fn confirmed_hurricane_ticker_wakes_empty_streamer_and_ends_cleanly() {
         use super::super::castapi::chargedbolt::{cell_centre_world, world_cell};
@@ -6705,7 +6767,12 @@ mod tests {
         }]);
         set_other_roots([(player, origin, identity)]);
         assert!(!druid_ticker_pending());
+        #[cfg(feature = "map-viewer")]
+        bind_druid_in_scene(&mut streamer, player, HURRICANE);
+        #[cfg(not(feature = "map-viewer"))]
         bind_druid(player, HURRICANE);
+        #[cfg(feature = "map-viewer")]
+        assert!(!streamer.armageddon_pending);
         assert!(druid_ticker_pending());
         assert!(streamer.casts.is_empty(), "Hurricane starts with no caster overlay");
 
