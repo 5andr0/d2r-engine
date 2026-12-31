@@ -541,9 +541,8 @@ impl WorldScene {
         crate::map_particles::cast::reset_druid();
         crate::map_particles::castapi::druid_state::set_server(server_druid);
         crate::map_particles::castapi::set_collision(None);
-        if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         let mut acquired = app.map(|a|a.retirement_device());
-        let mut world = Self::open_inner(o, &mut acquired, app).map_err(|error| {
+        let mut world = Self::open_inner(o, confirmed_class, &mut acquired, app).map_err(|error| {
             let out = super::extent::ext();
             if super::sr::mode().is_none() {
                 super::sr::live_scale_config(out, out);
@@ -634,7 +633,7 @@ impl WorldScene {
         super::extent::OUTPUT_EXTENT.get().map(|_| super::extent::ext())
     }
 
-    fn open_inner(o: WorldOpenOptions, acquired: &mut Option<wgpu::Device>, app:Option<&super::app_device::Borrowed>) -> Result<Self, String> {
+    fn open_inner(o: WorldOpenOptions, confirmed_class: Option<u8>, acquired: &mut Option<wgpu::Device>, app:Option<&super::app_device::Borrowed>) -> Result<Self, String> {
         let t0 = *crate::world_limits::PROCESS_T0.get_or_init(Instant::now);
         // The open's own clock. The stage lines below give both: the time into this open (the reload
         // cost) and the process clock (since the first open). The process clock alone read as a 111 s reload after
@@ -645,6 +644,9 @@ impl WorldScene {
         if let Some(g) = d2r_assets::gamefiles::init_from_env().map_err(|e| e.0)? {
             eprintln!("world GAMEFILES mirror {}", g.mirror().display());
         }
+        // The avatar worker chooses its asset source immediately. Start it only after
+        // GameFiles has been activated, even for callers that open a world directly.
+        if let Some(class) = confirmed_class { cast::ahead(&o.root, class); }
         // Translator warm-up: only this program's earlier requests, not every
         // logged request of every program and translator build on this PC (D2R_PRETRANS_WARM_SCOPE=all: all).
         crate::pretrans::start_warm_program();
