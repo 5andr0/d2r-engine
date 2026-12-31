@@ -14,7 +14,10 @@
 //! Server owns hits, damage, resistance penalties, and mana. Off switch: `D2R_WARLOCK_FIRE=0`.
 
 use super::{int, json_of, tsv_rows, Read};
+#[cfg(not(test))]
 use crate::map_external_units::with_external_units;
+#[cfg(test)]
+use tests::with_external_units;
 use crate::map_particles::cast::{
     self, Creation, MissilePlan, MISSILES_JSON, MISSILES_TXT, SKILLS_TXT,
 };
@@ -723,6 +726,77 @@ mod tests {
     use crate::map_particles::cast::Release;
     use crate::map_particles::cast_decals::{routed, Scope};
     use d2r_particles::pvm::EffectProgram;
+
+    use crate::map_external_units::{ExternalUnit, ExternalUnits};
+    use crate::map_particles::castapi::CastOwner;
+
+    std::thread_local! {
+        static STAGED: std::cell::RefCell<Option<ExternalUnits>> = const { std::cell::RefCell::new(None) };
+    }
+
+    // Only this test thread overrides the lookup. Never install test units into the scene.
+    pub(super) fn with_external_units<R>(f: impl FnOnce(&mut ExternalUnits) -> R) -> R {
+        STAGED.with(|slot| match slot.borrow_mut().as_mut() {
+            Some(store) => f(store),
+            None => crate::map_external_units::with_external_units(f),
+        })
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
+    fn installed_blood_boil_connected_cast_waits_for_detonations() {
+        let skill = skill(BLOOD_BOIL).unwrap();
+        let plan = skill.plan(&read).unwrap();
+        assert_eq!(plan.missile, "bloodboilexplode");
+        assert_eq!(plan.range_frames, 16.0);
+        let rows = tsv_rows(&read(MISSILES_TXT).unwrap());
+        let row = missile_row(&rows, &plan.missile).unwrap();
+        assert_eq!(int(row, "*ID"), Some(719));
+        assert_eq!(row.get("TravelSound").unwrap(), "Warlock_Skill_Blood_Boil_03");
+        let overlay = plan.caster.as_ref().unwrap();
+        assert_eq!(overlay.overlay, "warlock_fire_cast_1");
+        EffectProgram::bind(&read(&overlay.program).unwrap()).unwrap();
+        EffectProgram::bind(&read(&plan.program).unwrap()).unwrap();
+        let cast = test_cast([10.0, 0.0, 12.0], [20.0, 0.0, 22.0]);
+        let mut staged = ExternalUnits::default();
+        for (i, (kind, mode)) in [
+            ("wargoatman", UnitMode::Neutral),
+            ("warbighead", UnitMode::Walk),
+            ("warputriddefiler", UnitMode::Dead),
+            ("fallen1", UnitMode::Neutral),
+        ].into_iter().enumerate() {
+            assert!(staged.set(i as u64 + 1, ExternalUnit {
+                monstats: kind.into(),
+                pos: [30.0 + i as f32, 1.0, 40.0],
+                facing: Some(0.0),
+                mode,
+                clip_t: 0.0,
+                life: 1.0,
+                rh: None,
+                sh: None,
+                ghostly_mode: None,
+                parts: None,
+                color_shift: None,
+            }));
+        }
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                STAGED.with(|slot| slot.replace(None));
+            }
+        }
+        let _reset = Reset;
+        STAGED.with(|slot| assert!(slot.replace(Some(staged)).is_none()));
+        let spawn = |owner| skill.spawn_for(&plan, &cast, owner).expect("custom dispatch").unwrap();
+        let avatar = spawn(CastOwner::Avatar);
+        assert_eq!(avatar.len(), 2);
+        assert_eq!(avatar[0].anchor, [30.0, 1.0, 40.0]);
+        assert_eq!(avatar[1].anchor, [31.0, 1.0, 40.0]);
+        assert!(avatar.iter().all(|u| u.delay_s == cast.release.time && u.program == plan.program));
+        let counts = [CastOwner::Local(7), CastOwner::Peer(8, None), CastOwner::Peer(9, Some(4))]
+            .map(|owner| spawn(owner).len());
+        assert_eq!(counts, [0, 0, 0], "only a confirmed detonation may explode in a connected world");
+    }
 
     fn read(path: &str) -> Result<Vec<u8>, String> {
         d2r_assets::gamefiles::require()
