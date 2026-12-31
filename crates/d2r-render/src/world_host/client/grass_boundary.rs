@@ -1,3 +1,5 @@
+mod exceptions;
+
 use super::WorldScene;
 use crate::world_frame::{LocalHero, WorldFrameHost, WorldOpenOptions};
 use std::path::PathBuf;
