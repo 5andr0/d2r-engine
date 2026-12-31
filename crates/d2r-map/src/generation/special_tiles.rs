@@ -1265,6 +1265,9 @@ pub fn annotate_layout_from(layout: &mut Value, presets: &PresetFiles, src: &mut
 }
 
 #[cfg(test)]
+mod fallback_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
