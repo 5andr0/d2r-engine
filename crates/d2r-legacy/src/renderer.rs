@@ -204,10 +204,12 @@ pub struct LegacyActor {
     pub selected: bool,
     /// Optional 256-entry palette remap applied after `palshift` (e.g. item color transforms).
     pub color_map: Option<[u8; 256]>,
+    /// When `true`, draws beneath normal actors and walls at the same isometric depth.
+    pub draw_under: bool,
 }
 
 impl LegacyActor {
-    /// Creates an actor with default shadow, selection, and colormap settings.
+    /// Creates an actor with default shadow, selection, colormap, and draw-order settings.
     pub fn new(world_x: f32, world_y: f32, sprite: LegacyActorSprite) -> Self {
         Self {
             world_x,
@@ -216,6 +218,7 @@ impl LegacyActor {
             cast_shadow: true,
             selected: false,
             color_map: None,
+            draw_under: false,
         }
     }
 }
@@ -588,6 +591,7 @@ impl LegacyRenderConfig {
 /// Sortable item for the Y-sorted walls + overlays + actors + missiles pass.
 #[derive(Clone, Copy, Debug)]
 enum SortItem {
+    DrawUnderActor { idx: usize, depth_y: i32 },
     UpperWall { idx: usize, depth_y: i32 },
     BackOverlay { idx: usize, depth_y: i32 },
     Actor { idx: usize, depth_y: i32 },
@@ -599,12 +603,13 @@ impl SortItem {
     fn sort_key(self) -> (i32, u8) {
         match self {
             // Tie-breaker at the exact same scanline depth:
-            // walls -> back overlays (pre_draw) -> actors -> front overlays -> missiles.
-            Self::UpperWall { depth_y, .. } => (depth_y, 0),
-            Self::BackOverlay { depth_y, .. } => (depth_y, 1),
-            Self::Actor { depth_y, .. } => (depth_y, 2),
-            Self::FrontOverlay { depth_y, .. } => (depth_y, 3),
-            Self::Missile { depth_y, .. } => (depth_y, 4),
+            // draw-under actors -> walls -> back overlays (pre_draw) -> actors -> front overlays -> missiles.
+            Self::DrawUnderActor { depth_y, .. } => (depth_y, 0),
+            Self::UpperWall { depth_y, .. } => (depth_y, 1),
+            Self::BackOverlay { depth_y, .. } => (depth_y, 2),
+            Self::Actor { depth_y, .. } => (depth_y, 3),
+            Self::FrontOverlay { depth_y, .. } => (depth_y, 4),
+            Self::Missile { depth_y, .. } => (depth_y, 5),
         }
     }
 }
@@ -1378,7 +1383,12 @@ impl LegacyRenderer {
         for (idx, actor) in scene.actors.iter().enumerate() {
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
             if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
-                self.sort_scratch.push(SortItem::Actor { idx, depth_y: ay });
+                let item = if actor.draw_under {
+                    SortItem::DrawUnderActor { idx, depth_y: ay }
+                } else {
+                    SortItem::Actor { idx, depth_y: ay }
+                };
+                self.sort_scratch.push(item);
             }
         }
         for (idx, missile) in scene.missiles.iter().enumerate() {
@@ -1428,7 +1438,7 @@ impl LegacyRenderer {
                         wrote_fb = true;
                     }
                 }
-                SortItem::Actor { idx, .. } => {
+                SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &scene.actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
                     draw_actor(
@@ -1733,7 +1743,12 @@ impl LegacyRenderer {
         for (idx, actor) in params.actors.iter().enumerate() {
             let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
             if ax >= -256 && ax <= w + 256 && ay >= -256 && ay <= h + 256 {
-                self.sort_scratch.push(SortItem::Actor { idx, depth_y: ay });
+                let item = if actor.draw_under {
+                    SortItem::DrawUnderActor { idx, depth_y: ay }
+                } else {
+                    SortItem::Actor { idx, depth_y: ay }
+                };
+                self.sort_scratch.push(item);
             }
         }
         for (idx, missile) in params.missiles.iter().enumerate() {
@@ -1785,7 +1800,7 @@ impl LegacyRenderer {
                         wrote_fb = true;
                     }
                 }
-                SortItem::Actor { idx, .. } => {
+                SortItem::DrawUnderActor { idx, .. } | SortItem::Actor { idx, .. } => {
                     let actor = &params.actors[idx];
                     let (ax, ay) = world_to_screen(actor.world_x, actor.world_y);
                     draw_actor(

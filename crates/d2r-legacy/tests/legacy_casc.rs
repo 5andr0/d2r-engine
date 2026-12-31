@@ -353,6 +353,7 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         cast_shadow: true,
         selected: false,
         color_map: None,
+        draw_under: false,
     });
 
     // Composite Fallen (classic red) + a palshift-tinted Fallen Shaman/Champion variant nearby.
@@ -383,6 +384,7 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         cast_shadow: true,
         selected: false,
         color_map: None,
+        draw_under: false,
     });
 
     let fallen_tinted = CompositeActor::load_from_gamefiles(
@@ -412,6 +414,7 @@ fn casc_render_rogue_camp_legacy_800x600_png() {
         cast_shadow: true,
         selected: false,
         color_map: None,
+        draw_under: false,
     });
 
     // Additive-blended Rogue Campfire flame + a glowing Fireball spell!
