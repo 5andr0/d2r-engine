@@ -1472,7 +1472,7 @@ mod ribbon_queue_tests {
         }
         let mut model = bank;
         model[80] = 1;
-        assert!(super::super::super::batch::same_draw(&bank, &model));
+        assert!(super::super::batch::same_draw(&bank, &model));
         assert!(queue.push(k, 6, &model, &stream, vec![4]));
         let mut material = model;
         material[1280] = 123;

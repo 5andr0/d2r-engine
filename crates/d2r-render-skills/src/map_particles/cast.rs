@@ -6866,10 +6866,10 @@ mod tests {
                 renderers: vec![Renderer {
                     class: 0,
                     inputs: vec![
-                        RendererInput { semantic: 0, storage: 0, name: String::new() },
-                        RendererInput { semantic: 100, storage: 1, name: "Light.Color".into() },
-                        RendererInput { semantic: 101, storage: 2, name: "Light.Power".into() },
-                        RendererInput { semantic: 102, storage: 3, name: "LightAttenuation.Range".into() },
+                        RendererInput { semantic: 0, storage: 0, additional_field_type: None, name: String::new() },
+                        RendererInput { semantic: 100, storage: 1, additional_field_type: None, name: "Light.Color".into() },
+                        RendererInput { semantic: 101, storage: 2, additional_field_type: None, name: "Light.Power".into() },
+                        RendererInput { semantic: 102, storage: 3, additional_field_type: None, name: "LightAttenuation.Range".into() },
                     ],
                     model: None,
                 }],
@@ -8928,6 +8928,7 @@ mod shape_frame_tests {
                 host_ints: Vec::new(),
                 unit_flight: None,
                 nova_follow: None,
+                hit_end_s: None,
                 other: None,
                 fire_cast: None,
                 curse_area: None,

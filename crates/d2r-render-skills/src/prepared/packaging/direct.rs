@@ -1854,6 +1854,8 @@ mod light_receiver_tests {
         let session = DirectSession {
             legacy: PathBuf::new(),
             uber: Mutex::new(None),
+            uber_init: Mutex::new(()),
+            packing: std::sync::atomic::AtomicBool::new(false),
             files: Mutex::new(HashMap::new()),
             models: Mutex::new(HashMap::new()),
             tangents: Mutex::new(HashMap::new()),
