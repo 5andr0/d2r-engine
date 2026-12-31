@@ -191,6 +191,12 @@ pub struct LegacyGroundItemInput {
     pub code: String,
     pub subtile: [f32; 2],
     pub is_gold: bool,
+    /// Optional wire item quality (`5 = Set`, `7 = Unique`).
+    pub quality: Option<u8>,
+    /// Optional table row index into `uniqueitems.txt` / `setitems.txt`.
+    pub quality_row: Option<u32>,
+    /// Optional explicit `colors.txt` transform color index (`0..=20`).
+    pub transform_color: Option<u8>,
 }
 
 /// Live other-player unit supplied per frame.
@@ -328,6 +334,13 @@ impl AssetSource for GameFilesSource {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClassicQualityItemDef {
+    flippyfile: Option<String>,
+    inv_transform: Option<u8>,
+    chr_transform: Option<u8>,
+}
+
 struct ClassicTables {
     levels: HashMap<u16, ClassicLevelInfo>,
     levels_by_name: HashMap<String, u16>,
@@ -335,10 +348,12 @@ struct ClassicTables {
     lvlprest: HashMap<u32, LvlPrestEntry>,
     objects: HashMap<i32, ClassicObjectDef>,
     item_flippies: HashMap<String, String>,
+    unique_items: HashMap<u32, ClassicQualityItemDef>,
+    set_items: HashMap<u32, ClassicQualityItemDef>,
 }
 
 impl ClassicTables {
-    fn load(gf: &GameFiles) -> Self {
+    fn load(gf: &GameFiles, colors: &LegacyColorTable) -> Self {
         let mut levels = HashMap::new();
         let mut levels_by_name = HashMap::new();
         if let Ok(bytes) = gf.read("data/global/excel/levels.txt") {
@@ -541,6 +556,15 @@ impl ClassicTables {
             }
         }
 
+        let unique_items = gf
+            .read("data/global/excel/uniqueitems.txt")
+            .map(|b| parse_quality_items_table(&String::from_utf8_lossy(&b), colors))
+            .unwrap_or_default();
+        let set_items = gf
+            .read("data/global/excel/setitems.txt")
+            .map(|b| parse_quality_items_table(&String::from_utf8_lossy(&b), colors))
+            .unwrap_or_default();
+
         Self {
             levels,
             levels_by_name,
@@ -548,8 +572,72 @@ impl ClassicTables {
             lvlprest,
             objects,
             item_flippies,
+            unique_items,
+            set_items,
         }
     }
+}
+
+fn parse_quality_items_table(
+    text: &str,
+    colors: &LegacyColorTable,
+) -> HashMap<u32, ClassicQualityItemDef> {
+    let mut out = HashMap::new();
+    let mut lines = text.lines();
+    let Some(hdr) = lines.next() else {
+        return out;
+    };
+    let cols: Vec<&str> = hdr.split('\t').collect();
+    let find = |name: &str| cols.iter().position(|h| h.trim().eq_ignore_ascii_case(name));
+    let id_c = find("*ID").or_else(|| find("Id"));
+    let index_c = find("index");
+    let flip_c = find("flippyfile");
+    let inv_c = find("invtransform");
+    let chr_c = find("chrtransform");
+
+    let mut seq_id = 0u32;
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let row: Vec<&str> = line.split('\t').collect();
+        let is_expansion = index_c
+            .and_then(|c| row.get(c))
+            .or_else(|| row.first())
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("Expansion"));
+        if is_expansion {
+            continue;
+        }
+        let id = id_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(seq_id);
+
+        let flippyfile = flip_c
+            .and_then(|c| row.get(c))
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "0");
+        let inv_transform = inv_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| colors.color_index(s));
+        let chr_transform = chr_c
+            .and_then(|c| row.get(c))
+            .and_then(|s| colors.color_index(s));
+
+        if flippyfile.is_some() || inv_transform.is_some() || chr_transform.is_some() {
+            out.insert(
+                id,
+                ClassicQualityItemDef {
+                    flippyfile,
+                    inv_transform,
+                    chr_transform,
+                },
+            );
+        }
+        seq_id += 1;
+    }
+
+    out
 }
 
 /// Resolves the classic 2-character hero class token (`am`, `so`, `ne`, `pa`, `ba`, `dz`, `ai`).
@@ -693,10 +781,10 @@ impl LegacyWorldView {
             .or_else(|| gamefiles::init_from_env().ok().flatten())
             .ok_or_else(|| "D2R game files are not initialized for legacy 2D rendering".to_owned())?;
         let cache = Arc::new(LegacyAssetCache::new());
-        let tables = ClassicTables::load(gf);
-        let anim_data = AnimDataTable::load_from_gamefiles(gf).unwrap_or_default();
         let color_table = LegacyColorTable::load_from_gamefiles(&cache, gf)
             .unwrap_or_else(|_| LegacyColorTable::synthetic());
+        let tables = ClassicTables::load(gf, &color_table);
+        let anim_data = AnimDataTable::load_from_gamefiles(gf).unwrap_or_default();
         let state_colors = StateColorTable::load_from_gamefiles(gf).unwrap_or_default();
         let equip_resolver = HeroEquipmentResolver::load_from_gamefiles(gf).unwrap_or_default();
         let mut gf_src = GameFilesSource(gf);
@@ -1321,15 +1409,61 @@ impl LegacyWorldView {
         None
     }
 
-    fn resolve_ground_item_sprite(&mut self, code: &str, is_gold: bool) -> Option<Arc<Dc6>> {
-        let code_lc = code.to_ascii_lowercase();
+    fn resolve_item_color_map(
+        &self,
+        pl2: &Pl2,
+        item_code: Option<&str>,
+        color_idx: u8,
+    ) -> Option<[u8; 256]> {
+        let lookup_tc = |tc: u8| -> Option<[u8; 256]> {
+            if tc == 0 {
+                return None;
+            }
+            let ps = self.color_table.item_palshift_by_index(tc, color_idx)?;
+            ps.palshift.tables.get(ps.table_index).copied()
+        };
+        if let Some(code) = item_code {
+            if let Some(row) = self.equip_resolver.item(code) {
+                if let Some(tbl) = lookup_tc(row.inv_trans).or_else(|| lookup_tc(row.transform)) {
+                    return Some(tbl);
+                }
+            }
+        }
+        lookup_tc(2)
+            .or_else(|| lookup_tc(7))
+            .or_else(|| pl2.item_transform_map(usize::from(color_idx)).copied())
+    }
+
+    fn resolve_ground_item_sprite(
+        &mut self,
+        item: &LegacyGroundItemInput,
+    ) -> (Option<Arc<Dc6>>, Option<u8>) {
+        let quality_def = match (item.quality, item.quality_row) {
+            (Some(5), Some(row)) => self.tables.set_items.get(&row).cloned(),
+            (Some(7), Some(row)) => self.tables.unique_items.get(&row).cloned(),
+            _ => None,
+        };
+        let color_idx = item.transform_color.or_else(|| {
+            quality_def
+                .as_ref()
+                .and_then(|d| d.inv_transform.or(d.chr_transform))
+        });
+
+        if let Some(flip) = quality_def.as_ref().and_then(|d| d.flippyfile.as_deref()) {
+            let path = format!("data/global/items/{flip}.dc6");
+            if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&path) {
+                return (Some(dc6), color_idx);
+            }
+        }
+
+        let code_lc = item.code.to_ascii_lowercase();
         let flip = self
             .tables
             .item_flippies
             .get(&code_lc)
             .cloned()
             .unwrap_or_else(|| {
-                if is_gold {
+                if item.is_gold {
                     "flpgld".into()
                 } else {
                     "flpbox".into()
@@ -1337,17 +1471,18 @@ impl LegacyWorldView {
             });
         let path = format!("data/global/items/{flip}.dc6");
         if let Some(CachedSprite::Dc6(dc6)) = self.load_sprite_cached(&path) {
-            return Some(dc6);
+            return (Some(dc6), color_idx);
         }
-        let fallback = if is_gold {
+        let fallback = if item.is_gold {
             "data/global/items/flpgld.dc6"
         } else {
             "data/global/items/flpbox.dc6"
         };
-        match self.load_sprite_cached(fallback) {
+        let dc6 = match self.load_sprite_cached(fallback) {
             Some(CachedSprite::Dc6(dc6)) => Some(dc6),
             _ => None,
-        }
+        };
+        (dc6, color_idx)
     }
 
     /// Computes a classic animation frame index from `AnimData.d2`, falling back to `cof.fps()`.
@@ -1628,6 +1763,7 @@ impl LegacyWorldView {
                         sprite,
                         cast_shadow: plan.cast_shadow && alive,
                         selected: false,
+                        color_map: None,
                     });
                 }
             }
@@ -1711,6 +1847,7 @@ impl LegacyWorldView {
                         sprite,
                         cast_shadow: plan.cast_shadow && alive,
                         selected: false,
+                        color_map: None,
                     });
                 }
             }
@@ -1846,6 +1983,7 @@ impl LegacyWorldView {
                         sprite,
                         cast_shadow: plan.cast_shadow && alive,
                         selected: mob.selected,
+                        color_map: None,
                     });
                 }
             }
@@ -1986,6 +2124,7 @@ impl LegacyWorldView {
                     sprite,
                     cast_shadow: !def.additive,
                     selected: obj.selected,
+                    color_map: None,
                 });
             } else {
                 // Still publish pickable object bounds even for light-only / tile-baked objects (e.g. waypoint pad).
@@ -2042,6 +2181,7 @@ impl LegacyWorldView {
                     sprite,
                     cast_shadow: false,
                     selected: false,
+                    color_map: None,
                 });
             }
         }
@@ -2049,7 +2189,8 @@ impl LegacyWorldView {
 
         // 5. Ground items.
         for item in &input.ground_items {
-            if let Some(dc6) = self.resolve_ground_item_sprite(&item.code, item.is_gold) {
+            let (dc6_opt, color_idx) = self.resolve_ground_item_sprite(item);
+            if let Some(dc6) = dc6_opt {
                 let frame = (dc6.frames_per_direction as usize).saturating_sub(1);
                 let sprite = LegacyActorSprite::Dc6 {
                     sprite: dc6,
@@ -2063,13 +2204,11 @@ impl LegacyWorldView {
                     item.supplier_key,
                     viewport.world_box_to_screen(item.subtile[0], item.subtile[1], rel),
                 ));
-                actors.push(LegacyActor {
-                    world_x: item.subtile[0],
-                    world_y: item.subtile[1],
-                    sprite,
-                    cast_shadow: false,
-                    selected: false,
-                });
+                let mut actor = LegacyActor::new(item.subtile[0], item.subtile[1], sprite);
+                actor.cast_shadow = false;
+                actor.color_map = color_idx
+                    .and_then(|idx| self.resolve_item_color_map(&pl2, Some(&item.code), idx));
+                actors.push(actor);
             } else {
                 item_bounds.push((
                     item.supplier_key,
@@ -2682,6 +2821,50 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].world_x, out[0].world_y), (140.0, 140.0));
         assert_eq!((out[1].world_x, out[1].world_y), (180.0, 180.0));
+    }
+
+    #[test]
+    fn unique_set_flippy_and_colors_transform_resolve_cleanly() {
+        let colors = LegacyColorTable::parse(
+            b"Transform Color\tCode\nWhite\twhit\nLight Grey\tlgry\nCrystal Red\tcred\nDark Purple\tdpur\n",
+            &[0u8; 256],
+        )
+        .expect("parse colors");
+        assert_eq!(colors.color_index("whit"), Some(0));
+        assert_eq!(colors.color_index("lgry"), Some(1));
+        assert_eq!(colors.color_index("cred"), Some(2));
+        assert_eq!(colors.color_index("dpur"), Some(3));
+        assert_eq!(colors.color_index("0"), Some(0));
+        assert_eq!(colors.color_index(""), None);
+
+        let uniques = parse_quality_items_table(
+            "index\t*ID\tflippyfile\tinvtransform\tchrtransform\n\
+             The Gnasher\t0\tflphax\tcred\tcred\n\
+             Expansion\t\t\t\t\n\
+             Harlequin Crest\t250\tflpcap\t\tdpur\n",
+            &colors,
+        );
+        assert_eq!(uniques[&0].flippyfile.as_deref(), Some("flphax"));
+        assert_eq!(uniques[&0].inv_transform, Some(2));
+        assert_eq!(uniques[&250].flippyfile.as_deref(), Some("flpcap"));
+        assert_eq!(uniques[&250].inv_transform, None);
+        assert_eq!(uniques[&250].chr_transform, Some(3));
+
+        let sets = parse_quality_items_table(
+            "index\t*ID\tflippyfile\tinvtransform\tchrtransform\n\
+             Set Armor\t79\tflpplt\tdpur\tdpur\n\
+             White Gem Item\t80\tflprng\t0\t0\n",
+            &colors,
+        );
+        assert_eq!(sets[&79].flippyfile.as_deref(), Some("flpplt"));
+        assert_eq!(sets[&79].inv_transform, Some(3));
+        assert_eq!(sets[&80].inv_transform, Some(0));
+        assert_eq!(sets[&80].chr_transform, Some(0));
+
+        let pl2 = Pl2::synthetic_from_palette(Palette::grayscale());
+        assert!(pl2
+            .item_transform_map(usize::from(sets[&79].inv_transform.unwrap()))
+            .is_some());
     }
 
     #[test]
