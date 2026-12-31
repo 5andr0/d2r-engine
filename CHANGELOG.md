@@ -7,6 +7,8 @@
 - Linux: the video memory budget and usage come from `VK_EXT_memory_budget`, so the limits that depend on them work there too.
 - Missile, hammer and cast body models load on workers as soon as their effect is bound or their rows are registered; a first use that comes earlier waits for its own load.
 - Main memory: definition expansions of areas before the last one are dropped, and the idle source file caches are also released while the Legacy 2D view draws.
+- Native Apple Silicon / macOS world rendering uses the Metal wgpu backend. The Metal backend cannot preserve shader arithmetic controls. It marks vertex positions invariant for depth and color and reports its reduced precision separately. Linux stays on Vulkan and Windows stays on DX12.
+- The world and realm GPU gates accept `IntegratedGpu` on macOS, where Apple Silicon reports unified-memory GPUs that way. Windows and Linux still require a discrete GPU.
 - The C++ baseline (`baseline/`) moved out of the repository to a local-only copy.
   Kept: the pinned vkd3d source build (`support/shader-compiler`, SPIRV-Headers submodule at its designed path),
   `tools/ngx-nr`, `THIRD_PARTY.md` (pruned to code still built). New `NOTICE.md` holds the full
