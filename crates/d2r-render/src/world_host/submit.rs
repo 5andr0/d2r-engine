@@ -277,7 +277,7 @@ impl Submitter {
                     if !run.is_empty() {
                         let trace_start = Instant::now();
                         tl::ev_at(frame, "submit_begin", run.len() as i64);
-                        let index = self.queue.submit(run);
+                        let Some(index) = self.queue.submit(run) else { return SubmitMode::Stopped };
                         let last = self.order.next() - 1; // Tag of the run's last segment
                         tl::ev_at(frame, "submit_end", self.tags.get(&last).map_or(-1, |t| *t as i64));
                         if OBSERVE && let Some(sender) = &observer

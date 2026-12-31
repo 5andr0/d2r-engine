@@ -257,6 +257,7 @@ pub(crate) fn upload(device: &wgpu::Device, queue: &wgpu::Queue, read: &mut Read
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         },
         wgpu::util::TextureDataOrder::LayerMajor,

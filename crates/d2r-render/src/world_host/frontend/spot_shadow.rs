@@ -122,6 +122,7 @@ impl SpotShadows {
             dimension: wgpu::TextureDimension::D2,
             format: sh::SHADOW_FORMAT,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let spot_view = maps.create_view(&wgpu::TextureViewDescriptor {

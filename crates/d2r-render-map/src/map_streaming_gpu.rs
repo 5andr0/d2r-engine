@@ -1334,7 +1334,7 @@ impl Store{
                     else{
                         wgpu::TextureDimension::D2
                     }
-                    ,format:f,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,view_formats:&[]
+                    ,format:f,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,texture_binding_view_dimension: None, view_formats:&[]
                 }
                 ))}
             }
@@ -2325,7 +2325,7 @@ impl UploadQueue{
             for _ in 0..need{
                 if max_bytes.is_some_and(|m|bytes+each>m)||s.resource_pool.lock().map(|p|p.len()>=RESOURCE_POOL_CAP).unwrap_or(true){skipped+=need-made;break;}
                 let size=wgpu::Extent3d{width:k.0,height:k.1,depth_or_array_layers:k.2};
-                let t=s.device.create_texture(&wgpu::TextureDescriptor{label:Some("original-map900c-prewarm"),size,mip_level_count:k.3,sample_count:1,dimension:k.5,format:k.4,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,view_formats:&[]});
+                let t=s.device.create_texture(&wgpu::TextureDescriptor{label:Some("original-map900c-prewarm"),size,mip_level_count:k.3,sample_count:1,dimension:k.5,format:k.4,usage:wgpu::TextureUsages::TEXTURE_BINDING|wgpu::TextureUsages::COPY_DST|wgpu::TextureUsages::COPY_SRC,texture_binding_view_dimension: None, view_formats:&[]});
                 // 908: the prewarmed set raises the pool's byte bound by its own bytes.
                 s.pool_cap_bytes.fetch_add(raw_bytes(&Raw::Texture(t.clone())),Ordering::Relaxed);
                 s.resource_pool.lock().map_err(|_|bad("resource pool poisoned"))?.push((PoolKey::Texture(size,k.3,k.4,k.5),Raw::Texture(t)));

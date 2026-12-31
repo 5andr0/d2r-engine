@@ -162,6 +162,7 @@ mod tests {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba8Unorm,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
                 .create_view(&Default::default())
@@ -210,7 +211,7 @@ mod tests {
             assert!(tb.select(source));
             encoder.copy_buffer_to_buffer(&tb.cb10, 0, &rb, ROOT * i as u64, ROOT);
         }
-        let submitted = queue.submit([encoder.finish()]);
+        let submitted = queue.submit([encoder.finish()]).expect("GPU test submission failed");
         rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device
             .poll(wgpu::PollType::Wait {

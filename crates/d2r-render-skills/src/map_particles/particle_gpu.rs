@@ -965,7 +965,7 @@ impl SoftDepth {
         init_bytes[8..12].copy_from_slice(&far.to_le_bytes());
         init_bytes[12..16].copy_from_slice(&(if reversed { 1.0f32 } else { 0.0f32 }).to_le_bytes());
         let pbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("soft-depth P33/P43/far/reversed"), contents: &init_bytes, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST }); // Far follows the zoom
-        let texture = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("887 absolute linear depth t38 (SourceLinearDepth45 HOST)"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, crate::rt_pool::Class::LinearDepth);
+        let texture = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("887 absolute linear depth t38 (SourceLinearDepth45 HOST)"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::R32Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::LinearDepth);
         let view = texture.create_view(&Default::default());
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("SourceLinearDepth45 HOST/887"), source: wgpu::ShaderSource::Wgsl(SOFT_DEPTH.into()) });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1851,6 +1851,7 @@ fn stored_image(device: &wgpu::Device, queue: &wgpu::Queue, rec: &ParticleRecord
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: if srgb { &[wgpu::TextureFormat::Rgba8UnormSrgb] } else { &[] },
     });
     for (m, l) in levels.iter().enumerate() {
@@ -1959,6 +1960,7 @@ fn direct_bcn_image(
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         },
         wgpu::util::TextureDataOrder::LayerMajor,
@@ -1997,7 +1999,7 @@ fn native_material_image(
     let texture = device.create_texture_with_data(queue, &wgpu::TextureDescriptor {
         label: path.to_str(), size: wgpu::Extent3d { width: source.width, height: source.height, depth_or_array_layers: 1 },
         mip_level_count: levels, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+        usage: wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[],
     }, wgpu::util::TextureDataOrder::LayerMajor, &blocks);
     let image = Arc::new(ParticleImage {
         view: texture.create_view(&Default::default()), view_key: view_key(format, levels), _texture: texture, device: device.clone(),
@@ -2128,7 +2130,7 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                                     (None, None) => unreachable!("a path is decoded ahead, read here or found by its key (pathkey)"),
                                 };
                                 laps.decode += lap(&mut lt);
-                                let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("887 shared original single-mip PNG"), size: wgpu::Extent3d { width: px.width, height: px.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+                                let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("887 shared original single-mip PNG"), size: wgpu::Extent3d { width: px.width, height: px.height, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8Unorm, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
                                 queue.write_texture(t.as_image_copy(), &px.rgba, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(px.width * 4), rows_per_image: Some(px.height) }, t.size());
                                 let i = Arc::new(ParticleImage { view: t.create_view(&Default::default()), view_key: view_key(t.format(), t.mip_level_count()), _texture: t, device: device.clone() });
                                 imageshare::register(&k, &i);
@@ -2656,7 +2658,7 @@ impl LitResources {
         let env = device.create_buffer(&wgpu::BufferDescriptor { label: Some("887c lit environment PS CB0/CB1/CB10"), size: LIT_ENV_BYTES, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         // T4 / t5 hold the 32 x 20 tiles; the one-cell pack uses their first row.
         let lights = [buf("887c light grid t4", crate::map_lights::TILED_T4_BYTES), buf("887c light grid t5", crate::map_lights::TILED_T5_BYTES), buf("887c light grid t8", T8_ELEMENTS * 16)];
-        let zero = device.create_texture(&wgpu::TextureDescriptor { label: Some("887c unobserved light volume (zero)"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+        let zero = device.create_texture(&wgpu::TextureDescriptor { label: Some("887c unobserved light volume (zero)"), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D3, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
         queue.write_texture(zero.as_image_copy(), &[0u8; 8], wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) }, zero.size());
         let zero3d = zero.create_view(&Default::default());
         let volume_sampler = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("887c unobserved volume sampler s4"), ..Default::default() });
@@ -2810,7 +2812,7 @@ impl MapParticlesGpu {
         need(extent[0] > 0 && extent[1] > 0, "particle target extent must be nonzero")?;
         let (resolve_vs, resolve_fs, _) = resolve_wgsl(repo)?;
         let soft = self.soft.as_ref().map(|_| SoftDepth::prepare(device, depth, projection, extent)).transpose()?;
-        let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, class);
+        let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }, class);
         let sum = texture("887 original OIT accumulation", crate::rt_pool::Class::OitSum);
         let reveal = texture("887 original OIT revealage", crate::rt_pool::Class::OitReveal);
         let (add, add_view) = additive_target(device, extent);
@@ -2978,7 +2980,7 @@ impl MapParticlesGpu {
                 (gpus, records, shared, needs_soft, any_lit, gpu_pairs_done)
             };
             let lit = if any_lit { Some(LitResources::prepare(device, queue)) } else { None };
-            let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[] }, class);
+            let texture = |name, class| crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some(name), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] }, class);
             let sum = texture("887 original OIT accumulation", crate::rt_pool::Class::OitSum);
             let reveal = if gameplay {
                 texture("887 original OIT revealage", crate::rt_pool::Class::OitReveal)
@@ -2988,7 +2990,7 @@ impl MapParticlesGpu {
                     size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
                     mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
                     format: wgpu::TextureFormat::Rgba16Float,
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, view_formats: &[],
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[],
                 })
             };
             let (add, add_view) = additive_target(device, extent);
@@ -4363,6 +4365,7 @@ fn additive_target(device: &wgpu::Device, extent: [u32; 2]) -> (wgpu::Texture, w
         dimension: wgpu::TextureDimension::D2,
         format: crate::formats::hdr_format(),
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let view = tex.create_view(&Default::default());
@@ -5333,6 +5336,7 @@ mod tests {
             mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let [sum, reveal] = std::array::from_fn(|_| {

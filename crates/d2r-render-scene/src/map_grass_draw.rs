@@ -102,7 +102,7 @@ impl Carriers {
         for k in [SlotKind::FloatArray, SlotKind::DepthCube, SlotKind::FloatCube, SlotKind::Float2d, SlotKind::DepthArray, SlotKind::Float3d] {
             let depth = matches!(k, SlotKind::DepthCube | SlotKind::DepthArray);
             let layers = if matches!(k, SlotKind::DepthCube | SlotKind::FloatCube) { 6 } else { 1 };
-            let t = device.create_texture(&TextureDescriptor { label: Some("grass typed-NULL zero texel"), size: Extent3d { width: 1, height: 1, depth_or_array_layers: layers }, mip_level_count: 1, sample_count: 1, dimension: if k == SlotKind::Float3d { TextureDimension::D3 } else { TextureDimension::D2 }, format: if depth { TextureFormat::Depth32Float } else { TextureFormat::Rgba32Float }, usage: TextureUsages::TEXTURE_BINDING, view_formats: &[] });
+            let t = device.create_texture(&TextureDescriptor { label: Some("grass typed-NULL zero texel"), size: Extent3d { width: 1, height: 1, depth_or_array_layers: layers }, mip_level_count: 1, sample_count: 1, dimension: if k == SlotKind::Float3d { TextureDimension::D3 } else { TextureDimension::D2 }, format: if depth { TextureFormat::Depth32Float } else { TextureFormat::Rgba32Float }, usage: TextureUsages::TEXTURE_BINDING, texture_binding_view_dimension: None, view_formats: &[] });
             views.push((k, t.create_view(&TextureViewDescriptor { dimension: Some(view_dim(k)), ..Default::default() })));
             textures.push(t);
         }
@@ -295,13 +295,13 @@ impl GrassDraw {
 pub struct GrassTargets { /** perf sprint: HOST depth mask of the blade pixels (`LitMode::Mask` only). */ pub depth_mask: Option<wgpu::TextureView>, pub ids: wgpu::TextureView, pub uv: wgpu::TextureView, /** None = the original's set (no grass normal target). */ pub normal: Option<wgpu::TextureView>, _t: Vec<wgpu::Texture>, /** Identity of this set (a live resize makes a new one). */ pub target_generation: u64 }
 impl GrassTargets {
     pub fn new(device: &wgpu::Device, extent: [u32; 2]) -> Self {
-        let mk = |format, label, class: Option<crate::rt_pool::Class>| { let d = wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, view_formats: &[] }; match class { Some(c) => crate::rt_pool::texture(device, &d, c), None => device.create_texture(&d) } };
+        let mk = |format, label, class: Option<crate::rt_pool::Class>| { let d = wgpu::TextureDescriptor { label: Some(label), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format, usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] }; match class { Some(c) => crate::rt_pool::texture(device, &d, c), None => device.create_texture(&d) } };
         // The normal target is written by the lighting pass and read by no pass.
         let mut t = vec![mk(wgpu::TextureFormat::R32Uint, "grass IDs", None), mk(crate::formats::grass_uv_format(), "grass UV", None)];
         if crate::formats::grass_normal_target() { t.push(mk(wgpu::TextureFormat::Rgba16Float, "grass normal", Some(crate::rt_pool::Class::OitSum))); }
         let v = |i: usize| t[i].create_view(&Default::default());
         static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let depth_mask = (lit_mode() == LitMode::Mask).then(|| device.create_texture(&wgpu::TextureDescriptor { label: Some("grass HOST ID mask"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: MASK_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, view_formats: &[] }).create_view(&Default::default()));
+        let depth_mask = (lit_mode() == LitMode::Mask).then(|| device.create_texture(&wgpu::TextureDescriptor { label: Some("grass HOST ID mask"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: MASK_FORMAT, usage: wgpu::TextureUsages::RENDER_ATTACHMENT, texture_binding_view_dimension: None, view_formats: &[] }).create_view(&Default::default()));
         Self { depth_mask, ids: v(0), uv: v(1), normal: (t.len() > 2).then(|| v(2)), _t: t, target_generation: GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) }
     }
 }
@@ -310,7 +310,7 @@ impl GrassTargets {
 pub fn upload_atlas(device: &wgpu::Device, queue: &wgpu::Queue, atlas: &d2r_map::renderer_prep::Texture) -> Result<wgpu::Texture> {
     let d = atlas.descriptor();
     if d.format != d2r_map::renderer_prep::TextureFormat::Rgba8Srgb || d.layers != 10 || atlas.subresources().len() as u32 != d.layers * d.mips { return Err("grass atlas shape".into()); }
-    let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+    let t = device.create_texture(&wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
     for layer in 0..d.layers {
         for mip in 0..d.mips {
             let v = &atlas.subresources()[(layer * d.mips + mip) as usize];
@@ -334,7 +334,7 @@ pub fn upload_atlas_deferred(device: &wgpu::Device, atlas: &d2r_map::renderer_pr
 pub fn atlas_desc(atlas: &d2r_map::renderer_prep::Texture) -> Result<wgpu::TextureDescriptor<'static>> {
     let d = atlas.descriptor();
     if d.format != d2r_map::renderer_prep::TextureFormat::Rgba8Srgb || d.layers != 10 || atlas.subresources().len() as u32 != d.layers * d.mips { return Err("grass atlas shape".into()); }
-    Ok(wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] })
+    Ok(wgpu::TextureDescriptor { label: Some("grass original atlas"), size: wgpu::Extent3d { width: d.width, height: d.height, depth_or_array_layers: d.layers }, mip_level_count: d.mips, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba8UnormSrgb, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] })
 }
 /// 900: as [`upload_atlas_deferred`]; with a pool the texture and the staging
 /// are recycled (every layer and mip is rewritten by the staged copies).

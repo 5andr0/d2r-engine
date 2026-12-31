@@ -333,7 +333,7 @@ fn read_resident(device: &wgpu::Device, queue: &wgpu::Queue, ring: &ResidentRing
         );
         bufs.push(b);
     }
-    queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]).expect("GPU test submission failed");
     for b in &bufs {
         b.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
     }

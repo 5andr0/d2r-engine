@@ -134,7 +134,7 @@ impl FrameGrass {
                     copy(src, j * pair_bytes + pair_bytes / 2);
                 }
             }
-            let submission = queue.submit([encoder.finish()]);
+            let submission = queue.submit([encoder.finish()]).ok_or_else(|| bad("grass readback submission failed"))?;
             let slice = staging.slice(..(entries.len() * pair_bytes) as u64);
             let (send, receive) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| {

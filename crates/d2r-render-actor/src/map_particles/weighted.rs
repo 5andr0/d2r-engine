@@ -139,9 +139,9 @@ impl WeightedResolve {
             multiview_mask: None,
             cache: None,
         });
-        let base = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("original resolve t10 separate pre-resolve HDR copy"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: crate::formats::hdr_format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
+        let base = crate::rt_pool::texture(device, &wgpu::TextureDescriptor { label: Some("original resolve t10 separate pre-resolve HDR copy"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: crate::formats::hdr_format(), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] }, crate::rt_pool::Class::HdrCopy);
         let one_by_one = |tex_label: &str, bytes: &[u8; 8]| {
-            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some(tex_label), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, view_formats: &[] });
+            let t = device.create_texture(&wgpu::TextureDescriptor { label: Some(tex_label), size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 }, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: wgpu::TextureFormat::Rgba16Float, usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST, texture_binding_view_dimension: None, view_formats: &[] });
             queue.write_texture(t.as_image_copy(), bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(8), rows_per_image: Some(1) }, t.size());
             t
         };

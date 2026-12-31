@@ -246,6 +246,7 @@ mod tests {
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
                 usage: Usage::TEXTURE_BINDING | Usage::COPY_DST | Usage::COPY_SRC | storage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             queue.write_texture(t.as_image_copy(), bytes, layout, size);
@@ -334,7 +335,7 @@ mod tests {
             },
             size,
         );
-        let submitted = queue.submit([encoder.finish()]);
+        let submitted = queue.submit([encoder.finish()]).expect("GPU test submission failed");
         rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         device
             .poll(wgpu::PollType::Wait {

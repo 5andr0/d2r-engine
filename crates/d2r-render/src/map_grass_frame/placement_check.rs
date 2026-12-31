@@ -171,7 +171,7 @@ fn submit_readback<T>(
     used: u64,
     check: impl FnOnce(&[u8]) -> Result<T>,
 ) -> Result<T> {
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue.submit([encoder.finish()]).ok_or_else(|| bad("grass readback submission failed"))?;
     let slice = staging.slice(..used);
     let (send, receive) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {

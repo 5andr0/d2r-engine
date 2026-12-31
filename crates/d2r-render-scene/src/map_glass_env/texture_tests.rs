@@ -108,7 +108,7 @@ fn dx12_glass_material_upload_tiers() {
             );
         }
     }
-    let submission = queue.submit([]);
+    let submission = queue.submit([]).expect("GPU test submission failed");
     device
         .poll(wgpu::PollType::Wait {
             submission_index: Some(submission),
