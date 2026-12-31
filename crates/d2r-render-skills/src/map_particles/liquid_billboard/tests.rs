@@ -146,7 +146,7 @@ fn installed_liquid_dissolve_gpu() {
             rows.len()
         );
     }
-    let submission = world.queue.submit([]);
+    let submission = world.queue.submit([]).expect("GPU test submission failed");
     world
         .device
         .poll(wgpu::PollType::Wait {

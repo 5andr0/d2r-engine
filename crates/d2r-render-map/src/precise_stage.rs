@@ -895,7 +895,9 @@ impl PreciseLayout {
     pub fn vulkan_binding_map(&self) -> naga::back::spv::BindingMap {
         self.vulkan_bindings()
             .into_iter()
-            .map(|((group, binding), b)| (naga::ResourceBinding { group, binding }, naga::back::spv::BindingInfo { descriptor_set: group, binding: b, binding_array_size: None }))
+            .map(|((group, binding), b)| {
+                (naga::ResourceBinding { group, binding }, naga::back::spv::BindingInfo { descriptor_set: group, binding: b, binding_array_size: None, external_texture: false })
+            })
             .collect()
     }
     pub fn create(&self, device: &wgpu::Device, label: &str) -> PreciseLayoutObjects {
@@ -1887,7 +1889,7 @@ pub mod dx12 {
     ) -> Result<(String, String)> {
         let mut options = layout.dx12_hlsl_options(HLSL_MODEL, limits);
         options.experimental_arithmetic_control_out_results = true;
-        let pipeline = naga::back::hlsl::PipelineOptions { entry_point: Some((stage.naga(), entry.into())) };
+        let pipeline = naga::back::hlsl::PipelineOptions { entry_point: Some((stage.naga(), entry.into())), multisampled: false };
         let frag = match fragment {
             Some(f) => Some(naga::back::hlsl::FragmentEntryPoint::new(f.module, f.entry).ok_or_else(|| PreciseError::Invalid("fragment link entry".into()))?),
             None => None,

@@ -222,6 +222,7 @@ fn dx12_installed_grass_force_history_update() {
             | wgpu::TextureUsages::RENDER_ATTACHMENT
             | wgpu::TextureUsages::COPY_SRC
             | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     });
     let views = [0, 1].map(|base_array_layer| {
@@ -337,7 +338,7 @@ fn dx12_installed_grass_force_history_update() {
         );
         expected.push(field.clone());
     }
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue.submit([encoder.finish()]).expect("GPU test submission failed");
     if let Some(error) = pollster_block(scope.pop()) {
         panic!("grass history passes: {error}");
     }

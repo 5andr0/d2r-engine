@@ -1093,6 +1093,7 @@ mod tests {
                 dimension,
                 format,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
@@ -1173,7 +1174,7 @@ mod tests {
         let observed = ENCODED_DRAWS.with(|p| p.take().unwrap());
         assert_eq!(encoded, expected.len());
         assert_eq!(observed, expected, "layer, quads and indices must match live VM inputs");
-        let submission = queue.submit([encoder.finish()]);
+        let submission = queue.submit([encoder.finish()]).expect("GPU test submission failed");
         let receipt = format!("{submission:?}");
         device
             .poll(wgpu::PollType::Wait {

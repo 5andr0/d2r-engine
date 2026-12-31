@@ -93,6 +93,7 @@ pub fn scene_target(device: &wgpu::Device, format: wgpu::TextureFormat, label: &
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING | if label.starts_with("906 HDR o0") && crate::hdr_pair::on() { wgpu::TextureUsages::COPY_DST } else { wgpu::TextureUsages::empty() },
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 } // Live Video settings (DLSS SR, AA, AO, Perspective) between two frames, scene/live.rs
@@ -6666,6 +6667,7 @@ impl Scene {
                         dimension: wgpu::TextureDimension::D2,
                         format: hdr_format,
                         usage: wgpu::TextureUsages::COPY_DST,
+                        texture_binding_view_dimension: None,
                         view_formats: &[],
                     }));
                 }
@@ -6699,7 +6701,7 @@ impl Scene {
             let ft = self.finisher.last_timing();
             r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
             let collected_scene_segments = !commands.is_empty();
-            let command = queue.submit(commands);
+            let command = queue.submit(commands).ok_or("pre-SR scene submission failed")?;
             if body.is_some() { caller_submission = body_submission::Submission::caller(collected_scene_segments, command); }
             if let Some(c) = self.cows.as_mut() { c.recall_upload(); }
             if let Some(a) = self.player_actor.as_mut() { a.active_actor_mut().recall_upload(); }
@@ -6779,7 +6781,7 @@ impl Scene {
             let ft = self.finisher.last_timing();
             r.fin = [ft.queue_ms, ft.wall_ms, ft.cycles as f64 / cycles_per_ms()];
             let collected_scene_segments = !commands.is_empty();
-            let command = queue.submit(commands);
+            let command = queue.submit(commands).ok_or("pre-present scene submission failed")?;
             if body.is_some() { caller_submission = body_submission::Submission::caller(collected_scene_segments, command); }
             if let Some(c) = self.cows.as_mut() { c.recall_upload(); }
             if let Some(a) = self.player_actor.as_mut() { a.active_actor_mut().recall_upload(); }
@@ -6863,7 +6865,7 @@ impl Scene {
             crate::timeline::ev_hal(frame, "final_finish", 0, crate::timeline::hal_take());
         }
         commands.extend(finished); // bundles HOOK cut 8
-        let command = queue.submit(commands);
+        let command = queue.submit(commands).ok_or("final frame submission failed")?;
         let coverage_submission = command.clone();
         if let (Some(t), Some(sample)) = (&self.bench_pass, pass_trace.or(grass_trace)) {
             t.submit(sample);
@@ -7787,7 +7789,7 @@ impl Scene {
             wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(texture.height()) } },
             texture.size(),
         );
-        self.dev.queue.submit([e.finish()]);
+        self.dev.queue.submit([e.finish()]).ok_or("display readback submission failed")?;
         let done = Arc::new(AtomicBool::new(false));
         let d2 = done.clone();
         buf.slice(..).map_async(wgpu::MapMode::Read, move |r| {

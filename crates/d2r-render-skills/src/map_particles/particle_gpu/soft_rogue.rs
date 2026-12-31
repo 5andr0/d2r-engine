@@ -137,6 +137,7 @@ fn installed_corrupt_rogue_soft_depth_dx12() {
             dimension: wgpu::TextureDimension::D2,
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | usage,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     };
@@ -292,7 +293,7 @@ fn installed_corrupt_rogue_soft_depth_dx12() {
                 },
                 SIZE,
             );
-            let sub = queue.submit([enc.finish()]);
+            let sub = queue.submit([enc.finish()]).expect("GPU test submission failed");
             let slice = output.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());

@@ -570,9 +570,9 @@ impl UploadRing {
         }
     }
     /// Unmaps `b`, submits `enc` (its copies) and maps `b` again; the map callback returns it.
-    fn submit(&self, q: &wgpu::Queue, b: wgpu::Buffer, enc: wgpu::CommandEncoder) {
+    fn submit(&self, q: &wgpu::Queue, b: wgpu::Buffer, enc: wgpu::CommandEncoder) -> Result<()> {
         b.unmap();
-        q.submit([enc.finish()]);
+        let submission = q.submit([enc.finish()]);
         let (free, back) = (self.free.clone(), b.clone());
         b.slice(..).map_async(wgpu::MapMode::Write, move |r| {
             if r.is_ok() {
@@ -581,6 +581,8 @@ impl UploadRing {
                 }
             }
         });
+        submission.ok_or("terrain upload ring submission failed")?;
+        Ok(())
     }
 }
 
@@ -800,6 +802,7 @@ impl TerrainCacheGpu {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         queue.write_texture(
@@ -960,6 +963,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -995,7 +999,7 @@ impl TerrainCacheGpu {
                     while y < rows_all {
                         if chunk.as_ref().is_some_and(|c| c.2 + pitch > UPLOAD_CHUNK_BYTES) {
                             let (b, e, _) = chunk.take().ok_or("upload chunk")?;
-                            self.ring.submit(q, b, e);
+                            self.ring.submit(q, b, e)?;
                         }
                         if chunk.is_none() {
                             chunk = Some((self.ring.take(d)?, d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc upload chunk") }), 0));
@@ -1031,7 +1035,7 @@ impl TerrainCacheGpu {
             }
         }
         if let Some((b, e, _)) = chunk.take() {
-            self.ring.submit(q, b, e);
+            self.ring.submit(q, b, e)?;
         }
         let extra: Vec<u32> = views.keys().copied().filter(|s| !SRV_SLOTS.contains(s)).collect();
         if !extra.is_empty() {
@@ -1079,6 +1083,7 @@ impl TerrainCacheGpu {
                     format: uav_format(self.format),
                     // mixed: COPY_DST takes another biome's tile regions (`copy_ring_tiles`).
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1097,6 +1102,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: uav_format(self.format),
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1172,6 +1178,7 @@ impl TerrainCacheGpu {
         if let Some(scope) = scope {
             self.errors.lock().unwrap().extend(scope.pop());
         }
+        let submission = submission.ok_or_else(|| format!("terrain compute submission failed; device errors {:?}", &self.errors.lock().unwrap()[errors_before..]))?;
         let mapped = Arc::new(Mutex::new(Vec::<std::result::Result<(), String>>::new()));
         for (b, mode) in readbacks.iter().map(|b| (b, wgpu::MapMode::Read)).chain(staging.iter().map(|b| (b, wgpu::MapMode::Write))) {
             let m = mapped.clone();
@@ -1283,7 +1290,7 @@ impl TerrainCacheGpu {
             while y < rows_all {
                 if chunk.as_ref().is_some_and(|c| c.2 + pitch > UPLOAD_CHUNK_BYTES) {
                     let (b, e, _) = chunk.take().ok_or("upload chunk")?;
-                    self.ring.submit(q, b, e);
+                    self.ring.submit(q, b, e)?;
                 }
                 if chunk.is_none() {
                     *chunk = Some((self.ring.take(d)?, d.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("tc upload chunk") }), 0));
@@ -1356,6 +1363,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: wgpu_fmt,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 let arr = base.array_bytes(a);
@@ -1373,7 +1381,7 @@ impl TerrainCacheGpu {
                 out.push((a.slot, Arc::new((tex, view))));
             }
             if let Some((b, e, _)) = chunk.take() {
-                self.ring.submit(q, b, e);
+                self.ring.submit(q, b, e)?;
             }
             Ok(out)
         });
@@ -1458,6 +1466,7 @@ impl TerrainCacheGpu {
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
                 usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             });
             let view = tex.create_view(&wgpu::TextureViewDescriptor { dimension: Some(wgpu::TextureViewDimension::D2Array), ..Default::default() });
@@ -1478,7 +1487,7 @@ impl TerrainCacheGpu {
             &mut chunk,
         )?;
         if let Some((b, e, _)) = chunk.take() {
-            self.ring.submit(q, b, e);
+            self.ring.submit(q, b, e)?;
         }
         if views.insert(d2r_map::generation::terrain_cache::MASK_SLOT, r.textures[0].2.clone()).is_some() {
             return Err("packet slot 32 twice".into());
@@ -1520,6 +1529,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: uav_format(self.format),
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1535,6 +1545,7 @@ impl TerrainCacheGpu {
                     dimension: wgpu::TextureDimension::D2,
                     format: uav_format(self.format),
                     usage: wgpu::TextureUsages::STORAGE_BINDING | wgpu::TextureUsages::COPY_SRC,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 })
             })
@@ -1609,6 +1620,7 @@ impl TerrainCacheGpu {
         if let Some(scope) = scope {
             self.errors.lock().unwrap().extend(scope.pop());
         }
+        let submission = submission.ok_or_else(|| format!("terrain compute submission failed; device errors {:?}", &self.errors.lock().unwrap()[errors_before..]))?;
         let mapped = Arc::new(Mutex::new(Vec::<std::result::Result<(), String>>::new()));
         for b in &readbacks {
             let m = mapped.clone();
@@ -2323,7 +2335,7 @@ fn copy_ring_tiles(device: &wgpu::Device, queue: &wgpu::Queue, src: &ResidentRin
             }
         }
     }
-    queue.submit([enc.finish()]);
+    queue.submit([enc.finish()]).ok_or("mixed1204 ring tile submission failed")?;
     Ok(())
 }
 

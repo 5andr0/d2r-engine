@@ -127,7 +127,7 @@ fn check_blades(
     encoder.copy_buffer_to_buffer(&placement.counter, 4, &staging, 0, 4);
     encoder.copy_buffer_to_buffer(&placement.args, 4, &staging, 4, 4);
     encoder.copy_buffer_to_buffer(&placement.records, 0, &staging, 8, bytes);
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue.submit([encoder.finish()]).ok_or("grass blade submission failed")?;
     let slice = staging.slice(..);
     let (send, receive) = std::sync::mpsc::channel();
     slice.map_async(wgpu::MapMode::Read, move |r| {

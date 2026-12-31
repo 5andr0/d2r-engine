@@ -300,7 +300,7 @@ impl LegacyBlitPass {
             mapped_at_creation: false,
         });
 
-        let tex_format = if target_format.is_srgb() {
+        let tex_format = if target_format.has_srgb_suffix() {
             wgpu::TextureFormat::Rgba8UnormSrgb
         } else {
             wgpu::TextureFormat::Rgba8Unorm
@@ -354,6 +354,7 @@ impl LegacyBlitPass {
             dimension: wgpu::TextureDimension::D2,
             format: tex_format,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());

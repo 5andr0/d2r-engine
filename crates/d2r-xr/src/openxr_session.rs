@@ -339,6 +339,7 @@ impl XrSession {
                     dimension: wgpu::TextureDimension::D2,
                     format,
                     usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 };
                 // OpenXR D3D12 colour images are in RENDER_TARGET state while the application holds them.

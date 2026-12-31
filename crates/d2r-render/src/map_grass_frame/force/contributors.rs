@@ -161,6 +161,7 @@ fn exercise(
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
             usage,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         })
     };
@@ -321,7 +322,7 @@ fn exercise(
             target.size(),
         );
     }
-    let submission = queue.submit([encoder.finish()]);
+    let submission = queue.submit([encoder.finish()]).expect("GPU test submission failed");
     read.slice(..)
         .map_async(wgpu::MapMode::Read, |r| r.unwrap());
     device

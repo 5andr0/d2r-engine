@@ -1684,6 +1684,7 @@ mod tests {
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba16Float,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let hdr_view = hdr.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1695,6 +1696,7 @@ mod tests {
             dimension: wgpu::TextureDimension::D2,
             format: crate::map_terrain::scene_depth_format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            texture_binding_view_dimension: None,
             view_formats: &[],
         });
         let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
@@ -1813,7 +1815,7 @@ mod tests {
                 },
                 wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
             );
-            let sub = queue.submit(std::iter::once(enc.finish()));
+            let sub = queue.submit(std::iter::once(enc.finish())).expect("GPU test submission failed");
             let slice = readback.slice(..);
             let (tx, rx) = std::sync::mpsc::channel();
             slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });

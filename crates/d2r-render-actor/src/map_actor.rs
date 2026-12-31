@@ -2143,6 +2143,7 @@ pub(super) fn actor_texture_descriptor(t: &Texture) -> Result<wgpu::TextureDescr
         dimension: wgpu::TextureDimension::D2,
         format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
         view_formats: &[],
     })
 }

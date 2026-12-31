@@ -304,6 +304,7 @@ impl Probe {
                     dimension: wgpu::TextureDimension::D2,
                     format: t.format(),
                     usage: Usage::TEXTURE_BINDING | Usage::COPY_DST,
+                    texture_binding_view_dimension: None,
                     view_formats: &[],
                 });
                 for (i, mip) in original.mips[3..].iter().enumerate() {
@@ -389,6 +390,7 @@ impl Probe {
                     | Usage::TEXTURE_BINDING,
                 sample_count: 1,
                 mip_level_count: 1,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };

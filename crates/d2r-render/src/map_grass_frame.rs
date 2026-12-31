@@ -213,6 +213,7 @@ impl FrameRing {
                 dimension: wgpu::TextureDimension::D2,
                 format,
                 usage,
+                texture_binding_view_dimension: None,
                 view_formats: &[],
             })
         };
@@ -1116,7 +1117,7 @@ mod ab_tests {
                     }
                 }
                 let size = wgpu::Extent3d { width: t.width, height: t.height, depth_or_array_layers: 1 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b2 window ring"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: pl::input_format(t), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, view_formats: &[] });
+                let tex = device.create_texture(&wgpu::TextureDescriptor { label: Some("b2 window ring"), size, mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format: pl::input_format(t), usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::COPY_SRC, texture_binding_view_dimension: None, view_formats: &[] });
                 queue.write_texture(wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All }, &rot, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(t.width * px as u32), rows_per_image: Some(t.height) }, size);
                 texs.push(tex);
                 bytes.push(rot);
@@ -1151,7 +1152,7 @@ mod ab_tests {
             w.record(&pipe, &mut e);
             e.copy_buffer_to_buffer(&w.counter, 0, &rc, 0, 32);
             e.copy_buffer_to_buffer(&w.records, 0, &rr, 0, plan.record_bytes);
-            let sub = queue.submit([e.finish()]);
+            let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
             let (tx, rx) = std::sync::mpsc::channel();
             for buf in [&rc, &rr] {
                 let tx = tx.clone();
@@ -1175,7 +1176,7 @@ mod ab_tests {
             let rb = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row * w) as u64, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             let mut e = device.create_command_encoder(&Default::default());
             e.copy_texture_to_buffer(t.as_image_copy(), wgpu::TexelCopyBufferInfo { buffer: &rb, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row as u32), rows_per_image: Some(w as u32) } }, t.size());
-            let sub = queue.submit([e.finish()]);
+            let sub = queue.submit([e.finish()]).expect("GPU test submission failed");
             rb.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
             device.poll(wgpu::PollType::Wait { submission_index: Some(sub), timeout: Some(std::time::Duration::from_secs(600)) }).unwrap();
             let got = rb.slice(..).get_mapped_range().unwrap();
