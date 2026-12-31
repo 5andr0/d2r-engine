@@ -2052,7 +2052,10 @@ impl Scene {
                     None
                 }
                 Some((Ok(core), own, waited)) if core.extent() == ext => match core.finish(device, &depth_v, &fact_frames.0.projection) {
-                    Ok(g) => {
+                    Ok(mut g) => {
+                        if std::env::var("D2R_PARTICLE_RESOLVE_REBIND").map_or(true, |v| v.trim() != "0") {
+                            g.attach_scene_pair(device, &hdr);
+                        }
                         println!("{}", super::particles::route_line("GPU core from the prewarm thread, soft depth added in Scene::new", own, waited));
                         Some(g)
                     }

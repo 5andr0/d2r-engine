@@ -2426,6 +2426,11 @@ impl MapParticlesGpu {
         Ok(PreparedParticleResize { soft, sum, reveal, add, sum_view, reveal_view, add_view, resolve, extent, transp })
     }
 
+    /// Hand off a prewarmed particle core to its scene after the HDR pair is registered.
+    pub fn attach_scene_pair(&mut self, device: &wgpu::Device, hdr: &wgpu::Texture) {
+        self.resolve.attach_scene_pair(device, hdr, &self.sum_view, &self.reveal_view, &self.add_view);
+    }
+
     /// Install after the scene validates the generation and quiesces its old frame.
     pub fn commit_resize(&mut self, prepared: PreparedParticleResize) {
         let PreparedParticleResize { soft, sum, reveal, add, sum_view, reveal_view, add_view, resolve, extent, transp } = prepared;
@@ -4683,6 +4688,95 @@ mod tests {
         }
         assert_eq!(seen.len(), 1, "both splash layers share a single original texture");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "DX12 hardware, installed shader packages, translator and exclusive HDR pair"]
+    fn installed_prewarmed_resolve_pair_handoff_dx12() {
+        use crate::{hdr_pair, resolve_translate as t};
+        let game = d2r_assets::gamefiles::require();
+        let dxbc = t::dxbc_from_containers(&game.read(t::VS_BIN).unwrap(), &game.read(t::PS_BIN).unwrap()).unwrap();
+        let [(_, vs), (_, ps)] = t::translate(&dxbc).unwrap().files;
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = wgpu::Backends::DX12;
+        desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
+        let instance = wgpu::Instance::new(desc);
+        let adapter = crate::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            force_fallback_adapter: false,
+            compatible_surface: None,
+            apply_limit_buckets: false,
+        })).unwrap();
+        let info = adapter.get_info();
+        assert!(matches!(info.device_type, wgpu::DeviceType::DiscreteGpu | wgpu::DeviceType::IntegratedGpu));
+        let (device, queue) = crate::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_features: wgpu::Features::RG11B10UFLOAT_RENDERABLE,
+            required_limits: adapter.limits(), ..Default::default()
+        })).unwrap();
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                hdr_pair::unregister();
+                hdr_pair::begin_frame();
+            }
+        }
+        assert!(hdr_pair::views_gen().is_none(), "run this test alone");
+        let _guard = Reset;
+        let texture = |format, width| device.create_texture(&wgpu::TextureDescriptor {
+            label: None, size: wgpu::Extent3d { width, height: 8, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2, format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let [sum, reveal] = std::array::from_fn(|_| {
+            texture(wgpu::TextureFormat::Rgba16Float, 16).create_view(&Default::default())
+        });
+        let (_add, add) = additive_target(&device, [16, 8]);
+        let fmt = crate::formats::hdr_format();
+        let [fixed, other, foreign] = std::array::from_fn(|_| texture(fmt, 16));
+        let mut resolve = WeightedResolve::prepare_with_additive(
+            &device, &queue, (&vs, &ps), "prewarm before HDR registration",
+            &sum, &reveal, Some(&add), [16, 8], true,
+        ).unwrap();
+        let attach = |r: &mut WeightedResolve, hdr| r.attach_scene_pair(&device, hdr, &sum, &reveal, &add);
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let mut draw = |r: &WeightedResolve, t: &wgpu::Texture, weighted, additive, flips| {
+            let view = t.create_view(&Default::default());
+            let before = hdr_pair::flips();
+            r.encode_with_options(&mut encoder, t, &view, weighted, additive, None).unwrap();
+            assert_eq!(hdr_pair::flips() - before, flips);
+        };
+        hdr_pair::begin_frame();
+        attach(&mut resolve, &fixed);
+        assert!(resolve.hdr_views.is_none());
+        hdr_pair::register(&fixed, &other);
+        attach(&mut resolve, &foreign);
+        assert!(resolve.hdr_views.is_none());
+        draw(&resolve, &fixed, true, true, 0);
+        attach(&mut resolve, &fixed);
+        let generation = hdr_pair::generation();
+        assert_eq!(resolve.hdr_views.as_ref().unwrap().1, generation);
+        draw(&resolve, &foreign, true, true, 0);
+        draw(&resolve, &fixed, false, false, 0);
+        draw(&resolve, &fixed, true, true, 1);
+        draw(&resolve, &other, false, true, 1);
+        draw(&resolve, &fixed, true, false, 1);
+        assert_eq!(hdr_pair::cur(), 1);
+        // Re-registering the very same textures must still invalidate the old bindings.
+        hdr_pair::register(&fixed, &other);
+        draw(&resolve, &fixed, true, true, 0);
+        attach(&mut resolve, &fixed);
+        assert_ne!(resolve.hdr_views.as_ref().unwrap().1, generation);
+        draw(&resolve, &fixed, true, true, 1);
+        hdr_pair::register(&fixed, &texture(fmt, 32));
+        attach(&mut resolve, &fixed);
+        draw(&resolve, &fixed, true, true, 0);
+        hdr_pair::unregister();
+        draw(&resolve, &fixed, true, true, 0);
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).unwrap();
     }
 
     #[cfg(windows)]
