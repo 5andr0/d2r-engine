@@ -968,9 +968,53 @@ fn advance_upload_turn(foreground: bool, mut step: impl FnMut() -> (bool, bool))
     (true, progressed)
 }
 
+fn revoked(error: &src::Error) -> bool {
+    use d2r_map::{authority::Error::Revoked, cache::Error::Graph, encoded::Error::Authority};
+    matches!(error, src::Error::Owner(Graph(Authority(Revoked))) | src::Error::Authority(Revoked))
+}
+
+// An admitted upload may still be planning a window when shutdown revokes its
+// demand. Treat this like revocation at the start of the step, but only when
+// both the read and this window's token confirm cancellation during retirement.
+fn cancelled_during_close(
+    error: &rt::Error,
+    closing: bool,
+    check: impl FnOnce() -> src::Result<()>,
+) -> bool {
+    closing
+        && matches!(error, rt::Error::Renderer(cause) if revoked(cause))
+        && check().is_err_and(|cause| revoked(&cause))
+}
+
 #[cfg(test)]
 mod upload_turn_tests {
     use super::{advance_upload_turn, SceneUploadPriority, UploadPriority, FOREGROUND_STEP_LIMIT};
+
+    #[test]
+    fn closing_upload_requires_revocation_of_the_same_window() {
+        use super::{cancelled_during_close, rt, src};
+        use d2r_map::{authority, cache, encoded};
+        let graph = |reason| src::Error::Owner(cache::Error::Graph(encoded::Error::Authority(reason)));
+        let demand = || graph(authority::Error::Revoked);
+        let pin = || src::Error::Authority(authority::Error::Revoked);
+        for cause in [demand(), pin()] {
+            let error = rt::Error::Renderer(cause);
+            assert!(cancelled_during_close(&error, true, || Err(demand())));
+            assert!(cancelled_during_close(&error, true, || Err(pin())));
+            assert!(!cancelled_during_close(&error, false, || Err(demand())));
+            assert!(!cancelled_during_close(&error, true, || Ok(())));
+            assert!(!cancelled_during_close(&error, true, || Err(graph(authority::Error::Stale))));
+        }
+        for error in [
+            rt::Error::Worker("copy failed".into()),
+            rt::Error::Poisoned,
+            rt::Error::Renderer(src::Error::Invalid("layout")),
+            rt::Error::Renderer(graph(authority::Error::ForeignEpoch)),
+            rt::Error::Renderer(graph(authority::Error::Stale)),
+        ] {
+            assert!(!cancelled_during_close(&error, true, || Err(demand())));
+        }
+    }
 
     #[test]
     fn selecting_an_admitted_scene_promotes_only_its_window() {
@@ -1855,7 +1899,9 @@ impl Store{
             }
             )();
             if let Err(e)=result{
-                job.owner_epoch.fail(format!("upload window {}: {e}",job.id));
+                if !cancelled_during_close(&e, job.owner_epoch.closed(), || i.token.check()) {
+                    job.owner_epoch.fail(format!("upload window {}: {e}", job.id));
+                }
                 i.error=Some(e.to_string());
             }
         }
