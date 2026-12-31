@@ -589,6 +589,7 @@ impl MapParticlesGpu {
         self.frame_items.clear();
         self.open.clear(); // batch: nothing left from a failed frame
         self.batches.clear();
+        self.ribbons.clear();
         self.cpu.begin();
         self.poll_deferred(None); // prep (c)
         if let Some(soft) = self.soft.as_mut() {
@@ -759,6 +760,7 @@ impl MapParticlesGpu {
         self.frame_items.clear();
         self.open.clear();
         self.batches.clear();
+        self.ribbons.clear();
         self.cpu.begin();
         self.poll_deferred(None);
         if let Some(soft) = self.soft.as_mut() {
@@ -941,7 +943,7 @@ impl MapParticlesGpu {
             };
             let pair = self.pairs[p.pair].as_ref().expect("a drawn record's pair is built with it");
             let (lit, pass) = (pair.lit, pair.pass);
-            let (custom_vb, atlas_tile, bend_corners, mv, bend, batch, bank_hash, same_as_prev) = match prepared {
+            let (mut custom_vb, atlas_tile, bend_corners, mv, bend, batch, bank_hash, same_as_prev) = match prepared {
                 Ok(PreparedMeta::Zero) => {
                     st.zero_area_draws += 1;
                     let effect_key = &self.records.key_by_id(p.record_id).0;
@@ -1029,6 +1031,9 @@ impl MapParticlesGpu {
             } else {
                 last_joined = None;
             }
+            if self.queue_ribbon(d.instance, p.record_id, group_id, pass, p.behind_caster, lit, &slab_ready[ci].banks[slot], &slab_ready[ci].streams[slot], &mut custom_vb) {
+                continue;
+            }
             let mat_vb = if custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()) {
                 match super::super::batch::materialize_quad(&p.effect.geometry[d.record].0, atlas_tile.as_ref(), bend_corners.as_ref()) {
                     Ok(v) => Some(v),
@@ -1096,6 +1101,7 @@ impl MapParticlesGpu {
         self.bstream.clear();
         self.bib.clear();
         self.placed.clear();
+        self.ribbons.place_singles(&mut self.cpu, &mut self.frame_items, st);
         let build = |b: &PendingSlab, out: &mut super::super::batch::BatchScratch| -> crate::Result<()> {
             let members: Result<Vec<super::super::batch::BatchMember<'_>>> = b
                 .members
@@ -1175,6 +1181,7 @@ impl MapParticlesGpu {
             pool.give(out);
         }
         self.pcpu.scratch = pool;
+        self.finish_ribbons(st);
         st.batch_items = self.frame_items.len();
     }
 
@@ -1197,7 +1204,7 @@ impl MapParticlesGpu {
         };
         let pair = self.pairs[pair_index].as_ref().expect("a drawn record's pair is built with it");
         let (lit, pass) = (pair.lit, pair.pass);
-        let (bank, stream, custom_vb, atlas_tile, bend_corners, mv, bend, batch, bank_hash) = match prepared {
+        let (bank, stream, mut custom_vb, atlas_tile, bend_corners, mv, bend, batch, bank_hash) = match prepared {
             Ok(Prepared::Zero) => {
                 st.zero_area_draws += 1;
                 let effect_key = &self.records.key_by_id(record_id).0;
@@ -1220,6 +1227,9 @@ impl MapParticlesGpu {
         st.bend_draws += bend as usize;
         if batch {
             self.join(d.instance, record_id, group_id, pass, lit, cross_instance, bank_hash, mv, PendingMember { bank, stream, record_id, atlas_tile, bend_corners });
+            return Ok(());
+        }
+        if self.queue_ribbon(d.instance, record_id, group_id, pass, behind_caster, lit, &bank, &stream, &mut custom_vb) {
             return Ok(());
         }
         let mat_vb = if custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()) {
@@ -1275,6 +1285,7 @@ impl MapParticlesGpu {
         self.bstream.clear();
         self.bib.clear();
         self.placed.clear();
+        self.ribbons.place_singles(&mut self.cpu, &mut self.frame_items, st);
         let batches = std::mem::take(&mut self.batches);
         let build = |b: &Pending, out: &mut super::super::batch::BatchScratch| -> crate::Result<()> {
             let members: Result<Vec<super::super::batch::BatchMember<'_>>> = b
@@ -1354,6 +1365,7 @@ impl MapParticlesGpu {
             pool.give(out);
         }
         self.pcpu.scratch = pool;
+        self.finish_ribbons(st);
         st.batch_items = self.frame_items.len();
     }
 

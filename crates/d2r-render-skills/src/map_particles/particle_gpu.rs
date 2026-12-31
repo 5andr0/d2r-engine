@@ -1295,6 +1295,254 @@ struct Item {
     /// batch: index into `placed` (a batch of N quads of one renderer).
     batch: Option<usize>,
 }
+/// Ribbon segments are never folded into billboard batches. The model page,
+/// instance, pipeline, resource group and transparency level must all agree.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct RibbonKey {
+    instance: u64,
+    group: usize,
+    pair: usize,
+    pass: u8,
+    level: u8,
+}
+
+struct PendingRibbon {
+    item: usize,
+    bank: Vec<u8>,
+    streams: Vec<[u8; STREAM]>,
+    vertices: Vec<Vec<u8>>,
+}
+
+#[derive(Default)]
+struct RibbonQueue {
+    open: BTreeMap<RibbonKey, usize>,
+    draws: Vec<PendingRibbon>,
+}
+impl RibbonQueue {
+    fn clear(&mut self) {
+        self.open.clear();
+        self.draws.clear();
+    }
+    /// Returns true only for the first segment in a new item.
+    fn push(
+        &mut self,
+        key: RibbonKey,
+        item: usize,
+        bank: &[u8; BANK],
+        stream: &[u8; STREAM],
+        vertices: Vec<u8>,
+    ) -> bool {
+        if let Some(&idx) = self.open.get(&key) {
+            let draw = &mut self.draws[idx];
+            if draw.streams.len() < crate::prepared::packaging::DRAW_LIMIT
+                && super::batch::same_bank(super::batch::Kind::Ribbon, &draw.bank, bank)
+            {
+                draw.streams.push(*stream);
+                draw.vertices.push(vertices);
+                return false;
+            }
+        }
+        self.open.insert(key, self.draws.len());
+        self.draws.push(PendingRibbon {
+            item,
+            bank: bank.to_vec(),
+            streams: vec![*stream],
+            vertices: vec![vertices],
+        });
+        true
+    }
+
+    /// The direct stream ring must hold a matching slot for every bank up
+    /// to the first multi-draw batch. Finish these before any push_batch.
+    fn place_singles(&mut self, cpu: &mut RingCpu, items: &mut [Item], st: &mut ParticleGpuStats) {
+        self.open.clear();
+        self.draws.retain(|d| {
+            if d.streams.len() != 1 {
+                return true;
+            }
+            let item = &mut items[d.item];
+            (item.ring, item.vb) = cpu.push(&d.bank, &d.streams[0], Some(&d.vertices[0]));
+            st.atlas_vb_writes += 1;
+            st.bank_bytes_written += BANK + STREAM;
+            false
+        });
+    }
+}
+impl MapParticlesGpu {
+    #[allow(clippy::too_many_arguments)]
+    fn queue_ribbon(
+        &mut self,
+        instance: u64,
+        record_id: usize,
+        group_id: usize,
+        pass: ParticlePass,
+        behind: bool,
+        lit: bool,
+        bank: &[u8; BANK],
+        stream: &[u8; STREAM],
+        own: &mut Option<Vec<u8>>,
+    ) -> bool {
+        if own.is_none()
+            || behind
+            || lit
+            || pass == ParticlePass::Opaque
+            || !super::ribbon_batch::on()
+            || !super::ribbon_batch::batchable(bank, stream, own.as_deref())
+            || !super::batch::on()
+        {
+            return false;
+        }
+        let r = self.records.key_by_id(record_id);
+        let level = self
+            .transp
+            .as_ref()
+            .map_or(0, |t| t.level(&r.0, r.1, false, pass));
+        let key = RibbonKey {
+            instance,
+            group: group_id,
+            pair: self.records.get_by_id(record_id).pair,
+            pass: pass as u8,
+            level,
+        };
+        if self.ribbons.push(
+            key,
+            self.frame_items.len(),
+            bank,
+            stream,
+            own.take().unwrap(),
+        ) {
+            self.frame_items.push(Item {
+                instance,
+                pass,
+                behind_caster: false,
+                record_id,
+                group_id,
+                ring: usize::MAX,
+                vb: None,
+                batch: None,
+            });
+        }
+        true
+    }
+    fn finish_ribbons(&mut self, st: &mut ParticleGpuStats) {
+        let mut draws = std::mem::take(&mut self.ribbons.draws);
+        for d in draws.drain(..) {
+            let members: Vec<(&[u8], &[u8])> =
+                d.streams.iter().map(|s| (&d.bank[..], &s[..])).collect();
+            match super::ribbon_batch::build(&members, &d.vertices) {
+                Ok((bank, soa, vertices, indices)) => self.place_batch(
+                    d.item,
+                    members.len(),
+                    &super::batch::BatchScratch {
+                        bank,
+                        soa,
+                        vertices,
+                        indices,
+                    },
+                    st,
+                ),
+                Err(e) => {
+                    st.refused_draws += members.len();
+                    println!(
+                        "particles: ribbon batch of {} segments refused ({e})",
+                        members.len()
+                    );
+                }
+            }
+        }
+        self.ribbons.draws = draws;
+    }
+}
+
+#[cfg(test)]
+mod ribbon_queue_tests {
+    use super::*;
+    #[test]
+    fn ribbon_queue_rejects_cross_instance_model_material_and_level_merges() {
+        let mut queue = RibbonQueue::default();
+        let k = RibbonKey {
+            instance: 1,
+            pair: 2,
+            pass: 3,
+            group: 4,
+            level: 5,
+        };
+        let bank = [0u8; BANK];
+        let stream = [0u8; STREAM];
+        assert!(queue.push(k, 0, &bank, &stream, vec![1]));
+        assert!(!queue.push(k, 1, &bank, &stream, vec![2]));
+        for (i, key) in [
+            RibbonKey { instance: 2, ..k },
+            RibbonKey { pair: 3, ..k },
+            RibbonKey { pass: 4, ..k },
+            RibbonKey { group: 5, ..k },
+            RibbonKey { level: 6, ..k },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(queue.push(key, i + 1, &bank, &stream, vec![3]));
+        }
+        let mut model = bank;
+        model[80] = 1;
+        assert!(super::super::super::batch::same_draw(&bank, &model));
+        assert!(queue.push(k, 6, &model, &stream, vec![4]));
+        let mut material = model;
+        material[1280] = 123;
+        assert!(queue.push(k, 7, &material, &stream, vec![5]));
+        assert_eq!(queue.draws.len(), 8);
+        assert_eq!(queue.draws[0].vertices, [vec![1], vec![2]]);
+        queue.clear();
+        assert!(queue.push(k, 0, &bank, &stream, vec![6]));
+    }
+
+    #[test]
+    fn ribbon_singleton_keeps_own_vertices_before_quad_batches() {
+        let mut q = RibbonQueue::default();
+        let key = RibbonKey {
+            instance: 1,
+            pair: 0,
+            group: 0,
+            pass: 0,
+            level: 0,
+        };
+        let mut cpu = RingCpu::default();
+        let mut stats = ParticleGpuStats::default();
+        let mut items = [1, 2].map(|instance| Item {
+            instance,
+            pass: ParticlePass::Weighted,
+            behind_caster: false,
+            record_id: 0,
+            group_id: 0,
+            ring: usize::MAX,
+            vb: None,
+            batch: None,
+        });
+        let bank = [42u8; BANK];
+        let stream = [17u8; STREAM];
+        cpu.push(&bank, &stream, None);
+        assert!(q.push(key, 0, &bank, &stream, vec![1]));
+        assert!(!q.push(key, 1, &bank, &stream, vec![2]));
+        assert!(q.push(
+            RibbonKey { instance: 2, ..key },
+            1,
+            &bank,
+            &stream,
+            vec![3; 304]
+        ));
+        q.place_singles(&mut cpu, &mut items, &mut stats);
+        assert_eq!(items[0].ring, usize::MAX);
+        assert_eq!((items[1].ring, items[1].vb), (1, Some((0, 304))));
+        assert_eq!(&cpu.stream_bytes()[STREAM..], &stream);
+        assert_eq!(&cpu.vb[..], &[3u8; 304]);
+        assert_eq!(q.draws.len(), 1);
+        assert_eq!(q.draws[0].item, 0);
+        let (quad, _) = cpu.push_batch(&bank, &[0u8; 304]);
+        assert_eq!(quad, 2);
+        assert_eq!(cpu.stream_bytes().len(), 2 * STREAM);
+    }
+}
+
 struct PendingMember {
     bank: Box<[u8; BANK]>,
     stream: Box<[u8; STREAM]>,
@@ -2372,6 +2620,7 @@ pub struct MapParticlesGpu {
     /// stream and index bytes, and the stream / index rings (buffer, capacity).
     open: BTreeMap<(u64, usize, u8, u64), usize>,
     batches: Vec<Pending>,
+    ribbons: RibbonQueue,
     placed: Vec<Placed>,
     bstream: Vec<u8>,
     bib: Vec<u8>,
@@ -2797,7 +3046,7 @@ impl MapParticlesGpu {
                 };
                 Some(Deferred { keys: deferred_keys, job: Some(job), started: std::time::Instant::now(), stream, late: None, end: gpus.len() })
             };
-            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, first_use: Default::default(), late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
+            let mut gpu = Self { liquid: super::liquid::Receiver::new(repo, compare), receipt, pairs: gpus, records, soft: None, lit, _sum: sum, _reveal: reveal, _add: add, sum_view, reveal_view, add_view, resolve, ring: None, cpu: RingCpu::default(), vb: None, groups: GroupTable::default(), groups_created: 0, zero: device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some("887 original instance zero (one for all slots, leak)"), contents: &d2r_shader::draw::uniform_bytes(0), usage: wgpu::BufferUsages::UNIFORM }), released: Vec::new(), zero_area_reported: BTreeSet::new(), refused_prev: BTreeSet::new(), refused_episodes: 0, frame_items: Vec::new(), extent, deferred, first_use: Default::default(), late: None, known, shared: shared, exposure: None, open: BTreeMap::new(), batches: Vec::new(), ribbons: RibbonQueue::default(), placed: Vec::new(), bstream: Vec::new(), bib: Vec::new(), gstream: None, gib: None, pcpu: Default::default(), transp: transp::Transp::prepare(device, catalogue, gameplay), class };
             // cast-stability 1212 HOOK (liquid ahead): the liquid programs of the hero's class and the shared effects,
             // in the cast stream's order (classpre::order), computed and loaded on the receiver's worker.
             if super::liquid::ahead_on() {
@@ -3188,6 +3437,9 @@ impl MapParticlesGpu {
             return Ok(());
         }
         let shared = &streamer.catalogue.effects[&inst.key].geometry[d.record].0;
+        if self.queue_ribbon(d.instance, record_id, group_id, pass, behind_caster, lit, &bank, &stream, &mut custom_vb) {
+            return Ok(());
+        }
         let mat_vb = if custom_vb.is_none() && (atlas_tile.is_some() || bend_corners.is_some()) {
             Some(super::batch::materialize_quad(shared, atlas_tile.as_ref(), bend_corners.as_ref())?)
         } else {
@@ -3240,6 +3492,7 @@ impl MapParticlesGpu {
         self.bstream.clear();
         self.bib.clear();
         self.placed.clear();
+        self.ribbons.place_singles(&mut self.cpu, &mut self.frame_items, st);
         let batches = std::mem::take(&mut self.batches);
         let mut multi = Vec::new();
         for b in batches {
@@ -3302,6 +3555,7 @@ impl MapParticlesGpu {
             }
         }
         self.pcpu.scratch.give(scratch);
+        self.finish_ribbons(st);
         st.batch_items = self.frame_items.len();
     }
     /// Grow (if needed) and upload the batch SoA stream and index rings.
@@ -3550,6 +3804,7 @@ impl MapParticlesGpu {
         self.frame_items.clear();
         self.open.clear(); // batch: nothing left from a failed frame
         self.batches.clear();
+        self.ribbons.clear();
         self.cpu.begin();
         self.poll_deferred(None); // prep (c)
         if let Some(soft) = self.soft.as_mut() {
