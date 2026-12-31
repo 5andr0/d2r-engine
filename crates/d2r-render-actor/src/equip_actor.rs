@@ -509,6 +509,10 @@ mod cold_tint_tests {
     fn gpu() -> (wgpu::Device, wgpu::Queue) {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::VULKAN };
+        #[cfg(windows)]
+        {
+            desc.backend_options.dx12 = crate::precise_stage::dx12::compiler_options();
+        }
         let adapter = crate::map_terrain::pollster_block(wgpu::Instance::new(desc).request_adapter(&Default::default())).unwrap();
         crate::map_terrain::pollster_block(adapter.request_device(&wgpu::DeviceDescriptor {
             required_features: adapter.features() - wgpu::Features::all_experimental_mask(),
