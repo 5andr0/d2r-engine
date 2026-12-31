@@ -464,24 +464,7 @@ fn first_use_profile(rec: &ParticleRecord) -> String {
 }
 fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: String, cache: Option<&Path>) -> TranslatedPair {
     let lap_start = std::time::Instant::now();
-    let keep_lookup = pair_keep::particle_pairs_keep_on()
-        .then(|| pair_keep::CpuPairLookup::from_record(rec, cache))
-        .flatten();
-    if let Some(lookup) = &keep_lookup
-        && let Some(cached) = pair_keep::cpu_pair_get(lookup)
-    {
-        let ms = lap_start.elapsed().as_secs_f64() * 1e3;
-        record_pair_lap(0, lap_start);
-        return TranslatedPair {
-            index,
-            vs: Ok(cached.vs),
-            ps: Ok(cached.ps),
-            callers: Some((Ok(cached.callers.0), Ok(cached.callers.1))),
-            prepared: Some(Ok(cached.prepared)),
-            validated: Some(Ok(())),
-            ms,
-        };
-    }
+    let mut keep_lookup = None;
     let (vs, ps) = shader_sources(repo, rec);
     let lap_start = record_pair_lap(0, lap_start);
     let mut t = TranslatedPair { index, vs, ps, callers: None, prepared: None, validated: None, ms: 0. };
@@ -492,7 +475,19 @@ fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: S
     if let (Ok(cv), Ok(cp)) = &callers {
         let draw = d2r_shader_iridia::stage_link::DrawContract { revision: d2r_shader_iridia::stage_link::DRAW_REVISION.into(), topology: "triangle-list".into(), base_group: 0, base_binding: 127 };
         let target = crate::background_iridia::background_target();
-        let cache = super::pair_cache::entry(cache, &profile, vs, ps, cv, cp, &draw, &target);
+        let entry = super::pair_cache::entry(cache, &profile, vs, ps, cv, cp, &draw, &target);
+        if pair_keep::particle_pairs_keep_on() && let Some(e) = &entry {
+            keep_lookup = pair_keep::CpuPairLookup::from_authenticated(rec, cache, e.preparation_key());
+            if let Some(prepared) = keep_lookup.as_ref().and_then(pair_keep::cpu_pair_get) {
+                t.prepared = Some(Ok(prepared));
+                t.validated = Some(Ok(()));
+                t.callers = Some(callers);
+                t.ms = started.elapsed().as_secs_f64() * 1e3;
+                record_pair_lap(2, lap_start);
+                return t;
+            }
+        }
+        let cache = entry;
         t.prepared = Some(match cache.as_ref().and_then(|c| c.load(&profile, vs, ps)) {
             Some(p) => {
                 t.validated = Some(Ok(()));
@@ -517,17 +512,9 @@ fn translate_pair_as(repo: &Path, rec: &ParticleRecord, index: usize, profile: S
     if let Some(lookup) = keep_lookup
         && !d2r_assets::stop::requested()
         && matches!(t.validated, Some(Ok(())))
-        && let (Ok(vs), Ok(ps), Some((Ok(cv), Ok(cp))), Some(Ok(prepared))) = (&t.vs, &t.ps, &t.callers, &t.prepared)
+        && let Some(Ok(prepared)) = &t.prepared
     {
-        pair_keep::cpu_pair_put(
-            lookup,
-            pair_keep::CachedCpuPair {
-                vs: vs.clone(),
-                ps: ps.clone(),
-                callers: (cv.clone(), cp.clone()),
-                prepared: Arc::clone(prepared),
-            },
-        );
+        pair_keep::cpu_pair_put(lookup, Arc::clone(prepared));
     }
     t
 }
