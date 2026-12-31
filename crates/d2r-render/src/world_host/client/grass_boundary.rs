@@ -84,7 +84,9 @@ fn sample(host: &mut WorldScene) -> Result<(), String> {
                 ground_hd: at,
             }));
             let mut settled = 0;
-            let check_edge = check_mixed && offset == 0;
+            // Compare the same resident footprint in both modes. The draw host can
+            // become resident before the neighboring terrain has filled the ring.
+            let check_edge = offset == 0;
             let edge_deadline = Instant::now() + Duration::from_secs(25);
             while settled < 3 {
                 if Instant::now() > deadline {
@@ -103,9 +105,9 @@ fn sample(host: &mut WorldScene) -> Result<(), String> {
                         .grass_dom
                         .as_ref()
                         .and_then(|d| d.frame_grass())
-                        .is_some_and(|g| g.complete_mixed_ring());
+                        .is_some_and(|g| g.complete_ring() && (!check_mixed || g.mixed_ring_ready()));
                 if !ready && Instant::now() > edge_deadline {
-                    return Err(format!("no complete mixed ring at {from}->{to} {at:?}"));
+                    return Err(format!("no complete grass ring at {from}->{to} {at:?}"));
                 }
                 settled = if presented && host.resident() && ready {
                     settled + 1
@@ -120,6 +122,10 @@ fn sample(host: &mut WorldScene) -> Result<(), String> {
                 .and_then(|d| d.frame_grass())
                 .ok_or("no frame grass")?;
             let (selected, sources) = grass.biome_coverage();
+            if check_edge {
+                assert_eq!(sources.values().sum::<usize>(), 324, "incomplete terrain at {at:?}");
+                assert!(sources.len() >= 2, "missing neighboring terrain at {at:?}");
+            }
             if grass.mixed_ring_ready() && offset % 40 == 0 {
                 let dev = &host.scene.dev;
                 let targets = host.scene.grass_dom.as_ref().unwrap().targets();
@@ -177,7 +183,7 @@ fn sample(host: &mut WorldScene) -> Result<(), String> {
             // Exercise the same physical pending bits on a fully resident,
             // productive ring. Both placement dispatches must reject all cells
             // and recover on the next frame, without rebuilding the scene.
-            if check_edge && from == 0 {
+            if check_mixed && check_edge && from == 0 {
                 for masked in [true, false] {
                     let frame = host
                         .scene

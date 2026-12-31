@@ -409,8 +409,8 @@ impl FrameGrass {
     }
 
     #[cfg(all(test, feature = "map-scene"))]
-    pub(crate) fn complete_mixed_ring(&self) -> bool {
-        self.mixed_ring_ready() && self.ring.held.lock().unwrap().iter().all(Option::is_some)
+    pub(crate) fn complete_ring(&self) -> bool {
+        self.ring.held.lock().unwrap().iter().all(Option::is_some)
     }
 
     /// Attribute resident layer blocks to the source texture actually copied into the ring.
