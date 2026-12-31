@@ -74,7 +74,7 @@ impl Row<'_> {
             .trim()
     }
 
-    fn item_id(&self, kind: Kind) -> Option<u16> {
+    fn item_id(&self, kind: Kind, record: u32) -> Option<u16> {
         if matches!(self.get("index"), "" | "Expansion")
             || self.get("disabled") == "1"
             || self.get("disableChronicle") == "1"
@@ -82,7 +82,12 @@ impl Row<'_> {
         {
             return None;
         }
-        self.get("*ID").parse().ok()
+        let raw = self.get("*ID");
+        if raw.is_empty() {
+            u16::try_from(record).ok()
+        } else {
+            raw.parse().ok()
+        }
     }
 }
 
@@ -92,15 +97,28 @@ fn visit(text: &str, mut f: impl FnMut(Row<'_>)) {
         .next()
         .unwrap_or("")
         .split('\t')
+        .map(str::trim)
         .enumerate()
         .map(|(i, k)| (k, i))
         .collect();
-    for line in lines.filter(|line| !line.is_empty()) {
+    for line in lines.filter(|line| !line.trim().is_empty()) {
         f(Row {
             columns: &columns,
             cells: line.split('\t').collect(),
         });
     }
+}
+
+fn visit_records(text: &str, mut f: impl FnMut(u32, Row<'_>)) {
+    let mut record = 0u32;
+    visit(text, |row| {
+        if row.get("index") == "Expansion" {
+            return;
+        }
+        let id = record;
+        record += 1;
+        f(id, row);
+    });
 }
 
 fn table(files: &GameFiles, path: &str) -> Result<String, String> {
@@ -219,8 +237,8 @@ pub fn load(assets: &Assets) -> Result<Vec<Entry>, String> {
         (items::UNIQUEITEMS, Kind::Unique, QualityKind::Unique),
         (items::SETITEMS, Kind::Set, QualityKind::Set),
     ] {
-        visit(&table(files, path)?, |row| {
-            let Some(id) = row.item_id(kind) else { return };
+        visit_records(&table(files, path)?, |record, row| {
+            let Some(id) = row.item_id(kind, record) else { return };
             let Some(item) = catalog.quality_row(quality, id) else {
                 return;
             };
@@ -356,12 +374,31 @@ mod tests {
                     F\t19\t1\t\t\tA\r\n";
         let ids = |kind| {
             let mut out = vec![];
-            visit(data, |row| out.extend(row.item_id(kind)));
+            visit_records(data, |record, row| out.extend(row.item_id(kind, record)));
             out
         };
         // Nonspawnable records still count unless explicitly excluded.
         assert_eq!(ids(Kind::Unique), [0, 5, 19]);
         assert_eq!(ids(Kind::Set), [0, 5, 19]);
+    }
+
+    #[test]
+    fn blank_star_id_cells_resolve_by_sequential_record_index() {
+        let data = " index \t *ID \tdisabled\tdisableChronicle\tset\n\
+                    Alpha\t\t\t\tSetA\n\
+                    \t\t\t\t\n\
+                    Heading\t\t\t\t\n\
+                    Expansion\t\t\t\tSetA\n\
+                    Beta\t\t\t\tSetA\n\
+                    Skipped\tbad\t\t\tSetA\n\
+                    Gamma\t\t\t\tSetA\n";
+        let ids = |kind| {
+            let mut out = vec![];
+            visit_records(data, |record, row| out.extend(row.item_id(kind, record)));
+            out
+        };
+        assert_eq!(ids(Kind::Unique), [0, 1, 2, 4]);
+        assert_eq!(ids(Kind::Set), [0, 2, 4]);
     }
 
     #[test]
