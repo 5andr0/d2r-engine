@@ -621,6 +621,9 @@ pub fn piece_collision(
         let libs = tables.preset_libs(p, def, level_id, level_type)?;
         let (w, h) = (info.width, info.height);
         let owner = p["levelId"].as_i64().unwrap_or_else(|| layout["levelId"].as_i64().unwrap_or(0));
+        let summit_exit = owner == 120 && def == 1089
+            && path == "data/global/tiles/expansion/mountaintop/mtntop.ds1"
+            && tables.pick.unlit_warp(owner, 0) == Some(79);
         let fill_blanks = tables.preset_fill_blanks.contains(&def) && blank_fill_on();
         let first_floor = info.layers.iter().find(|l| l.0 == LayerKind::Floor).map(|l| l.1);
         for (kind, idx, values) in &info.layers {
@@ -642,7 +645,14 @@ pub fn piece_collision(
                     let ty = orientation.map_or(0, |o| o[i] as i64);
                     let provenance = || Provenance::Preset { source: path.clone(), sha256: info.sha256.clone(), layer, index: *idx };
                     if orientation.is_some() {
+                        let before = b.out.records.len();
                         b.wall([px + x, py + z], ty, values[i], &libs, provenance)?;
+                        // Arreat Summit's hidden exit creates a warp without a wall or lit floors.
+                        // Keep any real DT1 match. Otherwise the entrance and floor alone contribute.
+                        if summit_exit && *idx == 2 && ty == 10 && values[i] == 0x8000_1781
+                            && matches!(&b.out.records[before..], [r] if r.status == Status::Unresolved && r.candidates.is_empty()) {
+                            b.out.records.pop();
+                        }
                     } else {
                         b.tile([px + x, py + z], ty, values[i], &libs, provenance)?;
                         // The blank floor of a first-floor-layer cell without the floor bit
@@ -656,8 +666,7 @@ pub fn piece_collision(
         // The generator's pick of a preset floor cell (`specialTilePicks`, written by
         // `special_tiles`: preset-local tile, floor layer, DT1 library and tile index; the same
         // pick places the HD special preset in assembly) gives the floor record of that layer the
-        // picked tile's own sub-tile flags. The pick's DT1 list is the room's (LvlTypes by Dt1Mask),
-        // so the picked library need not be among the DS1-library candidates above. Without a pick
+        // picked tile's own sub-tile flags. Both lookups use the masked room libraries. Without a pick
         // the record stays as it was (a variant-dependent tile keeps its 25 cells unknown, closed).
         // pick: `variantTilePicks1150` (collision-only picks of variant cells without an HD special preset,
         // xrock) the same way.
@@ -724,7 +733,8 @@ fn apply_tile_pick(b: &mut Builder<'_, '_>, tile: [i64; 2], pk: &Value, source: 
                 r.candidates = vec![(lib, idx as u32)];
             }
         }
-        Some(r) if (i64::from(kind), i64::from(style), i64::from(sequence)) == (0, r.style, r.sequence) => {
+        Some(r) if pk["via"] != super::special_tiles::FARM_FALLBACK
+            && (i64::from(kind), i64::from(style), i64::from(sequence)) == (0, r.style, r.sequence) => {
             r.flags = Some(flags);
             r.status = Status::Invariant;
             r.candidates = vec![(lib, idx as u32)];
@@ -734,10 +744,10 @@ fn apply_tile_pick(b: &mut Builder<'_, '_>, tile: [i64; 2], pk: &Value, source: 
             && lib == "data/global/tiles/act1/barracks/warp.dt1"
             && flags == [0; 25]
             && super::special_tiles::farm_overlay(r.packed)
-            && r.status == Status::Invariant
-            && matches!(&r.provenance, Provenance::Preset { source: path, layer: "floor", index: 1, .. } if path == source)
-            && matches!(r.candidates.as_slice(), [(path, _)] if path == "data/global/tiles/expansion/siege/temptile.dt1")
-            && r.flags.is_some_and(|f| f.iter().all(|&v| v <= 1)) => {
+            && r.status == Status::Unresolved && r.candidates.is_empty()
+            && matches!(&r.provenance, Provenance::Preset { source: path, layer: "floor", index: 1, .. } if path == source) => {
+            // The room mask omits the overlay. Only a verified collision pick can resolve it.
+            r.status = Status::Invariant;
             r.flags = Some(flags);
             r.candidates = vec![(lib, idx as u32)];
         }
@@ -945,6 +955,70 @@ mod source_identity_tests {
 
     fn lib_tile(lib: &str, index: u32) -> (String, u32) {
         (lib.to_string(), index)
+    }
+
+    #[test]
+    fn farm_fallback_cannot_substitute_an_excluded_floor_with_the_same_key() {
+        let path = "data/global/tiles/expansion/siege/farm1.ds1";
+        let lib = "data/global/tiles/expansion/siege/temptile.dt1";
+        let mut files = Files(HashMap::from([(lib.to_string(), dt1_with_tiles(&[(0, 48, 39, 1, 1)]))]));
+        let mut reader = CollisionReader::new(&mut files);
+        let mut b = Builder { reader: &mut reader, out: PieceCollision::default() };
+        b.tile([1, 1], 0, 0x8300_27c2, &[], || Provenance::Preset {
+            source: path.into(), sha256: String::new(), layer: "floor", index: 1,
+        }).unwrap();
+        let mut pk = json!({"via": super::super::special_tiles::FARM_FALLBACK, "dt1": lib, "index": 0});
+        apply_tile_pick(&mut b, [1, 1], &pk, path, |_| true).unwrap();
+        assert_eq!(b.out.records[0].status, Status::Unresolved);
+        assert!(b.out.records[0].flags.is_none());
+        assert_eq!(b.out.gaps.len(), 1);
+        // An ordinary pick still resolves the same record.
+        pk["via"] = Value::Null;
+        apply_tile_pick(&mut b, [1, 1], &pk, path, |_| true).unwrap();
+        assert_eq!(b.out.records[0].flags, Some([1; 25]));
+    }
+
+    #[test]
+    fn only_the_unlit_summit_exit_can_omit_its_missing_wall() {
+        let sample = |owner: i64, warp: i64, rows: &str, marker: u32, kind: u32, floor: u32, exact: bool| {
+            let mut files = HashMap::new();
+            files.insert("data/global/excel/lvltypes.txt".into(), b"Id\tFile 1\n2\twild.dt1\n31\tsummit.dt1\n".to_vec());
+            files.insert("data/global/excel/lvlprest.txt".into(), b"Def\tDt1Mask\tFile1\n1089\t1\texpansion/mountaintop/mtntop.ds1\n".to_vec());
+            files.insert("data/global/excel/levels.txt".into(), format!("Id\tLevelType\tWarp0\n120\t31\t{warp}\n137\t31\t79\n").into_bytes());
+            files.insert("data/global/excel/lvlwarp.txt".into(), format!("Id\tLitVersion\n{rows}").into_bytes());
+            // A single interior cell with a supporting wall, exit marker and floor.
+            let mut words = vec![18u32, 1, 1, 4, 0, 0, 2, 1];
+            for v in [0x0170_0081, 5, marker, kind, floor, 0] {
+                words.extend([v, 0, 0, 0]);
+            }
+            words.push(0);
+            files.insert("data/global/tiles/expansion/mountaintop/mtntop.ds1".into(), words.into_iter().flat_map(u32::to_le_bytes).collect());
+            let mut tiles = vec![(5, 23, 0, 1, 4), (0, 6, 0, 1, 0)];
+            if exact {
+                tiles.push((10, 0, 23, 1, 1));
+            }
+            files.insert("data/global/tiles/summit.dt1".into(), dt1_with_tiles(&tiles));
+            for file in ["act1/outdoors/blank", "act1/barracks/inviswal", "act1/barracks/warp"] {
+                files.insert(format!("data/global/tiles/{file}.dt1"), empty_dt1());
+            }
+            let mut src = Files(files);
+            let tables = CollisionTables::load(&mut src).unwrap();
+            let layout = json!({"gridWidth": 1, "gridHeight": 1, "levelId": owner, "tiles": [{"def": 1089, "fileIndex": 0, "x": 0, "y": 0}]});
+            let p = piece_collision(&layout, 0, &PieceFloors::default(), &tables, &mut CollisionReader::new(&mut src)).unwrap();
+            let gate = p.gate.unwrap();
+            (gate.known[0], gate.flags[0])
+        };
+        let (raw, floor, unlit) = (0x8000_1781, 0x0060_00c2, "79\t0\n");
+        assert_eq!(sample(120, 79, unlit, raw, 10, floor, false), (1, 4));
+        assert_eq!(sample(120, 79, unlit, raw, 10, floor, true), (1, 5));
+        assert_eq!(sample(120, 79, unlit, raw, 10, 0, false), (0, 4));
+        assert_eq!(sample(137, 79, unlit, raw, 10, floor, false), (0, 4));
+        assert_eq!(sample(120, -1, unlit, raw, 10, floor, false), (0, 4));
+        assert_eq!(sample(120, 79, "", raw, 10, floor, false), (0, 4));
+        assert_eq!(sample(120, 79, "79\tinvalid\n", raw, 10, floor, false), (0, 4));
+        assert_eq!(sample(120, 79, "79\t1\n", raw, 10, floor, false), (0, 4));
+        assert_eq!(sample(120, 79, unlit, raw, 11, floor, false), (0, 4));
+        assert_eq!(sample(120, 79, unlit, raw & 0x7fff_ffff, 10, floor, false), (0, 4));
     }
 
     #[test]

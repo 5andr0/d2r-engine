@@ -1,5 +1,5 @@
-//! A room pick searches the masked libraries. A collision record searches the
-//! DS1 header's libraries. A missing key in one is not evidence about the other.
+//! Room picks and preset collision search the same masked libraries.
+//! Only a verified fallback annotation may resolve a missing record.
 use super::*;
 use crate::generation::{
     collision::{self, CollisionReader, CollisionTables, PieceCollision, PieceGate, Status},
@@ -41,9 +41,9 @@ fn fallback(ctx: &PresetTilePickCtx) -> (&str, &Dt1Tile) {
     (path, &tiles[tile])
 }
 
-fn collision(src: &mut dyn AssetSource, def: i64, file: i64) -> (Value, PieceCollision) {
+fn collision(src: &mut dyn AssetSource, def: i64, file: i64, level: i64) -> (Value, PieceCollision) {
     let layout = json!({
-        "gridWidth": 3, "gridHeight": 4,
+        "gridWidth": 3, "gridHeight": 4, "levelId": level,
         "tiles": [{"def": def, "fileIndex": file, "x": 0, "y": 0}],
     });
     let tables = CollisionTables::load(src).unwrap();
@@ -97,7 +97,7 @@ fn installed_fallback_head_depends_on_room_libraries() {
 
 #[test]
 #[ignore = "requires installed game files"]
-fn installed_barricade_farm_missing_floor_keeps_ds1_collision() {
+fn installed_barricade_farm_missing_floor_needs_a_collision_pick() {
     let mut src = source();
     let tables = PickTables::load(&mut src).unwrap();
     let rows = src.read("data/global/excel/lvlprest.txt").unwrap();
@@ -170,32 +170,23 @@ fn installed_barricade_farm_missing_floor_keeps_ds1_collision() {
         );
         assert_eq!(indexed.entries.len(), control.entries.len() + missing.len());
 
-        let (_, piece) = collision(&mut src, 939, file);
-        let mut blocked = 0;
+        let (_, piece) = collision(&mut src, 939, file, 112);
         for tile in missing {
             let record = piece
                 .records
                 .iter()
                 .find(|r| r.tile == tile && r.kind == 0 && r.style == 48)
                 .unwrap();
-            assert_eq!(record.status, Status::Invariant);
-            assert_eq!(record.candidates.len(), 1);
-            assert_eq!(record.candidates[0].0, temp);
-            blocked += record
-                .flags
-                .unwrap()
-                .iter()
-                .filter(|&&b| b & 9 != 0)
-                .count();
+            assert_eq!(record.status, Status::Unresolved);
+            assert!(record.candidates.is_empty() && record.flags.is_none());
         }
-        assert_eq!(blocked, 57);
-        assert_eq!(coverage(piece.gate.as_ref().unwrap(), [1, 1]), (25, 4));
+        assert_eq!(coverage(piece.gate.as_ref().unwrap(), [1, 1]), (0, 0));
     }
 }
 
 #[test]
 #[ignore = "requires installed game files"]
-fn installed_summit_hidden_wall_compares_mask_and_ds1_sources() {
+fn installed_summit_hidden_walls_preserve_supporting_collision() {
     let mut src = source();
     let tables = PickTables::load(&mut src).unwrap();
     // Same room type and masked libraries. The first is a hidden warp
@@ -230,21 +221,18 @@ fn installed_summit_hidden_wall_compares_mask_and_ds1_sources() {
             .is_none()
         );
         assert_eq!(rng, before);
-        let (layout, mut piece) = collision(&mut src, def, 0);
+        let (layout, mut piece) = collision(&mut src, def, 0, level);
         let record = piece
             .records
             .iter_mut()
-            .find(|r| r.tile == [x as i64, y as i64] && r.packed == raw)
-            .unwrap();
+            .find(|r| r.tile == [x as i64, y as i64] && r.packed == raw);
         if orientation == 10 {
-            assert_eq!(
-                record.candidates,
-                [(tiles_path("expansion/icecave/warps.dt1"), 0)]
-            );
-            assert_eq!(record.flags, Some([0; 25]));
+            assert_eq!(tables.unlit_warp(level, 0), Some(79));
+            assert!(record.is_none());
             assert_eq!(coverage(piece.gate.as_ref().unwrap(), [x, y]), (25, 12));
             continue;
         }
+        let record = record.unwrap();
         assert!(record.candidates.is_empty());
         assert_eq!(record.status, Status::Unresolved);
         assert_eq!(coverage(piece.gate.as_ref().unwrap(), [x, y]), (0, 10));
@@ -360,7 +348,7 @@ fn installed_farm_floor_fallback_matches_legacy_walk_and_retains_the_wall() {
         let (old, gaps) = gate(&control);
         let (new, actual_gaps) = gate(&layout);
         assert_eq!(gaps, actual_gaps);
-        assert!(new.known == old.known);
+        assert!(new.flags == old.flags);
         if file == 1 {
             assert!(old == new);
             continue;
@@ -375,15 +363,17 @@ fn installed_farm_floor_fallback_matches_legacy_walk_and_retains_the_wall() {
             t["levelId"] = json!(111);
         }
         assert!(gate(&stale).0 == old, "a different owner cannot consume the fallback");
-        let mut opened = 0;
-        for (&a, &b) in old.flags.iter().zip(&new.flags) {
-            if a != b {
-                assert_eq!((a, b), (1, 0));
-                opened += 1;
-            }
-        }
-        assert_eq!(opened, 33);
+        // Four missing floor records receive a zero-mask pick. Every other
+        // record, including the three hidden tiles on the blocked side, stays put.
         let [ox, oy] = sites[0].tile_origin().map(|n| n as usize * 5);
+        let mut expected = old.known.clone();
+        for y in 5..25 {
+            let start = (oy + y) * old.width as usize + ox + 5;
+            let row = &mut expected[start..start + 5];
+            assert_eq!(row, [0; 5]);
+            row.fill(1);
+        }
+        assert!(new.known == expected);
         let free = |g: &PieceGate, x: usize, y: usize| {
             let w = g.width as usize;
             let i = (oy + y) * w + ox + x;
@@ -399,7 +389,8 @@ fn installed_farm_floor_fallback_matches_legacy_walk_and_retains_the_wall() {
             assert!(!free(&old, x, y) && free(&new, x, y), "file {file}, player at {x},{y}");
         }
         for y in [8, 12, 23, 24] {
-            assert!(free(&old, 6, y) && free(&new, 6, y));
+            assert!(free(&old, 3, y) && free(&new, 3, y));
+            assert!(!free(&old, 6, y) && free(&new, 6, y));
             assert!(!free(&old, 9, y) && !free(&new, 9, y));
         }
     }
@@ -562,7 +553,22 @@ fn installed_summit_wall_fallback_matches_native_walk_without_opening_a_warp() {
             {
                 assert!(free(&new, x, y), "seed {seed}, level {level} at {x},{y}");
             }
+            // The southern exit on Arreat Summit shares Snow floor geometry
+            // with Colossal Summit. Only Arreat has the backing entrance wall.
+            for y in 124..=130 {
+                let left = if matches!(y, 125 | 126) { 59 } else { 58 };
+                let right = if matches!(y, 124 | 130) { 59 } else { 60 };
+                for x in left..=right {
+                    assert!(free(&new, x, y), "seed {seed}, level {level} at {x},{y}");
+                }
+            }
+            assert!(free(&new, 61, 128));
+            assert!(!free(&new, 65, 128));
+            for (x, y) in [(57, 128), (58, 125)] {
+                assert_eq!(free(&new, x, y), level == 137);
+            }
             if level == 120 {
+                assert_eq!(coverage(&new, [11, 25]), (25, 12));
                 continue;
             }
             let mut stale = layout.clone();

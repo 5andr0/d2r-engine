@@ -172,7 +172,9 @@ impl PickTables {
         let mut warp_lit = HashMap::new();
         for r in &excel(src, "lvlwarp.txt")?.rows {
             if let Some(id) = num(field(r, "Id")) {
-                let lit = num(field(r, "LitVersion")).unwrap_or(0) != 0;
+                // Keep an unknown row distinct from a confirmed unlit warp.
+                let Some(version) = num(field(r, "LitVersion")) else { continue };
+                let lit = version != 0;
                 *warp_lit.entry(id).or_insert(false) |= lit;
             }
         }
@@ -202,6 +204,13 @@ impl PickTables {
         }
         let w = self.level_warps.get(&level_id)?;
         Some(w.map(|id| id < 0 || !self.warp_lit.get(&id).copied().unwrap_or(false)))
+    }
+
+    /// A known warp with no lit tiles. An absent slot or a missing row
+    /// cannot establish that the marker has no collision contribution.
+    pub(super) fn unlit_warp(&self, level: i64, slot: usize) -> Option<i64> {
+        let id = *self.level_warps.get(&level)?.get(slot)?;
+        (id >= 0 && self.warp_lit.get(&id) == Some(&false)).then_some(id)
     }
 
     /// audit_action: LvlPrest `Scan` of a Def (false for an unknown Def).
