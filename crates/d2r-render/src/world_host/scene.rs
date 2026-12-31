@@ -6177,6 +6177,9 @@ impl Scene {
                         None => self.env.bank(self.bound[&k].original_bank(), f)?.into(),
                     };
                     gd.record_frame(&device, &queue, &mut encoder, player, &bank, light.as_ref().map(|l| &l.receiver), f.seconds, &self.hdr_v, &self.depth_v, None)?;
+                    let donor = staged_clutter_donor(fg.host_key().as_deref(), &foliage_keys, &foliage_caster_keys, true)
+                        .and_then(|k| self.bound_foliage.get(k));
+                    fg.prepare_clutter_blend(&mut encoder, donor)?;
                     if let Some(trace) = &mut grass_trace {
                         trace.grass_inputs(&mut encoder, gd, &fg);
                     }
@@ -6220,9 +6223,8 @@ impl Scene {
             let record = |pass: &mut wgpu::RenderPass<'_>, which| -> crate::Result<usize> {
                 if let Some(fg) = &frame_grass {
                     let key = fg.host_key();
-                    let foliage = key.as_ref().and_then(|k| bf.get(k)).or_else(|| {
-                        matches!(which, PREPASS | OPAQUE).then(|| foliage_keys.iter().find_map(|k| bf.get(k))).flatten()
-                    });
+                    let foliage = staged_clutter_donor(key.as_deref(), &foliage_keys, &foliage_caster_keys, matches!(which, PREPASS | OPAQUE))
+                        .and_then(|k| bf.get(k));
                     if let (Some(w), Some(fs)) = (foliage, &self.foliage_shared) {
                         fg.record_clutter_extra(gdom, &device, pass, w, fs, which)
                     } else {
@@ -6396,7 +6398,7 @@ impl Scene {
             if crate::map_grass::frame_grass::trace() {
                 let host = self.grass_dom.as_ref().and_then(|g| g.frame_grass()).and_then(|fg| fg.host_key());
                 eprintln!("grass scene frame {frame} s {:.4} models {} foliage {} host {host:?} host_foliage_bound {} host_staged {}", f.seconds, drawn_models.len(), foliage_keys.len(),
-                    host.as_ref().is_some_and(|k| self.bound_foliage.contains_key(k)), host.as_ref().is_some_and(|k| foliage_keys.contains(k)));
+                    host.as_ref().is_some_and(|k| self.bound_foliage.contains_key(k)), staged_clutter_donor(host.as_deref(), &foliage_keys, &foliage_caster_keys, false).is_some());
             }
             let list: Vec<&fo::FoliageWindow> = foliage_keys.iter().map(|k| &self.bound_foliage[k]).collect();
             if !list.is_empty() {
@@ -6411,7 +6413,8 @@ impl Scene {
                     // In frame mode the frame square's Clutter draws once, with the
                     // host window's Foliage resources (else the first listed window's); the windows bind none.
                     if let Some(fg) = gdom.frame_grass() {
-                        let foliage = fg.host_key().and_then(|k| bf.get(&k)).or_else(|| clutter_keys.iter().find_map(|k| bf.get(k)));
+                        let foliage = staged_clutter_donor(fg.host_key().as_deref(), clutter_keys, &foliage_caster_keys, true)
+                            .and_then(|k| bf.get(k));
                         return foliage.map_or(Ok(0), |w| fg.record_clutter(gdom, &device, pass, w, fs));
                     }
                     clutter_keys.iter().filter_map(|k| Some(bg.get(k)?.record_clutter(gdom, &device, pass, bf.get(k)?, fs))).sum()
@@ -7555,7 +7558,8 @@ impl Scene {
                 let Some(Some(Ok(gf))) = src.prepared.get(&w.key).map(|c| c.grass.clone()) else { continue };
                 let Some((_, source, resident)) = self.uploads.resident(&w.key) else { continue };
                 let t_grass = Instant::now();
-                let gw = match gr::GrassWindow::bind(&device, &queue, gd, &gf, source, resident) {
+                let generated_row = src.generated.as_ref().and_then(|_| src.rows.get(&w.key)).map(Arc::as_ref);
+                let gw = match gr::GrassWindow::bind_with_biomes(&device, &queue, gd, &gf, source, resident, generated_row) {
                     Ok(gw) => gw,
                     Err(e) => {
                         // B10b site 24: the window's grass is refused (prepared grass dropped: counted as
@@ -8018,8 +8022,31 @@ mod stall_tests {
     }
 }
 
+/// Only successfully staged foliage has this frame's lighting and wind.
+/// A bound but refused window can retain a previous frame's constants.
+#[cfg(feature = "map-scene")]
+fn staged_clutter_donor<'a>(host: Option<&str>, visible: &'a [String], casters: &'a [String], allow_fallback: bool) -> Option<&'a str> {
+    host.and_then(|key| visible.iter().chain(casters).find(|k| k.as_str() == key))
+        .or_else(|| if allow_fallback { visible.first() } else { None })
+        .map(String::as_str)
+}
+
 #[cfg(test)]
 pub mod pairthread_tests {
+    #[cfg(feature = "map-scene")]
+    #[test]
+    fn clutter_donor_requires_successful_staging_and_keeps_terrain_fallback() {
+        use super::staged_clutter_donor as select;
+        let visible = ["first".into(), "second".into()];
+        let casters = ["shadow".into()];
+        assert_eq!(select(Some("second"), &visible, &casters, true), Some("second"));
+        assert_eq!(select(Some("shadow"), &visible, &casters, true), Some("shadow"));
+        assert_eq!(select(Some("refused"), &visible, &casters, true), Some("first"));
+        assert_eq!(select(Some("refused"), &visible, &casters, false), None);
+        assert_eq!(select(Some("refused"), &[], &casters, true), None);
+        assert_eq!(select(None, &[], &casters, true), None);
+    }
+
     #[test]
     fn the_pair_thread_is_on_unless_switched_off() {
         assert!(super::pair_thread_on(None));

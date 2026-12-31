@@ -7,6 +7,7 @@ use crate::generation::{
     seed_world::{JoinedLevel, PlanOptions, SeedGenerator},
     window_packets::RingOutputs,
 };
+use crate::grass::biomes::{FrameSlots, WindowBiomes};
 use std::collections::{BTreeMap, BTreeSet};
 
 struct StagingOnly;
@@ -73,6 +74,45 @@ fn grass_rows(constants: &[u8], slot: u32) -> &[u8] {
 }
 
 #[test]
+fn mixed_owners_survive_thin_admission_and_retire_with_the_row() -> crate::encoded::Result<()> {
+    use crate::generation::{stream_source::GeneratedWorld, window_packets::packet::PacketSpans};
+    let world = GeneratedWorld::new(&json!("mixed terrain ownership"))?;
+    let admit = |stem: &str| {
+        let input: Arc<[u8]> = vec![99].into();
+        let label = content_label(&Sha256::digest(&input).into());
+        let mut runtime = b"D2GRRUN1".to_vec();
+        runtime.extend_from_slice(&(label.len() as u32).to_le_bytes());
+        runtime.extend_from_slice(label.as_bytes());
+        let packet = PacketSpans::resident_test_packet();
+        let owners = WindowBiomes::provenance(Some("primary"), [(stem, &[31, 323][..])]).unwrap();
+        world.add_stream_window_arc(GeneratedWindow {
+            key: WindowKey { x: 16, z: 16 },
+            bank: StreamPacket::Spans(packet.clone()),
+            foliage: StreamPacket::Spans(packet),
+            grass_runtime: Arc::<[u8]>::from(runtime).into(),
+            grass_input: input,
+            source_wind: vec![1].into(),
+            grass_input_label: None,
+            provenance: json!({"grassBiomes":owners}),
+        })
+    };
+    let decode = |row: &serde_json::Value| {
+        WindowBiomes::from_provenance(&row["provenance"]["grassBiomes"]).unwrap()
+    };
+    let (key, first) = admit("first")?;
+    assert_eq!(decode(&first).stem([13, 1]), Some("first"));
+    assert_eq!(world.release_payloads(&|_| false)?.0, 1);
+    let (row, _) = world.row(&key)?.unwrap();
+    assert_eq!(decode(&row).stem([17, 17]), Some("first"));
+    assert!(world.remove_window(&key)?);
+    let (_, second) = admit("second")?;
+    assert_eq!(first["inputs"], second["inputs"]);
+    assert_eq!(decode(&second).stem([17, 17]), Some("second"));
+    assert_eq!(decode(&first).stem([17, 17]), Some("first"));
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires installed D2R_GAME_FILES and default biome settings"]
 fn installed_act_five_mixed_biome_ring() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let game = d2r_assets::gamefiles::require();
@@ -101,8 +141,19 @@ fn installed_act_five_mixed_biome_ring() -> std::result::Result<(), Box<dyn std:
     let mut mixed = false;
     let mut overlapping_tiles = 0;
     let mut mismatches = 0;
+    let mut frame = FrameSlots::default();
     for key in path.iter().copied().chain(path.iter().copied().rev()) {
         let stage = engine.stage(key)?.expect("inside the joined map");
+        let map = stage
+            .grass_biomes
+            .as_ref()
+            .map(WindowBiomes::from_provenance)
+            .transpose()?;
+        assert_eq!(map.is_some(), !stage.mixed.is_empty());
+        if let Some(map) = &map {
+            let mask = frame.update(map.stems())?;
+            assert_eq!(mask.count_ones() as usize, 1 + stage.mixed.len());
+        }
         let mut secondary = vec![None; terrain_cache::TILE_COUNT];
         for part in &stage.mixed {
             assert!(!part.tiles.is_empty());
@@ -143,6 +194,13 @@ fn installed_act_five_mixed_biome_ring() -> std::result::Result<(), Box<dyn std:
             let floors = [16, 20, 24, 28].map(|at| word(rec, at));
             assert_eq!(floors, piece.floors.get(&tile).copied().unwrap_or_default());
             let owner = piece.biomes.get(&tile);
+            if let Some(map) = &map {
+                let expected = owner.map_or(map.primary(), |s| s.as_ref());
+                let actual = map.stem([(k % 18) as i32, (k / 18) as i32]).unwrap();
+                assert_eq!(actual, expected, "window {key} tile {tile:?}");
+                assert_eq!(actual, part.map_or(map.primary(), |m| m.stem.as_ref()));
+                assert!(frame.slot(actual).is_some());
+            }
             for rank in stamps::tile_ranks(&stage.stamp_block, k) {
                 let stamp = &stage.neighbourhood.stamps.stamps[rank as usize];
                 assert_eq!(Some(stamp.biome.as_str()), owner.map(AsRef::as_ref));

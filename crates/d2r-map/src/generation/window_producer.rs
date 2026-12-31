@@ -910,6 +910,9 @@ pub struct StagedWindow {
     pub packet: RingPacket,
     /// mixed: the window's other biomes ([`MixedPart`]); empty for a one-biome window.
     pub mixed: Vec<MixedPart>,
+    /// Runtime catalogue provenance for the exact mixed composite. Single-biome
+    /// windows have no extra metadata. These are logical indices, before rotation.
+    pub grass_biomes: Option<serde_json::Value>,
     /// The window's own grass template and bank IBL ([`WindowInputs`] of its biome); `None` keeps the
     /// neighbourhood's inputs (act1_outdoors windows, room-less windows, switches off).
     pub inputs: Option<Arc<WindowInputs>>,
@@ -1705,7 +1708,12 @@ impl WindowEngine {
         }).collect::<Result<Vec<_>>>()?;
         super::floor_dump::dump([key.x, key.z], &packet, floor_unresolved); // grassref hook: CB7 floor words probe, off unless D2R_FLOOR_DUMP
         timing.packet = t.elapsed();
-        Ok(Some(StagedWindow { key, piece, neighbourhood: hood, packet, mixed, inputs, stamp_block: block, floor_unresolved, timing }))
+        // Keep the ownership chosen by this composite alongside the generated
+        // row. Re-querying the active plan at bind can see a different overlay.
+        let grass_biomes = crate::grass::biomes::WindowBiomes::provenance(
+            primary_stem, mixed.iter().map(|m| (m.stem.as_ref(), m.tiles.as_slice())),
+        );
+        Ok(Some(StagedWindow { key, piece, neighbourhood: hood, packet, mixed, grass_biomes, inputs, stamp_block: block, floor_unresolved, timing }))
     }
 
     /// All stages for window `key`. Deterministic per key.
@@ -1721,7 +1729,7 @@ impl WindowEngine {
     fn produce_with<P: BuildPacket + Send>(&self, key: WindowKey) -> Result<WindowOutcome<P>> {
         let started = Instant::now();
         let Some(staged) = self.stage(key)? else { return Ok(WindowOutcome::Outside(key)) };
-        let StagedWindow { piece, neighbourhood: hood, packet, mixed, inputs, floor_unresolved, mut timing, .. } = staged;
+        let StagedWindow { piece, neighbourhood: hood, packet, mixed, grass_biomes, inputs, floor_unresolved, mut timing, .. } = staged;
         let window_inputs = inputs.unwrap_or_else(|| hood.window_inputs.clone());
         if d2r_assets::stop::requested() {
             return Err(fail(d2r_assets::stop::STOPPED)); // start: the viewer is leaving (stop file)
@@ -1965,6 +1973,9 @@ impl WindowEngine {
         // "fadeTarget" / "ghostShadows" on the bank draws of a fading
         // entity (FadeTargetComponent), from this window's scene. Runtime provenance only.
         let mut provenance = provenance;
+        if let Some(owners) = grass_biomes {
+            provenance["grassBiomes"] = owners;
+        }
         if let Some(draws) = provenance["bankDraws"].as_array_mut() {
             for (row, d) in draws.iter_mut().zip(&data.bank_stats.receipts) {
                 if let Some((target, ghost, wall_transparency)) = scene.fade_target(&d.entity, &d.world) {
