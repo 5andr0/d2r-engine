@@ -40,17 +40,26 @@ use crate::map_particles::castapi::castoverlay::{overlay_program, OVERLAY_TXT};
 use crate::map_particles::castapi::diabclip::{clip_fx, clip_plan};
 use crate::map_particles::castapi::meteor_indicator::{root_rotation, Root};
 use crate::map_particles::castapi::{
+    CastOwner,
     push_hit, unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Fixed, HitEvent,
 };
 use crate::map_particles::diablo::CLASSIC_HZ;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, atomic::{AtomicU8, Ordering}};
 
 pub const ECHOING_STRIKE: u32 = 388;
 pub const BLADE_WARP: u32 = 390;
 pub const CLEAVE: u32 = 391;
 pub const MIRRORED_BLADES: u32 = 392;
+
+// Only the local Echoing Strike presentation reads this input. An unknown
+// rank supplies no extra blades. The skill-level cache stores effective ranks.
+static ECHO_SYNERGY: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn note_echo_synergy(hard: Option<u8>) {
+    ECHO_SYNERGY.store(hard.unwrap_or(0), Ordering::Relaxed);
+}
 
 const OFF_ENV: &str = "D2R_WARLOCK_BLADES";
 const ROOT: [f32; 4] = [0.0, 0.3826834, 0.0, 0.9238795];
@@ -372,6 +381,15 @@ impl CastSkill for EchoingStrikeFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite) || !cast.target.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Echoing Strike coordinates".into()));
         }
@@ -382,8 +400,13 @@ impl CastSkill for EchoingStrikeFx {
         let total_frames = plan.range_frames * 2.0;
         let speed = plan.speed_world_per_s;
         let track = plan.track_transition.zip(cast.release_rel);
-        let mb_blvl = local_level_opt(MIRRORED_BLADES).unwrap_or(0);
-        let count = echo_attack_count(mb_blvl);
+        // Peer casts do not carry hard points in Mirrored Blades. Show
+        // the base blade without borrowing the observer's bonus.
+        let count = if owner.is_local() {
+            echo_attack_count(i32::from(ECHO_SYNERGY.load(Ordering::Relaxed)))
+        } else {
+            1
+        };
         let center = (count as f32 - 1.0) * 0.5;
 
         let mut units = Vec::with_capacity(count);
@@ -832,6 +855,15 @@ impl CastSkill for MirroredBladesFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite) || !cast.target.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Mirrored Blades coordinates".into()));
         }
@@ -846,8 +878,13 @@ impl CastSkill for MirroredBladesFx {
                 cast.origin[2] + dir[2] * MIRRORED_MELEE_FORWARD_DIST,
             ]
         };
-        let level = local_level_opt(MIRRORED_BLADES).unwrap_or(1);
-        let count = mirrored_attack_count(level);
+        let level = match owner {
+            CastOwner::Peer(_, level) => level.map(i32::from),
+            CastOwner::Local(_) | CastOwner::Avatar => local_level_opt(MIRRORED_BLADES),
+        };
+        // Missing rank preserves only the base presentation. The server owns
+        // the number of successful swings and projectile launches.
+        let count = mirrored_attack_count(level.unwrap_or(1));
         let release_s = cast.release.time.max(0.0);
         let life_s = plan.range_s().max(0.4);
 
@@ -907,6 +944,39 @@ mod tests {
             caster: None,
             grid: None,
         }
+    }
+
+    static LEVEL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn mirrored_blades_do_not_borrow_the_observers_rank() {
+        let _level_lock = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let plan = clip_plan(MIRRORED_BLADES, "Mirrored Blades", MIRRORED_OVERLAY_PROGRAMS[0], 0.6);
+        let cast = test_cast([0.; 3], [3., 0., 0.], "1hs_MirroredBlades_A1", 0.3);
+        let count = |owner| MIRRORED_BLADES_FX.spawn_for(&plan, &cast, owner).unwrap().unwrap().len();
+        let previous = crate::classfx::war_cry_presentation::local_level(MIRRORED_BLADES);
+        crate::world_frame::note_local_skill_level(MIRRORED_BLADES, Some(15));
+        let local = count(CastOwner::Local(8));
+        let remote = count(CastOwner::Peer(9, None));
+        let ranks = [1, 4, 5, 10, 14, 15, 20].map(|level| count(CastOwner::Peer(9, Some(level))));
+        let echo = clip_plan(ECHOING_STRIKE, "Echoing Strike", "", 0.8);
+        let fan = |owner| ECHOING_STRIKE_FX.spawn_for(&echo, &cast, owner).unwrap().unwrap().len();
+        let hard = ECHO_SYNERGY.load(Ordering::Relaxed);
+        crate::world_frame::note_echo_synergy(Some(10));
+        let after_echo = count(CastOwner::Local(8));
+        crate::world_frame::note_local_skill_level(MIRRORED_BLADES, Some(1));
+        let after_mirror = fan(CastOwner::Local(8));
+        let peer = count(CastOwner::Peer(9, Some(15)));
+        let peer_fan = fan(CastOwner::Peer(9, Some(15)));
+        crate::world_frame::note_echo_synergy(None);
+        let unknown = fan(CastOwner::Local(8));
+        crate::world_frame::note_echo_synergy(Some(hard));
+        crate::world_frame::note_local_skill_level(MIRRORED_BLADES, previous);
+        assert_eq!(ranks, [2, 2, 3, 4, 4, 5, 5]);
+        assert_eq!((after_echo, after_mirror), (5, 3));
+        assert_eq!((peer, peer_fan, unknown), (5, 1, 1));
+        assert_eq!(local, 5);
+        assert_eq!(remote, 2, "an unknown peer rank only supports the base overlays");
     }
 
     #[test]
@@ -1000,6 +1070,7 @@ mod tests {
     #[test]
     #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
     fn installed_warlock_blade_skills_plan_bind_and_spawn_original_programs() {
+        let _level_lock = LEVEL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (id, expected_suffix, expects_caster) in [
             (ECHOING_STRIKE, "/vfx_soaringstrike_missile.particles", true),
             (BLADE_WARP, "/vfx_bladedance_missile.particles", true),
@@ -1031,20 +1102,26 @@ mod tests {
         // Echoing Strike scales boomerang copies from Mirrored Blades level.
         let echo_skill = skill(ECHOING_STRIKE).unwrap();
         let echo_plan = echo_skill.plan(&read).unwrap();
-        crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, Some(0));
+        crate::world_frame::note_echo_synergy(Some(0));
         let e1 = echo_skill
             .spawn(&echo_plan, &test_cast([0.0; 3], [20.0, 0.0, 0.0], "1hs_cast", 0.3))
             .unwrap()
             .unwrap();
         assert_eq!(e1.len(), 1);
         assert!((e1[0].life_s - 1.6).abs() < 1e-4);
-        crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, Some(15));
+        crate::world_frame::note_echo_synergy(Some(15));
         let e4 = echo_skill
             .spawn(&echo_plan, &test_cast([0.0; 3], [20.0, 0.0, 0.0], "1hs_cast", 0.3))
             .unwrap()
             .unwrap();
         assert_eq!(e4.len(), 4);
-        crate::classfx::war_cry_presentation::note_local_level(MIRRORED_BLADES, None);
+        let cast = test_cast([0.0; 3], [20.0, 0.0, 0.0], "1hs_cast", 0.3);
+        // Even the same numeric ID must not inherit the viewer's synergy on rejoin.
+        for (owner, expected) in [(CastOwner::Local(8), 4), (CastOwner::Peer(8, None), 1)] {
+            let blades = echo_skill.spawn_for(&echo_plan, &cast, owner).unwrap().unwrap();
+            assert_eq!(blades.len(), expected);
+        }
+        crate::world_frame::note_echo_synergy(None);
 
         // Blade Warp spawns flight blade + arrival explosion at target.
         let warp_skill = skill(BLADE_WARP).unwrap();

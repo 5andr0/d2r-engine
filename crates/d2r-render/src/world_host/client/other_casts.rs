@@ -18,7 +18,7 @@
 //! owns hits and damage. Off switch: `D2R_LOCAL_CASTS=0` (the clip only, as before).
 
 use crate::map_avatar::{AvatarId, PendingCast};
-use crate::map_particles::cast::{attach_other, release_due_other, set_other_roots, Caster};
+use crate::map_particles::cast::{attach_other, release_due_other, player_caster::RootPublisher, Caster};
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
 
@@ -38,6 +38,7 @@ pub const WAIT_S: f32 = 2.0;
 /// The serials handled per drawn unit.
 #[derive(Default)]
 pub struct OtherCasts {
+    roots: RootPublisher,
     /// Unit id -> the last serial whose effect started or was withheld.
     done: BTreeMap<u32, u32>,
     /// Unit id -> (serial, seconds waited) of a cast whose clip does not play yet.
@@ -61,6 +62,11 @@ pub enum Step {
 }
 
 impl OtherCasts {
+    /// Invalidate outstanding motion targets on a world change within this host.
+    pub(super) fn reset_tracked_roots(&mut self) {
+        self.roots = RootPublisher::default();
+    }
+
     /// The rule for unit `id` with cast `serial` (None: no cast pose) whose clip plays now (`playing`).
     pub fn step(&mut self, id: u32, serial: Option<u32>, playing: bool, dt: f32) -> Step {
         let Some(serial) = serial else {
@@ -102,6 +108,7 @@ impl OtherCasts {
         // Confirmed local events can arrive without a sent cast or any remote casters.
         let warlock_local = warlock_local.filter(|_| local_on());
         if !remote_on && !ds::connected() && warlock_local.is_none() {
+            self.roots.publish(std::iter::empty());
             return;
         }
         self.done.retain(|id, _| players.iter().any(|p| p.id == *id));
@@ -113,19 +120,24 @@ impl OtherCasts {
             cows.and_then(|c| c.clip_seconds(monstats, clip))
         };
         let Some(others) = scene.others.as_ref() else {
-            set_other_roots(std::iter::empty());
+            self.roots.publish(std::iter::empty());
             return;
         };
         let streamer = &mut scene.p_streamer;
         // The drawn units' roots and transforms of this frame: their caster overlays and tickers follow them (the local
         // hero and shape-shifted players too).
         let local = self.local.filter(|id| others.actor(*id).is_some() || crate::shapeshift::is_shaped(*id));
-        let shaped_roots = crate::shapeshift::shaped_roots();
-        set_other_roots(
-            players.iter().map(|p| p.id).chain(local).chain(warlock_local).chain(ds::local().filter(|_| ds::connected()))
-                .filter_map(|id| others.cast_anchor(id).map(|a| (id, a.at, a.world)))
-                .chain(shaped_roots),
-        );
+        let local_ids = [local, warlock_local, ds::local().filter(|_| ds::connected())];
+        // Connected local actors have generation zero. The peer rows still include
+        // players whose human look was replaced with a shape for this frame.
+        let assigned = players.iter().map(|p| (p.id, p.generation))
+            .chain(local_ids.into_iter().flatten().map(|id| (id, 0)));
+        let shaped = crate::shapeshift::shaped_roots().into_iter().map(|(id, at, world)| {
+            let generation = players.iter().find(|p| p.id == id).map(|p| p.generation)
+                .or_else(|| local_ids.contains(&Some(id)).then_some(0));
+            (id, generation, at, world)
+        });
+        self.roots.publish(assigned.filter_map(|(id, generation)| human_root(others, id, generation)).chain(shaped));
         // The feed can lead the actor snapshot by a frame. Wait for the matching
         // assignment and its drawn root, including a shaped or stationary player.
         for (id, skill, generation) in ds::owners() {
@@ -144,10 +156,13 @@ impl OtherCasts {
             return;
         }
         for p in players {
-            let (skill, serial, target_hd) = match p.pose {
-                OtherPlayerPose::Cast { skill, serial, target_hd, .. } => (skill, Some(serial), target_hd),
-                _ => (0, None, None),
+            let (skill, serial, target_hd, level) = match p.pose {
+                OtherPlayerPose::Cast { skill, serial, target_hd, level, .. } => (skill, Some(serial), target_hd, level),
+                _ => (0, None, None, None),
             };
+            // Use this assignment's own serial. A later cast may already be queued on the feed.
+            let mirrored = level.filter(|_| skill == crate::classfx::warlock_blades::MIRRORED_BLADES
+                && p.generation != 0 && p.corpse_of.is_none());
             let is_ring = crate::classfx::war_cry_presentation::local_ring_skill(skill);
             let is_landing = crate::classfx::war_cry_presentation::landing_ring_skill(skill);
             let confirmed_state = crate::classfx::barbarian_warcries::confirmed_cast(skill);
@@ -184,7 +199,7 @@ impl OtherCasts {
                 ];
                 let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0. };
                 println!("world other shaped player {} cast serial {serial_n}: skill {skill} effect from {origin:?} to {target:?} (clip {clip} {clip_s:.3} s)", p.id);
-                attach_other(streamer, &root, &Caster::shaped(p.id, world, &clip, clip_s, facing, skill), &c);
+                attach_other(streamer, &root, &Caster::shaped(p.id, world, &clip, clip_s, facing, skill).with_mirrored_level(mirrored), &c);
                 continue;
             }
             let (Some(a), Some(play)) = (anchor, play) else { continue };
@@ -213,7 +228,7 @@ impl OtherCasts {
             let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin: a.at, target, release_delay_s: 0. };
             println!("world other player {} cast serial {serial_n}: skill {skill} effect from {:?} to {:?} (pose clip {} at {:.3} of {:.3} s; the release follows the drawn clip time)", p.id, a.at, target, play.clip, play.t, play.duration);
             crate::classfx::double_throw::set_other_worn(p.id, &p.worn);
-            attach_other(streamer, &root, &Caster::other(p.id, actor, a.world, &play.clip, skill).joined_at(play.t), &c);
+            attach_other(streamer, &root, &Caster::other(p.id, actor, a.world, &play.clip, skill).with_mirrored_level(mirrored).joined_at(play.t), &c);
         }
         self.local = local;
         // Due releases build their missiles from the unit root of this tick (while the unit still plays the clip).
@@ -255,7 +270,7 @@ impl OtherCasts {
         let target = crate::unit_ray::feet(target_xz, y.unwrap_or(a.at[1]));
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin: a.at, target, release_delay_s };
         crate::classfx::double_throw::set_local(id); // The local hero's own thrown weapons and their TravelSound
-        attach_other(&mut scene.p_streamer, &root, &Caster::other(id, actor, a.world, &clip, skill).joined_at(t), &c);
+        attach_other(&mut scene.p_streamer, &root, &Caster::other(id, actor, a.world, &clip, skill).local_player().joined_at(t), &c);
         self.local = Some(id);
         Some(format!("local hero {id}: skill {skill} effect from {:?} to {:?} (clip {clip} at {t:.3} s)", a.at, target))
     }
@@ -291,10 +306,55 @@ impl OtherCasts {
             origin[0], origin[1], origin[2], 1.0,
         ];
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0. };
-        attach_other(&mut scene.p_streamer, &root, &Caster::shaped(id, world, clip, clip_s, facing, skill), &c);
+        attach_other(&mut scene.p_streamer, &root, &Caster::shaped(id, world, clip, clip_s, facing, skill).local_player(), &c);
         self.local = Some(id);
         Some(format!("local shaped hero {id}: skill {skill} effect from {origin:?} to {target:?} (clip {clip} {clip_s:.3} s)"))
     }
 
 }
 
+// An actor can stay cached while it has no floor. Preserve its transform for
+// ordinary overlays and break tether continuity until the assignment is drawn again.
+fn human_root(
+    others: &crate::world_host::others::Others, id: u32, generation: u32,
+) -> Option<(u32, Option<u32>, [f32; 3], [f32; 16])> {
+    let assigned = others.unit_overlay_pose(id, generation).map(|_| generation);
+    others.cast_anchor(id).map(|a| (id, assigned, a.at, a.world))
+}
+
+#[test]
+#[ignore = "installed GameFiles and full connected actor looks, CPU only"]
+fn installed_chains_root_requires_the_current_ready_assignment() {
+    use crate::locomotion::{HeroMotion, Locomotion};
+    use crate::world_host::others::Others;
+    use std::time::{Duration, Instant};
+
+    let _game = d2r_assets::gamefiles::require();
+    let mut actors = Others::new(std::path::PathBuf::new());
+    let mut player = OtherPlayer {
+        id: 9, generation: 3, class: 7, ground_hd: [20., 24.], corpse_of: None,
+        pose: OtherPlayerPose::Loco(HeroMotion { mode: Locomotion::Neutral, rate: 1. }),
+        worn: vec![("ssd".into(), "rarm".into())],
+    };
+    actors.prewarm(player.class, &player.worn);
+    let start = Instant::now();
+    while !actors.actions_settled() {
+        assert!(start.elapsed() < Duration::from_secs(600), "look not ready");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let generation = |actors: &Others, expected| human_root(actors, 9, expected).and_then(|row| row.1);
+    let floor = |_: f32, _: f32| Some(3.);
+    actors.sample(std::slice::from_ref(&player), &floor, 0.);
+    assert_eq!(generation(&actors, 3), Some(3));
+    actors.sample(std::slice::from_ref(&player), &|_, _| None, 0.);
+    assert!(actors.cast_anchor(9).is_some());
+    assert!(actors.unit_overlay_pose(9, 3).is_none());
+    let absent = generation(&actors, 3);
+    actors.sample(std::slice::from_ref(&player), &floor, 0.);
+    assert_eq!(generation(&actors, 3), Some(3));
+    player.generation = 4;
+    actors.sample(std::slice::from_ref(&player), &floor, 0.);
+    assert_eq!(generation(&actors, 4), Some(4));
+    let stale = generation(&actors, 3);
+    assert_eq!((absent, stale), (None, None));
+}

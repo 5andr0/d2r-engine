@@ -31,6 +31,7 @@ use crate::map_particles::castapi::firewall::{range_expr, source_program};
 use crate::map_particles::castapi::meteor_indicator::{root_rotation, Root};
 use crate::map_particles::castapi::miasma::ChainPrograms;
 use crate::map_particles::castapi::{
+    CastOwner,
     push_hit, unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, HitEvent, Straight,
 };
 use crate::map_particles::diablo::CLASSIC_HZ;
@@ -462,8 +463,14 @@ impl CastSkill for SigilDeathFx {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ChainSource {
+    Avatar,
+    Player(Option<crate::map_particles::cast::player_caster::TrackedRoot>),
+}
+
 /// Tethered Miasma Chains motion: advances the chain head from the caster to the target over
-/// `flight_s`, then stays attached to the locked monster (or target ground point) while streaming
+/// `flight_s`, then holds the cast aim (or follows a standalone target) while streaming
 /// the live caster endpoint into `__a_Target`.
 #[derive(Debug)]
 struct MiasmaChainMotion {
@@ -474,7 +481,7 @@ struct MiasmaChainMotion {
     speed: f32,
     flight_s: f32,
     target_y_offset: f32,
-    track_local_caster: bool,
+    source: ChainSource,
     stationary_cloud: bool,
 }
 
@@ -496,11 +503,11 @@ impl MiasmaChainMotion {
     }
 
     fn caster_end(&self) -> [f32; 3] {
-        let src = if self.track_local_caster {
-            avatar_root().map(|r| r.at).unwrap_or(self.anchor)
-        } else {
-            self.anchor
-        };
+        let src = match &self.source {
+            ChainSource::Avatar => avatar_root().map(|r| r.at),
+            ChainSource::Player(track) => track.as_ref().and_then(|root| root.position()),
+        }
+        .unwrap_or(self.anchor);
         [
             src[0] - self.anchor[0],
             src[1] - self.anchor[1] + self.target_y_offset,
@@ -668,6 +675,15 @@ impl CastSkill for MiasmaChainsFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.origin.into_iter().all(f32::is_finite)
             || !cast.target.into_iter().all(f32::is_finite)
         {
@@ -677,23 +693,29 @@ impl CastSkill for MiasmaChainsFx {
             return Some(Err("Miasma Chains config not loaded".into()));
         };
 
-        // Lock onto the nearest living non-demon target near the cast point if one is present.
-        let locked = with_external_units(|store| {
-            let mut best: Option<(u64, [f32; 3], f32)> = None;
-            for (key, u) in store.iter() {
-                if matches!(u.mode, UnitMode::Death | UnitMode::Dead)
-                    || is_warlock_demon(&u.monstats)
-                    || !u.pos.into_iter().all(f32::is_finite)
-                {
-                    continue;
+        // A connected cast supplies an aim. The server resolves contacts and
+        // barriers, so a nearby monster cannot tell us the impact position.
+        let standalone = matches!(owner, CastOwner::Avatar);
+        let locked = if standalone {
+            with_external_units(|store| {
+                let mut best: Option<(u64, [f32; 3], f32)> = None;
+                for (key, u) in store.iter() {
+                    if matches!(u.mode, UnitMode::Death | UnitMode::Dead)
+                        || is_warlock_demon(&u.monstats)
+                        || !u.pos.into_iter().all(f32::is_finite)
+                    {
+                        continue;
+                    }
+                    let d = (u.pos[0] - cast.target[0]).hypot(u.pos[2] - cast.target[2]);
+                    if d <= MIASMA_LOCK_RADIUS_WORLD && best.is_none_or(|b| d < b.2) {
+                        best = Some((key, u.pos, d));
+                    }
                 }
-                let d = (u.pos[0] - cast.target[0]).hypot(u.pos[2] - cast.target[2]);
-                if d <= MIASMA_LOCK_RADIUS_WORLD && best.is_none_or(|b| d < b.2) {
-                    best = Some((key, u.pos, d));
-                }
-            }
-            best.map(|(k, pos, _)| (k, pos))
-        });
+                best.map(|(k, pos, _)| (k, pos))
+            })
+        } else {
+            None
+        };
 
         let (target_unit, mut dest) = match locked {
             Some((key, pos)) => (Some(key), pos),
@@ -711,12 +733,14 @@ impl CastSkill for MiasmaChainsFx {
             } else {
                 [0.0, 0.0, 1.0]
             };
-            dest = [
-                cast.origin[0] + f[0] * MIASMA_MIN_SPAN_WORLD,
-                cast.origin[1],
-                cast.origin[2] + f[2] * MIASMA_MIN_SPAN_WORLD,
-            ];
-            dist = MIASMA_MIN_SPAN_WORLD;
+            if standalone {
+                dest = [
+                    cast.origin[0] + f[0] * MIASMA_MIN_SPAN_WORLD,
+                    cast.origin[1],
+                    cast.origin[2] + f[2] * MIASMA_MIN_SPAN_WORLD,
+                ];
+                dist = MIASMA_MIN_SPAN_WORLD;
+            }
             f
         };
 
@@ -728,7 +752,13 @@ impl CastSkill for MiasmaChainsFx {
         } else {
             1.0 / CLASSIC_HZ
         };
-        let track_local_caster = cast.caster.is_none();
+        // The caster overlay describes the program, not who cast the skill.
+        let source = match owner {
+            CastOwner::Avatar => ChainSource::Avatar,
+            CastOwner::Local(id) | CastOwner::Peer(id, _) => {
+                ChainSource::Player(crate::map_particles::cast::player_caster::TrackedRoot::capture(id))
+            }
+        };
 
         let link_motion = Arc::new(MiasmaChainMotion {
             anchor: cast.origin,
@@ -738,13 +768,15 @@ impl CastSkill for MiasmaChainsFx {
             speed,
             flight_s,
             target_y_offset: plan.offset[1],
-            track_local_caster,
+            source: source.clone(),
             stationary_cloud: false,
         });
 
-        let entropy_lvl = u32::from(
-            super::war_cry_presentation::local_level(ENHANCED_ENTROPY).unwrap_or(0),
-        );
+        let entropy_lvl = if owner.is_local() {
+            u32::from(super::war_cry_presentation::local_level(ENHANCED_ENTROPY).unwrap_or(0))
+        } else {
+            0
+        };
         let cloud_frames = miasma_cloud_frames(
             cfg.cloud_base_frames,
             cfg.cloud_per_level,
@@ -759,7 +791,7 @@ impl CastSkill for MiasmaChainsFx {
             speed: 0.0,
             flight_s: 0.0,
             target_y_offset: cfg.cloud.offset[1],
-            track_local_caster,
+            source,
             stationary_cloud: true,
         });
 
@@ -981,6 +1013,117 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires installed game files and an isolated external unit store"]
+    fn installed_connected_miasma_chains_keep_cast_aim() {
+        use crate::map_external_units::{ExternalUnit, ExternalUnits};
+        use crate::map_particles::castapi;
+
+        struct Restore(ExternalUnits, Vec<HitEvent>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                with_external_units(|store| *store = std::mem::take(&mut self.0));
+                let _ = castapi::take_hit_events();
+                for event in self.1.drain(..) {
+                    push_hit(event);
+                }
+            }
+        }
+
+        let _restore = Restore(
+            with_external_units(std::mem::take),
+            castapi::take_hit_events(),
+        );
+        castapi::register_warlock_flights(|| true);
+        let skill = skill(MIASMA_CHAINS).unwrap();
+        let plan = skill.plan(&read).unwrap();
+        let policy = castapi::miasma::policy(MIASMA_CHAINS);
+        assert!(!policy.caster_only(&plan) && policy.server_contacts(&plan.missile));
+        let mut cast = test_cast([4., 1., 6.], [4., 2., 14.]);
+        cast.caster = plan.caster.clone();
+        let spawn = |owner, input: &CastInput| {
+            let units = skill.spawn_for(&plan, input, owner).unwrap().unwrap();
+            assert_eq!(units.len(), 2);
+            assert_eq!(units[0].program, plan.program);
+            assert_eq!(units[1].program, plan.subs[0].plan.program);
+            units
+        };
+        let owners = [CastOwner::Local(8), CastOwner::Peer(9, None)];
+        let clean = spawn(owners[0], &cast);
+        let travel = clean[1].delay_s - clean[0].delay_s;
+        assert!(travel > 0. && travel < clean[0].life_s);
+        let endpoints = |units: &[EffectUnit]| -> [[f32; 3]; 2] {
+            std::array::from_fn(|i| {
+                let d = units[i].motion.path(plan.range_s()).0;
+                std::array::from_fn(|j| units[i].anchor[j] + d[j])
+            })
+        };
+        assert_eq!(endpoints(&clean), [cast.target; 2]);
+
+        let rows = tsv_rows(&read("data/global/excel/monstats.txt").unwrap());
+        let kind = rows
+            .iter()
+            .filter_map(|row| row.get("Id"))
+            .find(|id| !id.is_empty() && !is_warlock_demon(id))
+            .unwrap();
+        let place = |pos| {
+            let unit = ExternalUnit {
+                monstats: kind.clone(),
+                pos,
+                facing: Some(0.),
+                mode: UnitMode::Neutral,
+                clip_t: 0.,
+                life: 1.,
+                rh: None,
+                sh: None,
+                ghostly_mode: None,
+                parts: None,
+                color_shift: None,
+            };
+            assert!(with_external_units(|store| store.set(23, unit)));
+        };
+        let near = [5., 2., 14.];
+        let moved = [8., 2., 15.];
+        place(near);
+        let standalone = skill.spawn(&plan, &cast).unwrap().unwrap();
+        let connected = owners.map(|owner| spawn(owner, &cast));
+        let samples = || connected.each_ref().map(|units| endpoints(units));
+        assert_eq!(endpoints(&standalone), [near; 2]);
+        let initial = samples();
+        place(moved);
+        assert_eq!(endpoints(&standalone), [moved; 2]);
+        let during = samples();
+        assert!(with_external_units(|store| store.remove(23)));
+        let absent = samples();
+        place([2., 2., 11.]);
+        let reused = samples();
+
+        for (phase, pair) in [
+            ("initial", initial),
+            ("moved", during),
+            ("absent", absent),
+            ("reused", reused),
+        ] {
+            assert_eq!(pair, [[cast.target; 2]; 2], "{phase}");
+        }
+        for units in connected {
+            assert_eq!(units[1].delay_s, clean[1].delay_s);
+            assert_eq!(
+                units[0].motion.path(travel / 2.),
+                clean[0].motion.path(travel / 2.)
+            );
+        }
+        assert!(with_external_units(|store| store.remove(23)));
+        let same = test_cast(cast.origin, cast.origin);
+        for owner in owners {
+            assert_eq!(endpoints(&spawn(owner, &same)), [same.origin; 2]);
+        }
+        assert_ne!(
+            endpoints(&skill.spawn(&plan, &same).unwrap().unwrap()),
+            [same.origin; 2]
+        );
+    }
+
+    #[test]
     fn warlock_eldritch_formulas_and_chain_motion_match_tables() {
         assert_eq!(miasma_cloud_frames(50, 5, 0), 50);
         assert_eq!(miasma_cloud_frames(50, 5, 10), 100);
@@ -995,7 +1138,7 @@ mod tests {
             speed: 50.0,
             flight_s: 0.2,
             target_y_offset: 4.0,
-            track_local_caster: false,
+            source: ChainSource::Player(None),
             stationary_cloud: false,
         };
         assert_eq!(motion.path(0.0).0, [0.0, 0.0, 0.0]);
@@ -1071,6 +1214,14 @@ mod tests {
                     assert!(units[1].motion.host_float3_at(0.1).is_some());
                     assert!(units[1].delay_s > units[0].delay_s);
                     assert!(units[1].hide_at_end);
+                    super::super::war_cry_presentation::note_local_level(ENHANCED_ENTROPY, Some(5));
+                    let spawn = |owner| k.spawn_for(&p, &cast, owner).unwrap().unwrap();
+                    let peer = spawn(CastOwner::Peer(8, None));
+                    let local = spawn(CastOwner::Local(8));
+                    super::super::war_cry_presentation::note_local_level(ENHANCED_ENTROPY, None);
+                    assert_eq!(peer.len(), 2);
+                    assert_eq!(local.len(), 2);
+                    assert!(local[1].life_s > peer[1].life_s);
                     let hits = crate::map_particles::castapi::take_hit_events();
                     assert!(
                         hits.iter().any(|h| {

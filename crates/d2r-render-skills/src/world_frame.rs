@@ -1203,7 +1203,8 @@ pub enum OtherPlayerPose {
     /// locomotion the unit stands in during and after the clip. The packets carry no rate: `rates` are the unit's
     /// cast and attack rates the client derived from the unit's worn items and state stat lists
     /// ([`CastRates`]); None plays the clip at its own rate.
-    Cast { skill: u32, serial: u32, target_hd: Option<[f32; 2]>, stand: crate::locomotion::HeroMotion, rates: Option<CastRates> },
+    /// The optional effective level belongs only to this assignment and serial.
+    Cast { skill: u32, serial: u32, level: Option<u8>, target_hd: Option<[f32; 2]>, stand: crate::locomotion::HeroMotion, rates: Option<CastRates> },
 }
 
 /// The animation rate inputs of another player's cast or attack, derived by the client from what
@@ -1386,6 +1387,14 @@ pub fn note_local_skill_level(skill: u32, level: Option<u8>) {
     #[cfg(feature = "map-shadow")]
     crate::shapeshift::note_local_level(skill, level);
     let _ = (skill, level);
+}
+
+/// Echoing Strike uses learned points in Mirrored Blades independently of
+/// the effective rank reported for a Mirrored Blades cast.
+pub fn note_echo_synergy(hard: Option<u8>) {
+    #[cfg(feature = "map-particles")]
+    crate::classfx::warlock_blades::note_echo_synergy(hard);
+    let _ = hard;
 }
 
 /// Record the typed unit target `(unit_type, unit_id)` of a local Enchant (52) cast (`None` = self/ground).
