@@ -3530,7 +3530,7 @@ impl KindActors {
                                     cow.skinned,
                                     cow.physics_driven,
                                     &cw,
-                                    cow.pose_skin.as_deref(),
+                                    cow.pose_skin.as_deref().map(Vec::as_slice),
                                     &self.set.parts(),
                                     &self.ambient_specs,
                                     &self.ambient_part_indices,

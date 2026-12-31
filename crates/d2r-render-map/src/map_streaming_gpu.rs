@@ -2346,14 +2346,14 @@ impl UploadQueue{
         let s=&self.store;
         let requested=copies;
         let copies=arena_prewarm_copies(copies);
-        let mut per:BTreeMap<u32,(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
+        let mut per:BTreeMap<[u32; 2],(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
         for src in sources{
             let plan=UploadPlan::build_scoped((*src).clone(),s.limits,s.scope)?;
-            let mut win:BTreeMap<u32,(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
+            let mut win:BTreeMap<[u32; 2],(wgpu::BufferUsages,u64,u64)>=BTreeMap::new();
             for r in &plan.resources{
                 let Data::Buffer{role,..}=&r.data else{continue};
                 let u=role_usage(*role);
-                let e=win.entry(u.bits()).or_insert((u,0,0));
+                let e=win.entry(u.bits().0).or_insert((u,0,0));
                 e.1+=align(r.bytes,ARENA_ALIGN)?;e.2=e.2.max(r.bytes);
             }
             for (k,(u,b,m)) in win{let e=per.entry(k).or_insert((u,0,0));e.1=e.1.max(b);e.2=e.2.max(m);}
