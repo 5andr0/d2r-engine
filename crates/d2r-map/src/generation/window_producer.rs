@@ -415,8 +415,9 @@ fn terrain_base_lazy_on() -> bool {
 pub struct LazyTerrainBase {
     inner: Arc<LazyTerrainBaseInner>,
 }
+type TerrainBaseSlot = std::sync::OnceLock<std::result::Result<Arc<terrain_cache::BasePacket>, String>>;
 struct LazyTerrainBaseState {
-    packet: Option<std::result::Result<Arc<terrain_cache::BasePacket>, String>>,
+    packet: Arc<TerrainBaseSlot>,
     /// Preserves a fallback `unique-base:` identity across `release_idle()` reloads so
     /// re-produced windows keep identical packet names even without a stable source key.
     fallback_identity: Option<Arc<str>>,
@@ -430,7 +431,7 @@ impl LazyTerrainBase {
         Self {
             inner: Arc::new(LazyTerrainBaseInner {
                 repo: repo.to_path_buf(),
-                state: Mutex::new(LazyTerrainBaseState { packet: None, fallback_identity: None }),
+                state: Mutex::new(LazyTerrainBaseState { packet: Arc::default(), fallback_identity: None }),
             }),
         }
     }
@@ -438,38 +439,37 @@ impl LazyTerrainBase {
         self.get_with(|| terrain_base_packet(&self.inner.repo, d2r_assets::gamefiles::active()))
     }
     fn get_with(&self, load: impl FnOnce() -> Result<(Arc<[u8]>, Arc<str>)>) -> Result<Arc<terrain_cache::BasePacket>> {
-        let fallback = {
-            let state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(res) = state.packet.as_ref() {
-                return res.clone().map_err(ProducerError::Failed);
-            }
-            state.fallback_identity.clone()
-        };
-        let built = (|| {
+        // Never hold the state lock while waiting for another window or reading assets.
+        // A panic leaves the slot uninitialized. Returned errors live until idle release.
+        let slot = self.inner.state.lock().unwrap_or_else(|p| p.into_inner()).packet.clone();
+        let res = slot.get_or_init(|| {
             let (bytes, identity) = load().map_err(|e| e.to_string())?;
-            let resolved = if identity.is_empty() { fallback.unwrap_or(identity) } else { identity };
-            terrain_cache::BasePacket::parse_named(bytes, resolved).map(Arc::new).map_err(|e| e.to_string())
-        })();
-        let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
-        let res = state.packet.get_or_insert(built).clone();
-        if let Ok(ref base) = res {
+            // A retiring load and its successor must pick the same unnamed identity,
+            // whichever finishes first. Parsing only checks the packet header and ranges.
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            let resolved = if identity.is_empty() { state.fallback_identity.clone().unwrap_or(identity) } else { identity };
+            let base = terrain_cache::BasePacket::parse_named(bytes, resolved).map_err(|e| e.to_string())?;
             if base.identity().starts_with(terrain_cache::UNIQUE_BASE) && state.fallback_identity.is_none() {
                 state.fallback_identity = Some(Arc::from(base.identity()));
             }
-        }
-        res.map_err(ProducerError::Failed)
+            Ok(Arc::new(base))
+        });
+        res.clone().map_err(ProducerError::Failed)
     }
     pub(crate) fn release_idle(&self) -> usize {
-        self.inner
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .packet
-            .take()
-            .and_then(|r| r.ok())
-            .map_or(0, |b| b.byte_len())
+        // Detach a pending load as well. Existing callers can finish on the old slot,
+        // but the result cannot repopulate the cache after retirement.
+        let retired = {
+            let mut state = self.inner.state.lock().unwrap_or_else(|p| p.into_inner());
+            std::mem::take(&mut state.packet)
+        };
+        retired.get().and_then(|r| r.as_ref().ok()).map_or(0, |b| b.byte_len())
     }
 }
+
+#[cfg(test)]
+#[path = "window_producer/terrain_base_tests.rs"]
+mod terrain_base_tests;
 
 /// Immutable inputs shared by every window (load once, share via `Arc`).
 #[derive(Clone)]
