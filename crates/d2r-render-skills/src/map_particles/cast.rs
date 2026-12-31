@@ -2750,6 +2750,8 @@ pub struct CastFx {
     host_ints: Vec<(String, f32, i32)>,
     /// Missile vs unit (monster registry); None = no unit test (overlays, wall-hit effects).
     unit_flight: Option<Box<super::hitend::UnitFlight>>,
+    /// Age (s) at which a unit hit removed the missile: it rests there, whatever its motion says.
+    hit_end_s: Option<f32>,
     /// Frost Nova / Nova ring missile that follows the moving caster (None = SOURCE placement).
     nova_follow: Option<(crate::runcast::NovaFollow, f32, crate::map_avatar::AvatarId)>,
     /// The fire cast overlay split (spiral follows, glowing ground stays).
@@ -3202,6 +3204,7 @@ impl CastFx {
                     }
                     _ => None,
                 },
+                hit_end_s: None,
                 nova_follow: crate::runcast::nova_follow(c.skill, c.origin, c.avatar).filter(|_| caster.other.is_none()).map(|n| (n, plan.range_s(), c.avatar)), // runcast HOOK; clientsorc HOOK: not for another player's cast
                 other: None,
                 fire_cast: None,
@@ -3269,7 +3272,7 @@ impl CastFx {
                 host_ints: Vec::new(),
                 // Sub-missile vs unit along its drawn track.
                 unit_flight: path_flight(state, &sp.plan.missile, sp.plan.range_frames.round() as i32, &plan.skill_name, c.skill),
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -3564,10 +3567,16 @@ impl CastFx {
             fx.report.missile_row = plan.all().into_iter().find(|p| p.program == program).map_or_else(String::new, |p| p.missile.clone());
             if t.weapon && i == 0 {
                 fx.unit_flight = path_flight(state, &t.missile, (fx.range_s * CLASSIC_HZ).round() as i32, "Throw", crate::classfx::throw::ID);
+                if let Some(flight) = &mut fx.unit_flight { flight.set_pierce(t.pierce); }
             }
             out.push(fx);
         }
         Ok(out)
+    }
+
+    /// The missile of a hireling or summon ends at the monster it hits.
+    pub(crate) fn end_at_monsters(&mut self, missile: &str, skill: u32) {
+        self.unit_flight = missile_row(missile).filter(|row| row.collide_kill).and_then(|row| super::hitend::UnitFlight::weapon(&row, self.range_s, "", skill, 0));
     }
 
     /// The impact effects of a monster missile end: the end's hit result (client hit
@@ -3885,7 +3894,7 @@ impl CastFx {
             light: u.light,
             host_ints: u.host_ints,
             unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area,
@@ -3956,6 +3965,9 @@ impl CastFx {
         } else {
             path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
         };
+        if let Some(flight) = fx.unit_flight.as_mut().filter(|_| c.skill == crate::classfx::double_throw::ID) {
+            flight.set_pierce(crate::classfx::double_throw::pierce_of(crate::classfx::double_throw::context_caster(), true));
+        }
         // A motion with committed path updates tests units per update.
         if let (Some(f), Some(steps)) = (fx.unit_flight.as_mut(), fx.motion.as_ref().and_then(|m| m.unit_steps())) {
             f.use_steps(steps);
@@ -3967,7 +3979,7 @@ impl CastFx {
     /// (`orb_sample`), else straight along `dir` up to the Range.
     fn path(&self, t: f32) -> ([f32; 3], [f32; 3]) {
         if let Some(m) = &self.motion {
-            return m.path(t);
+            return m.path(self.hit_end_s.map_or(t, |end| t.min(end)));
         }
         if let (Some(first), Some(last)) = (self.ticks.first(), self.ticks.last()) {
             return orb_sample(&self.ticks, t).unwrap_or_else(|| (q16_world(last.after, first.before), q12_world(last.direction)));
@@ -4171,6 +4183,7 @@ impl CastFx {
                 for st in strikes {
                     if st.removed && st.age_s < self.range_s {
                         self.range_s = st.age_s;
+                        self.hit_end_s = Some(st.age_s);
                         self.running_for_life = true;
                     }
                     let outcome = match (f.skill_id, st.dealt) {
@@ -4277,7 +4290,7 @@ impl CastFx {
             if let Some((name, v, ty)) = self.motion.as_ref().and_then(|m| m.host_float3_at(t)) {
                 self.inst.set_host_float3(name, v, ty).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
             }
-            if self.overlay {
+            if self.overlay && self.hit_end_s.is_none() {
                 self.inst.set_effect_running(t < self.range_s);
             } else if self.running_for_life && t >= self.range_s && !self.inst.is_stopped() {
                 // The missile ends at its hit tick (soft stop; wins over the missile clock).
@@ -4577,6 +4590,7 @@ pub fn wall_range_s(contact: Option<&Contact>, range_s: f32) -> f32 {
 
 // `caster` = the local avatar or another player's unit.
 fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissilePlan) -> Result<super::castapi::CastInput> {
+    crate::classfx::double_throw::set_context_caster(caster.other);
     let entry_clip = caster.clip()?;
     if entry_clip.is_none() && crate::classfx::is_aura(c.skill) {
         let yaw = caster.yaw();
@@ -4644,7 +4658,6 @@ fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissileP
     if c.skill == crate::classfx::double_throw::ID
         && let Some(set) = caster.actor.map(|a| a.set())
     {
-        crate::classfx::double_throw::set_context_caster(caster.other);
         let class = crate::classfx::timelines(c.skill);
         let hands = class.as_deref().or(state.timelines.as_ref()).map(|t| crate::classfx::double_throw::hand_releases(c.skill, t, &clip)).unwrap_or_default();
         let rels = hands.iter().map(|r| {
@@ -4730,7 +4743,7 @@ fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 
         light: true,
         host_ints: Vec::new(),
         unit_flight: None,
-                nova_follow: None,
+                nova_follow: None, hit_end_s: None,
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -6174,7 +6187,8 @@ pub(super) fn select(s: &mut ParticleStreamer, now: f64, view: &M4, projection: 
     }
     // move HOOK (connected monster model missiles: cr_arrow1, skbowarrow1, raven1, blowgun).
     for l in super::castapi::trap::take_monster_model_launches() {
-        if !super::castapi::modelmissile::launch_thrown(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s)) {
+        let contact = missile_row(&l.missile).filter(|_| l.hits_monsters).and_then(|row| super::hitend::UnitFlight::weapon(&row, l.life_s, "Attack", crate::classfx::amazon::ATTACK, 0));
+        if !super::castapi::modelmissile::launch_weapon(&l.missile, l.origin, l.dir, l.speed, l.life_s, now + f64::from(l.delay_s), contact) {
             println!("906 monster model missile {} not drawn (model missiles off or row not registered)", l.missile);
         }
     }

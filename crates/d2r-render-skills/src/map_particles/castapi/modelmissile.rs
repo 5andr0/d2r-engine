@@ -181,11 +181,6 @@ pub fn add_thrown_rows(rows: Vec<ModelRow>) {
     ROWS_GENERATION.fetch_add(1, Ordering::Release);
 }
 
-/// [`launch_weapon`] without a monster contact.
-pub fn launch_thrown(missile: &str, origin: [f32; 3], dir: [f32; 3], speed: f32, life_s: f32, born: f64) -> bool {
-    launch_weapon(missile, origin, dir, speed, life_s, born, None)
-}
-
 /// Whether the scene can draw `missile` as a model, now or once the rows are started.
 pub fn is_registered(missile: &str) -> bool {
     let key = missile.to_ascii_lowercase();
