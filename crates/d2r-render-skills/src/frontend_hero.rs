@@ -73,7 +73,7 @@ pub struct HeldItem {
     pub slot: u32,
     pub unit: String,
     pub socket: &'static str,
-    /// LOD-0 models of the item unit.
+    /// Resolved physical models of the held item unit.
     pub models: Vec<String>,
     /// Row-vector attachment local (scale, then translation; the class override may rotate).
     pub local: [f32; 16],

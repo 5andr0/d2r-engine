@@ -15,7 +15,7 @@
 //!   this changes: the hth cast releases at L_weapon_attach, every weapon family's cast at R_weapon_attach
 //!   (combined.timelines, 0.3333 s); StartUnitSkillStep differs per family (stf 0.1667 s, 2hs 0.40 s);
 //!   Inferno's loop binds 2hs_inferno_loop for 2hs.
-//! - Item model (SOURCE): items.json code -> asset, the item unit's ModelDefinitionComponent model, LOD 0
+//! - Item model (SOURCE): items.json code -> asset, the item unit's ModelDefinitionComponent model
 //!   (map_cows::item_models). Weapons `data/hd/items/weapon/<asset>.json`, shields
 //!   `data/hd/items/armor/<asset>.json`.
 //! - Socket (SOURCE): weapons.txt / armor.txt `component` (composit.txt 5 RightHand, 6 LeftHand, 7 Shield):
@@ -1079,19 +1079,32 @@ struct ItemCaster {
     last_root0: Vec<u8>,
 }
 
-/// `shadowMask` of each ModelDefinitionComponent of an item unit, keyed by its LOD-0 path (the paths of
-/// [`crate::map_cows::item_models`]). A missing key fails (as the map caster gate).
+/// Shadow masks of the default hero-held model views.
 pub fn item_shadow_masks(unit: &[u8]) -> std::result::Result<BTreeMap<String, u32>, String> {
+    item_shadow_masks_for(unit, &crate::map_cows::item_models(unit)?)
+}
+
+/// Preserve component order and key each mask to the same physical asset used
+/// by the draw. A different item, missing component or extra path is invalid.
+pub(crate) fn item_shadow_masks_for(unit: &[u8], paths: &[String]) -> std::result::Result<BTreeMap<String, u32>, String> {
     let def: Value = serde_json::from_slice(unit).map_err(|e| e.to_string())?;
+    let mut paths = paths.iter();
     let mut out = BTreeMap::new();
     for e in def["entities"].as_array().into_iter().flatten() {
         for c in e["components"].as_array().into_iter().flatten() {
             if c["type"] == "ModelDefinitionComponent" {
                 let f = c["filename"].as_str().ok_or("model filename")?;
                 let m = c["shadowMask"].as_u64().ok_or(format!("{f}: no shadowMask"))?;
-                out.insert(d2r_assets::actor::diagnostic_lod_path(f, 0).map_err(|e| e.to_string())?, m as u32);
+                let path = paths.next().ok_or_else(|| format!("{f}: missing model view"))?;
+                if path != f && !crate::map_cows::item_view_stem(path).is_some_and(|stem| Some(stem) == f.strip_suffix(".model")) {
+                    return Err(format!("{f}: unexpected model view {path}"));
+                }
+                out.insert(path.clone(), m as u32);
             }
         }
+    }
+    if paths.next().is_some() {
+        return Err("more model paths than item components".into());
     }
     Ok(out)
 }
@@ -1268,7 +1281,7 @@ impl Held {
         let lref: Vec<(&str, u32)> = layers.iter().map(|(p, m)| (p.as_str(), *m)).collect();
         let cloth: &[&str] = if row.component == 0 { &refs } else { &[] }; // The skinned helm mesh at its bind pose
         let models = ModelInstances::load_layers_with_worn_masks(&mut src, &refs, cloth, &posed, &lref, self.pending.unwrap_or(self.current) == WORN_SET).map_err(|e| format!("{}: {e:?}", row.unit))?;
-        let shadow_masks = item_shadow_masks(unit.bytes())?;
+        let shadow_masks = item_shadow_masks_for(unit.bytes(), &paths)?;
         let layer_enable = layer_enable(unit.bytes())?;
         let mut double_sided = BTreeMap::new();
         for p in &paths {
@@ -1901,6 +1914,36 @@ mod tests {
     }
     fn json(src: &mut d2r_assets::source::ExtractedFolder, p: &str) -> Value {
         serde_json::from_slice(src.read(p).unwrap().bytes()).unwrap()
+    }
+
+    #[test]
+    fn held_views_keep_explicit_and_animated_models_and_match_shadow_components() {
+        let model = |path: &str, mask: u32| serde_json::json!({
+            "type": "ModelDefinitionComponent", "filename": path, "shadowMask": mask
+        });
+        let unit = |components: Vec<Value>| serde_json::to_vec(&serde_json::json!({
+            "entities": [{ "components": components }]
+        })).unwrap();
+        let base = "data/hd/items/weapon/sword/short_sword/short_sword.model";
+        let fixed = "data/hd/items/weapon/sword/short_sword/short_sword_lod2.model";
+        let original = "data/hd/items/weapon/sword/short_sword/short_sword_lod0.model";
+        let explicit = unit(vec![model(fixed, 3)]);
+        assert_eq!(crate::map_cows::item_models(&explicit).unwrap(), [fixed]);
+        assert_eq!(item_shadow_masks(&explicit).unwrap().get(fixed), Some(&3));
+        assert!(item_shadow_masks_for(&explicit, &[original.to_owned()]).is_err());
+        let ordinary = unit(vec![model(base, 3)]);
+        assert_eq!(crate::map_cows::item_models_lod0(&ordinary).unwrap(), [original]);
+        let animated = unit(vec![model(base, 3), serde_json::json!({"type": "PlayerAttachedItemAnimationComponent"})]);
+        assert_eq!(crate::map_cows::item_models(&animated).unwrap(), [original]);
+        let two = unit(vec![model(base, 3), model("b.model", 2)]);
+        let paths = crate::map_cows::item_models(&two).unwrap();
+        assert_eq!(paths, [original, "b_lod0.model"]);
+        let masks = item_shadow_masks_for(&two, &paths).unwrap();
+        assert_eq!(masks.get(original), Some(&3));
+        assert_eq!(masks.get("b_lod0.model"), Some(&2));
+        assert!(item_shadow_masks_for(&two, &paths[..1]).is_err());
+        assert!(item_shadow_masks_for(&ordinary, &paths).is_err());
+        assert!(item_shadow_masks_for(&ordinary, &paths[1..]).is_err());
     }
 
     #[test]
