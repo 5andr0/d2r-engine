@@ -4,7 +4,7 @@ use crate::map_particles::castapi::{self, MissileEventKind};
 use crate::map_player_hit as player;
 use crate::map_units::{D2Seed, UnitEventKind, UnitKind, UnitRegistry, with_units};
 use crate::prepared::packaging;
-use d2r_assets::prepared::{Cache, ExtractedRoots, Inputs, Mode, Outputs, Preparer};
+use d2r_assets::prepared::{Cache, InstalledGame, Inputs, Mode, Outputs, Preparer};
 use d2r_game::missile_collision::mask::MISSILE_BARRIER;
 use d2r_game::walkability::CollisionGrid;
 
@@ -54,7 +54,7 @@ fn installed_blessed_hammer_ordinary_release_spiral_contacts_and_retires() {
     let mut native = BTreeMap::new();
     for plan in plans.values() {
         let plan = plan.as_ref().unwrap();
-        let entry = cache.ensure(&HammerPack(plan.clone()), &ExtractedRoots(vec![extracted.clone()])).unwrap();
+        let entry = cache.ensure(&HammerPack(plan.clone()), &InstalledGame).unwrap();
         let key = plan.program.clone();
         let effect = ParticleEffect::load(&key, &entry.path(&format!("bundles/fx-{}", plan.bundle_key())), &entry.path("")).unwrap();
         if plan.skill == ID {
