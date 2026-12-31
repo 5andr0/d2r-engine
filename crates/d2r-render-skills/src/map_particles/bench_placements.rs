@@ -290,7 +290,7 @@ mod tests {
             frame: 160,
             data: Some(ParticleFrame {
                 sample: [0; SAMPLE],
-                side: BTreeMap::from([("test", vec![1, 2])]),
+                side: BTreeMap::from([("test", vec![1, 2].into())]),
             }),
         }
     }
@@ -405,7 +405,7 @@ mod tests {
         a.data.as_mut().unwrap().sample[0] = 1;
         assert_ne!(base, hash(&[a.clone(), b.clone()]));
         a.data.as_mut().unwrap().sample[0] = 0;
-        a.data.as_mut().unwrap().side.insert("test", vec![2, 1]);
+        a.data.as_mut().unwrap().side.insert("test", vec![2, 1].into());
         assert_ne!(base, hash(&[a.clone(), b.clone()]));
         a.data = None;
         let recorded = hash(&[a.clone(), b.clone()]);

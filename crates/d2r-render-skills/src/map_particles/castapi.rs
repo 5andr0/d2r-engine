@@ -682,10 +682,8 @@ pub trait EffectMotion: Send + Sync {
     fn object_context(&self) -> bool {
         false
     }
-    /// After the frames of unit age `t` are built, add the context model's
-    /// posed vertices to the drawn frames (side data read by the particle_gpu draw). Default: nothing.
-    fn frames(&self, _t: f32, _frames: &mut [super::ParticleFrame]) {}
-    /// loadperf direct PVM: object-effect posed vertex attachment over indexed `(record, ParticleFrame)` draws.
+    /// After the frames of unit age `t` are built, add the context model's posed vertices to the drawn
+    /// `(record, ParticleFrame)` pairs (side data read by the particle_gpu draw). Default: nothing.
     fn frames_indexed(&self, _t: f32, _frames: &mut [(usize, super::ParticleFrame)]) {}
     /// The age (s) at which a monster missile's flight ended (character, barrier); None = flying or not a
     /// monster missile (cast then stops the drawn missile there).
@@ -725,6 +723,10 @@ pub trait EffectMotion: Send + Sync {
     fn ground_y(&self) -> Option<f32> {
         None
     }
+    /// True when this motion is stationary or externally updated with no stateful `advance_to` or self-ending lifecycle.
+    fn tick_cull_safe(&self) -> bool {
+        false
+    }
 }
 
 /// Straight flight along `dir` at `speed` world/s up to `range_s`, then at rest (the basic missile, pSrvDoFunc 1).
@@ -755,6 +757,9 @@ impl EffectMotion for Fixed {
     }
     fn speed_at(&self, _t: f32) -> f32 {
         0.0
+    }
+    fn tick_cull_safe(&self) -> bool {
+        true
     }
 }
 
