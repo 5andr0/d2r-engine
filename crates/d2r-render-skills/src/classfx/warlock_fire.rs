@@ -1,5 +1,5 @@
 //! Fire Warlock skills from installed D2R 3.4 tables, missile definitions, and original particle programs:
-//! - Blood Boil (380, `cltdofunc 105`, `srvdofunc 160`): `bloodboilexplode` (719) burst at each living summoned demon.
+//! - Blood Boil (380, `cltdofunc 105`, `srvdofunc 160`): `bloodboilexplode` (719) burst at each confirmed detonation in connected play.
 //! - Ring of Fire (394, `cltdofunc 99`, `srvdofunc 154`): 16/32 decelerating `ringoffire` (689) missiles and terminal
 //!   `ringoffireexplode` (730) bursts around the caster.
 //! - Sigil: Rancor (396, `cltdofunc 101`, `srvdofunc 157`): `sigilrancorsmall`/`medium`/`large` (700/687/703 ->
@@ -25,7 +25,7 @@ use crate::map_particles::castapi::castoverlay::{overlay_program, OVERLAY_TXT};
 use crate::map_particles::castapi::diabclip::clip_plan;
 use crate::map_particles::castapi::firewall::{range_expr, source_program, WORLD_PER_SUBTILE};
 use crate::map_particles::castapi::meteor_indicator::{root_rotation, Root};
-use crate::map_particles::castapi::{unit_sub, CastInput, CastSkill, EffectMotion, EffectUnit, Fixed};
+use crate::map_particles::castapi::{unit_sub, CastInput, CastOwner, CastSkill, EffectMotion, EffectUnit, Fixed};
 use crate::map_particles::diablo::{ring_dir, CLASSIC_HZ, RING_X};
 use crate::map_units::UnitMode;
 use std::collections::BTreeMap;
@@ -693,30 +693,51 @@ impl CastSkill for BloodBoilFx {
                 })
                 .collect()
         });
-        let mut units = Vec::with_capacity(demon_positions.len());
-        for pos in demon_positions {
-            units.push(EffectUnit {
-                program: plan.program.clone(),
-                anchor: pos,
-                delay_s: release_s,
-                life_s: plan.range_s(),
-                offset: plan.offset,
-                track: None,
-                missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
-                motion: Arc::new(Root {
-                    dir: [0.0, 0.0, 1.0],
-                    q: Some(ROOT),
-                }),
-                running_for_life: true,
-                hide_at_end: false,
-                light: true,
-                label: "Blood Boil explosion".into(),
-                host_ints: Vec::new(),
-                seed: None,
-                policies: vec!["skills.txt 380 Blood Boil detonation at summoned demons (presentation only; server owns damage)".into()],
-            });
+        Some(Ok(demon_positions.into_iter().map(|pos| blood_boil_unit(plan, pos, release_s)).collect()))
+    }
+
+    fn spawn_for(&self, plan: &MissilePlan, cast: &CastInput, owner: CastOwner) -> Option<Result<Vec<EffectUnit>, String>> {
+        match owner {
+            CastOwner::Avatar => self.spawn(plan, cast),
+            // A cast starts the overlay. Only a confirmed detonation identifies a victim.
+            CastOwner::Local(_) | CastOwner::Peer(..) => Some(Ok(Vec::new())),
         }
-        Some(Ok(units))
+    }
+}
+
+/// A confirmed detonation has already reached its release frame.
+pub(crate) fn confirmed_blood_boil(plan: &MissilePlan, target: [f32; 3]) -> Result<EffectUnit, String> {
+    if plan.skill != BLOOD_BOIL
+        || plan.missile != "bloodboilexplode"
+        || plan.program != "data/hd/vfx/particles/missiles/blood_boil/vfx_blood_boil.particles"
+        || plan.range_frames != 16.0
+        || !plan.offset.into_iter().chain(target).all(f32::is_finite)
+    {
+        return Err("invalid Blood Boil detonation plan or target".into());
+    }
+    Ok(blood_boil_unit(plan, target, 0.0))
+}
+
+fn blood_boil_unit(plan: &MissilePlan, target: [f32; 3], delay_s: f32) -> EffectUnit {
+    EffectUnit {
+        program: plan.program.clone(),
+        anchor: target,
+        delay_s,
+        life_s: plan.range_s(),
+        offset: plan.offset,
+        track: None,
+        missile_frames: Some((plan.range_frames, CLASSIC_HZ)),
+        motion: Arc::new(Root {
+            dir: [0.0, 0.0, 1.0],
+            q: Some(ROOT),
+        }),
+        running_for_life: true,
+        hide_at_end: false,
+        light: true,
+        label: "Blood Boil explosion".into(),
+        host_ints: Vec::new(),
+        seed: None,
+        policies: vec!["skills.txt 380 Blood Boil detonation at summoned demons (presentation only; server owns damage)".into()],
     }
 }
 
@@ -820,6 +841,45 @@ mod tests {
             caster: None,
             grid: None,
         }
+    }
+
+    #[test]
+    #[ignore = "requires installed D2R 3.4 game files (D2R_GAME_FILES)"]
+    fn installed_blood_boil_confirmation_is_one_stationary_original_missile() {
+        let plan = skill(BLOOD_BOIL).unwrap().plan(&read).unwrap();
+        let target = [17.25, -2.0, 43.5];
+        let u = confirmed_blood_boil(&plan, target).unwrap();
+        assert_eq!(u.program, plan.program);
+        assert_eq!(u.anchor, target);
+        assert_eq!(u.delay_s, 0.0);
+        assert_eq!(u.life_s, 16.0 / CLASSIC_HZ);
+        assert_eq!(u.missile_frames, Some((16.0, CLASSIC_HZ)));
+        assert_eq!(u.offset, plan.offset);
+        assert!(u.track.is_none() && u.running_for_life && !u.hide_at_end && u.light);
+        assert!(u.seed.is_none() && u.host_ints.is_empty());
+        for t in [0.0, u.life_s] {
+            assert_eq!(u.motion.path(t), ([0.0; 3], [0.0, 0.0, 1.0]));
+            assert_eq!(u.motion.speed_at(t), 0.0);
+            assert_eq!(u.motion.rotation_at(t), Some(ROOT));
+        }
+        for bad in [[f32::NAN, 1.0, 2.0], [1.0, f32::INFINITY, 2.0], [1.0, 2.0, f32::NEG_INFINITY]] {
+            assert!(confirmed_blood_boil(&plan, bad).is_err());
+        }
+        let mut invalid = plan.clone();
+        invalid.skill = RING_OF_FIRE;
+        assert!(confirmed_blood_boil(&invalid, target).is_err());
+        let mut invalid = plan.clone();
+        invalid.missile.clear();
+        assert!(confirmed_blood_boil(&invalid, target).is_err());
+        let mut invalid = plan.clone();
+        invalid.program.clear();
+        assert!(confirmed_blood_boil(&invalid, target).is_err());
+        let mut invalid = plan.clone();
+        invalid.range_frames = 0.0;
+        assert!(confirmed_blood_boil(&invalid, target).is_err());
+        let mut invalid = plan;
+        invalid.offset[1] = f32::NAN;
+        assert!(confirmed_blood_boil(&invalid, target).is_err());
     }
 
     #[test]
