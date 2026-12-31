@@ -838,6 +838,8 @@ pub struct ActorSet {
     pub hair: Vec<crate::map_hair::HairMesh>,
     /// Slice-0 caster meshes of the drawn Standard (VariantMaterial) groups: unchanged raw28.
     pub casters: Vec<crate::map_actor_shadow::CasterMesh>,
+    /// Body caster ordinal to the corresponding mesh in the colour draw list.
+    caster_draw_meshes: std::sync::Arc<[usize]>,
     /// Drawn meshes without a caster (labelled).
     pub caster_withheld: Vec<Value>,
     /// SkinShading groups for the original skin program (default; empty with D2R_SKIN=0).
@@ -1126,6 +1128,7 @@ impl ActorSet {
         let mut hair = vec![];
         let preview_hair_sets = preview && crate::map_hair::preview_sets::supported(entity_path);
         let mut casters = vec![];
+        let mut caster_draw_meshes = Vec::new();
         let mut caster_withheld = vec![];
         // SkinShading groups for the original skin program.
         let mut skin = vec![];
@@ -1527,6 +1530,10 @@ impl ActorSet {
                 if !caster_groups.is_empty() {
                     match crate::map_hair::check_raw28(raw, m) {
                         Ok(_) => {
+                            // The colour mesh is appended below. A cutout-only mesh or one
+                            // without usable raw28 vertices has no entry in this caster list.
+                            debug_assert!(!groups.is_empty());
+                            caster_draw_meshes.push(meshes.len());
                             casters.push(crate::map_actor_shadow::CasterMesh { name: m.name.clone(), render_layer: m.render_layer, raw28: raw.bytes().to_vec(), indices: m.indices.clone(), palette: palette.clone(), groups: caster_groups });
                             sources.casters.push((component.part.clone(), component.variant.clone()));
                         }
@@ -1639,6 +1646,7 @@ impl ActorSet {
             withheld,
             hair,
             casters,
+            caster_draw_meshes: caster_draw_meshes.into(),
             caster_withheld,
             skin,
             zombie_cutouts,
@@ -1713,6 +1721,11 @@ impl ActorSet {
 
     pub fn preview_mesh_visible(&self, index: usize, mask: u32) -> bool {
         self.meshes.get(index).is_some_and(|mesh| mesh.render_layer & mask != 0)
+    }
+
+    /// Colour mesh indices in body caster order. Hair has its own mask and index space.
+    pub fn caster_draw_meshes(&self) -> &[usize] {
+        &self.caster_draw_meshes
     }
 
     /// Draw identities (mesh, first index) of the drawn meshes flagged in `hidden`.
@@ -7548,6 +7561,18 @@ mod tests {
             set.casters.iter().any(|c| c.name == "materialset_body_mesh_dead_burnedShape"),
             "opaque body mesh keeps its shadow caster"
         );
+        // Nine layer-16 cutout debris meshes precede the layer-8 claws and body.
+        // A caster ordinal used directly as a colour index would hide both in neutral.
+        assert_eq!(set.caster_draw_meshes(), &[9, 10]);
+        assert_eq!(body.base_layers, 9);
+        let neutral = set.preview_hidden_layers(body.base_layers);
+        let debris = set.preview_hidden_layers((body.base_layers | 16) & !8);
+        for (caster, &draw) in set.caster_draw_meshes().iter().enumerate() {
+            assert_eq!(set.casters[caster].name, set.meshes[draw].name);
+            assert!(neutral.iter().any(|&(mesh, _)| mesh == caster));
+            assert!(!neutral.iter().any(|&(mesh, _)| mesh == draw));
+            assert!(debris.iter().any(|&(mesh, _)| mesh == draw));
+        }
     }
 }
 
