@@ -651,15 +651,24 @@ pub fn piece_collision(
         let special = p.get("specialTilePicks").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]);
         let variant = p.get("variantTilePicks1150").and_then(Value::as_array).map(|a| a.as_slice()).unwrap_or(&[]);
         for pk in special.iter().chain(variant) {
-            if pk["via"] == super::special_tiles::FARM_FALLBACK {
+            let summit = pk["via"] == super::special_tiles::SUMMIT_FALLBACK;
+            if summit || pk["via"] == super::special_tiles::FARM_FALLBACK {
                 let owner = p["levelId"].as_i64().unwrap_or_else(|| layout["levelId"].as_i64().unwrap_or(0));
-                if !super::special_tiles::farm_source(owner, def, &path) || pk["collisionOnly"] != true {
+                let valid = if summit {
+                    super::special_tiles::summit_source(owner, def, &path) && pk["layer"] == 2
+                } else {
+                    super::special_tiles::farm_source(owner, def, &path)
+                };
+                if !valid || pk["collisionOnly"] != true {
                     continue;
                 }
             }
             let tile = [px + int(&pk["tile"][0], "pick x")?, py + int(&pk["tile"][1], "pick y")?];
             let layer = pk["layer"].as_u64().unwrap_or(0) as usize;
-            apply_tile_pick(&mut b, tile, pk, &path, |p| matches!(p, Provenance::Preset { layer: "floor", index, .. } if *index == layer))?;
+            let target = if summit { "wall" } else { "floor" };
+            apply_tile_pick(&mut b, tile, pk, &path, |p| {
+                matches!(p, Provenance::Preset { layer: kind, index, .. } if *kind == target && *index == layer)
+            })?;
         }
     }
     let mut out = b.out;
@@ -690,6 +699,19 @@ fn apply_tile_pick(b: &mut Builder<'_, '_>, tile: [i64; 2], pk: &Value, source: 
     };
     let found = b.out.records.iter_mut().rev().find(|r| r.tile == tile && r.kind == 0 && is_record(&r.provenance));
     match found {
+        Some(r) if pk["via"] == super::special_tiles::SUMMIT_FALLBACK => {
+            // A real DS1 candidate always wins. The supporting wall, its partner
+            // and the floor keep their own records and collision bits.
+            if r.status == Status::Unresolved && r.candidates.is_empty()
+                && r.packed == super::special_tiles::SUMMIT_MARKER
+                && matches!(&r.provenance, Provenance::Preset { source: path, layer: "wall", index: 2, .. } if path == source)
+                && (kind, style, sequence) == (10, 0, 0)
+                && lib == "data/global/tiles/act1/barracks/warp.dt1" && flags == [0; 25] {
+                r.flags = Some(flags);
+                r.status = Status::Invariant;
+                r.candidates = vec![(lib, idx as u32)];
+            }
+        }
         Some(r) if (i64::from(kind), i64::from(style), i64::from(sequence)) == (0, r.style, r.sequence) => {
             r.flags = Some(flags);
             r.status = Status::Invariant;

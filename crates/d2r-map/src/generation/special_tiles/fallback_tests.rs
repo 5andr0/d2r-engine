@@ -248,9 +248,8 @@ fn installed_summit_hidden_wall_compares_mask_and_ds1_sources() {
         assert!(record.candidates.is_empty());
         assert_eq!(record.status, Status::Unresolved);
         assert_eq!(coverage(piece.gate.as_ref().unwrap(), [x, y]), (0, 10));
-        // Diagnostic only. Applying a fallback to this single unresolved
-        // record would leave the neighbouring wall geometry in force. This
-        // does not establish that the server permits the other sub-tiles.
+        // This raw layout carries no room annotation. A generated room
+        // may supply the fallback without changing the supporting wall.
         let (path, t) = fallback(&ctx);
         assert_eq!(path, tiles_path(FIXED_FILES[2]));
         record.status = Status::Invariant;
@@ -402,6 +401,193 @@ fn installed_farm_floor_fallback_matches_legacy_walk_and_retains_the_wall() {
         for y in [8, 12, 23, 24] {
             assert!(free(&old, 6, y) && free(&new, 6, y));
             assert!(!free(&old, 9, y) && !free(&new, 9, y));
+        }
+    }
+}
+
+#[test]
+fn summit_wall_fallback_requires_the_unique_marker_and_absent_key() {
+    use crate::generation::ds1::Layer;
+    let path = "data/global/tiles/garden/colossalsummit/colossalsummit.ds1";
+    assert!(summit_source(137, 1091, path));
+    assert!(!summit_source(120, 1091, path));
+    assert!(!summit_source(137, 1089, path));
+    assert!(!summit_source(137, 1091, "other.ds1"));
+    let layer = |kind, index, value| {
+        let mut values = vec![0; 21 * 29];
+        values[22] = value;
+        Layer {
+            kind,
+            index,
+            values,
+        }
+    };
+    let mut d = Ds1 {
+        version: 18,
+        width: 21,
+        height: 29,
+        tag: 0,
+        layers: vec![
+            layer(LayerKind::Wall, 0, 0x0190_0181),
+            layer(LayerKind::Wall, 1, 3),
+            layer(LayerKind::Wall, 2, SUMMIT_MARKER),
+            layer(LayerKind::Wall, 3, 0),
+            layer(LayerKind::Floor, 0, 0x0160_07c2),
+        ],
+        objects: vec![],
+        trailing_offset: 0,
+    };
+    let head = Dt1Tile {
+        index: 0,
+        kind: 10,
+        style: 0,
+        sequence: 0,
+        rarity: 0,
+        material_flags: 0,
+        flags: [0; 25],
+    };
+    let mut list = vec![(tiles_path(FIXED_FILES[2]), Arc::new(vec![head.clone()]))];
+    let select = |d: &Ds1, list: &[(String, Arc<Vec<Dt1Tile>>)]| {
+        summit_wall_fallback(d, list, &Dt1Index::build(list)).map(|(xy, _)| xy)
+    };
+    assert_eq!(select(&d, &list), Some([1, 1]));
+    for i in 0..5 {
+        d.layers[i].values[22] ^= 1;
+        assert!(select(&d, &list).is_none());
+        d.layers[i].values[22] ^= 1;
+    }
+    d.layers[2].values[23] = SUMMIT_MARKER;
+    assert!(select(&d, &list).is_none());
+    d.layers[2].values[23] = 0;
+    Arc::make_mut(&mut list[0].1).push(Dt1Tile {
+        flags: [1; 25],
+        ..head.clone()
+    });
+    assert!(select(&d, &list).is_none(), "nonzero head");
+    Arc::make_mut(&mut list[0].1).pop();
+    Arc::make_mut(&mut list[0].1).push(Dt1Tile {
+        kind: 0,
+        style: 1,
+        sequence: 22,
+        ..head
+    });
+    assert!(select(&d, &list).is_none(), "exact key");
+}
+
+#[test]
+#[ignore = "requires installed game files"]
+fn installed_summit_wall_fallback_matches_native_walk_without_opening_a_warp() {
+    use crate::generation::{
+        floors::{FloorReader, FloorTables, piece_floors},
+        seed_pairing::UserSeed,
+        seed_world::{PlanOptions, SeedGenerator},
+        world::ORIGIN_TILE,
+    };
+    let mut src = source();
+    let tables = PickTables::load(&mut src).unwrap();
+    let cols = CollisionTables::load(&mut src).unwrap();
+    let floors = FloorTables::load(&mut src).unwrap();
+    let rows = src.read("data/global/excel/lvlprest.txt").unwrap();
+    let presets = PresetFiles::from_lvlprest_txt(&String::from_utf8_lossy(rows.bytes())).unwrap();
+    let mut generator = SeedGenerator::open(d2r_assets::gamefiles::require().mirror()).unwrap();
+    let mut reader = PickReader::default();
+    assert!(enabled() && variant_picks_on() && collision::unwalkable_wall_on());
+    for seed in [3101, 3104] {
+        for (level, draws) in [(137, 272), (120, 280)] {
+            let plan = generator
+                .level_plan(
+                    UserSeed::CommandLine(seed),
+                    0,
+                    level,
+                    &PlanOptions::default(),
+                )
+                .unwrap()
+                .plan;
+            let mut layout =
+                serde_json::to_value(plan.to_layout(generator.tables()).unwrap()).unwrap();
+            let stats = annotate_layout(
+                &mut layout,
+                &tables,
+                &presets,
+                &mut reader,
+                &mut src,
+                BorderPolicy::default(),
+            )
+            .unwrap();
+            assert!(stats.skipped.is_empty());
+            assert_eq!(stats.draws, draws);
+            assert_eq!(
+                (stats.picks, stats.collision_only),
+                if level == 137 { (1, 1) } else { (0, 0) }
+            );
+            let floor = piece_floors(
+                &layout,
+                0,
+                ORIGIN_TILE,
+                &floors,
+                &mut FloorReader::new(&mut src),
+            )
+            .unwrap();
+            let mut gate = |layout: &Value| {
+                let mut p = collision::piece_collision(
+                    layout,
+                    0,
+                    &floor,
+                    &cols,
+                    &mut CollisionReader::new(&mut src),
+                )
+                .unwrap();
+                collision::open_agreed_cells(&mut p, 0, layout).unwrap();
+                assert!(p.gaps.is_empty());
+                p.gate.unwrap()
+            };
+            let new = gate(&layout);
+            assert_eq!(coverage(&new, [9, 5]), (25, 10));
+            let free = |g: &PieceGate, x: usize, y: usize| {
+                let w = g.width as usize;
+                let i = y * w + x;
+                [i, i - 1, i + 1, i - w, i + w]
+                    .into_iter()
+                    .all(|j| g.known[j] != 0 && g.flags[j] & 9 == 0)
+            };
+            // Both Summits admit the same player centers in the static chamber.
+            // Live object occupancy, including the Arreat gate, is separate.
+            for (x, y) in [(49, 27), (46, 27), (46, 30)] {
+                assert!(!free(&new, x, y));
+            }
+            for (x, y) in [(47, 27), (48, 27), (50, 27)]
+                .into_iter()
+                .chain((28..=29).flat_map(|y| (47..=50).map(move |x| (x, y))))
+                .chain((47..=49).map(|x| (x, 30)))
+            {
+                assert!(free(&new, x, y), "seed {seed}, level {level} at {x},{y}");
+            }
+            if level == 120 {
+                continue;
+            }
+            let mut stale = layout.clone();
+            let tile = stale["tiles"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|t| t["def"] == 1091)
+                .unwrap();
+            let pick = &tile["variantTilePicks1150"][0];
+            assert_eq!(pick["via"], SUMMIT_FALLBACK);
+            assert_eq!(pick["tile"], json!([9, 5]));
+            assert_eq!(pick["index"], 80);
+            tile["levelId"] = json!(120);
+            let old = gate(&stale);
+            assert_eq!(coverage(&old, [9, 5]), (0, 10));
+            assert_eq!(old.flags, new.flags);
+            assert_eq!(
+                old.known
+                    .iter()
+                    .zip(&new.known)
+                    .filter(|(a, b)| a != b)
+                    .count(),
+                25
+            );
         }
     }
 }

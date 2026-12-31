@@ -588,6 +588,41 @@ fn farm_floor_fallback<'a>(list: &'a [(String, Arc<Vec<Dt1Tile>>)], index: &Dt1I
         .then_some(fallback)
 }
 
+// The Colossal Summit retains the hidden wall word of the Arreat Summit
+// exit with orientation zero. Only its collision lookup can use the room
+// fallback. It does not create a warp, a render tile or a random draw.
+pub(super) const SUMMIT_FALLBACK: &str = "summit-wall-fallback";
+pub(super) const SUMMIT_MARKER: u32 = 0x8010_1681;
+
+pub(super) fn summit_source(level: i64, def: i64, path: &str) -> bool {
+    level == 137 && def == 1091 && path == "data/global/tiles/garden/colossalsummit/colossalsummit.ds1"
+}
+
+fn summit_wall_fallback<'a>(
+    d: &Ds1,
+    list: &'a [(String, Arc<Vec<Dt1Tile>>)],
+    index: &Dt1Index,
+) -> Option<([i64; 2], Candidate<'a>)> {
+    if (d.width, d.height) != (21, 29) || index.by_key.contains_key(&(0, 1, 22)) {
+        return None;
+    }
+    let mut markers = d.layer(LayerKind::Wall, 2)?.values.iter().enumerate().filter(|(_, v)| **v == SUMMIT_MARKER);
+    let (i, _) = markers.next()?;
+    if markers.next().is_some()
+        || *d.layer(LayerKind::Wall, 3)?.values.get(i)? != 0
+        || *d.layer(LayerKind::Wall, 0)?.values.get(i)? != 0x0190_0181
+        || *d.layer(LayerKind::Wall, 1)?.values.get(i)? != 3
+        || *d.layer(LayerKind::Floor, 0)?.values.get(i)? != 0x0160_07c2 {
+        return None;
+    }
+    let &(fi, ti) = index.by_key.get(&(10, 0, 0))?.0.first()?;
+    let (file, tiles) = &list[fi];
+    let tile = &tiles[ti];
+    let w = d.width as usize;
+    (file == "data/global/tiles/act1/barracks/warp.dt1" && tile.flags == [0; 25])
+        .then_some(([(i % w) as i64, (i / w) as i64], Candidate { file, tile }))
+}
+
 struct TilePickOut {
     apply: bool,
     picks: Vec<Value>,
@@ -657,12 +692,27 @@ fn annotate_preset_tile(
         }
     };
     let floors: Vec<&Vec<u32>> = d.layers.iter().filter(|l| l.kind == LayerKind::Floor).map(|l| &l.values).collect();
+    let summit = if tile_level_type == 31 && summit_source(tile_level, def, &ds1_path) && variant_picks_on() {
+        let idx = dt1_idx.clone().unwrap_or_else(|| reader.dt1_index(&list));
+        summit_wall_fallback(&d, &list, &idx)
+    } else {
+        None
+    };
     for [rx, ry, w, h] in rooms {
         let Some(&seed) = seeds.get(&[po[0] + rx, po[1] + ry]) else {
             out.skipped.push(json!({"def": def, "source": ds1_path, "room": [rx, ry], "reason": "no preset room init seed"}));
             continue;
         };
         let mut rng = Rng::init(seed);
+        if let Some(([x, z], chosen)) = &summit {
+            if rx < *x && *x < rx + w && ry < *z && *z < ry + h {
+                out.collision_picks.push(json!({
+                    "tile": [x, z], "layer": 2, "dt1": chosen.file, "index": chosen.tile.index,
+                    "room": [rx, ry], "drawsBefore": rng.draws, "via": SUMMIT_FALLBACK,
+                    "candidates": 0, "collisionOnly": true,
+                }));
+            }
+        }
         let kx = row.kill_edge && rx + w == ps[0];
         let ky = row.kill_edge && ry + h == ps[1];
         for (f, values) in floors.iter().enumerate() {
