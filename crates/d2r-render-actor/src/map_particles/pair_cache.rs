@@ -1354,6 +1354,12 @@ pub fn entry(dir: Option<&Path>, profile: &str, vs: &SourceShader, ps: &SourceSh
 }
 
 impl PairEntry {
+    /// The complete, versioned preparation identity including the converter, profile,
+    /// authenticated source identities, caller contracts, draw contract and target.
+    pub fn preparation_key(&self) -> &str {
+        &self.key
+    }
+
     fn zst_path(&self) -> PathBuf {
         let mut p = self.path.as_os_str().to_os_string();
         p.push(".zst");
