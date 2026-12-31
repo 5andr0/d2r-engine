@@ -35,6 +35,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+mod compact;
+
 const MAGIC: &[u8; 8] = b"D2BP1243";
 const END: &[u8; 8] = b"D2BPEND!";
 const VERSION: u32 = 1;
@@ -301,6 +303,9 @@ pub fn with_files<T, E: std::fmt::Display>(bundle: &Path, load: impl Fn(&dyn Fil
 /// and `load` takes the record heads through [`Files::head`] (for loads that release the
 /// bodies right after the parse; `D2R_PACK_HEADS=0`: whole files).
 pub fn with_files_heads<T, E: std::fmt::Display>(bundle: &Path, heads: bool, load: impl Fn(&dyn Files) -> Result<T, E>) -> Result<T, E> {
+    if let Some(files) = compact::lookup(bundle) {
+        return load(&files);
+    }
     let Some(at) = locate(bundle) else {
         let d = Disk::plain();
         let r = load(&d);
@@ -655,9 +660,20 @@ fn index(at: &At) -> std::io::Result<Index> {
     Ok(index)
 }
 
-/// File `path` of a prepared entry, from disk, else from the in-entry pack of the bundle
+/// Standalone material inputs (PNG or native texture), including compact entries.
+pub(super) fn read_image(path: &Path) -> std::io::Result<Vec<u8>> {
+    match compact::lookup(path) {
+        Some(entry) => entry.bytes(path),
+        None => std::fs::read(path),
+    }
+}
+
+/// File `path` of a prepared entry, from its compact bundle, disk, else the in-entry pack of the bundle
 /// that holds it (same bytes). Other paths read as `std::fs::read`.
 pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if let Some(entry) = compact::lookup(path) {
+        return entry.bytes(path);
+    }
     let e = match std::fs::read(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => e,
         r => return r,
@@ -680,7 +696,7 @@ pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn tmp(name: &str) -> PathBuf {
+    pub(super) fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("pack-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         d

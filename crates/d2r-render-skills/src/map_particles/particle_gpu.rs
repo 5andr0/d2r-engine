@@ -713,7 +713,7 @@ fn decode_paths_parallel(jobs: &[&std::path::PathBuf], known: &std::collections:
                     done.lock().unwrap_or_else(|p| p.into_inner()).by_path.insert(path.as_os_str().to_os_string(), (k.clone(), *ext));
                     continue;
                 }
-                let Ok(bytes) = std::fs::read(path) else { continue };
+                let Ok(bytes) = super::pack::read_image(path) else { continue };
                 let memo_key = memo.is_some();
                 let k = match memo {
                     Some((k, _)) => k,
@@ -1641,7 +1641,7 @@ fn native_material_image(
     if let Some(image) = shared.images.get(&key) {
         return Ok(image.clone());
     }
-    let source = d2r_assets::texture::read_texture(&std::fs::read(path)?)?;
+    let source = d2r_assets::texture::read_texture(&super::pack::read_image(path)?)?;
     let dxgi = source.source_view_format()?.dxgi_format();
     let (format, _, _) = crate::map_assets::dxgi_format(dxgi)
         .ok_or_else(|| bad(format!("{}: unsupported native mesh material DXGI {dxgi}", path.display())))?;
@@ -1731,7 +1731,7 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                                         (k, None, None)
                                     } else {
                                         let fresh_start = std::time::Instant::now();
-                                        let bytes = std::fs::read(path)?;
+                                        let bytes = super::pack::read_image(path)?;
                                         laps.fresh.0 += 1;
                                         laps.fresh.1 += fresh_start.elapsed().as_secs_f64() * 1e3;
                                         (k, None, Some(bytes))
@@ -1752,7 +1752,7 @@ fn record_gpu(device: &wgpu::Device, queue: &wgpu::Queue, effect: &ParticleEffec
                                     }
                                     None => {
                                         let fresh_start = std::time::Instant::now();
-                                        let bytes = std::fs::read(path)?;
+                                        let bytes = super::pack::read_image(path)?;
                                         let k = hash(&bytes);
                                         laps.fresh.0 += 1;
                                         laps.fresh.1 += fresh_start.elapsed().as_secs_f64() * 1e3;
