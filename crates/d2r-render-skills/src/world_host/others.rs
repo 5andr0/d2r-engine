@@ -1573,6 +1573,63 @@ mod tests {
 
     #[test]
     #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
+    fn installed_local_echo_waits_for_both_hands_and_action_clips() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().expect("installed game data");
+        let mut loader = Loader::open(&root).unwrap();
+        let dagger = vec![("7dg".into(), "rarm".into()), ("waf".into(), "larm".into())];
+        let flail = vec![("fla".into(), "rarm".into()), ("uit".into(), "larm".into())];
+        let first = loader.load(7, &dagger).0.unwrap();
+        let early = loader.load_loco(7, &flail).0.unwrap();
+        let full = loader.actions(&early).unwrap();
+        assert!(first.actions_ready && !early.actions_ready && full.actions_ready);
+        let mut actors = Others::new(root);
+        let key = request_key(7, &flail);
+        actors.looks.insert(request_key(7, &dagger), LookState::Ready(first));
+        actors.looks.insert(key.clone(), LookState::Loading);
+        let stand = crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+        let mut hero = OtherPlayer {
+            id: 1, generation: 0, class: 7, ground_hd: [20., 24.], worn: dagger.clone(),
+            corpse_of: None, pose: OtherPlayerPose::Loco(stand),
+        };
+        let sample = |actors: &mut Others, p: &OtherPlayer| {
+            actors.sample(std::slice::from_ref(p), &|_, _| Some(3.), 0.);
+        };
+        let dispatch = |actors: &mut Others, p: &OtherPlayer| {
+            if !actors.local_action_hands_ready(p.id, p.class, &p.worn) {
+                return None;
+            }
+            actors.action_timed(p.id, 388, Some([28., 3., 24.]), None).unwrap();
+            actors.actor(p.id).unwrap().action().map(str::to_owned)
+        };
+        sample(&mut actors, &hero);
+        assert!(actors.local_action_hands_ready(hero.id, hero.class, &dagger));
+        let mut cosmetic = dagger.clone();
+        cosmetic.push(("cap".into(), "head".into()));
+        assert!(actors.local_action_hands_ready(hero.id, hero.class, &cosmetic));
+        hero.worn = flail;
+        sample(&mut actors, &hero);
+        assert_eq!(actors.look(hero.id).unwrap().1, "1ht");
+        assert_eq!(dispatch(&mut actors, &hero), None, "old hands must not consume the local cast");
+        assert!(actors.actor(hero.id).unwrap().action().is_none());
+        actors.looks.insert(key.clone(), LookState::Ready(early));
+        sample(&mut actors, &hero);
+        assert_eq!(actors.look(hero.id).unwrap().1, "1hs");
+        assert_eq!(dispatch(&mut actors, &hero), None, "locomotion alone is insufficient");
+        actors.looks.insert(key, LookState::Ready(full));
+        sample(&mut actors, &hero);
+        assert_eq!(dispatch(&mut actors, &hero).as_deref(), Some("1hs_cast"));
+        let stamp = actors.actor(hero.id).unwrap().action_stamp();
+        sample(&mut actors, &hero);
+        assert_eq!(actors.actor(hero.id).unwrap().action_stamp(), stamp);
+        hero.worn = dagger;
+        assert!(!actors.local_action_hands_ready(hero.id, hero.class, &hero.worn));
+        sample(&mut actors, &hero);
+        assert_eq!(dispatch(&mut actors, &hero).as_deref(), Some("1ht_cast"));
+    }
+
+    #[test]
+    #[ignore = "installed Warlock locomotion and action clips, serial CPU batch"]
     fn installed_adjacent_peer_casts_follow_the_requested_weapon() {
         let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
         d2r_assets::gamefiles::init_from_env().expect("installed game data");
