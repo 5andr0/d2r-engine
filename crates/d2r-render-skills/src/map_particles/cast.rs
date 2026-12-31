@@ -3992,9 +3992,13 @@ impl CastFx {
     /// One castapi skill unit (cast start units and ticker units, tick): the instance, its missiles.txt
     /// row and its unit test along the drawn path.
     fn skill_unit(state: &mut State, c: &PendingCast, plan: &MissilePlan, cast: &super::castapi::CastInput, u: super::castapi::EffectUnit, i: usize, count: usize) -> Result<Self> {
+        Self::skill_effect(state, c.skill, plan, cast, u, i, count)
+    }
+
+    fn skill_effect(state: &mut State, skill: u32, plan: &MissilePlan, cast: &super::castapi::CastInput, u: super::castapi::EffectUnit, i: usize, count: usize) -> Result<Self> {
         let mut fx = Self::fx_of_unit(state, u, &cast.release, cast.release_rel, i, count)?;
-        if fx.range_s.is_infinite() && crate::classfx::is_aura(c.skill) {
-            fx.report.aura = Some(c.skill);
+        if fx.range_s.is_infinite() && crate::classfx::is_aura(skill) {
+            fx.report.aura = Some(skill);
             return Ok(fx);
         }
         // sound lifecycle: the missiles.txt row of the unit's program (first plan row that names it).
@@ -4003,12 +4007,12 @@ impl CastFx {
         // (CollideType 0 = no unit test). A stationary unit (Fire Wall, Blaze, Meteor fire: CollideType 3, no Vel)
         // tests its own cells every 25 Hz tick (HYPOTHESIS: the classic collision test of a zero-velocity missile).
         // Guided Arrow (22) performs its own target-locked MissileTracer unit collision inside GuidedArrowMotion.
-        fx.unit_flight = if c.skill == crate::classfx::amazon::GUIDED_ARROW {
+        fx.unit_flight = if skill == crate::classfx::amazon::GUIDED_ARROW {
             None
         } else {
-            path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, c.skill)
+            path_flight(state, &fx.report.missile_row, (fx.range_s * CLASSIC_HZ).round() as i32, &plan.skill_name, skill)
         };
-        if let Some(flight) = fx.unit_flight.as_mut().filter(|_| c.skill == crate::classfx::double_throw::ID) {
+        if let Some(flight) = fx.unit_flight.as_mut().filter(|_| skill == crate::classfx::double_throw::ID) {
             flight.set_pierce(crate::classfx::double_throw::pierce_of(crate::classfx::double_throw::context_caster(), true));
         }
         // A motion with committed path updates tests units per update.
@@ -5938,6 +5942,8 @@ pub enum WarlockEvent {
     HexRemoved(Hex),
     /// Successful skill 382 with the original target's resolved HD position.
     BindDemonOpened { target: [f32; 3] },
+    /// Server-confirmed explosion at one summoned demon's current position.
+    BloodBoil { target: [f32; 3] },
 }
 
 impl WarlockEvent {
@@ -5952,6 +5958,10 @@ impl WarlockEvent {
                 Ok(Some(crate::classes::BIND_DEMON))
             }
             Self::BindDemonOpened { .. } => Err("Bind Demon target position unavailable".into()),
+            Self::BloodBoil { target } if target.iter().all(|v| v.is_finite()) => {
+                Ok(Some(crate::classfx::warlock_fire::BLOOD_BOIL))
+            }
+            Self::BloodBoil { .. } => Err("Blood Boil target position unavailable".into()),
         }
     }
 }
@@ -6011,6 +6021,25 @@ fn start_confirmed_warlock(
 
     let plan = state.plans.get(&skill).ok_or("Warlock effect not loaded")?.as_ref().map_err(Clone::clone)?;
     let mut fx = match event {
+        BloodBoil { target } => {
+            let plan = plan.clone();
+            let unit = crate::classfx::warlock_fire::confirmed_blood_boil(&plan, target)?;
+            let cast = druid_context(target);
+            let fx = CastFx::skill_effect(state, skill, &plan, &cast, unit, 0, 1)
+                .map_err(|e| e.to_string())?;
+            // The release was already confirmed. Keep the original missile's travel
+            // cue on this demon, separate from the cast sound on the player.
+            super::castapi::push_life(super::castapi::LifeEvent {
+                skill,
+                missile: fx.report.missile_row.clone(),
+                program: fx.key.clone(),
+                after_cast_s: fx.release_delay_s,
+                life_s: fx.range_s,
+                world: fx.anchor,
+                live_end: false,
+            });
+            fx
+        }
         BindDemonOpened { target } => {
             let plan = plan.clone();
             caster_fx_at(state, &plan, [origin, target], plan.range_s(), "Bind Demon opening", 1)
@@ -6694,6 +6723,15 @@ mod tests {
         confirmed_warlock(&mut scene, 9, ConsumeRemoved).unwrap();
         assert!(!scene.casts[2].overlay);
         assert!(active(&scene.casts[0]));
+    }
+
+    #[test]
+    fn confirmed_warlock_blood_boil_requires_a_resolved_target() {
+        let boil = |x| WarlockEvent::BloodBoil { target: [x, 0., 1.] };
+        assert_eq!(boil(3.).start_skill().unwrap(), Some(380));
+        for x in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(boil(x).start_skill().is_err());
+        }
     }
 
     #[test]
