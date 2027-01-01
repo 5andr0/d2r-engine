@@ -1991,6 +1991,65 @@ fn draw_mod_label(ui: &mut Ui, label: &str, st: Style, area: Rect) -> bool {
     ui.text_width(label, &st) > area.w
 }
 
+// Keep the first lines (the clipped name or chord) when the help exceeds the screen.
+// Preserve authored newlines. Prefer word boundaries, but also split unspaced names.
+fn fit_mod_tip(text: &str, rows: usize, fits: impl Fn(&str) -> bool) -> String {
+    if rows == 0 {
+        return String::new();
+    }
+    let mut lines = Vec::<String>::new();
+    for mut rest in text.split('\n') {
+        loop {
+            if lines.len() == rows {
+                let last = lines.last_mut().unwrap();
+                while !fits(&format!("{last}...")) {
+                    if last.pop().is_none() {
+                        return lines.join("\n");
+                    }
+                }
+                last.push_str("...");
+                return lines.join("\n");
+            }
+            if fits(rest) {
+                lines.push(rest.to_owned());
+                break;
+            }
+            // Only slice at UTF-8 boundaries. The full string already failed the fit test.
+            let ends: Vec<_> = rest.char_indices().map(|(i, _)| i).collect();
+            let count = ends.partition_point(|&end| fits(&rest[..end]));
+            if count <= 1 {
+                // Even one character cannot fit in this viewport.
+                return lines.join("\n");
+            }
+            let prefix = &rest[..ends[count - 1]];
+            let cut = if rest[prefix.len()..].starts_with(char::is_whitespace) {
+                prefix.len()
+            } else {
+                prefix.rfind(char::is_whitespace).filter(|&i| i > 0).unwrap_or(prefix.len())
+            };
+            lines.push(rest[..cut].trim_end().to_owned());
+            rest = rest[cut..].trim_start();
+            if rest.is_empty() {
+                break;
+            }
+        }
+    }
+    lines.join("\n")
+}
+
+fn mod_tooltip(ui: &mut Ui, id: crate::ui::Id, area: Rect, text: &str, style: &crate::ui::TipStyle) {
+    if text.is_empty() || !area.contains(ui.input.cursor) || ui.pointer_blocked() {
+        // Let the existing tooltip clear its hover state on leave.
+        ui.tooltip(id, area, "", style);
+        return;
+    }
+    let [left, top, right, bottom] = style.padding.map(|p| ui.px(p));
+    let line = ui.line_h(&style.font);
+    let rows = if line > 0. { ((ui.h - top - bottom) / line).floor() as usize } else { 0 };
+    let fitted = fit_mod_tip(text, rows, |s| ui.text_width(s, &style.font) + left + right <= ui.w);
+    ui.tooltip(id, area, &fitted, style);
+}
+
 fn controls(ui: &mut Ui, o: &mut Options) {
     let panel = panel_rect(ui);
     let at = |ui: &Ui, r: &jsonc::LRect| [panel.x + ui.px(r.x), panel.y + ui.px(r.y)];
@@ -2059,7 +2118,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 let m = &mod_commands[i];
                 if draw_mod_label(ui, &m.mod_name, title_st.align(HAlign::Left, VAlign::Center), nr) {
                     let ts = tip_style(ui, &Value::Null);
-                    ui.tooltip(crate::ui::id(&["options/keys/mod", &m.mod_id]), nr, &m.mod_name, &ts);
+                    mod_tooltip(ui, crate::ui::id(&["options/keys/mod", &m.mod_id]), nr, &m.mod_name, &ts);
                 }
                 continue;
             }
@@ -2114,7 +2173,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                     let clipped = draw_mod_label(ui, &name, st, nr);
                     let ts = tip_style(ui, &Value::Null);
                     let help = if clipped { format!("{name}\n{}", c.help) } else { c.help.clone() };
-                    ui.tooltip(crate::ui::id(&["options/keys/tip", &wid]), nr, help.trim_end(), &ts);
+                    mod_tooltip(ui, crate::ui::id(&["options/keys/tip", &wid]), nr, help.trim_end(), &ts);
                 } else {
                     ui.text(&name, &st, nr);
                 }
@@ -2178,7 +2237,7 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                     tip.push_str(&taken_key_text(template.as_deref(), &name));
                 }
                 let ts = tip_style(ui, &Value::Null);
-                ui.tooltip(crate::ui::id(&["options/keys/taken", &wid, if slot == 0 { "1" } else { "2" }]), cr, &tip, &ts);
+                mod_tooltip(ui, crate::ui::id(&["options/keys/taken", &wid, if slot == 0 { "1" } else { "2" }]), cr, &tip, &ts);
             }
         }
     }
@@ -2315,6 +2374,63 @@ pub fn sheet_files(assets: &crate::assets::Assets) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mod_tips_preserve_lines_and_split_long_names() {
+        // Character budgets exercise the splitting rules independently of installed fonts.
+        let fit = |s: &str, rows| fit_mod_tip(s, rows, |line| line.chars().count() <= 5);
+        assert_eq!(fit("A  B\n\nC", 3), "A  B\n\nC");
+        assert_eq!(fit("one two", 2), "one\ntwo");
+        assert_eq!(fit("hello world", 2), "hello\nworld");
+        assert_eq!(fit("???????", 2), "?????\n??");
+        assert_eq!(fit("Owner\nabcdefg", 2), "Owner\nab...");
+        assert_eq!(fit("Owner", 0), "");
+        assert_eq!(fit_mod_tip("W", 1, |_| false), "");
+    }
+
+    #[test]
+    #[ignore = "installed tooltip style and fonts"]
+    fn installed_mod_tips_keep_the_heading_and_help_on_screen() {
+        use crate::assets::{Assets, GameReader};
+        use crate::draw::Tex;
+        use crate::ui::{Input as FrameInput, UiState};
+        let mut assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        for large in [false, true] {
+            assets.set_large_font(large);
+            assert_eq!(assets.large_font(), large);
+            let mut fonts = crate::text::Fonts::new(&assets).unwrap();
+            for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                let input = FrameInput { cursor: [w as f32 / 2., h as f32 / 2.], ..Default::default() };
+                let mut state = UiState::default();
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, w, h);
+                let ts = tip_style(&ui, &Value::Null);
+                let area = Rect::new(0., 0., ui.w, ui.h);
+                let id = crate::ui::id(&["controls/mod-tip"]);
+                let heading = "Owner";
+                let body = "W".repeat(1_000);
+                assert!(ui.text_width(&body, &ts.font) > ui.w);
+                let text = format!("{heading}\n{body}");
+                // Control: an unwrapped line pushes the original background past the right edge.
+                ui.tooltip(id, area, &text, &ts);
+                assert!(ui.top.quads.iter().any(|q| q.dst[0] + q.dst[2] > ui.w));
+                ui.top.quads.clear();
+                mod_tooltip(&mut ui, id, area, &text, &ts);
+                let bg = ui.top.quads.iter().find(|q| matches!(q.tex, Tex::White)).unwrap().dst;
+                assert!(bg[0] >= 0. && bg[1] >= 0. && bg[0] + bg[2] <= ui.w && bg[1] + bg[3] <= ui.h);
+                let start = bg[1] + ui.px(ts.padding[1]);
+                let line = ui.line_h(&ts.font);
+                let mut seen = [false; 2];
+                for q in &ui.top.quads {
+                    if matches!(q.tex, Tex::Glyphs) {
+                        let [x, y, width, height] = q.dst;
+                        assert!(x >= 0. && y >= 0. && x + width <= ui.w && y + height <= ui.h);
+                        seen[(y + height * 0.5 >= start + line) as usize] = true;
+                    }
+                }
+                assert_eq!(seen, [true, true], "missing heading or help at {w}x{h}, large={large}");
+            }
+        }
+    }
 
     #[test]
     fn conflict_format_keeps_the_owner_literal() {
