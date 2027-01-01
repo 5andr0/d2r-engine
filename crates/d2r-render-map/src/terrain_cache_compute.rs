@@ -2280,9 +2280,42 @@ struct Samples {
 pub struct GpuTerrainCompute {
     gpus: Vec<TerrainCacheGpu>,
     busy: Mutex<Vec<usize>>,
+    panicked: std::sync::atomic::AtomicBool,
     samples: Mutex<Samples>,
     label: String,
 }
+// Producer threads catch unwinds. Retire a failed pool even if no mutex was held.
+struct DispatchGuard<'a> {
+    busy: &'a Mutex<Vec<usize>>,
+    index: usize,
+    panicked: &'a std::sync::atomic::AtomicBool,
+}
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.panicked.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Ok(mut busy) = self.busy.lock() {
+            busy[self.index] -= 1;
+        }
+    }
+}
+
+#[test]
+fn terrain_dispatch_unwind_releases_load_and_retires_pool() {
+    let busy = Mutex::new(vec![2usize]);
+    let panicked = std::sync::atomic::AtomicBool::new(false);
+    let guard = || DispatchGuard { busy: &busy, index: 0, panicked: &panicked };
+    drop(guard());
+    assert!(!panicked.load(std::sync::atomic::Ordering::Acquire));
+    assert!(std::panic::catch_unwind(|| {
+        let _active = guard();
+        panic!("dispatch failed");
+    }).is_err());
+    assert!(panicked.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(busy.lock().unwrap()[0], 0);
+}
+
 impl GpuTerrainCompute {
     pub fn new(repo: &Path) -> Result<Self> {
         Self::with_devices(repo, device_count())
@@ -2358,7 +2391,7 @@ impl GpuTerrainCompute {
             gpu.info["driver"].as_str().unwrap_or("?")
         );
         let n = gpus.len();
-        Ok(Self { gpus, busy: Mutex::new(vec![0; n]), samples: Mutex::new(Samples { per_device: vec![0; n], ..Default::default() }), label })
+        Ok(Self { gpus, busy: Mutex::new(vec![0; n]), panicked: Default::default(), samples: Mutex::new(Samples { per_device: vec![0; n], ..Default::default() }), label })
     }
     /// The producer on the scene device ([`TerrainCacheGpu::on_device`]; one device).
     /// The payload pin is checked as on the compute device ([`program`]).
@@ -2376,7 +2409,7 @@ impl GpuTerrainCompute {
             gpu.info["adapter"].as_str().unwrap_or("?"),
             gpu.info["driver"].as_str().unwrap_or("?")
         );
-        Ok(Self { gpus: vec![gpu], busy: Mutex::new(vec![0]), samples: Mutex::new(Samples { per_device: vec![0], ..Default::default() }), label })
+        Ok(Self { gpus: vec![gpu], busy: Mutex::new(vec![0]), panicked: Default::default(), samples: Mutex::new(Samples { per_device: vec![0], ..Default::default() }), label })
     }
     /// Keep the ring outputs on the device ([`ResidentRing`]); only a producer made
     /// by [`Self::on_device`] (the device that draws them).
@@ -2397,7 +2430,7 @@ impl GpuTerrainCompute {
     }
     /// Whether another world may use these devices.
     pub fn healthy(&self) -> bool {
-        !self.busy.is_poisoned() && self.gpus.iter().all(TerrainCacheGpu::healthy)
+        !self.panicked.load(std::sync::atomic::Ordering::Acquire) && !self.busy.is_poisoned() && self.gpus.iter().all(TerrainCacheGpu::healthy)
     }
     /// Validation errors of every device.
     pub fn errors(&self) -> Vec<String> {
@@ -2451,10 +2484,9 @@ impl GpuTerrainCompute {
             i
         };
         let pool_wait = t.elapsed().as_secs_f64() * 1e3;
+        let active = DispatchGuard { busy: &self.busy, index: d, panicked: &self.panicked };
         let r = self.gpus[d].compute_unhashed_named(packet, named);
-        if let Ok(mut busy) = self.busy.lock() {
-            busy[d] -= 1;
-        }
+        drop(active);
         if let Ok(run) = &r {
             let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             s.calls += 1;
@@ -2475,10 +2507,9 @@ impl GpuTerrainCompute {
             i
         };
         let pool_wait = t.elapsed().as_secs_f64() * 1e3;
+        let active = DispatchGuard { busy: &self.busy, index: d, panicked: &self.panicked };
         let r = self.gpus[d].compute_ring_packet(packet, named);
-        if let Ok(mut busy) = self.busy.lock() {
-            busy[d] -= 1;
-        }
+        drop(active);
         if let Ok(run) = &r {
             let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             s.calls += 1;
