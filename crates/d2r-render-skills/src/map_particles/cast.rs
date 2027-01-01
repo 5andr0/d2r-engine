@@ -3030,26 +3030,30 @@ impl CastFx {
         };
         // Release: the cast clip's AnimationReleasePoint (time; bone position at that time).
         let clip = caster.clip()?.ok_or_else(|| bad("cast clip UNRESOLVED (release point)"))?;
-        let class = crate::classfx::timelines(c.skill); // The class's own release points
-        let timelines = class.as_deref().or(state.timelines.as_ref()).ok_or_else(|| bad("release points WITHHELD"))?;
         let clip_s = caster.clip_duration(&clip)?;
-        let (release, release_source) = match clip_release(timelines, &clip) {
-            Ok(release) => (release, None),
-            Err(error) if c.skill == crate::classfx::holy_bolt::ID && error.ends_with(": no AnimationReleasePoint") => {
-                let (release, source) = crate::classfx::holy_bolt::release(&clip, clip_s).ok_or_else(|| bad(error))?;
-                (release, Some(source))
+        let (release, release_source) = if let Some(release) = caster.item_release() {
+            (release, Some("confirmed item effect".to_owned()))
+        } else {
+            let class = crate::classfx::timelines(c.skill); // The class's own release points
+            let timelines = class.as_deref().or(state.timelines.as_ref()).ok_or_else(|| bad("release points WITHHELD"))?;
+            match clip_release(timelines, &clip) {
+                Ok(release) => (release, None),
+                Err(error) if c.skill == crate::classfx::holy_bolt::ID && error.ends_with(": no AnimationReleasePoint") => {
+                    let (release, source) = crate::classfx::holy_bolt::release(&clip, clip_s).ok_or_else(|| bad(error))?;
+                    (release, Some(source))
+                }
+                Err(error) if plan.creation == Creation::Ring && plan.track_transition.is_none() && error.ends_with(": no AnimationReleasePoint") => {
+                    let (release, source) = crate::classfx::ring_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
+                    (release, Some(source))
+                }
+                // A Druid registry skill whose table chain builds the first missile (Arctic Blast 230, as
+                // Inferno) takes the same release as its castapi cast (sequence step / AnimData action tag).
+                Err(error) if super::castapi::druid::registry_skill(c.skill).is_some() && error.ends_with(": no AnimationReleasePoint") => {
+                    let (release, source) = crate::classfx::state_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
+                    (release, Some(source))
+                }
+                Err(error) => return Err(bad(error)),
             }
-            Err(error) if plan.creation == Creation::Ring && plan.track_transition.is_none() && error.ends_with(": no AnimationReleasePoint") => {
-                let (release, source) = crate::classfx::ring_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
-                (release, Some(source))
-            }
-            // A Druid registry skill whose table chain builds the first missile (Arctic Blast 230, as
-            // Inferno) takes the same release as its castapi cast (sequence step / AnimData action tag).
-            Err(error) if super::castapi::druid::registry_skill(c.skill).is_some() && error.ends_with(": no AnimationReleasePoint") => {
-                let (release, source) = crate::classfx::state_action(c.skill, &clip, clip_s).ok_or_else(|| bad(error))?;
-                (release, Some(source))
-            }
-            Err(error) => return Err(bad(error)),
         };
         // The connected Fire Bolt carries its classic SC action time. Keep the HD
         // AnimationReleasePoint for the authored bone sample below.
@@ -4794,6 +4798,14 @@ pub fn wall_range_s(contact: Option<&Contact>, range_s: f32) -> f32 {
 // `caster` = the local avatar or another player's unit.
 fn cast_context(state: &State, caster: &Caster, c: &PendingCast, plan: &MissilePlan) -> Result<super::castapi::CastInput> {
     crate::classfx::double_throw::set_context_caster(caster.other);
+    if let Some(release) = caster.item_release() {
+        let yaw = caster.yaw();
+        return Ok(super::castapi::CastInput {
+            origin: c.origin, target: c.target, facing: [yaw.sin(), 0.0, yaw.cos()],
+            release, release_rel: None, clip: String::new(), clip_s: 0.0,
+            caster: plan.caster.clone(), grid: super::castapi::collision(),
+        });
+    }
     let entry_clip = caster.clip()?;
     if entry_clip.is_none() && crate::classfx::is_aura(c.skill) {
         let yaw = caster.yaw();
@@ -5300,8 +5312,24 @@ fn publish_cast_life(owner: super::castapi::CastOwner, life: super::castapi::Lif
 
 fn attach_stamped_part(
     s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast,
-    mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
+    part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
 ) {
+    if let Err(e) = try_attach(s, repo, caster, c, part, now, action_stamp) {
+        println!("906 skill {} effect WITHHELD ({e})", caster.name);
+    }
+}
+
+pub fn attach_item(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast) -> std::result::Result<(), String> {
+    if caster.item_release().is_none() {
+        return Err("item effect requires an item caster".into());
+    }
+    try_attach(s, repo, caster, c, crate::runcast::Part::All, clock(f64::NAN), None)
+}
+
+fn try_attach(
+    s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast,
+    mut part: crate::runcast::Part, now: f64, action_stamp: Option<u64>,
+) -> std::result::Result<(), String> {
     let name = caster.name.clone();
     #[cfg(feature = "map-viewer")]
     let pending = &mut s.armageddon_pending;
@@ -5325,9 +5353,9 @@ fn attach_stamped_part(
                     println!("906 cast {name} caster overlay {} at {:?}{}", cfx.key, cfx.anchor, if cfx.report.first { format!(" facing {:?}; {}", cfx.dir, cfx.report.policies.join("; ")) } else { " (policies as the first cast)".to_string() });
                 }
                 s.casts.extend(all);
-                return;
+                return Ok(());
             }
-            let Some(fx) = all.first() else { return };
+            let Some(fx) = all.first() else { return Ok(()) };
             let n = all.len();
             if fx.report.first {
                 println!("906 cast {name} effect {} x{n} from {:?} dir {:?}; release {:?}; {}", fx.key, fx.anchor, fx.dir, fx.report.release, fx.report.policies.join("; "));
@@ -5379,8 +5407,9 @@ fn attach_stamped_part(
                 println!("906 cast {name} ends {n} running instance(s) of {other} (castapi ends_other_running)");
             }
             s.casts.extend(all);
+            Ok(())
         }
-        Err(e) => println!("906 skill {name} effect WITHHELD ({e})"),
+        Err(e) => Err(format!("skill {name}: {e}")),
     }
 }
 

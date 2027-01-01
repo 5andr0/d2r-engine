@@ -2619,14 +2619,18 @@ impl WorldFrameHost for WorldScene {
 
     fn item_cast(&mut self, cast: crate::world_frame::ItemCast) -> Result<(), String> {
         let floorless_ground = self.src.as_ref().is_some_and(|s| active_floorless_ground(self.floorless_ground, &s.floor));
+        use crate::world_frame::unit_overlay::StagedOverlayOwner;
+        match cast.caster {
+            StagedOverlayOwner::Other { id, generation } if generation != 0 && self.others.iter()
+                .any(|p| p.id == id && p.generation == generation && p.corpse_of.is_none()) => {}
+            StagedOverlayOwner::Local(id) if self.local_hero.is_some_and(|hero| hero.player == id) => {}
+            _ => return Err("item effect requires a current player assignment".into()),
+        }
         let [origin, target] = [cast.origin_xz, cast.target_xz].map(|at| {
             let at = act_to_plan_hd(at, self.plan_origin_tiles);
             crate::unit_ray::feet(at, resolve_terrain_unit_ground(&self.terrain_frame, at[0], at[1], floorless_ground).unwrap_or(0.0))
         });
-        if let Some(line) = self.other_casts.item_cast(&mut self.scene, cast.caster, cast.skill, cast.level, origin, target) {
-            println!("world item cast {line}");
-        }
-        Ok(())
+        self.other_casts.item_cast(&mut self.scene, cast.caster, cast.skill, cast.level, origin, target)
     }
 
     fn set_local_war_cry_owner(&mut self, owner: Option<crate::world_frame::LocalWarCryOwner>) {

@@ -503,7 +503,7 @@ impl OtherCasts {
         level: u32,
         origin: [f32; 3],
         target: [f32; 3],
-    ) -> Option<String> {
+    ) -> Result<(), String> {
         let root = scene.args.root.clone();
         let dx = target[0] - origin[0];
         let dz = target[2] - origin[2];
@@ -518,15 +518,15 @@ impl OtherCasts {
         let (id, local) = match owner {
             crate::world_frame::unit_overlay::StagedOverlayOwner::Local(id) => (id, true),
             crate::world_frame::unit_overlay::StagedOverlayOwner::Other { id, .. } => (id, false),
-            crate::world_frame::unit_overlay::StagedOverlayOwner::Monster { id, .. } => (id, false),
+            crate::world_frame::unit_overlay::StagedOverlayOwner::Monster { .. } => return Err("monster item effects require a monster owner".into()),
         };
-        let mut caster = Caster::shaped(id, world, "", 0.0, facing, skill);
+        let mut caster = Caster::item(id, world, facing, skill);
         if local {
             caster = caster.local_player();
         }
         let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0.0 };
-        attach_other(&mut scene.p_streamer, &root, &caster, &c);
-        Some(format!("skill {skill} level {level} from {origin:?} to {target:?}"))
+        crate::map_particles::cast::attach_item(&mut scene.p_streamer, &root, &caster, &c)
+            .map_err(|e| format!("item skill {skill} level {level}: {e}"))
     }
 
 }

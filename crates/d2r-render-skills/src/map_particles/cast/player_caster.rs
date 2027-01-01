@@ -31,6 +31,7 @@ pub struct Caster<'a> {
     /// None: the local avatar. Some(unit id): another player's drawn unit.
     pub other: Option<u32>,
     local: bool,
+    item: bool,
     peer_level: Option<u8>,
     /// Another player's unit: the clip time (s) its cast pose had reached when the effect started (the pose can join
     /// a clip that began on an earlier frame). The wall-clock release rule counts from the clip start, i.e. this much
@@ -54,6 +55,7 @@ impl<'a> Caster<'a> {
             name: entry.map_or_else(|| c.skill.to_string(), |e| e.name.clone()),
             other: None,
             local: true,
+            item: false,
             peer_level: None,
             joined: 0.0,
             aim_join: None,
@@ -63,12 +65,24 @@ impl<'a> Caster<'a> {
     /// Another player's drawn unit `id` casting `skill`: its actor, its model-to-world transform (`world`, from
     /// `Others::cast_anchor`) and the clip its cast pose plays (`clip`).
     pub fn other(id: u32, actor: &'a crate::map_actor::PlayerActor, world: [f32; 16], clip: &str, skill: u32) -> Self {
-        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
+        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, item: false, peer_level: None, joined: 0.0, aim_join: None }
     }
 
     /// A shape-shifted player `id` casting `skill` while drawn through `Cows` (`shapeshift`).
     pub fn shaped(id: u32, world: [f32; 16], clip: &str, clip_s: f32, yaw: f32, skill: u32) -> Self {
-        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, peer_level: None, joined: 0.0, aim_join: None }
+        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, item: false, peer_level: None, joined: 0.0, aim_join: None }
+    }
+
+    /// An item effect is already released. It has no pose, timeline or release bone.
+    pub fn item(id: u32, world: [f32; 16], yaw: f32, skill: u32) -> Self {
+        let mut caster = Self::shaped(id, world, "", 0.0, yaw, skill);
+        caster.item = true;
+        caster.shaped_clip_s = Some(0.0);
+        caster
+    }
+
+    pub(super) fn item_release(&self) -> Option<Release> {
+        self.item.then(|| Release { time: 0.0, bone: String::new(), offset: [0.0; 3] })
     }
 
     /// Only a live negotiated session can supply the rank for this opening.
@@ -539,6 +553,15 @@ mod tests {
 
     fn sample(id: u32, generation: u32, x: f32) -> (u32, Option<u32>, [f32; 3], [f32; 16]) {
         (id, Some(generation), [x, 1., 2.], glam::Mat4::IDENTITY.to_cols_array())
+    }
+
+    #[test]
+    fn item_release_is_independent_of_the_pose() {
+        let world = glam::Mat4::IDENTITY.to_cols_array();
+        let item = Caster::item(2, world, 0.0, 48);
+        assert_eq!(item.item_release().unwrap().time, 0.0);
+        assert!(item.local_player().item_release().unwrap().bone.is_empty());
+        assert!(Caster::shaped(2, world, "", 0.0, 0.0, 48).item_release().is_none());
     }
 
     #[test]

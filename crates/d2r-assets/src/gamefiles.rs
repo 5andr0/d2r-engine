@@ -391,20 +391,32 @@ pub fn require() -> &'static GameFiles {
 }
 
 impl GameFiles {
-    /// Whether any asset overlay is mounted.
+    /// Hooks can substitute assets. Unrelated hooks do not imply a changed skill row.
     pub fn has_overlays(&self) -> bool {
-        false
+        crate::mod_hooks::has_global_asset_hooks()
     }
 
     /// Whether `rel` is supplied by a mounted asset overlay.
-    pub fn is_overlay(&self, _rel: &str) -> bool {
-        false
+    pub fn is_overlay(&self, rel: &str) -> bool {
+        if !self.has_overlays() || crate::mod_hooks::inside_asset_hook() {
+            return false;
+        }
+        let Some(path) = normal(rel) else { return false };
+        if path == "data/global/excel/skills.txt" {
+            return self.skill_identity().skills_changed;
+        }
+        matches!((self.read(&path), self.read_base(&path)), (Ok(a), Ok(b)) if a != b)
     }
 
     /// Which skill ids still carry their retail rows under mounted overlays (all of them without overlays).
     pub fn skill_identity(&self) -> &SkillIdentity {
         if !self.has_overlays() {
             return SkillIdentity::vanilla_ref();
+        }
+        // Asset callbacks may query identity while the snapshot is being initialized.
+        if crate::mod_hooks::inside_asset_hook() {
+            static UNAVAILABLE: OnceLock<SkillIdentity> = OnceLock::new();
+            return UNAVAILABLE.get_or_init(SkillIdentity::none_retail);
         }
         self.skill_identity.get_or_init(|| {
             SkillIdentity::from_game_files(self).unwrap_or_else(|e| {
@@ -985,6 +997,80 @@ mod cold_start_tests {
         assert_eq!(g.stats().extracted, 1);
         eprintln!("cold mirror installed 76,874,384 bytes, CKey {ckey}, SHA-256 {sha}");
         eprintln!("bounded refusal propagated as {error}; genuine absence remained NotFound");
+        println!("{DONE}");
+    }
+}
+
+#[cfg(test)]
+mod skill_loader_tests {
+    use super::*;
+    use d2_mod::{AssetReadRaw, HookFlow, Phase};
+    use std::{env, fs, process, sync::atomic::{AtomicBool, Ordering}, time::Duration};
+
+    #[test]
+    fn skill_identity_through_offline_loader() {
+        const CASE: &str = "D2R_SKILL_LOADER_CASE";
+        const DONE: &str = "skill loader assertions complete";
+        // Each child owns ACTIVE, the hook registry and the cached identity.
+        let Ok(case) = env::var(CASE) else {
+            let module = module_path!().split_once("::").unwrap().1;
+            let name = format!("{module}::skill_identity_through_offline_loader");
+            for case in ["stock", "noop", "skills", "missiles"] {
+                let cache = env::temp_dir().join(format!("d2r-skills-{}-{case}", process::id()));
+                fs::create_dir(&cache).unwrap();
+                let result = process::Command::new(env::current_exe().unwrap())
+                    .args(["--exact", &name, "--nocapture"])
+                    .env(CASE, case)
+                    .env(ENV, &cache)
+                    .env("D2R_GAME_FILES_OFFLINE", "1")
+                    .output();
+                fs::remove_dir_all(&cache).unwrap();
+                let out = result.unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains(DONE),
+                    "{case}: {stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+
+        const SKILLS: &str = "data/global/excel/skills.txt";
+        const MISSILES: &str = "data/global/excel/missiles.txt";
+        const BASE: &str = "skill\t*Id\tsrvmissile\nAttack\t0\t\nFire Bolt\t36\tfirebolt\n";
+        let cache = PathBuf::from(env::var_os(ENV).unwrap());
+        let root = cache.join("game");
+        fs::create_dir_all(root.join("data/global/excel")).unwrap();
+        let key = "00".repeat(16);
+        fs::write(root.join("manifest.tsv"), format!("{SKILLS}\t{key}\n{MISSILES}\t{key}\n")).unwrap();
+        fs::write(root.join(SKILLS), BASE).unwrap();
+        fs::write(root.join(MISSILES), "Missile\tpSrvDoFunc\nfirebolt\t1\n").unwrap();
+        let gf = init(&cache).unwrap();
+        let skills = case == "skills";
+        let missiles = case == "missiles";
+        static REENTERED: AtomicBool = AtomicBool::new(false);
+        if case != "stock" {
+            d2_mod::global_hooks().register::<AssetReadRaw, _>("fixture", Phase::Before, 0, move |p| {
+                if p.path == SKILLS {
+                    // Query both APIs while the outer OnceLock is still initializing.
+                    REENTERED.store(!gf.skill_identity().is_retail(0) && !is_overlay(SKILLS), Ordering::SeqCst);
+                    if skills {
+                        p.bytes = BASE.replace("Fire Bolt", "Replacement").into_bytes();
+                    }
+                } else if missiles && p.path == MISSILES {
+                    p.bytes = b"Missile\tpSrvDoFunc\nfirebolt\t2\n".to_vec();
+                }
+                HookFlow::Continue
+            });
+        }
+        // A recursive OnceLock wait must fail the child instead of wedging the suite.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(gf.skill_identity()).unwrap());
+        let identity = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(REENTERED.load(Ordering::SeqCst), case != "stock");
+        assert!(identity.is_retail(0));
+        assert_eq!(identity.is_retail(36), !skills && !missiles);
+        assert_eq!(is_overlay(SKILLS), skills);
+        assert_eq!(is_overlay(MISSILES), missiles);
+        assert_eq!(gf.read_base(SKILLS).unwrap(), BASE.as_bytes());
         println!("{DONE}");
     }
 }
