@@ -16,6 +16,7 @@
 //! storage is located by [`CascSource::locate`] (`D2R_GAME`).
 use crate::casc::{CascEntry, CascSource};
 use crate::gamefiles_index;
+use crate::skill_identity::SkillIdentity;
 use crate::{Error, Result};
 use std::collections::HashMap;
 use std::io::{self, Write};
@@ -164,6 +165,8 @@ impl MemCache {
 }
 
 pub struct GameFiles {
+    /// Retail-row identity of the skills, computed on first use when overlays are mounted.
+    skill_identity: OnceLock<SkillIdentity>,
     mirror: PathBuf,
     /// `None` offline (`D2R_GAME_FILES_OFFLINE=1`): the mirror alone serves every file.
     casc: Mutex<Option<CascSource>>,
@@ -269,7 +272,7 @@ pub fn init(cache: &Path) -> Result<&'static GameFiles> {
             }
         }
         eprintln!("gamefiles: OFFLINE mirror {} ({} files; the D2R install is not used)", mirror.display(), index.len());
-        let g = GameFiles { mirror, casc: Mutex::new(None), lazy: Mutex::new(None), index, manifest: Mutex::new(manifest), manifest_log: Mutex::new(None), mem: Mutex::new(MemCache::new(0, 0)), media: Mutex::new(None), stats: Mutex::new(Stats::default()) };
+        let g = GameFiles { skill_identity: OnceLock::new(), mirror, casc: Mutex::new(None), lazy: Mutex::new(None), index, manifest: Mutex::new(manifest), manifest_log: Mutex::new(None), mem: Mutex::new(MemCache::new(0, 0)), media: Mutex::new(None), stats: Mutex::new(Stats::default()) };
         let _ = ACTIVE.set(g);
         return Ok(ACTIVE.get().unwrap());
     }
@@ -333,6 +336,7 @@ pub fn init(cache: &Path) -> Result<&'static GameFiles> {
     let lazy = if casc.is_none() { Some(Ok(game)) } else { None };
     let warm = lazy.is_some() && warm_open();
     let g = GameFiles {
+        skill_identity: OnceLock::new(),
         mirror,
         casc: Mutex::new(casc),
         lazy: Mutex::new(lazy),
@@ -387,6 +391,29 @@ pub fn require() -> &'static GameFiles {
 }
 
 impl GameFiles {
+    /// Whether any asset overlay is mounted.
+    pub fn has_overlays(&self) -> bool {
+        false
+    }
+
+    /// Whether `rel` is supplied by a mounted asset overlay.
+    pub fn is_overlay(&self, _rel: &str) -> bool {
+        false
+    }
+
+    /// Which skill ids still carry their retail rows under mounted overlays (all of them without overlays).
+    pub fn skill_identity(&self) -> &SkillIdentity {
+        if !self.has_overlays() {
+            return SkillIdentity::vanilla_ref();
+        }
+        self.skill_identity.get_or_init(|| {
+            SkillIdentity::from_game_files(self).unwrap_or_else(|e| {
+                eprintln!("gamefiles: skill identity unavailable, no skill is treated as retail: {e}");
+                SkillIdentity::none_retail()
+            })
+        })
+    }
+
     /// Folder whose `data/` subtree mirrors the storage (use as an extraction root).
     pub fn mirror(&self) -> &Path {
         &self.mirror
@@ -692,6 +719,11 @@ impl GameFiles {
         self.read_io(rel).map_err(|e| Error(e.to_string()))
     }
 
+    /// Whole installed file `rel`, ignoring mounted overlays and hooks (the retail bytes).
+    pub fn read_base(&self, rel: &str) -> Result<Vec<u8>> {
+        self.read_io_unhooked(rel).map_err(|e| Error(e.to_string()))
+    }
+
     /// Reads the raw unhooked bytes of `rel` from CASC / mirror without invoking mod hooks.
     pub fn read_io_unhooked(&self, rel: &str) -> io::Result<Vec<u8>> {
         if !mirror_enabled() {
@@ -761,6 +793,11 @@ impl GameFiles {
 /// Evict oldest entries from the active `GameFiles` in-memory CASC cache down to `target_bytes`.
 pub fn trim_mem_cache(target_bytes: usize) -> usize {
     active().map_or(0, |g| g.trim_mem_cache(target_bytes))
+}
+
+/// Whether `rel` is supplied by a mounted asset overlay on the active `GameFiles`.
+pub fn is_overlay(rel: &str) -> bool {
+    active().is_some_and(|g| g.is_overlay(rel))
 }
 
 /// Ordered extraction roots: the mirror alone when GameFiles is active, else the legacy roots

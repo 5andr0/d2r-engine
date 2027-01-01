@@ -2617,6 +2617,18 @@ impl WorldFrameHost for WorldScene {
         self.player_cast_with_fcr(cast, None, false, None)
     }
 
+    fn item_cast(&mut self, cast: crate::world_frame::ItemCast) -> Result<(), String> {
+        let floorless_ground = self.src.as_ref().is_some_and(|s| active_floorless_ground(self.floorless_ground, &s.floor));
+        let [origin, target] = [cast.origin_xz, cast.target_xz].map(|at| {
+            let at = act_to_plan_hd(at, self.plan_origin_tiles);
+            crate::unit_ray::feet(at, resolve_terrain_unit_ground(&self.terrain_frame, at[0], at[1], floorless_ground).unwrap_or(0.0))
+        });
+        if let Some(line) = self.other_casts.item_cast(&mut self.scene, cast.caster, cast.skill, cast.level, origin, target) {
+            println!("world item cast {line}");
+        }
+        Ok(())
+    }
+
     fn set_local_war_cry_owner(&mut self, owner: Option<crate::world_frame::LocalWarCryOwner>) {
         if self.local_war_cry_owner != owner {
             if let (Some(old), Some(actors)) = (self.local_war_cry_owner, self.scene.others.as_mut()) {
