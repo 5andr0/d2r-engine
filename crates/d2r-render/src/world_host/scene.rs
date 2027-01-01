@@ -6728,8 +6728,17 @@ impl Scene {
                                 Ok(rows) => {
                                     let g = self.refl_gpu.as_ref().unwrap();
                                     g.write(&queue, &rows);
-                                    g.encode(&mut encoder, &self.hdr, &self.hdr_v, None)?; // HDR_PAIR FIRST FLIP (perf: target 0 is current here; later passes take hdr_now)
-                                    water_lava_linear = Some(g.linear_depth_view().clone());
+                                    match ppr_after_write(g.is_empty(), need_water_or_lava) {
+                                        PprWork::Full => {
+                                            g.encode(&mut encoder, &self.hdr, &self.hdr_v, None)?; // HDR_PAIR FIRST FLIP (perf: target 0 is current here; later passes take hdr_now)
+                                            water_lava_linear = Some(g.linear_depth_view().clone());
+                                        }
+                                        PprWork::LinearizeOnly => {
+                                            g.encode_linearize_only(&mut encoder, None);
+                                            water_lava_linear = Some(g.linear_depth_view().clone());
+                                        }
+                                        PprWork::None => {}
+                                    }
                                 }
                                 Err(e) => {
                                     self.refusals.refuse("ppr_rows", "frame", frame, &e);
@@ -8325,6 +8334,24 @@ fn ppr_skip_empty_for(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PprWork {
+    Full,
+    LinearizeOnly,
+    None,
+}
+
+// Even with the outer skip disabled, encode returns before linearizing empty rows.
+fn ppr_after_write(planes_empty: bool, need_water_or_lava: bool) -> PprWork {
+    if !planes_empty {
+        PprWork::Full
+    } else if need_water_or_lava {
+        PprWork::LinearizeOnly
+    } else {
+        PprWork::None
+    }
+}
+
 /// Decides whether the 4 full-res PPR passes can be skipped completely on this frame.
 pub fn should_skip_empty_ppr(skip_enabled: bool, planes_empty: bool, need_water_or_lava: bool, assao_linear_usable: bool) -> bool {
     skip_enabled && planes_empty && (!need_water_or_lava || assao_linear_usable)
@@ -8493,6 +8520,25 @@ pub mod pairthread_tests {
         assert_eq!(super::OTHER_FLIPS.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(super::HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!super::super::generated::NEAR_SET_DONE.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn empty_ppr_depth_producer() {
+        use super::{PprWork, ppr_after_write, should_skip_empty_ppr};
+        for skip in [true, false] {
+            for usable in [false, true] {
+                for consumer in [true, false] {
+                    assert!(!should_skip_empty_ppr(skip, false, consumer, usable));
+                    assert_eq!(ppr_after_write(false, consumer), PprWork::Full);
+                    if should_skip_empty_ppr(skip, true, consumer, usable) {
+                        assert!(skip && (!consumer || usable));
+                    } else {
+                        let expected = if consumer { PprWork::LinearizeOnly } else { PprWork::None };
+                        assert_eq!(ppr_after_write(true, consumer), expected, "skip={skip} usable={usable} consumer={consumer}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
