@@ -12,6 +12,8 @@
 //!   the player's keys return with it unless another command uses them by then.
 //! - A key that the player sets on the Controls page works at once, whoever had it. A game command under it returns
 //!   when the mod is switched off, or when the player gives that key to a game command again.
+//! - The right mouse button belongs to the game's world and panels. Only a command for the item under the cursor
+//!   ([`ModCommand::on_item`]) can have it, and a press beside an item stays with the game.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
@@ -31,7 +33,7 @@ pub struct Combo {
     pub ctrl: bool,
     pub shift: bool,
     pub alt: bool,
-    /// [`Input::Key`], or [`Input::Mouse`] from 3 on.
+    /// [`Input::Key`], or [`Input::Mouse`] from 2 on.
     input: Input,
 }
 
@@ -60,12 +62,12 @@ pub fn is_modifier(vk: u16) -> bool {
 }
 
 impl Combo {
-    /// `None` for inputs a mod cannot have: modifiers alone, Escape, the two main mouse buttons, the wheel, and the
-    /// combinations of the window itself.
+    /// `None` for inputs a mod cannot have: modifiers alone, Escape, the left mouse button, the wheel, and the
+    /// combinations of the window itself. The right mouse button is only for some commands ([`Combo::fits`]).
     pub fn new(ctrl: bool, shift: bool, alt: bool, input: Input) -> Option<Self> {
         let fits = match input {
             Input::Key(vk) => (1..=0xFE).contains(&vk) && vk != 0x1B && !is_modifier(vk) && !(alt && !ctrl && matches!(vk, 0x09 | 0x0D | 0x20 | 0x73)),
-            Input::Mouse(b) => (3..=5).contains(&b),
+            Input::Mouse(b) => (2..=5).contains(&b),
             _ => false,
         };
         fits.then_some(Self { ctrl, shift, alt, input })
@@ -73,6 +75,11 @@ impl Combo {
 
     pub fn input(self) -> Input {
         self.input
+    }
+
+    /// Whether a command can have it, which needs an item under the cursor or not.
+    pub fn fits(self, on_item: bool) -> bool {
+        on_item || self.input != Input::Mouse(2)
     }
 
     fn modifiers(self) -> usize {
@@ -103,7 +110,7 @@ impl Combo {
             }
             rest = tail.trim();
         }
-        let inputs = (1..=0xFE).map(Input::Key).chain((3..=5).map(Input::Mouse));
+        let inputs = (1..=0xFE).map(Input::Key).chain((2..=5).map(Input::Mouse));
         let input = inputs.into_iter().find(|i| input_text(*i).eq_ignore_ascii_case(rest))?;
         Self::new(ctrl, shift, alt, input)
     }
@@ -154,6 +161,8 @@ pub struct ModCommand {
     pub title: String,
     pub help: String,
     pub default: Option<Combo>,
+    /// It works on the item under the cursor. Beside an item its key does what it does without the mod.
+    pub on_item: bool,
 }
 
 impl ModCommand {
@@ -282,11 +291,12 @@ impl ModKeys {
     }
 
     fn wanted(&self, command: &ModCommand, slot: usize) -> Option<Combo> {
-        match self.wish(command, slot).choice {
+        let combo = match self.wish(command, slot).choice {
             Choice::Key(combo) => Some(combo),
             Choice::None => None,
             Choice::Default => command.default.filter(|_| slot == 0),
-        }
+        };
+        combo.filter(|c| c.fits(command.on_item))
     }
 
     /// What every key of every command does now. `game` has all inputs that the game itself uses.
@@ -305,12 +315,12 @@ impl ModKeys {
         let mut held: Vec<(Combo, usize)> = Vec::new();
         for (_, i, slot, combo, over_game) in queue {
             let mod_holder = held.iter().find(|h| h.0 == combo).map(|h| Holder::Mod(h.1));
-            let game_holder = game.iter().copied().find(|g| !over_game && combo.clashes(*g)).map(Holder::Game);
+            let game_holder = game.iter().copied().find(|g| !over_game && combo.fits(false) && combo.clashes(*g)).map(Holder::Game);
             let waits_for = mod_holder.or(game_holder);
             if waits_for.is_none() {
                 held.push((combo, i));
             }
-            let covers = combo.as_game().filter(|g| waits_for.is_none() && game.contains(g));
+            let covers = combo.as_game().filter(|g| waits_for.is_none() && combo.fits(false) && game.contains(g));
             out[i][slot] = Slot { key: Some(combo), waits_for, covers };
         }
         out
@@ -413,7 +423,7 @@ mod tests {
     }
 
     fn command(mod_id: &str, id: &str, key: &str) -> ModCommand {
-        ModCommand { mod_id: mod_id.into(), mod_name: mod_id.to_uppercase(), id: id.into(), title: id.into(), help: String::new(), default: Combo::parse(key) }
+        ModCommand { mod_id: mod_id.into(), mod_name: mod_id.to_uppercase(), id: id.into(), title: id.into(), help: String::new(), default: Combo::parse(key), on_item: false }
     }
 
     /// The commands that work, as `mod:key`.
@@ -430,7 +440,7 @@ mod tests {
 
     #[test]
     fn combinations_read_back_from_their_text() {
-        for text in ["Ctrl+Shift+E", "F8", "Alt+Num+", "Shift+=", "Ctrl+;", "Key226", "Mouse4", "Ctrl+Mouse3"] {
+        for text in ["Ctrl+Shift+E", "F8", "Alt+Num+", "Shift+=", "Ctrl+;", "Key226", "Mouse4", "Ctrl+Mouse3", "Ctrl+Shift+Mouse2"] {
             assert_eq!(combo(text).text(), text);
         }
         assert_eq!(combo("control + shift + e"), combo("Ctrl+Shift+E"));
@@ -546,5 +556,21 @@ mod tests {
         let list = [command("m", "a", "F9"), command("m", "b", "Ctrl+F9")];
         let slots = settled(&list).resolve(&list, &[]);
         assert_eq!(["F9", "Ctrl+F9", "Shift+F9", "Ctrl+Shift+F9"].map(|k| pressed(&slots, combo(k))), [Some(0), Some(1), Some(0), None]);
+    }
+
+    #[test]
+    fn the_right_button_is_only_for_commands_on_items() {
+        let on_item = ModCommand { on_item: true, ..command("m", "edit", "Mouse2") };
+        let list = [command("m", "a", "Mouse2"), on_item];
+        let mut keys = settled(&list);
+        // The game keeps the button beside items, so the two do not conflict.
+        let slots = keys.resolve(&list, &[Input::Mouse(2)]);
+        assert_eq!((slots[0][0], slots[1][0]), (Slot::default(), Slot { key: Some(combo("Mouse2")), waits_for: None, covers: None }));
+        // One held modifier means the same, as for keys, until that combination has a command.
+        assert_eq!(pressed(&slots, combo("Ctrl+Mouse2")), Some(1));
+        keys.assign(&list, 1, 0, combo("Shift+Mouse2"), &[]);
+        let slots = keys.resolve(&list, &[]);
+        assert_eq!(["Mouse2", "Shift+Mouse2", "Ctrl+Mouse2"].map(|k| pressed(&slots, combo(k))), [None, Some(1), None]);
+        assert_eq!(ModKeys::from_text(&keys.to_text()).unwrap(), keys);
     }
 }

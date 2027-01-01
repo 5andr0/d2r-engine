@@ -590,7 +590,8 @@ impl Options {
             }
             self.capture = false;
             let [ctrl, shift, alt] = self.held;
-            let Some(combo) = Combo::new(ctrl, shift, alt, i) else {
+            let on_item = self.mod_commands.get(c).is_some_and(|c| c.on_item);
+            let Some(combo) = Combo::new(ctrl, shift, alt, i).filter(|c| c.fits(on_item)) else {
                 self.sound_keys.push("cancelBindingSound");
                 return;
             };
@@ -2433,7 +2434,7 @@ mod tests {
     #[test]
     fn a_mods_key_is_edited_like_the_games_and_conflicts_go_both_ways() {
         let command = |id: &str, key: &str| ModCommand {
-            mod_id: "m".into(), mod_name: "M".into(), id: id.into(), title: id.into(), help: String::new(), default: Combo::parse(key),
+            mod_id: "m".into(), mod_name: "M".into(), id: id.into(), title: id.into(), help: String::new(), default: Combo::parse(key), on_item: id == "edit",
         };
         let (mut o, store) = mem_options();
         o.mod_commands = std::sync::Arc::new(vec![command("open", "Ctrl+Shift+E"), command("map", "M")]);
@@ -2475,11 +2476,17 @@ mod tests {
         o.defaults(Page::KeyBindings);
         o.apply();
         assert_eq!(works(&mut o), [true, false]);
-        for refused in [Input::Key(0x1B), Input::Mouse(1), Input::WheelUp] {
+        for refused in [Input::Key(0x1B), Input::Mouse(1), Input::Mouse(2), Input::WheelUp] {
             o.start_capture(open, 0);
             o.capture_key(refused);
             assert!(!o.capturing() && !o.dirty(), "{refused:?}");
         }
+        // The right button with a modifier, for a command on items.
+        o.mod_commands = std::sync::Arc::new(vec![command("edit", "Mouse2")]);
+        o.capture_modifiers(true, false, false);
+        o.start_capture(open, 0);
+        o.capture_key(Input::Mouse(2));
+        assert_eq!(o.mod_edit.resolve(&o.mod_commands, &[])[0][0].key, Combo::parse("Ctrl+Mouse2"));
     }
 
     /// Two windows over one store (the realm lobby's, which lives across games, and a game's). A binding
