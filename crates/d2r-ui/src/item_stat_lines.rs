@@ -789,12 +789,11 @@ fn pick<'a>(
 fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Why> {
     let rows: Vec<&StatTextRow> = members.iter().filter_map(|m| text.get(*m)).collect();
     let first = rows.first().ok_or(Why::NoRow)?;
-    // Mods leave the text of the other sign blank on some members.
-    let key = |r: &StatTextRow| if value < 0 { r.group_neg_key.clone() } else { r.group_pos_key.clone() };
-    let same = |r: &&StatTextRow| {
-        (r.group_func, key(r), &r.group_str2_key) == (first.group_func, key(first), &first.group_str2_key)
-    };
-    if !rows.iter().all(same) {
+    // Compare the wording used by this value. A mod may omit the unused sign.
+    if rows.iter().any(|r| {
+        let same_key = if value < 0 { r.group_neg_key == first.group_neg_key } else { r.group_pos_key == first.group_pos_key };
+        !same_key || r.group_func != first.group_func || r.group_str2_key != first.group_str2_key
+    }) {
         return Err(Why::Template);
     }
     let abs = match first.group_func {
@@ -803,6 +802,11 @@ fn group_line(text: &StatText, members: &[u16], value: i64) -> Result<String, Wh
         Some(f) => return Err(Why::Func(f)),
         None => return Err(Why::Template),
     };
+    // Signed function 19 cannot use distinct negative wording. Checking only
+    // the first member would make group eligibility depend on stat ID order.
+    if value < 0 && !abs && rows.iter().any(|r| r.group_neg_key != r.group_pos_key) {
+        return Err(Why::NegativeWording);
+    }
     let t = pick(&first.group_pos_key, &first.group_neg_key, first.group_pos.as_ref(), first.group_neg.as_ref(), value, abs)?;
     let shown = if abs { value.saturating_abs() } else { value };
     let line = format_value(t, int(shown)?).ok_or(Why::Template)?;
@@ -1291,6 +1295,60 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
     }
 
     #[test]
+    fn group_keys_follow_the_displayed_sign_and_check_every_signed_member() {
+        let ids = [39, 41, 43, 45];
+        let lines = |bank: &StatText, value| {
+            stat_lines(bank, &names(), &ids.map(|id| s(id, 0, value)), true)
+        };
+        let unknown = |bank: &StatText, value, why| {
+            let got = lines(bank, value);
+            assert_eq!(got.len(), ids.len(), "{got:?}");
+            for id in ids {
+                assert!(got.contains(&StatLine::Unknown { id, param: 0, value, why }), "{got:?}");
+            }
+        };
+        let grouped = |bank: &StatText, value, label: &str| {
+            assert_eq!(lines(bank, value), [StatLine::Text { ids: ids.to_vec(), text: label.into() }]);
+        };
+        grouped(&text(), -15, "All Resistances -15");
+        let parsed = StatText::parse(&ISC.replacen("AllRes\tAllRes", "AllRes\t", 1), &strings()).unwrap();
+        grouped(&parsed, 15, "All Resistances +15");
+        unknown(&parsed, -15, Why::Template);
+        for id in [39, 45] {
+            let mut bank = text();
+            let row = bank.rows.get_mut(&id).unwrap();
+            row.group_neg_key.clear();
+            row.group_neg = None;
+            grouped(&bank, 15, "All Resistances +15");
+            unknown(&bank, -15, Why::Template);
+            for member in ids {
+                bank.rows.get_mut(&member).unwrap().group_func = Some(29);
+            }
+            grouped(&bank, 15, "All Resistances +15");
+
+            let mut bank = text();
+            let row = bank.rows.get_mut(&id).unwrap();
+            row.group_pos_key.clear();
+            row.group_pos = None;
+            unknown(&bank, -15, Why::NegativeWording);
+            unknown(&bank, 15, Why::Template);
+            for member in ids {
+                let row = bank.rows.get_mut(&member).unwrap();
+                row.group_func = Some(29);
+                row.group_neg_key = "Penalty".into();
+                row.group_neg = Some("Penalty %d".into());
+            }
+            grouped(&bank, -15, "Penalty 15");
+        }
+        let mut bank = text();
+        bank.rows.get_mut(&45).unwrap().group_func = Some(29);
+        unknown(&bank, 15, Why::Template);
+        let mut bank = text();
+        bank.rows.get_mut(&45).unwrap().group_str2_key = "suffix".into();
+        unknown(&bank, 15, Why::Template);
+    }
+
+    #[test]
     fn group_lines_need_every_member_with_one_value() {
         assert_eq!(snap(&[s(39, 0, 15), s(41, 0, 15), s(43, 0, 15), s(45, 0, 15), s(40, 0, 5)], true), ["+5% to Maximum Fire Resist", "All Resistances +15"]);
         assert_eq!(
@@ -1299,11 +1357,6 @@ other_base\t301\t\t2\t3\tvitality\t4\t19\tStr\tStr\tPerLvl\t\t\t\t\t
         );
         assert_eq!(snap(&[s(0, 0, 5), s(1, 0, 5), s(2, 0, 5), s(3, 0, 5)], true), ["+5 to all Attributes"]);
         assert_eq!(snap(&[s(0, 0, 5), s(2, 0, 5), s(3, 0, 5)], true), ["+5 to Strength", "+5 to Dexterity", "+5 to Vitality"]);
-        // One member without the text of negative values: positive ones still share their line.
-        let blank = StatText::parse(&ISC.replacen("AllRes\tAllRes", "AllRes\t", 1), &strings()).unwrap();
-        let shown = |v| snapshot(Some(&blank), &stat_lines(&blank, &names(), &[s(39, 0, v), s(41, 0, v), s(43, 0, v), s(45, 0, v)], true));
-        assert_eq!(shown(15), ["All Resistances +15"]);
-        assert!(shown(-15).iter().all(|line| line.starts_with('?')), "{:?}", shown(-15));
     }
 
     #[test]
