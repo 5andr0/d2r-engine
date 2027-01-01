@@ -310,12 +310,17 @@ impl ModKeys {
                 pair.iter_mut().for_each(|w| w.rank = None);
             }
         }
-        let mut next = self.ranks().max().map_or(0, |r| r + 1);
+        // Each active command can add at most two slots, including commands new to the document.
+        let mut last = self.ranks().max().unwrap_or(-1);
+        if last.checked_add(2 * active.len() as i64).is_none() {
+            self.compact_ranks();
+            last = self.ranks().max().unwrap_or(-1);
+        }
         for key in active {
             for wish in self.wishes.entry(key).or_default() {
                 if wish.rank.is_none() {
-                    wish.rank = Some(next);
-                    next += 1;
+                    last += 1;
+                    wish.rank = Some(last);
                 }
             }
         }
@@ -324,6 +329,16 @@ impl ModKeys {
 
     fn ranks(&self) -> impl Iterator<Item = i64> + '_ {
         self.wishes.values().flatten().filter_map(|w| w.rank)
+    }
+
+    /// Make room at either end without breaking ties resolved by command and slot order.
+    fn compact_ranks(&mut self) {
+        let mut ranks: Vec<_> = self.ranks().collect();
+        ranks.sort_unstable();
+        ranks.dedup();
+        for rank in self.wishes.values_mut().flatten().filter_map(|wish| wish.rank.as_mut()) {
+            *rank = ranks.binary_search(rank).unwrap() as i64;
+        }
     }
 
     fn wish(&self, command: &ModCommand, slot: usize) -> Wish {
@@ -372,7 +387,15 @@ impl ModKeys {
         let Some(c) = commands.get(command) else { return };
         let slot = slot.min(1);
         let double = self.wanted(c, 1 - slot) == Some(combo);
-        let rank = self.ranks().min().map_or(0, |r| r - 1);
+        let first = self.ranks().min();
+        let rank = match first {
+            Some(i64::MIN) => {
+                self.compact_ranks();
+                -1
+            }
+            Some(first) => first - 1,
+            None => 0,
+        };
         let pair = self.wishes.entry(c.key()).or_default();
         pair[slot] = Wish { choice: Choice::Key(combo), rank: Some(rank), over_game: game.iter().any(|g| combo.clashes(*g)) };
         if double {
@@ -418,7 +441,8 @@ impl ModKeys {
                     Some(Value::String(t)) => Combo::parse(t).map_or(Choice::Default, Choice::Key),
                     _ => Choice::Default,
                 };
-                Wish { choice, rank: v["rank"].as_i64(), over_game: v["over_game"].as_bool().unwrap_or(false) }
+                let over_game = matches!(choice, Choice::Key(_)) && v["over_game"].as_bool() == Some(true);
+                Wish { choice, rank: v["rank"].as_i64(), over_game }
             };
             out.wishes.insert(key.clone(), [wish(0), wish(1)]);
         }
@@ -577,6 +601,54 @@ mod tests {
         assert!(ModKeys::from_text("{ broken").is_err());
         let odd = ModKeys::from_text(r#"{"keys":{"m/a":[{"key":"Escape","rank":"x"}],"n.x/b":5}}"#).unwrap();
         assert_eq!(working(&odd, &list, &[]), ["m:F9"]);
+    }
+
+    #[test]
+    fn only_a_valid_explicit_key_can_override_the_game() {
+        let list = [command("m", "a", "M")];
+        let game = Input::Key(0x4d);
+        for value in [json!("Escape"), json!(42), json!(null), json!("M")] {
+            let text = json!({"keys": {"m/a": [{"key": value, "over_game": true}]}}).to_string();
+            let keys = ModKeys::from_text(&text).unwrap();
+            let slot = keys.resolve(&list, &[game])[0][0];
+            assert_eq!(keys.wish(&list[0], 0).over_game, value == "M");
+            if value.is_null() {
+                assert_eq!(slot, Slot::default());
+            } else if value == "M" {
+                assert_eq!(slot.covers, Some(game));
+            } else {
+                assert_eq!(slot.waits_for, Some(Holder::Game(game)));
+            }
+        }
+        let keys = ModKeys::from_text(r#"{"keys":{"m/a":[{"over_game":true}]}}"#).unwrap();
+        assert_eq!(keys.resolve(&list, &[game])[0][0].waits_for, Some(Holder::Game(game)));
+    }
+
+    #[test]
+    fn settling_near_the_rank_limit_preserves_ties_and_appends_new_slots() {
+        let list = [command("z", "a", "M"), command("a", "b", "M"), command("new", "c", "M")];
+        for rank in [i64::MAX, i64::MAX - 1] {
+            let text = json!({"keys": {"z/a": [{"rank": rank}], "a/b": [{"rank": rank}]}}).to_string();
+            let mut keys = ModKeys::from_text(&text).unwrap();
+            assert!(keys.settle(&list));
+            assert_eq!(working(&keys, &list, &[]), ["z:M"]);
+            assert_eq!(keys.wish(&list[0], 0).rank, keys.wish(&list[1], 0).rank);
+            assert!(keys.wish(&list[2], 0).rank > keys.wish(&list[1], 1).rank);
+            assert!(!keys.settle(&list));
+            assert_eq!(ModKeys::from_text(&keys.to_text()).unwrap(), keys);
+        }
+    }
+
+    #[test]
+    fn assigning_before_the_minimum_rank_keeps_the_old_queue_in_order() {
+        let list = [command("a", "a", "M"), command("z", "b", "M"), command("new", "c", "")];
+        let text = json!({"keys": {"a/a": [{"rank": 0}], "z/b": [{"rank": i64::MIN}]}}).to_string();
+        let mut keys = ModKeys::from_text(&text).unwrap();
+        keys.assign(&list, 2, 0, combo("M"), &[]);
+        assert_eq!(working(&keys, &list, &[]), ["new:M"]);
+        assert_eq!(keys.wish(&list[2], 1).rank, None);
+        keys.clear(&list, 2, 0);
+        assert_eq!(working(&keys, &list, &[]), ["z:M"]);
     }
 
     #[test]
