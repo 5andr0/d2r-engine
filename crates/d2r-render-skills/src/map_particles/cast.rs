@@ -1972,11 +1972,69 @@ fn build_phased(cat: &mut Catalogue, repo: &Path, first: Option<(&BTreeSet<u32>,
     build_phased_mode(cat, repo, first, false)
 }
 
+#[cfg(test)]
+pub(crate) mod preload_probe {
+    use super::*;
+    use d2r_game::skills::Tsv;
+    use std::cell::{Cell, RefCell};
+
+    thread_local! {
+        static MODE: Cell<Option<bool>> = const { Cell::new(None) };
+        static FAIL_NEXT: Cell<bool> = const { Cell::new(false) };
+        static WITNESS: RefCell<Option<(Tsv, crate::map_particles::shared_tsv::Rows)>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn arm() {
+        FAIL_NEXT.with(|f| f.set(MODE.with(|m| m.get() == Some(true))));
+    }
+
+    pub(super) fn fail(path: &str) -> bool {
+        path == "data/global/excel/monstats.txt" && FAIL_NEXT.with(|f| f.replace(false))
+    }
+
+    pub(super) fn observe(read: Read) {
+        if MODE.with(|m| m.get().is_none()) {
+            return;
+        }
+        assert!(!FAIL_NEXT.with(|f| f.replace(false)), "preload skipped monstats");
+        let bytes = read(MISSILES_TXT).unwrap();
+        let rows = tsv_rows(&bytes);
+        assert!(crate::map_particles::shared_tsv::Rows::ptr_eq(&rows, &tsv_rows(&bytes)));
+        WITNESS.with(|w| w.replace(Some((Tsv::parse(&bytes), rows))));
+    }
+
+    pub(crate) fn build(repo: &Path, fail: bool) -> Arc<Tsv> {
+        assert!(cast_plan_memo_on());
+        assert!(crate::prepared::packaging::direct::direct_pvm_on());
+        MODE.with(|m| assert!(m.replace(Some(fail)).is_none()));
+        let mut cat = Catalogue { effects: BTreeMap::new() };
+        let pending = Pending::build(&mut cat, repo).expect("installed cast setup");
+        MODE.with(|m| m.set(None));
+        assert!(pending.castable() > 0);
+        let retained = pending.0.missiles.as_ref().expect("cast missile table").clone();
+        let (shared, rows) = WITNESS.with(|w| w.take()).expect("cast preload boundary");
+        assert!(Tsv::ptr_eq(&shared, &retained), "cast did not retain the shared parse");
+        let bytes = d2r_assets::gamefiles::read_under(&repo.join(EXTRACTED), MISSILES_TXT).unwrap();
+        let fresh = Tsv::parse(&bytes);
+        let parsed = tsv_rows(&bytes);
+        assert!(!Tsv::ptr_eq(&fresh, &retained), "game TSV scope still active");
+        assert!(!crate::map_particles::shared_tsv::Rows::ptr_eq(&rows, &parsed), "particle TSV scope still active");
+        assert!(!rows.is_empty() && rows == parsed);
+        assert!(!retained.rows.is_empty());
+        assert_eq!(retained.rows, fresh.rows);
+        retained
+    }
+}
+
 fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTreeSet<u32>, Deliver<'_>)>, lazy_direct: bool) -> Option<State> {
     let legacy = repo.join(EXTRACTED);
     let memo_on = cast_plan_memo_on();
     let read_memo = std::sync::RwLock::new(std::collections::HashMap::<String, std::result::Result<Vec<u8>, String>>::new());
     let read = |rel: &str| -> std::result::Result<Vec<u8>, String> {
+        #[cfg(test)]
+        if preload_probe::fail(rel) {
+            return Err("cast preload monstats fault".into());
+        }
         if memo_on {
             if let Ok(g) = read_memo.read() {
                 if let Some(res) = g.get(rel) {
@@ -2048,7 +2106,11 @@ fn build_phased_mode(cat: &mut Catalogue, repo: &Path, mut first: Option<(&BTree
     #[cfg(feature = "map-viewer")]
     if !crate::footprint::only() { plans.extend(overlay_effects::plans(&read)); }
     drop(pack_plans);
+    #[cfg(test)]
+    preload_probe::arm();
     super::castapi::trap::prepare_monster_tables(&read);
+    #[cfg(test)]
+    preload_probe::observe(&read);
     lap("monster attack tables", &mut build_timings);
     // loadperf build 58: grab shared missiles Tsv while shared_tsv/TsvScope is still active.
     let missiles = read(MISSILES_TXT).ok().map(|b| Arc::new(d2r_game::skills::Tsv::parse(&b)));
