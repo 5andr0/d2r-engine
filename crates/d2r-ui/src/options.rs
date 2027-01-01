@@ -1940,6 +1940,31 @@ pub fn command_name(ui: &Ui, ci: usize) -> String {
     c.game_name.and_then(|k| ui.assets.strings.get(k).cloned()).unwrap_or_else(|| c.name.to_string())
 }
 
+fn taken_key_text(template: Option<&str>, holder: &str) -> String {
+    use crate::item_stat_lines::{Arg, sprintf};
+    template.and_then(|s| sprintf(s, &[Arg::Str(holder)]))
+        .unwrap_or_else(|| format!("This key is used by {holder}."))
+}
+
+// Keep stock hit targets. Measure the actual display string after localization and
+// clip excess ink at the column edge. A long label remains available on hover.
+fn mod_label_style(ui: &Ui, label: &str, mut st: Style, width: f32) -> Style {
+    st.wrap = false;
+    let measured = ui.text_width(label, &st);
+    if measured > width && measured > 0. {
+        st.size *= (width / measured).clamp(0.75, 1.);
+    }
+    st
+}
+
+fn draw_mod_label(ui: &mut Ui, label: &str, st: Style, area: Rect) -> bool {
+    let st = mod_label_style(ui, label, st, area.w);
+    ui.push_clip(area);
+    ui.text(label, &st, area);
+    ui.pop_clip();
+    ui.text_width(label, &st) > area.w
+}
+
 fn controls(ui: &mut Ui, o: &mut Options) {
     let panel = panel_rect(ui);
     let at = |ui: &Ui, r: &jsonc::LRect| [panel.x + ui.px(r.x), panel.y + ui.px(r.y)];
@@ -2005,7 +2030,11 @@ fn controls(ui: &mut Ui, o: &mut Options) {
             KeyRow::Mod(i) => (COMMANDS.len() + i, Some((&mod_commands[i], &mod_slots[i]))),
             KeyRow::ModName(i) => {
                 let nr = Rect::new(wr.x + ui.px(name_r.x), y, ui.px(name_r.w), item_hh);
-                ui.text(&mod_commands[i].mod_name, &title_st.align(HAlign::Left, VAlign::Center), nr);
+                let m = &mod_commands[i];
+                if draw_mod_label(ui, &m.mod_name, title_st.align(HAlign::Left, VAlign::Center), nr) {
+                    let ts = tip_style(ui, &Value::Null);
+                    ui.tooltip(crate::ui::id(&["options/keys/mod", &m.mod_id]), nr, &m.mod_name, &ts);
+                }
                 continue;
             }
             // STATIC: the game's spacer id advances one row height and draws nothing.
@@ -2054,10 +2083,14 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 let _ = ui.tooltip(crate::ui::id(&["options/keys/tip", COMMANDS[ci].id]), wr, &n, &ts);
             }
             None => {
-                ui.text(&name, &name_st.align(HAlign::Left, VAlign::Center), nr);
+                let st = name_st.align(HAlign::Left, VAlign::Center);
                 if let Some((c, _)) = mod_command {
+                    let clipped = draw_mod_label(ui, &name, st, nr);
                     let ts = tip_style(ui, &Value::Null);
-                    ui.tooltip(crate::ui::id(&["options/keys/tip", &wid]), nr, &c.help, &ts);
+                    let help = if clipped { format!("{name}\n{}", c.help) } else { c.help.clone() };
+                    ui.tooltip(crate::ui::id(&["options/keys/tip", &wid]), nr, help.trim_end(), &ts);
+                } else {
+                    ui.text(&name, &st, nr);
                 }
             }
         }
@@ -2082,10 +2115,6 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 }),
                 None => b.and_then(|b| mod_slots.iter().position(|pair| pair.iter().any(|s| s.covers == Some(b)))).map(|i| mod_command_name(&mod_commands[i])),
             };
-            if let Some(name) = &taken_by && !o.capture {
-                let ts = tip_style(ui, &Value::Null);
-                ui.tooltip(crate::ui::id(&["options/keys/taken", &wid, if slot == 0 { "1" } else { "2" }]), cr, &format!("This key is used by {name}."), &ts);
-            }
             let c = if is_sel {
                 selected_c
             } else if all_unbound || taken_by.is_some() {
@@ -2102,8 +2131,29 @@ fn controls(ui: &mut Ui, o: &mut Options) {
                 Some(combo) => combo.label(&|k| ui.assets.strings.get(k).cloned()),
                 None => key_name(ui, b),
             };
-            let tr = Rect::new(cr.x + ui.px(key_text_x[slot]), y, cr.w, item_hh);
-            ui.text(&t, &key_st.color(c).align(HAlign::Left, VAlign::Center), tr);
+            let st = key_st.color(c).align(HAlign::Left, VAlign::Center);
+            let x = cr.x + ui.px(key_text_x[slot]);
+            let clipped = if mod_slot.is_some() {
+                let left = x.max(cr.x);
+                draw_mod_label(ui, &t, st, Rect::new(left, y, (cr.right() - left).max(0.), item_hh))
+            } else {
+                ui.text(&t, &st, Rect::new(x, y, cr.w, item_hh));
+                false
+            };
+            if !o.capture && (clipped || taken_by.is_some()) {
+                // Keep calling tooltip on leave so it clears the hover delay.
+                let hovered = cr.contains(ui.input.cursor);
+                let mut tip = if clipped { t } else { String::new() };
+                if hovered && let Some(name) = taken_by {
+                    let key = "D2RClientModKeyTaken";
+                    let base = ui.assets.strings.get(key).map(String::as_str);
+                    let template = crate::assets::resolve_localized(key, "enUS", base);
+                    if !tip.is_empty() { tip.push('\n'); }
+                    tip.push_str(&taken_key_text(template.as_deref(), &name));
+                }
+                let ts = tip_style(ui, &Value::Null);
+                ui.tooltip(crate::ui::id(&["options/keys/taken", &wid, if slot == 0 { "1" } else { "2" }]), cr, &tip, &ts);
+            }
         }
     }
     ui.pop_clip();
@@ -2239,6 +2289,52 @@ pub fn sheet_files(assets: &crate::assets::Assets) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflict_format_keeps_the_owner_literal() {
+        for template in [None, Some(""), Some("D2RClientModKeyTaken"), Some("%d"), Some("%s %s")] {
+            assert_eq!(taken_key_text(template, "A%s"), "This key is used by A%s.");
+        }
+        assert_eq!(taken_key_text(Some("Bound to %s"), "A%s"), "Bound to A%s");
+    }
+
+    #[test]
+    #[ignore = "installed controls layouts and fonts"]
+    fn installed_mod_chords_use_the_available_column_width() {
+        use crate::assets::{Assets, GameReader};
+        use crate::ui::{Input as FrameInput, UiState};
+        let mut assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let combo = Combo::parse("Ctrl+Shift+Alt+Mouse4").unwrap();
+        let text = combo.label(&|k| assets.strings.get(k).cloned());
+        for large in [false, true] {
+            assets.set_large_font(large);
+            assert_eq!(assets.large_font(), large);
+            let mut fonts = crate::text::Fonts::new(&assets).unwrap();
+            let input = FrameInput::default();
+            let mut state = UiState::default();
+            for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, w, h);
+                let st = style::style_of(assets.fields(KEYS, "PrimaryKeyName").get("style").unwrap_or(&Value::Null));
+                for (button, label) in [("PrimaryKeyButton", "PrimaryKeyName"), ("SecondaryKeyButton", "SecondaryKeyName")] {
+                    let cell = rect_of(assets.fields(KEYS, button).get("rect"));
+                    let inset = rect_of(assets.fields(KEYS, label).get("rect")).x.max(0.);
+                    let width = ui.px(cell.w - inset);
+                    assert!(width > 0. && ui.text_width(&text, &st) > 0.);
+                    let area = Rect::new(0., 0., width, ui.px(cell.h));
+                    ui.push_clip(area);
+                    let parent = ui.list.clip();
+                    let fit = mod_label_style(&ui, &text, st, width);
+                    assert_eq!(draw_mod_label(&mut ui, &text, st, area), ui.text_width(&text, &fit) > width);
+                    let long = text.repeat(16);
+                    assert!(mod_label_style(&ui, &long, st, width).size < st.size);
+                    assert!(draw_mod_label(&mut ui, &long, st, area));
+                    assert_eq!(ui.list.clip(), parent);
+                    ui.pop_clip();
+                    assert_eq!(mod_label_style(&ui, "F1", st, ui.text_width("F1", &st)).size, st.size);
+                }
+            }
+        }
+    }
 
     fn mem_options() -> (Options, store::Shared) {
         let o = Options::in_memory();
