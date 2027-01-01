@@ -2485,6 +2485,102 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "installed Controls layout and fonts"]
+    fn installed_controls_keep_long_mod_glyphs_inside_their_columns() {
+        use crate::assets::{Assets, GameReader};
+        use crate::draw::Tex;
+        use crate::ui::{Input as FrameInput, UiState};
+
+        assert!(!d2_mod::has_global_hooks());
+        let mut assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+        let mut leaks = Vec::new();
+        for large in [false, true] {
+            assets.set_large_font(large);
+            assert_eq!(assets.large_font(), large);
+            let mut fonts = crate::text::Fonts::new(&assets).unwrap();
+            for (w, h) in [(1280, 720), (1920, 1080), (3840, 2160)] {
+                let input = FrameInput::default();
+                let mut state = UiState::default();
+                let ui = Ui::new(&assets, &mut fonts, &input, &mut state, w, h);
+                let rect = |name| rect_of(assets.fields(KEYS, name).get("rect"));
+                let list = rect("BindingsList");
+                let x = panel_rect(&ui).x + ui.px(list.x);
+                let right = x + ui.px(list.w);
+                let name_x = x + ui.px(rect("BindingNameWrapper").x) + ui.px(rect("BindingName").x);
+                let name = (name_x, name_x + ui.px(rect("BindingName").w));
+                let cell = |button, label| {
+                    let r = rect(button);
+                    let left = x + ui.px(r.x);
+                    (left + ui.px(rect(label).x).max(0.), left + ui.px(r.w))
+                };
+                let primary = cell("PrimaryKeyButton", "PrimaryKeyName");
+                let secondary = cell("SecondaryKeyButton", "SecondaryKeyName");
+                assert!(name.1 < right && primary.1 < right, "list clip alone must allow a leak");
+                // Stress input only. Derive its length from the installed faces at this scale.
+                let mut long = String::from("W");
+                for field in ["BindingNameTitle", "BindingName", "PrimaryKeyName"] {
+                    let st = style::style_of(assets.fields(KEYS, field).get("style").unwrap_or(&Value::Null));
+                    assert!(ui.text_width("W", &st) > 0.);
+                    while ui.text_width(&long, &st) <= ui.px(list.w) {
+                        let before = ui.text_width(&long, &st);
+                        long = long.repeat(2);
+                        assert!(ui.text_width(&long, &st) > before);
+                    }
+                }
+                drop(ui);
+
+                // Keep all other rows identical. The last two rows emit no glyphs in the
+                // baseline and only the selected label in each probe.
+                assets.strings.insert("KeyNone".into(), String::new());
+                assets.strings.insert("KeyControl".into(), long.clone());
+                let mut baseline = Vec::new();
+                for (probe, (left, edge)) in [
+                    ("blank", name), ("heading", name), ("title", name),
+                    ("primary", primary), ("secondary", secondary),
+                ] {
+                    let (mut o, _) = mem_options();
+                    o.mod_revision = mod_keys::revision();
+                    o.mod_commands = std::sync::Arc::new(vec![ModCommand {
+                        mod_id: "layout".into(), id: "probe".into(),
+                        mod_name: if probe == "heading" { long.clone() } else { String::new() },
+                        title: if probe == "title" { long.clone() } else { String::new() },
+                        help: String::new(), default: None, on_item: false,
+                    }]);
+                    o.begin_edit();
+                    if matches!(probe, "primary" | "secondary") {
+                        let slot = if probe == "primary" { 0 } else { 1 };
+                        let combo = Combo::parse("Ctrl+F9").unwrap();
+                        o.mod_edit.assign(&o.mod_commands, 0, slot, combo, &[]);
+                        assert_eq!(o.mod_edit.resolve(&o.mod_commands, &[])[0][slot].key, Some(combo));
+                    }
+                    let mut state = UiState::default();
+                    state.scroll.insert(crate::ui::id(&["options/keys/scroll"]), f32::MAX);
+                    let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, w, h);
+                    assert!(key_name(&ui, None).is_empty());
+                    controls(&mut ui, &mut o);
+                    let glyphs: Vec<_> = ui.list.quads.iter()
+                        .filter(|q| matches!(q.tex, Tex::Glyphs)).map(|q| q.dst).collect();
+                    if probe == "blank" {
+                        assert!(!glyphs.is_empty());
+                        baseline = glyphs;
+                        continue;
+                    }
+                    assert!(glyphs.starts_with(&baseline), "unrelated geometry changed");
+                    let added = &glyphs[baseline.len()..];
+                    assert!(!added.is_empty() && left < edge, "missing {probe} at {w}x{h} large={large}");
+                    let min = added.iter().map(|q| q[0]).fold(f32::INFINITY, f32::min);
+                    let max = added.iter().map(|q| q[0] + q[2]).fold(f32::NEG_INFINITY, f32::max);
+                    eprintln!("{probe} {w}x{h} large={large} glyphs={min}..{max} column={left}..{edge}");
+                    if min < left || max > edge {
+                        leaks.push((probe, w, h, large, min, max, left, edge));
+                    }
+                }
+            }
+        }
+        assert!(leaks.is_empty(), "mod glyphs escaped their columns: {leaks:?}");
+    }
+
+    #[test]
     fn npc_speech_options_apply_discard_and_defaults_are_scoped() {
         let (mut options, store) = mem_options();
         options.restrict_to_npc_speech();
