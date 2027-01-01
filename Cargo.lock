@@ -400,7 +400,7 @@ dependencies = [
 [[package]]
 name = "d2-mod"
 version = "0.1.0"
-source = "git+https://github.com/5andr0/d2-proto?rev=dafc5b624252d76d9c900bddbc7b21590e0dc463#dafc5b624252d76d9c900bddbc7b21590e0dc463"
+source = "git+https://github.com/5andr0/d2-proto?rev=f220db81427be44e7c576edfe2142e3a5d7326a0#f220db81427be44e7c576edfe2142e3a5d7326a0"
 dependencies = [
  "serde",
  "serde_json",
