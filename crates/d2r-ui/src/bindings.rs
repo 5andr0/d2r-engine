@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 
 /// The original game commands and key file for the standalone client (semantic lookup).
 pub mod game_keys;
+/// Key bindings of mods' commands, below the game's on the Controls page.
+pub mod mod_keys;
 
 /// The key bindings document (in the options storage, `d2r_options`; file `keybindings1192.json`).
 pub const DOC: &str = "keybindings.json";
@@ -316,6 +318,10 @@ pub enum KeyRow {
     Spacer,
     /// the start of the viewer's own commands (AUTHORED heading)
     Viewer,
+    /// the name of a mod, the heading of its commands (index of its first command in [`mod_keys::active`])
+    ModName(usize),
+    /// a mod's command (index in [`mod_keys::active`]), with two key cells
+    Mod(usize),
 }
 
 /// The Controls tab filters [`all_key_rows`] to omit [`KeyRow::Missing`].
@@ -340,6 +346,18 @@ pub fn key_rows_for(host: bool) -> Vec<KeyRow> {
     }
     while rows.last() == Some(&KeyRow::Spacer) {
         rows.pop();
+    }
+    rows
+}
+
+/// The rows of mods' commands, which follow all others.
+pub fn mod_rows(commands: &[mod_keys::ModCommand]) -> Vec<KeyRow> {
+    let mut rows = Vec::new();
+    for (i, command) in commands.iter().enumerate() {
+        if i == 0 || commands[i - 1].mod_id != command.mod_id {
+            rows.extend([KeyRow::Spacer, KeyRow::ModName(i)]);
+        }
+        rows.push(KeyRow::Mod(i));
     }
     rows
 }
