@@ -520,7 +520,7 @@ impl OtherCasts {
             crate::world_frame::unit_overlay::StagedOverlayOwner::Other { id, .. } => (id, false),
             crate::world_frame::unit_overlay::StagedOverlayOwner::Monster { .. } => return Err("monster item effects require a monster owner".into()),
         };
-        let mut caster = Caster::item(id, world, facing, skill);
+        let mut caster = Caster::item(id, world, facing, skill, level);
         if local {
             caster = caster.local_player();
         }

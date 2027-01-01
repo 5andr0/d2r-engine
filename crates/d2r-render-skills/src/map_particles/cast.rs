@@ -5320,10 +5320,9 @@ fn attach_stamped_part(
 }
 
 pub fn attach_item(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &PendingCast) -> std::result::Result<(), String> {
-    if caster.item_release().is_none() {
-        return Err("item effect requires an item caster".into());
-    }
-    try_attach(s, repo, caster, c, crate::runcast::Part::All, clock(f64::NAN), None)
+    caster.with_item_rank(c.skill, |_| {
+        try_attach(s, repo, caster, c, crate::runcast::Part::All, clock(f64::NAN), None)
+    }).ok_or_else(|| "item effect requires a matching item caster".to_owned())?
 }
 
 fn try_attach(
