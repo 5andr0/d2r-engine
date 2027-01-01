@@ -5281,13 +5281,12 @@ impl Scene {
             let inst = crate::map_particles::castapi::modelmissile::worlds();
             self.model_missiles.update(&self.args.root, &self.ahead_views, &inst);
             let mp::model_ahead::MissileModels { models, worlds, .. } = &mut self.model_missiles;
-            if let Some(m) = models.as_mut() {
+            if let Err(e) = crate::map_actor::ModelInstances::stage_missiles(models, |m| {
                 let env = &self.env;
                 let bank = |b: &[u8]| env.bank_unit(b, f, sm::STANDARD_UNIT_LIGHT);
-                if let Err(e) = m.stage_terrain(&device, &queue, &self.standard_pipeline, &mut self.ring_m, &bank, &self.bound_models, &self.bound, worlds) {
-                    println!("906 monfx model missiles WITHHELD ({e})");
-                    *models = None;
-                }
+                m.stage_terrain(&device, &queue, &self.standard_pipeline, &mut self.ring_m, &bank, &self.bound_models, &self.bound, worlds)
+            }) {
+                println!("906 monfx model missiles WITHHELD ({e})");
             }
         }
         let trace_start = { crate::frame_trace::add_since(crate::frame_trace::Slot::UnitsSkullNs, trace_start); Instant::now() };
