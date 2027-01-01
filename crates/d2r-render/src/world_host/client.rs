@@ -1591,10 +1591,9 @@ impl WorldFrameHost for WorldScene {
             return Out::Idle;
         }
         let request = self.scene.resize_request(r.generation, output, resolution_scale);
-        if r.candidate.as_ref().is_some_and(|c| c.generation != r.generation || !self.scene.ready_resize(&r.state, c)) {
-            r.candidate = None;
-        }
-        r.state.request(Some(request));
+        r.state.request_with_candidate(request, &mut r.candidate, |state, candidate| {
+            candidate.generation == request.generation && self.scene.ready_resize(state, candidate)
+        });
         if r.candidate.is_none() {
             match self.scene.poll_resize(&mut r.state) {
                 ResizePoll::Idle | ResizePoll::Pending { .. } => return Out::Pending,
