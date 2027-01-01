@@ -16,7 +16,7 @@
 //!   ([`ModCommand::on_item`]) can have it, and a press beside an item stays with the game.
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use d2r_options::Shared;
 use serde_json::{json, Map, Value};
@@ -171,13 +171,36 @@ impl ModCommand {
     }
 }
 
-static ACTIVE: RwLock<Option<Arc<Vec<ModCommand>>>> = RwLock::new(None);
+/// The commands, and for each the revision since which it is on offer without a break.
+#[derive(Default)]
+struct Active {
+    commands: Arc<Vec<ModCommand>>,
+    since: Vec<u64>,
+}
+
+impl Active {
+    fn since(&self, command: &ModCommand) -> Option<u64> {
+        Some(self.since[self.commands.iter().position(|c| c == command)?])
+    }
+
+    /// The same mods with other commands in between are not the same offer. Returns whether something changed.
+    fn replace(&mut self, commands: Vec<ModCommand>, revision: u64) -> bool {
+        if *self.commands == commands {
+            return false;
+        }
+        let since = commands.iter().map(|c| self.since(c).unwrap_or(revision)).collect();
+        *self = Self { commands: Arc::new(commands), since };
+        true
+    }
+}
+
+static ACTIVE: LazyLock<RwLock<Active>> = LazyLock::new(RwLock::default);
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
 /// The commands of all mods that are switched on, in load order.
 pub fn active() -> (u64, Arc<Vec<ModCommand>>) {
     let active = ACTIVE.read().unwrap_or_else(|e| e.into_inner());
-    (REVISION.load(Ordering::Acquire), active.clone().unwrap_or_default())
+    (REVISION.load(Ordering::Acquire), active.commands.clone())
 }
 
 pub fn revision() -> u64 {
@@ -185,15 +208,30 @@ pub fn revision() -> u64 {
 }
 
 /// Call this when mods were switched on or off: places them in the queue for keys and tells every window.
-/// Do not call it with an empty list because the program ends, or all mods lose their place.
+/// Do not call it with an empty list because the mods end for a moment, or all of them lose their place: that is what
+/// [`suspend`] is for.
 pub fn install(store: &Shared, commands: Vec<ModCommand>) -> Result<(), String> {
     let saved = store.write().map_err(|_| "options store unavailable".to_string()).and_then(|mut s| queue(&mut s, &commands));
+    offer(commands);
+    saved
+}
+
+fn offer(commands: Vec<ModCommand>) {
     let mut active = ACTIVE.write().unwrap_or_else(|e| e.into_inner());
-    if active.as_ref().is_none_or(|a| **a != commands) {
-        *active = Some(Arc::new(commands));
+    if active.replace(commands, REVISION.load(Ordering::Acquire) + 1) {
         REVISION.fetch_add(1, Ordering::AcqRel);
     }
-    saved
+}
+
+/// No command works until the next [`install`]. Their places in the queue for keys stay.
+pub fn suspend() {
+    offer(Vec::new());
+}
+
+/// Since which revision a command is on offer without a break. None while it is not. A key that was pressed before
+/// belongs to an earlier life of its mod.
+pub fn since(command: &ModCommand) -> Option<u64> {
+    ACTIVE.read().unwrap_or_else(|e| e.into_inner()).since(command)
 }
 
 fn queue(s: &mut d2r_options::Store, commands: &[ModCommand]) -> Result<(), String> {
@@ -246,6 +284,8 @@ pub struct Slot {
     pub waits_for: Option<Holder>,
     /// The game's input that does nothing because this key has it.
     pub covers: Option<Input>,
+    /// The game has a command of its own for this key with Shift.
+    pub game_has_shift: bool,
 }
 
 impl Slot {
@@ -321,7 +361,8 @@ impl ModKeys {
                 held.push((combo, i));
             }
             let covers = combo.as_game().filter(|g| waits_for.is_none() && combo.fits(false) && game.contains(g));
-            out[i][slot] = Slot { key: Some(combo), waits_for, covers };
+            let game_has_shift = matches!(combo.input, Input::Key(vk) if combo.modifiers() == 0 && game.contains(&Input::ShiftKey(vk)));
+            out[i][slot] = Slot { key: Some(combo), waits_for, covers, game_has_shift };
         }
         out
     }
@@ -408,10 +449,12 @@ impl ModKeys {
 }
 
 /// The command that a pressed input means. Like the game's keys, one without modifiers also works while one of them
-/// is held, unless that combination has a command of its own.
+/// is held, unless that combination has a command of its own, of a mod or of the game.
 pub fn pressed(slots: &[[Slot; 2]], combo: Combo) -> Option<usize> {
-    let find = |combo: Combo| slots.iter().position(|pair| pair.iter().any(|s| s.works() && s.key == Some(combo)));
-    find(combo).or_else(|| (combo.modifiers() == 1).then(|| find(Combo { ctrl: false, shift: false, alt: false, ..combo }))?)
+    let find = |fits: &dyn Fn(&Slot) -> bool| slots.iter().position(|pair| pair.iter().any(|s| s.works() && fits(s)));
+    let plain = Combo { ctrl: false, shift: false, alt: false, ..combo };
+    find(&|s| s.key == Some(combo))
+        .or_else(|| (combo.modifiers() == 1).then(|| find(&|s| s.key == Some(plain) && !(combo.shift && s.game_has_shift)))?)
 }
 
 #[cfg(test)]
@@ -487,7 +530,7 @@ mod tests {
         let both = [old, new];
         keys.settle(&both);
         assert_eq!(working(&keys, &both, &[]), ["old:F9", "new:F10"]);
-        assert_eq!(keys.resolve(&both, &[])[0][1], Slot { key: Some(combo("F10")), waits_for: Some(Holder::Mod(1)), covers: None });
+        assert_eq!(keys.resolve(&both, &[])[0][1], Slot { key: Some(combo("F10")), waits_for: Some(Holder::Mod(1)), ..Default::default() });
         // The player decides, and the other one waits.
         keys.assign(&both, 0, 1, combo("F10"), &[]);
         assert_eq!(working(&keys, &both, &[]), ["old:F9", "old:F10"]);
@@ -504,7 +547,7 @@ mod tests {
         assert_eq!(keys.resolve(&list, &game)[0][0].waits_for, Some(Holder::Game(a)));
         assert_eq!(working(&keys, &list, &[]), ["m:A", "m:Ctrl+Shift+A"], "the game gave the key up");
         keys.assign(&list, 0, 0, combo("A"), &game);
-        assert_eq!(keys.resolve(&list, &game)[0][0], Slot { key: Some(combo("A")), waits_for: None, covers: Some(a) });
+        assert_eq!(keys.resolve(&list, &game)[0][0], Slot { key: Some(combo("A")), covers: Some(a), ..Default::default() });
         // The player changes their mind on the game's row, while the mod is off.
         keys.settle(&[]);
         keys.given_to_game(a);
@@ -565,12 +608,42 @@ mod tests {
         let mut keys = settled(&list);
         // The game keeps the button beside items, so the two do not conflict.
         let slots = keys.resolve(&list, &[Input::Mouse(2)]);
-        assert_eq!((slots[0][0], slots[1][0]), (Slot::default(), Slot { key: Some(combo("Mouse2")), waits_for: None, covers: None }));
+        assert_eq!((slots[0][0], slots[1][0]), (Slot::default(), Slot { key: Some(combo("Mouse2")), ..Default::default() }));
         // One held modifier means the same, as for keys, until that combination has a command.
         assert_eq!(pressed(&slots, combo("Ctrl+Mouse2")), Some(1));
         keys.assign(&list, 1, 0, combo("Shift+Mouse2"), &[]);
         let slots = keys.resolve(&list, &[]);
         assert_eq!(["Mouse2", "Shift+Mouse2", "Ctrl+Mouse2"].map(|k| pressed(&slots, combo(k))), [None, Some(1), None]);
         assert_eq!(ModKeys::from_text(&keys.to_text()).unwrap(), keys);
+        // The combination belongs to the command that has it, also when another one has the plain button.
+        let list = [ModCommand { on_item: true, ..command("m", "edit", "Mouse2") }, ModCommand { on_item: true, ..command("n", "mark", "Shift+Mouse2") }];
+        let slots = settled(&list).resolve(&list, &[]);
+        assert_eq!(["Mouse2", "Shift+Mouse2", "Ctrl+Mouse2"].map(|k| pressed(&slots, combo(k))), [Some(0), Some(1), Some(0)]);
+    }
+
+    #[test]
+    fn the_game_keeps_a_key_with_shift_that_it_has_itself() {
+        let list = [command("m", "a", "G"), command("n", "b", "")];
+        let mut keys = settled(&list);
+        let game = [Input::ShiftKey(0x47)];
+        let press = |keys: &ModKeys, game: &[Input]| ["G", "Shift+G", "Ctrl+G", "Alt+G"].map(|k| pressed(&keys.resolve(&list, game), combo(k)));
+        assert_eq!(press(&keys, &game), [Some(0), None, Some(0), Some(0)]);
+        assert_eq!(press(&keys, &[]), [Some(0); 4]);
+        // Not when the player gave that combination to a mod.
+        keys.assign(&list, 1, 0, combo("Shift+G"), &game);
+        assert_eq!(press(&keys, &game), [Some(0), Some(1), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn an_offer_with_a_break_is_a_new_one() {
+        let (a, b) = (command("a", "x", "F9"), command("b", "x", "F10"));
+        let mut active = Active::default();
+        assert!(active.replace(vec![a.clone()], 1) && !active.replace(vec![a.clone()], 2));
+        assert!(active.replace(vec![b.clone(), a.clone()], 2), "another mod is switched on");
+        assert_eq!((active.since(&a), active.since(&b)), (Some(1), Some(2)));
+        assert!(active.replace(Vec::new(), 3));
+        assert_eq!(active.since(&a), None);
+        active.replace(vec![a.clone()], 4);
+        assert_eq!(active.since(&a), Some(4));
     }
 }
