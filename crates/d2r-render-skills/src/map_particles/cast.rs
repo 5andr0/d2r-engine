@@ -2826,6 +2826,7 @@ pub struct CastFx {
     /// Some(unit id) for an effect of another player's cast: placed at
     /// that unit's cast start, never on the local caster root (follow, warp), ended only by that unit's own recasts.
     pub(crate) other: Option<u32>,
+    local_trail: LocalTrail,
     culled: bool,
     needs_repack: bool,
     active_light_range: f32,
@@ -2970,7 +2971,50 @@ fn ticker_release(c: &PendingCast, hd_marker_s: f32, part: &crate::runcast::Part
     }
 }
 
+/// A redraw may have no simulation tick, or several ticks for the same pose.
+/// Keep a jump on each affected instance until its first destination tick.
+#[derive(Default)]
+struct LocalTrail {
+    pending: bool,
+}
+
+impl LocalTrail {
+    fn mark(&mut self, started: bool, remote: bool, follows: bool) {
+        self.pending |= started && !remote && follows;
+    }
+
+    fn take_jump(&mut self) -> bool {
+        std::mem::take(&mut self.pending)
+    }
+}
+
+#[test]
+fn local_trail_break_is_per_effect_and_consumed_by_one_tick() {
+    let mut armor = LocalTrail::default();
+    let mut shield = LocalTrail::default();
+    for trail in [&mut armor, &mut shield] {
+        trail.mark(true, false, true);
+        trail.mark(true, false, true);
+    }
+    assert!(armor.take_jump());
+    assert!(!armor.take_jump());
+    assert!(shield.take_jump());
+    for (started, remote, follows) in [(false, false, true), (true, true, true), (true, false, false)] {
+        armor.mark(started, remote, follows);
+        assert!(!armor.take_jump());
+    }
+}
+
 impl CastFx {
+    /// A connected reassign affects only existing attachments of the local hero.
+    pub fn break_local_trail(&mut self) {
+        self.local_trail.mark(
+            self.report.live_ticks != 0,
+            self.other.is_some(),
+            self.motion.as_ref().is_some_and(|m| m.warps_with_player()),
+        );
+    }
+
     /// A cast taken from the actor side this frame (`avatars` = the caster's set, clip already started):
     /// one missile per created unit (single: 1, ring: 64), sharing the bound program.
     pub fn start(repo: &Path, catalogue: &Catalogue, avatars: &Avatars, c: &PendingCast) -> Result<Vec<Self>> {
@@ -3303,6 +3347,7 @@ impl CastFx {
                 },
                 hit_end_s: None,
                 nova_follow: crate::runcast::nova_follow(c.skill, c.origin, c.avatar).filter(|_| caster.other.is_none()).map(|n| (n, plan.range_s(), c.avatar)), // runcast HOOK; clientsorc HOOK: not for another player's cast
+                local_trail: LocalTrail::default(),
                 other: None,
                 fire_cast: None,
                 curse_area: None,
@@ -3374,6 +3419,7 @@ impl CastFx {
                 // Sub-missile vs unit along its drawn track.
                 unit_flight: path_flight(state, &sp.plan.missile, sp.plan.range_frames.round() as i32, &plan.skill_name, c.skill),
                 nova_follow: None, hit_end_s: None,
+                local_trail: LocalTrail::default(),
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -4000,6 +4046,7 @@ impl CastFx {
             host_ints: u.host_ints,
             unit_flight: None,
                 nova_follow: None, hit_end_s: None,
+                local_trail: LocalTrail::default(),
                 other: None,
             fire_cast: None,
             curse_area,
@@ -4520,8 +4567,9 @@ impl CastFx {
                     },
                 ));
             }
-            self.inst.set_teleported(warp);
-            self.inst.set_owner_teleporting(owner_teleporting);
+            let jumped = self.local_trail.take_jump();
+            self.inst.set_teleported(warp || jumped);
+            self.inst.set_owner_teleporting(owner_teleporting || jumped);
             for (name, at, v) in &self.host_ints {
                 if *at <= t {
                     self.inst.set_host_int(name, *v).map_err(|e| bad(format!("{}: {}", self.key, e.0)))?;
@@ -5022,6 +5070,7 @@ fn caster_fx_at(state: &mut State, plan: &MissilePlan, [origin, target]: [[f32; 
         host_ints: Vec::new(),
         unit_flight: None,
                 nova_follow: None, hit_end_s: None,
+                local_trail: LocalTrail::default(),
                 other: None,
             fire_cast: None,
             curse_area: None,
@@ -9222,6 +9271,7 @@ mod shape_frame_tests {
                 unit_flight: None,
                 nova_follow: None,
                 hit_end_s: None,
+                local_trail: Default::default(),
                 other: None,
                 fire_cast: None,
                 curse_area: None,

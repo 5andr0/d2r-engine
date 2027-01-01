@@ -1406,6 +1406,12 @@ impl WorldFrameHost for WorldScene {
         crate::map_particles::castapi::druid_state::set_local(self.local_hero.map(|h| h.player));
     }
 
+    fn break_local_particle_trails(&mut self) {
+        for effect in &mut self.scene.p_streamer.casts {
+            effect.break_local_trail();
+        }
+    }
+
     fn set_assigned_local_hero(&mut self, hero: Option<crate::world_frame::LocalHero>, owner: Option<(u32, u64)>) {
         self.set_local_hero(hero);
         if self.observe_local_body {
