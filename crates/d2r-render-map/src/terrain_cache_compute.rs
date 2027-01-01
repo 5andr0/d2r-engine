@@ -929,6 +929,8 @@ pub struct TerrainCacheGpu {
     layouts: [wgpu::BindGroupLayout; 3],
     samplers: Vec<wgpu::Sampler>,
     errors: Arc<Mutex<Vec<String>>>,
+    /// Set by the device-lost callback of an own device.
+    lost: Arc<std::sync::atomic::AtomicBool>,
     /// A device shared with the scene (no uncaptured-error handler of ours); each
     /// call captures its own errors in thread-local error scopes instead.
     scoped: bool,
@@ -1009,8 +1011,11 @@ impl TerrainCacheGpu {
         let errors = Arc::new(Mutex::new(Vec::<String>::new()));
         let sink = errors.clone();
         device.on_uncaptured_error(Arc::new(move |e| sink.lock().unwrap().push(e.to_string())));
+        let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = lost.clone();
+        device.set_device_lost_callback(move |_, _| flag.store(true, std::sync::atomic::Ordering::Release));
         let compiler_desc = json!(compiler_desc);
-        Self::from_device(repo, device, queue, adapter.get_info(), compiler, format, &limits, None, errors, compiler_desc)
+        Self::from_device(repo, device, queue, adapter.get_info(), compiler, format, &limits, None, errors, compiler_desc).map(|gpu| Self { lost, ..gpu })
     }
 
     /// The producer on an existing device and queue (the scene device), with the
@@ -1097,7 +1102,17 @@ impl TerrainCacheGpu {
                 return Err(format!("null SRV errors: {e:?}"));
             }
         }
-        Ok(Self { device, queue, pipeline, layouts, samplers, errors, scoped, resident: false, slots: (Mutex::new(0), std::sync::Condvar::new()), reuse: Mutex::new(Vec::new()), base_cache: Mutex::new(None), ring: UploadRing::default(), callers: Default::default(), null_view, inflight, compiler, format, payload_sha256, prepared, info })
+        Ok(Self { device, queue, pipeline, layouts, samplers, errors, lost: Default::default(), scoped, resident: false, slots: (Mutex::new(0), std::sync::Condvar::new()), reuse: Mutex::new(Vec::new()), base_cache: Mutex::new(None), ring: UploadRing::default(), callers: Default::default(), null_view, inflight, compiler, format, payload_sha256, prepared, info })
+    }
+
+    /// False once the device is lost, reported an error or a call panicked.
+    fn healthy(&self) -> bool {
+        self.device.poll(wgpu::PollType::Poll).is_ok()
+            && !self.lost.load(std::sync::atomic::Ordering::Acquire)
+            && self.errors.lock().is_ok_and(|e| e.is_empty())
+            && !self.slots.0.is_poisoned()
+            && !self.reuse.is_poisoned()
+            && !self.base_cache.is_poisoned()
     }
 
     /// Validation errors reported by the device so far.
@@ -2265,9 +2280,42 @@ struct Samples {
 pub struct GpuTerrainCompute {
     gpus: Vec<TerrainCacheGpu>,
     busy: Mutex<Vec<usize>>,
+    panicked: std::sync::atomic::AtomicBool,
     samples: Mutex<Samples>,
     label: String,
 }
+// Producer threads catch unwinds. Retire a failed pool even if no mutex was held.
+struct DispatchGuard<'a> {
+    busy: &'a Mutex<Vec<usize>>,
+    index: usize,
+    panicked: &'a std::sync::atomic::AtomicBool,
+}
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.panicked.store(true, std::sync::atomic::Ordering::Release);
+        }
+        if let Ok(mut busy) = self.busy.lock() {
+            busy[self.index] -= 1;
+        }
+    }
+}
+
+#[test]
+fn terrain_dispatch_unwind_releases_load_and_retires_pool() {
+    let busy = Mutex::new(vec![2usize]);
+    let panicked = std::sync::atomic::AtomicBool::new(false);
+    let guard = || DispatchGuard { busy: &busy, index: 0, panicked: &panicked };
+    drop(guard());
+    assert!(!panicked.load(std::sync::atomic::Ordering::Acquire));
+    assert!(std::panic::catch_unwind(|| {
+        let _active = guard();
+        panic!("dispatch failed");
+    }).is_err());
+    assert!(panicked.load(std::sync::atomic::Ordering::Acquire));
+    assert_eq!(busy.lock().unwrap()[0], 0);
+}
+
 impl GpuTerrainCompute {
     pub fn new(repo: &Path) -> Result<Self> {
         Self::with_devices(repo, device_count())
@@ -2343,7 +2391,7 @@ impl GpuTerrainCompute {
             gpu.info["driver"].as_str().unwrap_or("?")
         );
         let n = gpus.len();
-        Ok(Self { gpus, busy: Mutex::new(vec![0; n]), samples: Mutex::new(Samples { per_device: vec![0; n], ..Default::default() }), label })
+        Ok(Self { gpus, busy: Mutex::new(vec![0; n]), panicked: Default::default(), samples: Mutex::new(Samples { per_device: vec![0; n], ..Default::default() }), label })
     }
     /// The producer on the scene device ([`TerrainCacheGpu::on_device`]; one device).
     /// The payload pin is checked as on the compute device ([`program`]).
@@ -2361,7 +2409,7 @@ impl GpuTerrainCompute {
             gpu.info["adapter"].as_str().unwrap_or("?"),
             gpu.info["driver"].as_str().unwrap_or("?")
         );
-        Ok(Self { gpus: vec![gpu], busy: Mutex::new(vec![0]), samples: Mutex::new(Samples { per_device: vec![0], ..Default::default() }), label })
+        Ok(Self { gpus: vec![gpu], busy: Mutex::new(vec![0]), panicked: Default::default(), samples: Mutex::new(Samples { per_device: vec![0], ..Default::default() }), label })
     }
     /// Keep the ring outputs on the device ([`ResidentRing`]); only a producer made
     /// by [`Self::on_device`] (the device that draws them).
@@ -2379,6 +2427,10 @@ impl GpuTerrainCompute {
     }
     pub fn devices(&self) -> usize {
         self.gpus.len()
+    }
+    /// Whether another world may use these devices.
+    pub fn healthy(&self) -> bool {
+        !self.panicked.load(std::sync::atomic::Ordering::Acquire) && !self.busy.is_poisoned() && self.gpus.iter().all(TerrainCacheGpu::healthy)
     }
     /// Validation errors of every device.
     pub fn errors(&self) -> Vec<String> {
@@ -2432,10 +2484,9 @@ impl GpuTerrainCompute {
             i
         };
         let pool_wait = t.elapsed().as_secs_f64() * 1e3;
+        let active = DispatchGuard { busy: &self.busy, index: d, panicked: &self.panicked };
         let r = self.gpus[d].compute_unhashed_named(packet, named);
-        if let Ok(mut busy) = self.busy.lock() {
-            busy[d] -= 1;
-        }
+        drop(active);
         if let Ok(run) = &r {
             let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             s.calls += 1;
@@ -2456,10 +2507,9 @@ impl GpuTerrainCompute {
             i
         };
         let pool_wait = t.elapsed().as_secs_f64() * 1e3;
+        let active = DispatchGuard { busy: &self.busy, index: d, panicked: &self.panicked };
         let r = self.gpus[d].compute_ring_packet(packet, named);
-        if let Ok(mut busy) = self.busy.lock() {
-            busy[d] -= 1;
-        }
+        drop(active);
         if let Ok(run) = &r {
             let mut s = self.samples.lock().unwrap_or_else(|p| p.into_inner());
             s.calls += 1;
