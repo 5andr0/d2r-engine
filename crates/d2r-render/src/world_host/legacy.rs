@@ -3390,7 +3390,7 @@ mod tests {
             &[], &[(R, "ssd")], &[(R, "jav")], &[(R, "spr")], &[(R, "gsd")], &[(R, "sst")], &[(R, "lbw")], &[(R, "lxb")],
             &[(R, "ssd"), (L, "ssd")], &[(R, "tax"), (L, "tax")], &[(R, "ktr")], &[(R, "ktr"), (L, "ktr")],
         ];
-        let rates = CastRates { fcr: 30, attack_rate_pct: 120 };
+        let rates = CastRates { fcr: 30, attack: crate::attack::AttackRates { attack: 120, ..Default::default() } };
         let (mut own, mut substituted, mut timed) = (0, 0, 0);
         for class in 0..7u8 {
             let token = hero_class_token(class);
