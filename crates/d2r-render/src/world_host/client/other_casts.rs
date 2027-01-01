@@ -494,6 +494,41 @@ impl OtherCasts {
         Some(format!("local shaped hero {id}: skill {skill} effect from {origin:?} to {target:?} (clip {clip} {clip_s:.3} s)"))
     }
 
+    /// An item-effect cast of `owner`: attaches the skill's effect from `origin` to `target` without a cast clip.
+    pub fn item_cast(
+        &mut self,
+        scene: &mut crate::world_host::scene::Scene,
+        owner: crate::world_frame::unit_overlay::StagedOverlayOwner,
+        skill: u32,
+        level: u32,
+        origin: [f32; 3],
+        target: [f32; 3],
+    ) -> Option<String> {
+        let root = scene.args.root.clone();
+        let dx = target[0] - origin[0];
+        let dz = target[2] - origin[2];
+        let facing = if dx * dx + dz * dz > 1e-6 { dx.atan2(dz) } else { 0.0 };
+        let (s, c_cos) = facing.sin_cos();
+        let world = [
+            -s, 0.0, c_cos, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            c_cos, 0.0, s, 0.0,
+            origin[0], origin[1], origin[2], 1.0,
+        ];
+        let (id, local) = match owner {
+            crate::world_frame::unit_overlay::StagedOverlayOwner::Local(id) => (id, true),
+            crate::world_frame::unit_overlay::StagedOverlayOwner::Other { id, .. } => (id, false),
+            crate::world_frame::unit_overlay::StagedOverlayOwner::Monster { id, .. } => (id, false),
+        };
+        let mut caster = Caster::shaped(id, world, "", 0.0, facing, skill);
+        if local {
+            caster = caster.local_player();
+        }
+        let c = PendingCast { avatar: AvatarId::Sorceress, skill, origin, target, release_delay_s: 0.0 };
+        attach_other(&mut scene.p_streamer, &root, &caster, &c);
+        Some(format!("skill {skill} level {level} from {origin:?} to {target:?}"))
+    }
+
 }
 
 // An actor can stay cached while it has no floor. Preserve its transform for
