@@ -635,6 +635,8 @@ impl VendorPanel {
         self.hovered_anchor = None;
         let live = !self.blocked;
 
+        // Stock and Ctrl-sale presses can both arrive with an earlier gesture's release.
+        let released = ui.input.released && !stale_release;
         let grid_id = id(&["vendor", "grid"]);
         // Every new press starts its own hit test. Focus loss can discard
         // the previous release without an intervening idle frame.
@@ -745,7 +747,6 @@ impl VendorPanel {
                     self.hovered_anchor = Some((s.item.id, area));
                 }
             }
-            let released = ui.input.released && !stale_release;
             let grid_click = ui.interact_with_release(grid_id, screen_grid.bounds(), true, released).clicked;
             // The left click asks first (module note)
             if live && grid_click
@@ -783,7 +784,7 @@ impl VendorPanel {
                         let item_rect = bag.area(column, row, item.size);
                         self.hovered_anchor = Some((item.id, item_rect));
                         if self.takes_inventory_clicks(input)
-                            && ui.interact(id(&["vendor", "sell", "item"]) ^ u64::from(item.id), item_rect, true).clicked
+                            && ui.interact_with_release(id(&["vendor", "sell", "item"]) ^ u64::from(item.id), item_rect, true, released).clicked
                             && let Some(a) = self.sell_at(inv, cell, input)
                         {
                             action = Some(a);

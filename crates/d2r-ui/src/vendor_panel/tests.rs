@@ -305,3 +305,55 @@ fn installed_grid_release_belongs_to_the_pressed_gesture() {
     assert!(ui.interact(other, crate::draw::Rect::new(3790., 1990., 20., 20.), true).clicked);
     assert_eq!(ui.st.active, None);
 }
+
+#[test]
+#[ignore = "requires installed D2R UI assets"]
+fn installed_ctrl_sale_waits_for_its_own_release() {
+    use crate::inventory::Variant;
+    use crate::text::Fonts;
+    use crate::ui::{Input, UiState};
+
+    let assets = Assets::load(Box::new(GameReader::new().unwrap())).unwrap();
+    let mut fonts = Fonts::new(&assets).unwrap();
+    let layout = VendorLayout::load(&assets).unwrap();
+    let bag = InventoryLayout::load(&assets, Variant::Expansion).unwrap();
+    let grid = ScreenGrid::new(&bag.grid, bag.transform([3840., 2160.]), [10, 4]);
+    let center = |col, row| {
+        let r = grid.area(col, row, [1, 1]);
+        [r.x + r.w * 0.5, r.y + r.h * 0.5]
+    };
+    let (a, b, tail, empty) = (center(3, 1), center(4, 1), center(4, 2), center(2, 1));
+    let items = [item(7, 3, 1, [1, 1]), item(8, 4, 1, [1, 2])];
+    let inv = Inventory { size: [10, 4], equipment: &[], items: &items };
+    let sell = Some(VendorAction::Sell { item_id: 8, from: Location::Bag { column: 4, row: 1 } });
+    for mode in [VendorMode::Trade, VendorMode::Repair] {
+        let frame = VendorFrame {
+            mode, title: None, store: &[], grid: SERVER_GRID,
+            gold_bank: None, available: None, repair_all_cost: None, inventory: Some((&bag, &inv)),
+        };
+        let mut panel = VendorPanel::default();
+        panel.set_open(true);
+        let mut state = UiState::default();
+        let mut draw = |cursor, pressed, released, down, stale| {
+            let input = Input { cursor, pressed, released, down, ..Input::default() };
+            let mut ui = Ui::new(&assets, &mut fonts, &input, &mut state, 3840, 2160);
+            let buttons = VendorInput { ctrl: true, secondary_pressed: false };
+            let action = panel.draw_with_grid_release_guard(&mut ui, &layout, &frame, buttons, stale);
+            assert_eq!(ui.input.released, released);
+            action
+        };
+
+        // A completed queued tap owns its release even if another button press is held.
+        assert_eq!(draw(b, true, true, true, false), sell);
+        assert_eq!(draw(a, true, false, true, false), None);
+        assert_eq!(draw(b, false, true, false, false), None);
+        for (end, expected) in [(empty, None), (a, None), (tail, sell)] {
+            assert_eq!(draw(a, true, false, true, false), None);
+            // A went up and B went down between draws. B is still held.
+            assert_eq!(draw(b, true, true, true, true), None);
+            assert_eq!(draw(b, false, false, true, false), None);
+            assert_eq!(draw(end, false, true, false, false), expected);
+            assert_eq!(draw(end, false, false, false, false), None);
+        }
+    }
+}
