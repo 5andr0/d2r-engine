@@ -197,6 +197,8 @@ pub struct Options {
     /// Edited and applied keys of mods' commands
     pub mod_edit: ModKeys,
     mod_saved: ModKeys,
+    /// An applied document whose backend write failed. The store already holds it in RAM.
+    pending_mod_keys: Option<String>,
     /// Ctrl, Shift and Alt held now, for a mod command's new key
     held: [bool; 3],
     /// (command, slot) selected in the list. Mods' commands count on after [`COMMANDS`].
@@ -243,7 +245,7 @@ impl Options {
             let (b, e) = read_bindings(&mut s);
             (b, s.snapshot(), e.or_else(|| s.last_error.clone()))
         };
-        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, mod_commands: Default::default(), mod_revision: 0, mod_edit: ModKeys::default(), mod_saved: ModKeys::default(), held: [false; 3], selected: None, capture: false, sound_keys: Vec::new(), capture_shift: false, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
+        let mut o = Options { store, npc_speech_only: false, panel: SETTINGS, host: None, tab: 0, applied, edit: saved.clone(), saved, mod_commands: Default::default(), mod_revision: 0, mod_edit: ModKeys::default(), mod_saved: ModKeys::default(), pending_mod_keys: None, held: [false; 3], selected: None, capture: false, sound_keys: Vec::new(), capture_shift: false, blink: 0., last_error: err, build: crate::credits::Build { ngx: false, ffmpeg: false, steam: false }, preview: false, see: None, keep: Vec::new(), bg_quad: None, vram: None, listed: Vec::new() };
         o.tab = o.first_tab();
         o.read_mods(true);
         o
@@ -425,6 +427,10 @@ impl Options {
         self.edit != self.saved || self.mod_edit != self.mod_saved || self.store.read().is_ok_and(|s| s.snapshot() != self.applied)
     }
 
+    fn can_apply(&self) -> bool {
+        self.dirty() || (!self.restricted() && self.pending_mod_keys.is_some())
+    }
+
     /// Apply: writes the options document and the key bindings document. A failed write keeps the
     /// values in RAM and shows one line.
     pub fn apply(&mut self) {
@@ -453,7 +459,23 @@ impl Options {
                 // every window over the store keeps applying what this window shows
                 let options = s.save();
                 let keys = s.write_doc(self.host_keys().map_or(bindings::DOC, |k| k.doc), &self.saved.to_text());
-                let mod_keys = if mod_keys_changed { s.write_doc(mod_keys::DOC, &self.mod_saved.to_text()) } else { Ok(()) };
+                let mod_keys = if mod_keys_changed {
+                    let text = self.mod_saved.to_text();
+                    let result = s.write_doc(mod_keys::DOC, &text);
+                    self.pending_mod_keys = result.is_err().then_some(text);
+                    result
+                } else if let Some(text) = &self.pending_mod_keys {
+                    // Another window may have applied different keys since the failure.
+                    let result = s.held_doc(mod_keys::DOC).and_then(|held| {
+                        if held.as_ref() == Some(text) { s.write_doc(mod_keys::DOC, text) } else { Ok(()) }
+                    });
+                    if result.is_ok() {
+                        self.pending_mod_keys = None;
+                    }
+                    result
+                } else {
+                    Ok(())
+                };
                 options.and(keys).and(mod_keys)
             }
             Err(_) => Err("options store unavailable".into()),
@@ -479,7 +501,10 @@ impl Options {
             Ok(mut s) => {
                 let r = s.reload();
                 let (b, e) = reload_bindings_of(&mut s, self.host_keys());
-                let e = e.or(s.reload_doc(mod_keys::DOC).and_then(|t| t.map_or(Ok(()), |t| ModKeys::from_text(&t).map(drop))).err());
+                let e = e.or(s.reload_doc(mod_keys::DOC).and_then(|t| {
+                    self.pending_mod_keys = None;
+                    t.map_or(Ok(()), |t| ModKeys::from_text(&t).map(drop))
+                }).err());
                 self.saved = b;
                 self.applied = s.snapshot();
                 let d = s.describe();
@@ -883,7 +908,8 @@ fn frame(ui: &mut Ui, o: &mut Options) -> Action {
         let st = style::button_text(&row.fields);
         let frames = Frames { hovered: 3, disabled: num(row.fields.get("disabledFrame")).map(|x| x as u32).unwrap_or(2), ..Default::default() };
         let enabled = match row.message.as_str() {
-            "OptionsPanelMessage:AcceptChanges" | "OptionsPanelMessage:CancelChanges" => o.dirty(),
+            "OptionsPanelMessage:AcceptChanges" => o.can_apply(),
+            "OptionsPanelMessage:CancelChanges" => o.dirty(),
             _ => true,
         };
         let snd = row.fields.get("sound").and_then(Value::as_str).map(str::to_string);
@@ -2656,6 +2682,73 @@ mod tests {
         game.discard();
         assert_eq!(game.edit.get(hud, 1), Some(mouse4));
         assert_eq!(on_disk(&disk).unwrap().get(hud, 1), Some(mouse4));
+    }
+
+    #[test]
+    fn apply_retries_only_the_failed_mod_binding_document_while_it_is_current() {
+        use std::sync::{Arc, Mutex, RwLock};
+        use store::Backend as _;
+
+        #[derive(Clone, Default)]
+        struct Disk(Arc<Mutex<(store::MemBackend, usize)>>);
+        impl store::Backend for Disk {
+            fn read(&self, name: &str) -> Result<Option<String>, String> {
+                self.0.lock().unwrap().0.read(name)
+            }
+            fn write(&mut self, name: &str, text: &str) -> Result<(), String> {
+                let mut disk = self.0.lock().unwrap();
+                if name == mod_keys::DOC {
+                    disk.1 += 1;
+                    if disk.1 == 1 {
+                        return Err("mod keys refused".into());
+                    }
+                }
+                disk.0.write(name, text)
+            }
+            fn describe(&self) -> String {
+                "test disk".into()
+            }
+        }
+
+        for superseded in [false, true] {
+            let disk = Disk::default();
+            let open = || Arc::new(RwLock::new(store::Store::load(Box::new(disk.clone()), |_| None)));
+            let shared = open();
+            let commands = Arc::new(vec![ModCommand {
+                mod_id: "m".into(), mod_name: "M".into(), id: "edit".into(), title: "Edit".into(),
+                help: String::new(), default: Combo::parse("Mouse2"), on_item: true,
+            }]);
+            let window = |store| {
+                let mut o = Options::new(store);
+                o.mod_commands = commands.clone();
+                o.mod_revision = mod_keys::revision();
+                o.begin_edit();
+                o
+            };
+            let mut game = window(shared.clone());
+            game.start_capture(COMMANDS.len(), 0);
+            game.capture_modifiers(true, false, false);
+            game.capture_key(Input::Mouse(2));
+            game.apply();
+            assert_eq!(game.last_error.as_deref(), Some("mod keys refused"));
+            assert!(disk.read(mod_keys::DOC).unwrap().is_none());
+            let mut lobby = window(shared);
+            assert_eq!(lobby.mod_keys().1[0][0].key, Combo::parse("Ctrl+Mouse2"));
+            if superseded {
+                lobby.clear_key(COMMANDS.len(), 0);
+                lobby.apply();
+                assert!(lobby.last_error.is_none());
+            }
+            let enabled = game.can_apply();
+            game.apply();
+            assert!(game.last_error.is_none());
+            assert_eq!(disk.0.lock().unwrap().1, 2, "one failed write and one successful write");
+            let expected = if superseded { None } else { Combo::parse("Ctrl+Mouse2") };
+            assert_eq!(window(open()).mod_keys().1[0][0].key, expected);
+            assert!(enabled && !game.can_apply());
+            game.apply();
+            assert_eq!(disk.0.lock().unwrap().1, 2, "no further mod write");
+        }
     }
 
     /// An Apply whose bindings write fails keeps the new bindings in RAM for every window over the store,
