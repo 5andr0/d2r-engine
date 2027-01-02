@@ -796,6 +796,8 @@ pub struct AlphaThresholdWindow {
     /// their FadeTarget entity fades ([`crate::world_host::roof_fade`]), and those also left out of the
     /// casters (no keep-shadow). Non-empty: the bundles are bypassed.
     hidden: std::collections::BTreeSet<usize>,
+    /// Weighted decals have no casters and use separate bundles.
+    hidden_grunge: std::collections::BTreeSet<usize>,
     shadowless: std::collections::BTreeSet<usize>,
     /// Precomputed union AABB of all AT draws (Some iff every draw has known bounds)
     /// for whole-window clip culling in `record_prepass_culled` / `record_colour_culled`.
@@ -860,6 +862,36 @@ pub fn alpha_threshold_draws(facts: &crate::map_standard::StandardSourceFacts) -
 pub fn grunge_draws(facts: &crate::map_standard::StandardSourceFacts) -> impl Iterator<Item = (usize, &ModelFacts)> {
     appended_draws(facts).filter(|(_, m)| grunge_draw(m.mesh, facts.grunge_first))
 }
+/// The window's draw list is immutable. Rebuild its intersection only when membership changes.
+fn update_hidden_grunge(
+    current: &mut std::collections::BTreeSet<usize>,
+    meshes: impl Iterator<Item = usize> + Clone,
+    hidden: &std::collections::BTreeSet<usize>,
+) -> bool {
+    if hidden.is_empty() {
+        let changed = !current.is_empty();
+        current.clear();
+        return changed;
+    }
+    if meshes.clone().all(|m| current.contains(&m) == hidden.contains(&m)) {
+        return false;
+    }
+    *current = meshes.filter(|m| hidden.contains(m)).collect();
+    true
+}
+
+/// Each bundle contains every draw in exactly one partition.
+fn grunge_bundle_complete(mut meshes: impl Iterator<Item = usize>, hidden: &std::collections::BTreeSet<usize>) -> bool {
+    hidden.is_empty() || !meshes.any(|m| hidden.contains(&m))
+}
+
+fn visible_grunge_indices<'a>(
+    meshes: impl Iterator<Item = usize> + 'a,
+    hidden: &'a std::collections::BTreeSet<usize>,
+) -> impl Iterator<Item = usize> + 'a {
+    meshes.enumerate().filter(move |(_, mesh)| !hidden.contains(mesh)).map(|(i, _)| i)
+}
+
 impl AlphaThresholdWindow {
     /// Binds the window's AlphaThreshold draws (`None` when the facts carry none). `standard` is
     /// the bound own-bank Standard window of the same facts; `bounds` the caster AABBs of
@@ -1286,6 +1318,7 @@ impl AlphaThresholdWindow {
             grunge_pass: pipes.grunge.as_ref().map(|(g, f)| (g.pipelines.clone(), f.clone())),
             bundles: [None, None],
             hidden: Default::default(),
+            hidden_grunge: Default::default(),
             shadowless: Default::default(),
             window_bounds,
             caster_count,
@@ -1545,12 +1578,15 @@ impl AlphaThresholdWindow {
         let bidx = if floor { 0 } else { 1 };
         if grunge_bundle_on()
             && let Some(bundle) = self.grunge_bundles[bidx].as_ref()
+            && grunge_bundle_complete(part.iter().map(|d| d.mesh), &self.hidden_grunge)
         {
             pass.execute_bundles(std::iter::once(bundle));
             return part.len();
         }
         let mut bound = usize::MAX;
-        for d in part {
+        let mut drawn = 0;
+        for i in visible_grunge_indices(part.iter().map(|d| d.mesh), &self.hidden_grunge) {
+            let d = &part[i];
             if bound != d.variant {
                 bound = d.variant;
                 pass.set_pipeline(&pipelines[d.variant]);
@@ -1562,8 +1598,9 @@ impl AlphaThresholdWindow {
             pass.set_vertex_buffer(0, d.vertices.slice(..));
             pass.set_index_buffer(d.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..d.count, 0, 0..1);
+            drawn += 1;
         }
-        part.len()
+        drawn
     }
     /// Packet meshes (draw index + 1) of the bound draws.
     pub fn meshes(&self) -> impl Iterator<Item = usize> + '_ {
@@ -1726,11 +1763,11 @@ impl AlphaThresholdWindow {
             |d| prepass_draw_kept(d.mesh, d.bounds, &self.hidden, Some((floor, true)), clip),
         )
     }
-    /// The fading draws of this window (`hidden`: prepass and colour;
-    /// `shadowless`: casters). Returns whether the colour set changed.
+    /// Hidden alpha-tested meshes only. Weighted decals do not affect the shadow cache.
     pub fn hidden_count(&self) -> usize {
         self.hidden.len()
     }
+    /// Returns whether alpha-tested or weighted colour visibility changed.
     pub fn set_hidden(&mut self, hidden: &std::collections::BTreeSet<usize>, shadowless: &std::collections::BTreeSet<usize>) -> bool {
         if !(shadowless.is_empty() && self.shadowless.is_empty()) {
             let sh_same = self.shadowless.iter().all(|m| shadowless.contains(m))
@@ -1743,13 +1780,14 @@ impl AlphaThresholdWindow {
                 };
             }
         }
+        let grunge_changed = update_hidden_grunge(&mut self.hidden_grunge, self.grunge.iter().map(|d| d.mesh), hidden);
         if hidden.is_empty() && self.hidden.is_empty() {
-            return false;
+            return grunge_changed;
         }
         let h_same = self.hidden.iter().all(|m| hidden.contains(m))
             && !self.draws.iter().any(|d| hidden.contains(&d.mesh) && !self.hidden.contains(&d.mesh));
         if h_same {
-            return false;
+            return grunge_changed;
         }
         self.hidden = if hidden.is_empty() {
             Default::default()
@@ -1828,6 +1866,51 @@ impl AlphaThresholdWindow {
 mod tests {
     use super::*;
     use ps::BindingKind as B;
+
+    #[test]
+    fn roof_grunge_visibility_preserves_part_order_and_restores_draws() {
+        let meshes = [2, 4, 4, 7, 9, 11];
+        let visible = |hidden: &std::collections::BTreeSet<usize>| {
+            visible_grunge_indices(meshes.into_iter(), hidden).collect::<Vec<_>>()
+        };
+        assert_eq!(visible(&[4, 9].into()), [0, 3, 5]);
+        assert!(visible(&meshes.into()).is_empty());
+        assert_eq!(visible(&[12].into()), [0, 1, 2, 3, 4, 5]);
+        assert_eq!(visible(&Default::default()), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn adjacent_hidden_decals_only_disable_the_affected_bundle() {
+        let floor = [1, 2];
+        let other = [3, 4, 4, 5, 6];
+        let hidden = [4, 5].into();
+        assert!(grunge_bundle_complete(floor.into_iter(), &hidden));
+        assert!(!grunge_bundle_complete(other.into_iter(), &hidden));
+        assert_eq!(visible_grunge_indices(other.into_iter(), &hidden).collect::<Vec<_>>(), [0, 4]);
+        let all = other.into();
+        assert!(!grunge_bundle_complete(other.into_iter(), &all));
+        assert_eq!(visible_grunge_indices(other.into_iter(), &all).count(), 0);
+    }
+
+    #[test]
+    fn grunge_mask_swaps_move_bundle_replay_and_clear_on_restore() {
+        let floor = [1, 2];
+        let other = [3, 4, 4, 5];
+        let meshes = || floor.into_iter().chain(other);
+        let mut mask = Default::default();
+        assert!(update_hidden_grunge(&mut mask, meshes(), &[3, 4].into()));
+        assert!(grunge_bundle_complete(floor.into_iter(), &mask));
+        assert!(!grunge_bundle_complete(other.into_iter(), &mask));
+        assert!(!update_hidden_grunge(&mut mask, meshes(), &[3, 4, 99].into()));
+        assert!(update_hidden_grunge(&mut mask, meshes(), &[1, 2].into()));
+        assert!(!grunge_bundle_complete(floor.into_iter(), &mask));
+        assert!(grunge_bundle_complete(other.into_iter(), &mask));
+        assert_eq!(visible_grunge_indices(other.into_iter(), &mask).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(update_hidden_grunge(&mut mask, meshes(), &Default::default()));
+        assert!(mask.is_empty());
+        assert!(grunge_bundle_complete(floor.into_iter(), &mask));
+        assert!(!update_hidden_grunge(&mut mask, meshes(), &Default::default()));
+    }
 
     /// The pipeline depth states of the AT passes (original key 4 GREATER + write,
     /// key 1 EQUAL no write; the off state keeps the former host GreaterEqual).

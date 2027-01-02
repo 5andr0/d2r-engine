@@ -152,6 +152,9 @@ pub fn encode<'a>(
             draws += w.record_grunge_part(&mut pass, false);
         }
     }
+    if draws == 0 {
+        return Ok(0);
+    }
     t.resolve.encode(encoder, hdr, hdr_view)?;
     if !frame.reported.swap(true, std::sync::atomic::Ordering::Relaxed) {
         println!("906 grunge: {draws} draws in {} windows, pass key 2 + original transparent resolve ({}); cull for IsDoubleSided 0 HYPOTHESIS BACK; terrain blend UNRESOLVED (inactive); shadow receiver1212 {} of {} windows (off: D2R_GRUNGE_RECEIVER=0)", list.len(), t.source, list.iter().filter(|w| w.shadows()).count(), list.len());
