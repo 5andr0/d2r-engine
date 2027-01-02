@@ -4233,9 +4233,18 @@ impl Scene {
         }
         // bank_template P3: an unbound resident window without its source cannot bind again; it retires
         // (and is re-produced) instead of being protected for a bind that never comes.
-        let protected: Vec<Window> = self.uploads.resident_windows().into_iter().filter(|w| self.bound.contains_key(&w.key) || (wanted.contains(&w.key) && !self.uploads.sourceless(&w.key))).collect();
-        if self.uploads.resident_count() > protected.len() {
-            self.uploads.retire_unused(&protected)?;
+        for w in self.uploads.resident_windows() {
+            if self.bound.contains_key(&w.key) || (wanted.contains(&w.key) && !self.uploads.sourceless(&w.key)) {
+                continue;
+            }
+            self.uploads.retire(&w.key)?;
+            let terrain = (2, w.key);
+            self.bind_refused.remove(&terrain);
+            // Keep the slot until its reply drains. Even an identical window can
+            // now belong to a different upload, so neither result is current.
+            if self.bind_inflight.contains_key(&terrain) {
+                *self.evict_gen.entry(terrain.1).or_insert(0) += 1;
+            }
         }
         if escalate {
             for k in visible.iter().filter(|k| !self.bound.contains_key(*k)).cloned().collect::<Vec<_>>() {
@@ -7712,15 +7721,14 @@ impl Scene {
                     self.upload_progress_at = Some(Instant::now());
                 }
                 Ok(stale) => self.dropper.drop_after_frame(frame, stale),
-                Err(e) => {
+                Err(e) if current => {
                     // B10b site 24: a window whose terrain bind fails stays unbound for this residency
                     // (counted as missing; one line, counted) instead of ending the session.
                     self.refusals.refuse("terrain_bind", &d.key, frame, &format!("900 binder: terrain bind: {e}"));
                     self.events.push(json!({"frame":frame,"window":d.key,"domain":"terrain","refused":e}));
-                    if current {
-                        self.bind_refused.insert((2, d.key));
-                    }
+                    self.bind_refused.insert((2, d.key));
                 }
+                Err(_) => {}
             }
         }
         while let Ok((k, b)) = self.bounds_rx.try_recv() {
