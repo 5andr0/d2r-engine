@@ -3718,8 +3718,13 @@ impl Scene {
         }
         let r = self.frame_body(src, classes, f, focus, draw_test, frame, escalate, nr_mode, present);
         gr::height::invalidate_on_frame_error(&r, || {
-            if let Some(height) = self.grass_dom.as_ref().and_then(|domain| domain.height.as_ref()) {
-                height.invalidate();
+            if let Some(domain) = &self.grass_dom {
+                if let Some(height) = &domain.height {
+                    height.invalidate();
+                }
+                if let Some(grass) = domain.frame_grass() {
+                    grass.invalidate_ring();
+                }
             }
         });
         if belt {

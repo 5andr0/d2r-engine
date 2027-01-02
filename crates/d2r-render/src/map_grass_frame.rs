@@ -252,10 +252,18 @@ impl FrameRing {
         self.update_slots(None, encoder, origin, |c, _| source(c).map(|textures| (textures, 0))).map(|(counts, _)| counts)
     }
 
+    fn invalidate(&self) {
+        self.invalidate.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn update_slots(&self, device: Option<&wgpu::Device>, encoder: &mut wgpu::CommandEncoder, origin: [i32; 2], mut source: impl FnMut([i32; 2], usize) -> Option<([wgpu::Texture; 2], u8)>) -> Result<([u32; 2], PendingCells)> {
         let mut pending = PendingCells::default();
         let mut held = self.held.lock().map_err(|_| bad("ring poisoned"))?;
         let reset = self.invalidate.swap(false, std::sync::atomic::Ordering::Relaxed);
+        // A discarded encoder may have lost occupied copies as well as clears.
+        if reset {
+            held.fill(None);
+        }
         let mut transfers: Vec<(wgpu::Texture, Vec<(u32, u32, u8)>)> = Vec::new();
         let (mut copied, mut missing, mut zeroed) = (0u32, 0u32, 0u32);
         let b = self.block;
@@ -305,7 +313,7 @@ impl FrameRing {
             let copy = self.transfer.get_or_init(|| SelectorCopy::new(device));
             if let Err(e) = copy.record(device, encoder, &src, &self.textures[1], &blocks) {
                 held.fill(None);
-                self.invalidate.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.invalidate();
                 return Err(e);
             }
         }
@@ -438,6 +446,11 @@ impl FrameGrass {
             }
         }
         (host, counts)
+    }
+
+    /// Rebuild both layers on the next recording if submission was uncertain.
+    pub(crate) fn invalidate_ring(&self) {
+        self.ring.invalidate();
     }
 
     /// Prepare the active host's lighting group within the caller's wgpu error scopes.
@@ -938,6 +951,36 @@ pub(super) fn live_wind_from_bank(bank: &[u8], fallback: [f32; 8]) -> [f32; 8] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discarded_ring_update_retries_copies_and_clears_once() {
+        let (device, queue) = wgpu::Device::noop(&Default::default());
+        let make_ring = || FrameRing::new(&device, wgpu::TextureFormat::Rgba8Unorm, [RING as u32; 2]).unwrap();
+        let source = make_ring();
+        let ring = make_ring();
+        let slots = (RING * RING) as u64;
+        // The noop backend validates recording but does not store texture pixels.
+        // Count actual copy and clear decisions, not the number of missing sources.
+        let record = |occupied: usize, submit: bool| {
+            let before = *ring.counts.lock().unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            ring.update_slots(None, &mut encoder, [0, 0], |_, slot| {
+                (slot == occupied).then(|| (source.textures.clone(), 0))
+            }).unwrap();
+            if submit {
+                queue.submit([encoder.finish()]).unwrap();
+            }
+            let after = *ring.counts.lock().unwrap();
+            [after[0] - before[0], after[1] - before[1]]
+        };
+
+        assert_eq!(record(0, true), [1, 0]);
+        // The discarded encoder would clear slot zero and populate slot one.
+        assert_eq!(record(1, false), [1, 1]);
+        ring.invalidate();
+        assert_eq!(record(1, true), [1, slots - 1]);
+        assert_eq!(record(1, true), [0, 0]);
+    }
 
     #[test]
     fn pending_physical_cells_preserve_authored_rows_and_clear_on_rebuild() {
