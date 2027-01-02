@@ -668,3 +668,33 @@ fn own_units_swaps_when_alternategfx_absent_from_items_json() {
 
     assert!(resident_avatar_key(&items, &[("bad".into(), "rarm".into())]).is_some());
 }
+
+#[test]
+fn unarmed_attack_promotes_in_binding_order() {
+    let mut machine = states();
+    let modes = plrmode();
+    let skills = SkillModes::from_rows(&skill_rows());
+    machine["states"][1]["animationBindings"]["hth"] = json!(["", "z", "a", "m"]);
+    let mut table = actions(&machine, &modes, &skills, "sor", "hth");
+    let rows = crate::attack::a1_rows(&machine, &modes, &|c| c != "z", &mut vec![]);
+    assert_eq!(rows.get("hth").map(|v| v.1.as_str()), Some("a"), "missing first A1 must promote");
+    assert_eq!(rows["1hs"].1, "sor_1hs_attack1");
+    assert!(crate::attack::a1_rows(&machine, &modes, &|_| false, &mut vec![]).is_empty());
+    assert!(!table.clips().iter().any(String::is_empty));
+    table.drop_clip("a");
+    for clip in ["z", "m"] {
+        assert_eq!(table.for_skill(0).unwrap().1, clip);
+        table.drop_clip(clip);
+    }
+    assert!(table.for_skill(0).is_none());
+}
+
+#[test]
+fn unarmed_attack_rejects_ambiguous_generic_rows() {
+    let mut machine = states();
+    let duplicate = machine["states"][1].clone();
+    machine["states"].as_array_mut().unwrap().push(duplicate);
+    let modes = plrmode();
+    assert!(crate::attack::a1_rows(&machine, &modes, &|_| true, &mut vec![]).is_empty());
+    assert!(actions(&machine, &modes, &SkillModes::from_rows(&skill_rows()), "sor", "hth").for_skill(0).is_none());
+}
