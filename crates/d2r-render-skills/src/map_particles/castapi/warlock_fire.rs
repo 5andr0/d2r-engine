@@ -190,9 +190,15 @@ pub(crate) fn prime_reveal(id: u16, remaining_s: f32, instance: &mut EffectInsta
             return Err(format!("missing float {attr}"));
         }
     }
+    advance_abyss_before_playback(remaining_s, instance)
+}
+
+/// Complete only the missing prefix of an already validated Abyss instance.
+/// The catalogue may bind before the standing effect becomes drawable.
+pub(crate) fn advance_abyss_before_playback(remaining_s: f32, instance: &mut EffectInstance) -> Result<(), String> {
     // Keep the program's own radius. The reveal does not carry the owner's
     // Enhanced Entropy rank. Use the same entity root as the visible ticks.
-    for _ in 0..prior_ticks(remaining_s) {
+    for _ in instance.frame..u64::from(prior_ticks(remaining_s)) {
         instance.set_owner_velocity([0.; 3]);
         instance.set_owner_pose([0.; 3], ABYSS_ROOT);
         instance.tick_frame(1. / 60.).map_err(|e| e.0)?;
@@ -284,9 +290,14 @@ mod tests {
             reference.set_owner_pose([0.; 3], root);
             reference.tick_frame(1. / 60.).unwrap();
         }
+        assert!(reference.spawned_totals.iter().any(|&count| count > 0));
+        assert_same_particles(&late, &reference);
+    }
+
+    fn assert_same_particles(late: &EffectInstance, reference: &EffectInstance) {
         assert_eq!(late.frame, reference.frame);
         assert_eq!(late.spawned_totals, reference.spawned_totals);
-        assert!(reference.spawned_totals.iter().any(|&count| count > 0));
+        assert_eq!(late.pools.len(), reference.pools.len());
         for (i, (a, b)) in late.pools.iter().zip(&reference.pools).enumerate() {
             assert!(a.ext == b.ext, "external values differ at layer {i}");
             assert_eq!(a.particles.len(), b.particles.len());
@@ -294,6 +305,23 @@ mod tests {
                 assert!(p.regs == q.regs, "registers differ at layer {i} slot {j}");
             }
         }
+    }
+
+    #[test]
+    fn installed_abyss_split_prefix_matches_direct_prime() {
+        let game = d2r_assets::gamefiles::require();
+        let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+        let plan = ground(&read, ABYSS, plan_key(i32::from(ABYSS))).unwrap();
+        let program = std::sync::Arc::new(bind(&read, &plan.program));
+        let make = || new_instance(program.clone(), missile_instance_config(1, 1, plan.range_frames)).unwrap();
+        let mut split = make();
+        let mut direct = make();
+        prime_reveal(ABYSS, 0.5, &mut split).unwrap();
+        advance_abyss_before_playback(0.3, &mut split).unwrap();
+        advance_abyss_before_playback(0.3, &mut split).unwrap();
+        prime_reveal(ABYSS, 0.3, &mut direct).unwrap();
+        assert_eq!((split.frame, direct.frame), (102, 102));
+        assert_same_particles(&split, &direct);
     }
 
     #[test]

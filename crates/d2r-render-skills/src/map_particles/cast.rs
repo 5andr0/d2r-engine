@@ -3675,13 +3675,20 @@ impl CastFx {
         let unit = super::castapi::revealed_missiles::unit(missile, plan, anchor, life_s, owner, light)
             .map_err(bad)?;
         let release = Release { time: 0.0, bone: String::new(), offset: [0.0; 3] };
-        let mut fx = Self::fx_of_unit(state, unit, &release, None, 0, 1)?;
+        let fx = Self::fx_of_unit(state, unit, &release, None, 0, 1)?;
         // Late Abyss arrivals advance their original stationary program in
         // isolation. Do not hold the catalogue lock across those silent ticks.
         drop(guard);
-        fx.then(move |fx| super::castapi::warlock_fire::prime_reveal(missile, life_s, &mut fx.inst).map_err(bad))?;
-        fx.revealed_missile = Some(reveal);
-        Ok(Some(fx))
+        fx.with_reveal(missile, life_s, reveal).map(Some)
+    }
+
+    #[cfg(feature = "map-viewer")]
+    fn with_reveal(
+        mut self, missile: u16, life_s: f32, reveal: super::castapi::revealed_missiles::Reveal,
+    ) -> Result<Self> {
+        self.then(move |fx| super::castapi::warlock_fire::prime_reveal(missile, life_s, &mut fx.inst).map_err(bad))?;
+        self.revealed_missile = Some(reveal);
+        Ok(self)
     }
 
     /// A monster-owned missile: the missiles.txt row's plan (its HD entity program, bound at start),
@@ -4331,10 +4338,14 @@ impl CastFx {
     }
 
     fn step_projected(&mut self, view: &M4, projection: Option<&M4>, now: f64) -> Result<()> {
-        self.step_projected_with(view, projection, now, true)
+        self.step_projected_with(view, projection, now, true, std::time::Instant::now)
     }
 
-    fn step_projected_with(&mut self, view: &M4, projection: Option<&M4>, now: f64, allow_parallel: bool) -> Result<()> {
+    // Only admitted reveals sample wall time. All effects still use simulation time for playback.
+    fn step_projected_with(
+        &mut self, view: &M4, projection: Option<&M4>, now: f64, allow_parallel: bool,
+        _wall_now: impl FnOnce() -> std::time::Instant,
+    ) -> Result<()> {
         if self.report.finished {
             return Ok(());
         }
@@ -4345,14 +4356,19 @@ impl CastFx {
             return Ok(());
         }
         #[cfg(feature = "map-viewer")]
-        if let Some(reveal) = &self.revealed_missile
-            && let Some(stop) = reveal.stop_age(std::time::Instant::now(), self.report.live_ticks)
-        {
-            if self.report.live_ticks == 0 {
-                self.report.finished = true;
-                return Ok(());
+        let mut abyss_remaining = None;
+        #[cfg(feature = "map-viewer")]
+        if let Some(reveal) = &self.revealed_missile {
+            let sampled = _wall_now();
+            if let Some(stop) = reveal.stop_age(sampled, self.report.live_ticks) {
+                if self.report.live_ticks == 0 {
+                    self.report.finished = true;
+                    return Ok(());
+                }
+                self.range_s = self.range_s.min(stop);
+            } else if self.report.live_ticks == 0 {
+                abyss_remaining = reveal.abyss_remaining(sampled);
             }
-            self.range_s = self.range_s.min(stop);
         }
         if self.report.ended_by_cast {
             // Soft stop from the next tick (the after-Range run-out below ends it).
@@ -4361,6 +4377,13 @@ impl CastFx {
         }
         if !self.first_use_ready(now)? {
             return Ok(());
+        }
+        #[cfg(feature = "map-viewer")]
+        if let Some(left) = abyss_remaining {
+            // The silent prefix includes the wait since the last held sample.
+            // Start the ordinary fixed-step clock here to avoid counting it twice.
+            super::castapi::warlock_fire::advance_abyss_before_playback(left, &mut self.inst).map_err(bad)?;
+            self.start = Some(now);
         }
         let start = *self.start.get_or_insert(now);
         let elapsed = (now - start) as f32 - self.release_delay_s;
@@ -6397,7 +6420,7 @@ fn step_one(fx: &mut CastFx, view: &M4, projection: &M4, now: f64, allow_paralle
         let skill = fx.report.skill.clone();
         end_running(std::iter::once(&mut fx.report), &skill);
     }
-    if let Err(e) = fx.step_projected_with(view, Some(projection), now, allow_parallel) {
+    if let Err(e) = fx.step_projected_with(view, Some(projection), now, allow_parallel, std::time::Instant::now) {
         println!("906 cast {} effect stopped ({e})", fx.report.skill);
         fx.report.errors.push(e.to_string());
         fx.report.finished = true;

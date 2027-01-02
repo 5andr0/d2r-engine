@@ -58,7 +58,7 @@ pub(crate) fn clock_frames(missile: u16, packed: f32, remaining_s: f32) -> Optio
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Reveal {
     deadline: Option<std::time::Instant>,
-    native_fire: bool,
+    native_fire: Option<u16>,
 }
 
 impl Reveal {
@@ -68,7 +68,7 @@ impl Reveal {
     ) -> Result<Option<(Self, f32)>, String> {
         let native_fire = matches!(missile, 709 | 716);
         let deadline = (native_fire || sigils::contains(missile)).then_some(expires);
-        let reveal = Self { deadline, native_fire };
+        let reveal = Self { deadline, native_fire: native_fire.then_some(missile) };
         if !reveal.session_valid(enabled) {
             return Err("expired Warlock missile session".into());
         }
@@ -84,7 +84,14 @@ impl Reveal {
     }
 
     fn session_valid(&self, enabled: impl FnOnce() -> bool) -> bool {
-        !self.native_fire || enabled()
+        self.native_fire.is_none() || enabled()
+    }
+
+    pub(crate) fn abyss_remaining(&self, now: std::time::Instant) -> Option<f32> {
+        if self.native_fire != Some(709) {
+            return None;
+        }
+        self.deadline?.checked_duration_since(now).map(|d| d.as_secs_f32()).filter(|&s| s > 0.)
     }
 
     pub(crate) fn stop_age(&self, now: std::time::Instant, live_ticks: usize) -> Option<f32> {
@@ -391,5 +398,19 @@ fn native_fire_view_keeps_deadline_and_live_session() {
         assert!(view(150, true).unwrap().is_none());
         let frames = warlock_fire::clock_frames(id, 50., left).unwrap();
         assert_eq!(frames, if id == 709 { 50. } else { 1.25 });
+    }
+}
+
+#[test]
+fn only_abyss_has_a_first_playback_phase() {
+    use std::time::{Duration, Instant};
+    let frame = Instant::now();
+    let end = frame + Duration::from_millis(500);
+    for id in [69, 705, 686, 687, 688, 699, 700, 701, 702, 703, 704, 716, 709] {
+        let (r, _) = Reveal::from_view(id, frame, end, frame, || true).unwrap().unwrap();
+        assert_eq!(r.abyss_remaining(frame + Duration::from_millis(200)), (id == 709).then_some(0.3));
+        assert_eq!(r.abyss_remaining(end), None);
+        assert_eq!(r.abyss_remaining(end + Duration::from_nanos(1)), None);
+        assert_eq!(r.session_valid(|| false), !matches!(id, 709 | 716));
     }
 }

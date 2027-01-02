@@ -34,10 +34,14 @@ fn unit(program: &str, speed: f32) -> EffectUnit {
 }
 
 fn late(program: &str, speed: f32) -> (Arc<Ticket>, CastFx) {
-    let ticket = Arc::new(Ticket { program: program.into(), out: Mutex::new(None), done: Condvar::new() });
-    expect(program, true);
+    late_unit(unit(program, speed))
+}
+
+fn late_unit(unit: EffectUnit) -> (Arc<Ticket>, CastFx) {
+    let ticket = Arc::new(Ticket { program: unit.program.clone(), out: Mutex::new(None), done: Condvar::new() });
+    expect(&unit.program, true);
     let release = Release { time: 0., bone: String::new(), offset: [0.; 3] };
-    let fx = CastFx::from_unit(Bound::Late(ticket.clone()), unit(program, speed), &release, None, 0, 1, true).unwrap();
+    let fx = CastFx::from_unit(Bound::Late(ticket.clone()), unit, &release, None, 0, 1, true).unwrap();
     (ticket, fx)
 }
 
@@ -239,4 +243,91 @@ fn a_gpu_stream_closed_with_its_world_leaves_no_cast_waiting() {
     expect("late/streaming", true);
     drop(crate::map_particles::particle_gpu::stream::Stream::of(["late/streaming".to_string()].into()));
     assert!(!coming("late/streaming"));
+}
+
+#[cfg(feature = "map-viewer")]
+#[test]
+#[ignore = "installed Abyss PVM, isolated CPU process"]
+fn installed_abyss_first_tick_tracks_original_deadline() {
+    use crate::map_particles::castapi::{self, revealed_missiles as reveals, warlock_fire};
+    use std::time::{Duration, Instant};
+
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LIVE: AtomicBool = AtomicBool::new(true);
+
+    let _one = Reset::take();
+    castapi::register_warlock_flights(|| LIVE.load(Ordering::SeqCst));
+    let game = d2r_assets::gamefiles::require();
+    let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+    let key = crate::map_monster_missile::plan_key(709);
+    let plan = warlock_fire::plans(&read).find(|(k, _)| *k == key).unwrap().1.unwrap();
+    assert_eq!(plan.range_frames, 50.);
+    // Use real PVM layers, no renderer records. Ticket delivery and readiness
+    // are explicit, independent of OS scheduling and worker throughput.
+    let mut native = NativeEffect::pending();
+    native.program = Arc::new(EffectProgram::bind(&read(&plan.program).unwrap()).unwrap());
+    let native = Arc::new(native);
+    let frame = Instant::now();
+    let at = |ms| frame + Duration::from_millis(ms);
+    let expires = at(500);
+    let run = |admit_ms: u64, bind_ms: u64, ready_ms: u64, revoke: bool| {
+        assert!(admit_ms <= bind_ms && bind_ms <= ready_ms);
+        let (reveal, life) = reveals::Reveal::from_view(
+            709, frame, expires, at(admit_ms), castapi::warlock_flights_enabled,
+        ).unwrap().unwrap();
+        let mut u = reveals::unit(709, &plan, [0.; 3], life, (0, 9), false).unwrap();
+        u.seed = Some(7);
+        let (ticket, fx) = late_unit(u);
+        let mut fx = fx.with_reveal(709, life, reveal).unwrap();
+        let step = |fx: &mut CastFx, ms: u64| {
+            fx.step_projected_with(&VIEW, None, 10. + ms as f64 / 1000., false, || at(ms)).unwrap();
+        };
+        step(&mut fx, admit_ms);
+        assert!(fx.late.is_some() && fx.report.live_ticks == 0);
+        ticket.set(Ok(native.clone()));
+        step(&mut fx, bind_ms);
+        assert_eq!(fx.report.live_ticks, 0);
+        let primed = fx.inst.frame;
+        settled(&plan.program);
+        if revoke {
+            LIVE.store(false, Ordering::SeqCst);
+            step(&mut fx, ready_ms);
+            LIVE.store(true, Ordering::SeqCst);
+            assert!(fx.report.finished && fx.report.live_ticks == 0);
+            assert_eq!(fx.inst.frame, primed);
+            return primed;
+        }
+        step(&mut fx, ready_ms);
+        if ready_ms >= 500 {
+            assert!(fx.report.finished && fx.report.live_ticks == 0);
+            assert_eq!(fx.late.is_some(), bind_ms >= 500);
+            assert_eq!(fx.inst.frame, primed);
+        } else {
+            assert!(!fx.report.finished && fx.late.is_none());
+            assert_eq!(fx.report.live_ticks, 1);
+            assert!(fx.inst.spawned_totals.iter().any(|&count| count > 0));
+        }
+        let first = fx.inst.frame;
+        if ready_ms <= 200 {
+            // A 100 ms wall advance with one simulation tick must advance only once.
+            let sim = 10. + ready_ms as f64 / 1000. + 1. / 60.;
+            fx.step_projected_with(&VIEW, None, sim, false, || at(ready_ms + 100)).unwrap();
+            assert_eq!((fx.report.live_ticks, fx.inst.frame), (2, first + 1));
+            fx.step_projected_with(&VIEW, None, sim + 1. / 60., false, || expires).unwrap();
+            assert!(fx.inst.is_stopped());
+        }
+        first
+    };
+    let sample = |admit, bind, ready| run(admit, bind, ready, false);
+    assert_eq!(run(0, 100, 200, true), 90, "revocation must preempt phase adjustment");
+    assert_eq!(sample(0, 0, 0), 91);
+    assert_eq!(sample(0, 0, 200), 103, "drawable hold counted twice");
+    assert_eq!(sample(0, 100, 200), 103, "mixed bind and drawable hold");
+    assert_eq!(sample(0, 499, 499), 120, "last fractional tick");
+    assert_eq!(sample(0, 500, 500), 0, "expired before binding");
+    assert_eq!(sample(0, 100, 500), 90, "expired while held after binding");
+    let floor_wait = sample(200, 200, 200);
+    assert_eq!(floor_wait, 103);
+    let bind_wait = sample(0, 200, 200);
+    assert_eq!(bind_wait, floor_wait, "same deadline and first live tick, different Abyss age");
 }
