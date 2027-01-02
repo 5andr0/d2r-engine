@@ -511,15 +511,15 @@ impl CastSkill for BladeWarpFx {
             return Some(Err("Blade Warp config not loaded".into()));
         };
         let (dir, target_dist) = horizontal_dir(cast.origin, cast.target, cast.facing);
+        // A coincident aim supplies no flight direction. Keep the cast overlay
+        // without scheduling a missile, an arrival burst or its sound.
+        if target_dist == 0.0 {
+            return Some(Ok(Vec::new()));
+        }
         let release_s = cast.release.time.max(0.0);
         let speed = plan.speed_world_per_s.max(1e-3);
         let max_range_s = plan.range_s();
-        let max_dist = speed * max_range_s;
-        let dist = if target_dist > 1e-4 {
-            target_dist.min(max_dist)
-        } else {
-            max_dist
-        };
+        let dist = target_dist.min(speed * max_range_s);
         let travel_s = (dist / speed).clamp(1.0 / CLASSIC_HZ, max_range_s);
         let travel_frames = (travel_s * CLASSIC_HZ).max(1.0);
         let end_anchor = warp_end_anchor(cast.origin, cast.target, dir, target_dist, dist);
@@ -1082,6 +1082,66 @@ mod tests {
         assert_eq!((peer, peer_fan, unknown), (5, 1, 1));
         assert_eq!(local, 5);
         assert_eq!(remote, 2, "an unknown peer rank only supports the base overlays");
+    }
+
+    #[test]
+    #[ignore = "installed Blade Warp assets and isolated hit queue"]
+    fn installed_blade_warp_without_planar_aim_keeps_only_the_caster() {
+        use crate::map_particles::castapi::take_hit_events;
+        let warp = skill(BLADE_WARP).unwrap();
+        let plan = warp.plan(&read).unwrap();
+        assert!(plan.caster.is_some());
+        let origin = [14., 3., 20.];
+        let clip = "1hs_cast";
+        let marker = cast::clip_release(&json_of(&read, WARLOCK_TIMELINES).unwrap(), clip).unwrap();
+        let mut input = test_cast(origin, origin, clip, marker.time);
+        input.release = marker;
+        input.caster = plan.caster.clone();
+        assert!(take_hit_events().is_empty());
+        for owner in [
+            CastOwner::Avatar,
+            CastOwner::Local(8),
+            CastOwner::Peer(9, None),
+        ] {
+            for target in [origin, [14., 8., 20.], [14.00005, 3., 20.]] {
+                input.target = target;
+                let result = warp.spawn_for(&plan, &input, owner);
+                assert!(
+                    matches!(result, Some(Ok(ref units)) if units.is_empty()),
+                    "{owner:?} {target:?}"
+                );
+                assert!(take_hit_events().is_empty());
+            }
+            input.target = [14.0002, 3., 20.];
+            let units = warp.spawn_for(&plan, &input, owner).unwrap().unwrap();
+            let [blade, burst] = units.as_slice() else {
+                panic!("missing short flight or burst")
+            };
+            assert_eq!(burst.anchor, input.target);
+            assert!((blade.life_s - 1. / CLASSIC_HZ).abs() < 1e-6);
+            assert_eq!(burst.delay_s, input.release.time + blade.life_s);
+            // A later degenerate request must not drain another cast's arrival.
+            input.target = origin;
+            assert!(
+                warp.spawn_for(&plan, &input, owner)
+                    .unwrap()
+                    .unwrap()
+                    .is_empty()
+            );
+            let cues = take_hit_events();
+            let [cue] = cues.as_slice() else {
+                panic!("expected only the short flight cue")
+            };
+            assert_eq!(cue.world, burst.anchor);
+            assert_eq!(cue.after_cast_s, burst.delay_s);
+            assert_eq!(
+                cue.hit_sound.as_deref(),
+                Some("Warlock_Skill_Blade_Dance_01")
+            );
+            input.target = [f32::NAN, 3., 20.];
+            assert!(matches!(warp.spawn_for(&plan, &input, owner), Some(Err(_))));
+            assert!(take_hit_events().is_empty());
+        }
     }
 
     #[test]
