@@ -311,25 +311,40 @@ impl Transp {
 
     /// Levels of effects not seen yet (parallel; a failed effect stays full, one line).
     pub(super) fn prime<'a>(&mut self, catalogue: &Catalogue, keys: impl Iterator<Item = &'a String>) {
-        let mut todo: Vec<&Arc<ParticleEffect>> = keys.filter(|k| !self.levels.contains_key(*k)).filter_map(|k| catalogue.effects.get(k)).collect();
-        todo.sort_by(|a, b| a.key.cmp(&b.key));
-        todo.dedup_by(|a, b| a.key == b.key);
+        let tier = self.tier;
+        Self::prime_into(&mut self.levels, &mut self.unmapped, catalogue, keys, &|e| effect_levels(e, tier));
+    }
+
+    fn prime_into<'a>(
+        cache: &mut BTreeMap<String, Arc<[u8]>>,
+        missing: &mut usize,
+        catalogue: &Catalogue,
+        keys: impl Iterator<Item = &'a String>,
+        compute: &(impl Fn(&ParticleEffect) -> std::result::Result<(Vec<u8>, usize), String> + Sync),
+    ) {
+        // Draws use the catalogue key. Different record lists can share a source name.
+        // As with GPU records, an admitted key must stay stable for this renderer.
+        let mut todo: Vec<_> = keys
+            .filter(|k| !cache.contains_key(*k))
+            .filter_map(|k| catalogue.effects.get_key_value(k))
+            .collect();
+        todo.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        todo.dedup_by(|a, b| a.0 == b.0);
         if todo.is_empty() {
             return;
         }
-        let tier = self.tier;
         let next = std::sync::atomic::AtomicUsize::new(0);
         let results: Vec<std::sync::OnceLock<std::result::Result<(Vec<u8>, usize), String>>> = (0..todo.len()).map(|_| Default::default()).collect();
         std::thread::scope(|s| {
             for _ in 0..todo.len().min(8) {
                 s.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(e) = todo.get(i) else { break };
-                    let _ = results[i].set(effect_levels(e, tier));
+                    let Some(&(_, e)) = todo.get(i) else { break };
+                    let _ = results[i].set(compute(e));
                 });
             }
         });
-        for (e, r) in todo.iter().zip(results) {
+        for ((key, e), r) in todo.into_iter().zip(results) {
             let (levels, unmapped) = match r.into_inner().expect("every job ran") {
                 Ok(x) => x,
                 Err(err) => {
@@ -337,8 +352,8 @@ impl Transp {
                     (vec![0; e.records.len()], e.records.len())
                 }
             };
-            self.unmapped += unmapped;
-            self.levels.insert(e.key.clone(), levels.into());
+            *missing += unmapped;
+            cache.insert(key.clone(), levels.into());
         }
     }
 
@@ -553,6 +568,61 @@ impl MapParticlesGpu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn effect_with_records(n: usize) -> Arc<ParticleEffect> {
+        let records = (0..n).map(|part| Arc::new(crate::map_particles::ParticleRecord {
+            part: part as u32, additive: false, folder: Default::default(), frames: 0,
+            container: Default::default(), vs: Default::default(), ps: Default::default(),
+            material: [0; 112], physical: 0, store: Default::default(), files: Default::default(),
+            container_bytes: None,
+        })).collect();
+        Arc::new(ParticleEffect {
+            key: "Well.particles".into(), bundle: Default::default(), duration: 1.0,
+            bounds: [0.; 6], records, geometry: vec![], textures: vec![], atlas_tiles: vec![], direct_pvm: None,
+        })
+    }
+
+    #[test]
+    fn draw_levels_follow_distinct_catalogue_keys_on_first_use() {
+        let exact = "Well.particles".to_string();
+        let folded = exact.to_ascii_lowercase();
+        let catalogue = Catalogue { effects: BTreeMap::from([
+            (exact.clone(), effect_with_records(2)),
+            (folded.clone(), effect_with_records(1)),
+        ]) };
+        let mut levels = BTreeMap::new();
+        let mut unmapped = 0;
+        let draws = [&exact, &folded, &exact, &folded];
+        Transp::prime_into(&mut levels, &mut unmapped, &catalogue, draws.into_iter(), &|e| {
+            Ok((vec![1; e.records.len()], 1))
+        });
+        assert_eq!(levels[&exact].as_ref(), &[1, 1]);
+        assert_eq!(levels[&folded].as_ref(), &[1]);
+        assert_eq!(unmapped, 2);
+    }
+
+    #[test]
+    fn late_failed_alias_keeps_exact_draw_levels_and_caches_fallback() {
+        let exact = "Well.particles".to_string();
+        let alias = "filtered".to_string();
+        let mut catalogue = Catalogue { effects: BTreeMap::from([(exact.clone(), effect_with_records(1))]) };
+        let mut levels = BTreeMap::new();
+        let mut unmapped = 0;
+        let draws = [&exact, &alias, &exact];
+        Transp::prime_into(&mut levels, &mut unmapped, &catalogue, draws.into_iter(), &|_| Ok((vec![2], 0)));
+        assert_eq!(levels.len(), 1);
+        let original = levels[&exact].clone();
+        catalogue.effects.insert(alias.clone(), effect_with_records(2));
+        Transp::prime_into(&mut levels, &mut unmapped, &catalogue, draws.into_iter(), &|e| {
+            assert_eq!(e.records.len(), 2);
+            Err("unknown resolution".into())
+        });
+        assert!(Arc::ptr_eq(&original, &levels[&exact]));
+        assert_eq!(levels[&alias].as_ref(), &[0, 0]);
+        assert_eq!(unmapped, 2);
+        Transp::prime_into(&mut levels, &mut unmapped, &catalogue, draws.into_iter(), &|_| panic!("warm hit"));
+        assert_eq!(unmapped, 2);
+    }
 
     #[test]
     fn lit_rows_follow_the_level() {
