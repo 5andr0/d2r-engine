@@ -41,6 +41,31 @@ fn skill_clip_is_its_own_state_then_the_generic_mode_in_the_family() {
     assert!(skill_action(&s, &p, 99, "SQ", "hth").is_err(), "no SQ generic state");
 }
 
+
+#[test]
+fn shared_first_clip_keeps_steps_without_changing_scalar_playback() {
+    let mut machine = states();
+    let skills = SkillModes::from_rows(&skill_rows());
+    machine["states"][2]["animationBindings"]["hth"] = json!(["sor_hth_cast"]);
+    for label in ["State_FrozenOrb", "State_Cast"] {
+        machine["states"][2]["_name"] = json!(label);
+        let mut a = actions(&machine, &plrmode(), &skills, "sor", "hth");
+        let generic = a.modes["SC"].clone();
+        assert_eq!(a.steps.get(&64), Some(&vec![
+            (label.to_owned(), "sor_hth_cast".to_owned()),
+            ("State_FrozenOrb_2".to_owned(), "sor_hth_orb2".to_owned()),
+        ]));
+        assert_eq!(a.for_skill(64), Some(&generic));
+        assert!(!a.skills.contains_key(&64));
+        for clip in ["sor_hth_cast", "sor_hth_orb2"] {
+            assert_eq!(a.clips().iter().filter(|c| c.as_str() == clip).count(), 1);
+        }
+        a.drop_clip("sor_hth_orb2");
+        assert!(!a.steps.contains_key(&64));
+        assert_eq!(a.for_skill(64), Some(&generic));
+    }
+}
+
 #[test]
 fn actions_list_generic_modes_and_own_skill_clips() {
     let a = actions(&states(), &plrmode(), &SkillModes::from_rows(&skill_rows()), "sor", "stf");

@@ -288,6 +288,10 @@ pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Sk
         }
     }
     for s in skills.by_class.get(class_code).into_iter().flatten() {
+        // A shared first clip can still lead to skill-specific steps. Keep the generic playback alias.
+        if let Some(steps) = skill_steps(states, s.id, family) {
+            out.steps.insert(s.id, steps);
+        }
         match skill_action(states, plrmode, s.id, &s.mode, family) {
             Ok((label, clip, fallback)) => {
                 // Generic states are already listed; only skill-own clips are kept per skill.
@@ -300,9 +304,6 @@ pub fn actions(states: &Value, plrmode: &[BTreeMap<String, String>], skills: &Sk
                 out.skills.insert(s.id, (label, clip));
             }
             Err(e) => out.notes.push(format!("skill {} withheld ({e})", s.id)),
-        }
-        if let Some(steps) = skill_steps(states, s.id, family) {
-            out.steps.insert(s.id, steps);
         }
     }
     out
