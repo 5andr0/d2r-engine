@@ -7,17 +7,18 @@ use crate::map_units::{
     D2Seed, UnitEventKind, UnitKind, UnitRegistry, with_units,
 };
 use crate::prepared::packaging;
-use d2r_assets::prepared::{Cache, ExtractedRoots, Inputs, Mode, Outputs, Preparer};
+use d2r_assets::prepared::{Cache, InstalledGame, Inputs, Mode, Outputs, Preparer};
 
 struct TeethPack(MissilePlan);
 
 impl Preparer for TeethPack {
     fn kind(&self) -> String { "teeth-test".into() }
     fn label(&self) -> String { "Teeth flight and impact".into() }
-    fn version(&self) -> u32 { 1 }
+    fn version(&self) -> u32 { 2 }
     fn params(&self) -> Vec<u8> { self.0.program.as_bytes().to_vec() }
 
     fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
+        let mut files = Outputs::default();
         let session = packaging::Session::new(input, "teeth-test")?;
         for part in unique_programs(std::slice::from_ref(&self.0)) {
             let spec = missile_pack_spec(part);
@@ -29,7 +30,11 @@ impl Preparer for TeethPack {
                 variant_seeds: variant_seeds(),
                 ..Default::default()
             };
-            packaging::pack_with(&session, &spec, &missile_pack_options(&spec, part, options), out)?;
+            packaging::pack_with(&session, &spec, &missile_pack_options(&spec, part, options), &mut files)?;
+        }
+        // The isolated effect loader opens bundle paths directly, including small files.
+        for (name, data) in files.into_files() {
+            out.put_streamed(&name, data)?;
         }
         Ok(())
     }
@@ -60,7 +65,7 @@ fn installed_teeth_ordinary_release_fan_hits_and_pays_once() {
         &std::env::temp_dir().join(format!("teeth-pack-{}", std::process::id())),
         Mode::On,
     ).unwrap();
-    let entry = cache.ensure(&TeethPack(plan.clone()), &ExtractedRoots(vec![extracted.clone()])).unwrap();
+    let entry = cache.ensure(&TeethPack(plan.clone()), &InstalledGame).unwrap();
     let mut effects = BTreeMap::new();
     let mut catalogue = Catalogue { effects: BTreeMap::new() };
     for part in unique_programs(std::slice::from_ref(&plan)) {

@@ -4,7 +4,7 @@ use crate::map_particles::castapi::{self, MissileEventKind};
 use crate::map_player_hit as player;
 use crate::map_units::{D2Seed, UnitEventKind, UnitKind, UnitRegistry, with_units};
 use crate::prepared::packaging;
-use d2r_assets::prepared::{Cache, ExtractedRoots, Inputs, Mode, Outputs, Preparer};
+use d2r_assets::prepared::{Cache, InstalledGame, Inputs, Mode, Outputs, Preparer};
 
 const ID: u32 = 229;
 const ROLL: &str = "moltenboulder";
@@ -16,10 +16,11 @@ struct BoulderPack(MissilePlan);
 impl Preparer for BoulderPack {
     fn kind(&self) -> String { "boulder-test".into() }
     fn label(&self) -> String { "Molten Boulder rolling and ground-fire source".into() }
-    fn version(&self) -> u32 { 2 }
+    fn version(&self) -> u32 { 3 }
     fn params(&self) -> Vec<u8> { self.0.program.as_bytes().to_vec() }
 
     fn prepare(&self, input: &Inputs, out: &mut Outputs) -> d2r_assets::Result<()> {
+        let mut files = Outputs::default();
         let session = packaging::Session::new(input, "boulder-test")?;
         let options = packaging::PackOptions {
             soft_all_records: true, painted_meshes: true, axial_quads: true,
@@ -27,12 +28,16 @@ impl Preparer for BoulderPack {
         };
         for part in unique_programs(std::slice::from_ref(&self.0)) {
             let spec = missile_pack_spec(part);
-            packaging::pack_with(&session, &spec, &missile_pack_options(&spec, part, options.clone()), out)?;
+            packaging::pack_with(&session, &spec, &missile_pack_options(&spec, part, options.clone()), &mut files)?;
         }
         let caster = caster_spec(self.0.caster.as_ref().unwrap());
         let host = EffectOverlay { sim: caster.sim.clone() };
         let options = packaging::PackOptions { host: Some(packaging::SimulationHost(Arc::new(host))), ..options };
-        packaging::pack_with(&session, &caster, &options, out)?;
+        packaging::pack_with(&session, &caster, &options, &mut files)?;
+        // The isolated effect loader opens bundle paths directly, including small files.
+        for (name, data) in files.into_files() {
+            out.put_streamed(&name, data)?;
+        }
         Ok(())
     }
 }
@@ -52,7 +57,7 @@ fn installed_molten_boulder_ordinary_release_moves_emits_and_hits() {
     let rock = &plan.subs[1].plan;
     assert_eq!((&*rock.missile, rock.vel, rock.range_frames), (FRAGMENT, 15, 42.));
     let cache = Cache::open(&std::env::temp_dir().join(format!("boulder-pack-{}", std::process::id())), Mode::On).unwrap();
-    let entry = cache.ensure(&BoulderPack(plan.clone()), &ExtractedRoots(vec![extracted.clone()])).unwrap();
+    let entry = cache.ensure(&BoulderPack(plan.clone()), &InstalledGame).unwrap();
     let caster = plan.caster.as_ref().unwrap();
     let mut catalogue = Catalogue { effects: BTreeMap::new() };
     let mut effects = BTreeMap::new();
