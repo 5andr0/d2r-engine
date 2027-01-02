@@ -3717,6 +3717,11 @@ impl Scene {
             crate::frame_upload::begin_frame(&self.dev.device, 1 << 20);
         }
         let r = self.frame_body(src, classes, f, focus, draw_test, frame, escalate, nr_mode, present);
+        gr::height::invalidate_on_frame_error(&r, || {
+            if let Some(height) = self.grass_dom.as_ref().and_then(|domain| domain.height.as_ref()) {
+                height.invalidate();
+            }
+        });
         if belt {
             // A frame that returned before its collect: its staged copies still go ahead of the next segment.
             if let Some(e) = crate::frame_upload::take_encoder() {
