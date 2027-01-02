@@ -39,16 +39,32 @@ pub struct Caster<'a> {
     pub joined: f32,
     /// Drawn clip time when a missing peer aim became available.
     pub(super) aim_join: Option<f32>,
-    fire_ball: Option<PeerFireBall>,
+    peer_aim: Option<PeerAim>,
 }
 
 impl<'a> Caster<'a> {
     /// Bind the human peer's opening to its exact action, even when already aimed.
-    pub fn with_peer_fire_ball(mut self, generation: u32, serial: u32, point: Option<[f32; 3]>) -> Self {
-        self.fire_ball = Some(PeerFireBall {
+    pub fn with_peer_fire_ball(self, generation: u32, serial: u32, point: Option<[f32; 3]>) -> Self {
+        self.with_peer_aim(crate::classfx::fire_ball::ID, generation, serial, point)
+    }
+
+    pub fn cold_arrow(skill: u32) -> bool {
+        matches!(skill, 11 | 21 | 31)
+    }
+
+    pub fn with_peer_aim(mut self, skill: u32, generation: u32, serial: u32, point: Option<[f32; 3]>) -> Self {
+        if skill != crate::classfx::fire_ball::ID && !Self::cold_arrow(skill) {
+            return self;
+        }
+        self.peer_aim = Some(PeerAim {
+            skill,
             generation, serial, stamp: self.actor.and_then(|actor| actor.action_stamp()), point,
         });
         self
+    }
+
+    pub(super) fn peer_arrow(&self, skill: u32) -> bool {
+        !self.local && self.peer_aim.is_some_and(|aim| aim.skill == skill && Self::cold_arrow(skill))
     }
 
     /// The local avatar casting `c`: its active actor and its skill entry (the numbers the cast path always used).
@@ -67,19 +83,19 @@ impl<'a> Caster<'a> {
             item_skill: None,
             peer_level: None,
             joined: 0.0,
-            aim_join: None, fire_ball: None,
+            aim_join: None, peer_aim: None,
         }
     }
 
     /// Another player's drawn unit `id` casting `skill`: its actor, its model-to-world transform (`world`, from
     /// `Others::cast_anchor`) and the clip its cast pose plays (`clip`).
     pub fn other(id: u32, actor: &'a crate::map_actor::PlayerActor, world: [f32; 16], clip: &str, skill: u32) -> Self {
-        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None, fire_ball: None }
+        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None, peer_aim: None }
     }
 
     /// A shape-shifted player `id` casting `skill` while drawn through `Cows` (`shapeshift`).
     pub fn shaped(id: u32, world: [f32; 16], clip: &str, clip_s: f32, yaw: f32, skill: u32) -> Self {
-        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None, fire_ball: None }
+        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None, peer_aim: None }
     }
 
     /// An item effect is already released. It has no pose, timeline or release bone.
@@ -182,7 +198,11 @@ pub fn attach_other(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &
     // As `attach` for a standing caster: an action projectile waits for its release tick (`release_due_other`),
     // the rest is built at once.
     let now = clock(f64::NAN);
-    let part = if now.is_finite() && caster.actor.is_some() && crate::classfx::action_projectile_class(c.skill).is_some() {
+    let arrow = caster.peer_arrow(c.skill);
+    if arrow && (!now.is_finite() || caster.actor.is_none()) {
+        return;
+    }
+    let part = if arrow || (now.is_finite() && caster.actor.is_some() && crate::classfx::action_projectile_class(c.skill).is_some()) {
         crate::runcast::Part::Press
     } else {
         crate::runcast::Part::All
@@ -198,14 +218,15 @@ pub struct PeerCastFrame<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct PeerFireBall {
+struct PeerAim {
+    skill: u32,
     generation: u32,
     serial: u32,
     stamp: Option<u64>,
     point: Option<[f32; 3]>,
 }
 
-impl PeerFireBall {
+impl PeerAim {
     /// A replay of the same clip must not release its predecessor's missile.
     /// A neutral pose can outlive the feed's cast row while the original action finishes.
     fn observe(
@@ -215,8 +236,9 @@ impl PeerFireBall {
         use crate::world_frame::OtherPlayerPose;
         let peer = frame.peer;
         if self.generation == 0 || peer.generation != self.generation || peer.corpse_of.is_some()
+            || (Caster::cold_arrow(self.skill) && peer.class != 0)
             || self.stamp.is_none() || stamp != self.stamp
-            || frame.skill != crate::classfx::fire_ball::ID || frame.serial != self.serial
+            || frame.skill != self.skill || frame.serial != self.serial
         {
             return false;
         }
@@ -242,7 +264,7 @@ impl PeerFireBall {
 
 /// One other player's cast waiting for its release tick.
 struct OtherWait {
-    fire_ball: Option<PeerFireBall>,
+    peer_aim: Option<PeerAim>,
     id: u32,
     local: bool,
     cast: PendingCast,
@@ -388,12 +410,8 @@ pub fn release_due(now: f64, press_t: f64, release_s: f32, drawn_t: Option<f32>)
 pub(super) fn wait(id: u32, caster: &Caster, cast: PendingCast, press_t: f64, release_s: f32, clip: String) {
     if let Ok(mut g) = OTHER_WAITS.lock() {
         let local = caster.owner().is_local();
-        let fire_ball = if !local && cast.skill == crate::classfx::fire_ball::ID {
-            caster.fire_ball
-        } else {
-            None
-        };
-        g.push(OtherWait { id, local, cast, press_t, release_s, clip, fire_ball });
+        let peer_aim = caster.peer_aim.filter(|aim| !local && aim.skill == cast.skill);
+        g.push(OtherWait { id, local, cast, press_t, release_s, clip, peer_aim });
     }
 }
 
@@ -474,19 +492,19 @@ pub fn release_due_other_with_peers<'a>(
             keep.push(w);
             continue;
         }
-        let current = unit(w.id, w.fire_ball.is_some());
+        let current = unit(w.id, w.peer_aim.is_some());
         let drawn_t = current.as_ref().and_then(|((_, _, playing, t), _)| {
             t.filter(|_| !wall_only && playing.as_deref() == Some(w.clip.as_str()))
         });
         let ready = wall_only || release_due(now, w.press_t, w.release_s, drawn_t);
-        if let Some(ball) = &mut w.fire_ball {
+        if let Some(aim) = &mut w.peer_aim {
             let Some(((actor, _, _, _), Some(frame))) = current.as_ref() else { continue };
             let Some(t) = drawn_t.filter(|t| t.is_finite()) else { continue };
-            if !ball.observe(frame, actor.action_stamp(), t, w.release_s, ready, &project) {
+            if !aim.observe(frame, actor.action_stamp(), t, w.release_s, ready, &project) {
                 continue;
             }
             if ready {
-                let Some(point) = ball.target(actor.at()) else { continue };
+                let Some(point) = aim.target(actor.at()) else { continue };
                 w.cast.target = point;
             }
         }
@@ -656,7 +674,7 @@ mod tests {
     use super::*;
 
     mod fire_ball {
-        use super::{PeerCastFrame, PeerFireBall};
+        use super::{PeerCastFrame, PeerAim};
         use crate::locomotion::{HeroMotion, Locomotion};
         use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 
@@ -681,8 +699,39 @@ mod tests {
             PeerCastFrame { peer, skill: 47, serial: 11 }
         }
 
-        fn wait(point: Option<[f32; 3]>) -> PeerFireBall {
-            PeerFireBall { generation: 1, serial: 11, stamp: Some(9), point }
+        fn wait(point: Option<[f32; 3]>) -> PeerAim {
+            PeerAim { skill: 47, generation: 1, serial: 11, stamp: Some(9), point }
+        }
+
+        #[test]
+        fn cold_arrows_require_the_original_peer_and_a_point_before_the_marker() {
+            for skill in [11, 21, 31] {
+                assert!(super::Caster::cold_arrow(skill));
+                let mut peer = row(11, Some([6., -8.]));
+                peer.class = 0;
+                let OtherPlayerPose::Cast { skill: id, .. } = &mut peer.pose else { unreachable!() };
+                *id = skill;
+                let mut aim = PeerAim { skill, ..wait(None) };
+                let f = PeerCastFrame { peer: &peer, skill, serial: 11 };
+                assert!(aim.observe(&f, Some(9), MARK, MARK, true, |_| unreachable!()));
+                assert_eq!(aim.target(ROOT), None);
+
+                let mut aim = PeerAim { skill, ..wait(None) };
+                assert!(aim.observe(&f, Some(9), 0.1, MARK, false, |_| Some(POINT)));
+                assert!(!aim.observe(&f, Some(10), MARK, MARK, true, |_| unreachable!()));
+                assert!(!aim.observe(&PeerCastFrame { serial: 12, ..f }, Some(9), MARK, MARK, true, |_| unreachable!()));
+                assert!(!aim.observe(&PeerCastFrame { skill: 7, ..f }, Some(9), MARK, MARK, true, |_| unreachable!()));
+                peer.pose = OtherPlayerPose::Loco(stand());
+                let f = PeerCastFrame { peer: &peer, skill, serial: 11 };
+                assert!(aim.observe(&f, Some(9), MARK, MARK, true, |_| unreachable!()));
+                assert_eq!(aim.target(ROOT), Some(POINT));
+                peer.generation += 1;
+                let f = PeerCastFrame { peer: &peer, skill, serial: 11 };
+                assert!(!aim.observe(&f, Some(9), MARK, MARK, true, |_| unreachable!()));
+            }
+            for skill in [0, 6, 7, 12, 22, 47] {
+                assert!(!super::Caster::cold_arrow(skill));
+            }
         }
 
         #[test]

@@ -39,6 +39,8 @@ pub const WAIT_S: f32 = 2.0;
 #[derive(Default)]
 pub struct OtherCasts {
     roots: RootPublisher,
+    // Preserve the last admitted arrow across gaps in the visible-player list.
+    arrow_serials: BTreeMap<u32, (u32, u32)>,
     /// Unit id -> the last serial whose effect started or was withheld.
     done: BTreeMap<u32, u32>,
     /// Unit id -> (serial, seconds waited, drawn clip blocked by missing aim).
@@ -59,6 +61,20 @@ pub enum Step {
     Withhold,
     /// Start its effect now.
     Start,
+}
+
+#[test]
+fn cold_arrow_admission_does_not_replay_a_lost_peer_action() {
+    let mut host = OtherCasts::default();
+    assert_eq!(host.arrow_step(52, 1, 11, false, 0.04), Step::Wait);
+    assert_eq!(host.arrow_step(52, 1, 11, true, 0.04), Step::Start);
+    host.done.clear();
+    host.waiting.clear();
+    assert_eq!(host.arrow_step(52, 1, 11, true, 0.04), Step::Idle);
+    assert_eq!(host.arrow_step(52, 1, 12, true, 0.04), Step::Start);
+    assert_eq!(host.arrow_step(52, 1, 11, true, 0.04), Step::Idle);
+    assert_eq!(host.arrow_step(52, 2, 12, true, 0.04), Step::Start);
+    assert_eq!(host.arrow_step(53, 1, 12, true, 0.04), Step::Start);
 }
 
 // A cached action can still have an anchor while its floor is unavailable.
@@ -235,6 +251,25 @@ impl OtherCasts {
     /// Invalidate outstanding motion targets on a world change within this host.
     pub(super) fn reset_tracked_roots(&mut self) {
         self.roots = RootPublisher::default();
+        self.arrow_serials.clear();
+    }
+
+    fn arrow_step(&mut self, id: u32, generation: u32, serial: u32, ready: bool, dt: f32) -> Step {
+        if let Some(&(owner, previous)) = self.arrow_serials.get(&id) {
+            if owner == generation && serial <= previous {
+                return Step::Idle;
+            }
+            if owner != generation {
+                self.done.remove(&id);
+                self.waiting.remove(&id);
+                self.arrow_serials.remove(&id);
+            }
+        }
+        let step = self.step(id, Some(serial), ready, dt);
+        if matches!(step, Step::Start | Step::Withhold) {
+            self.arrow_serials.insert(id, (generation, serial));
+        }
+        step
     }
 
     fn peer_step(&mut self, id: u32, serial: Option<u32>, ready: bool, drawn: bool, dt: f32) -> (Step, bool) {
@@ -362,7 +397,16 @@ impl OtherCasts {
             // original admission and never transfer a waiting human Bolt to it.
             let shaped_bolt = skill == crate::classfx::MIASMA_BOLT && shaped.is_some();
             let ready = shaped_bolt || peer_cast_ready(skill, target_hd, play.is_some() || shaped.is_some());
-            let (step, waited) = self.peer_step(p.id, serial, ready, play.is_some(), dt);
+            let arrow = p.class == 0 && p.generation != 0 && Caster::cold_arrow(skill) && shaped.is_none() && serial.is_some();
+            if arrow && p.corpse_of.is_some() {
+                continue;
+            }
+            let (step, waited) = if arrow {
+                let drawn = play.is_some() && others.unit_overlay_pose(p.id, p.generation).is_some();
+                (self.arrow_step(p.id, p.generation, serial_n, drawn, dt), false)
+            } else {
+                self.peer_step(p.id, serial, ready, play.is_some(), dt)
+            };
             match step {
                 Step::Idle | Step::Wait => continue,
                 Step::Withhold => {
@@ -394,7 +438,7 @@ impl OtherCasts {
             // Cloak of Shadows, Poison Nova) default target to the remote caster's own feet instead of withholding.
             let t = target_hd.unwrap_or([a.at[0], a.at[2]]);
             let fire_ball = skill == crate::classfx::fire_ball::ID && crate::classfx::fire_ball::on();
-            let target = if fire_ball && target_hd.is_none() {
+            let target = if (fire_ball || arrow) && target_hd.is_none() {
                 // Already projected. Only the opening uses this placeholder.
                 a.at
             } else {
@@ -423,7 +467,9 @@ impl OtherCasts {
             crate::classfx::double_throw::set_other_worn(p.id, &p.worn);
             let caster = Caster::other(p.id, actor, a.world, &play.clip, skill).with_mirrored_level(mirrored);
             let caster = if waited { caster.joined_after_aim(play.t) } else { caster.joined_at(play.t) };
-            let caster = if fire_ball {
+            let caster = if arrow {
+                caster.with_peer_aim(skill, p.generation, serial_n, target_hd.map(|_| target))
+            } else if fire_ball {
                 caster.with_peer_fire_ball(p.generation, serial_n, target_hd.map(|_| target))
             } else {
                 caster
