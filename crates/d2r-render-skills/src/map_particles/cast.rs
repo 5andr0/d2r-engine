@@ -3075,7 +3075,10 @@ impl CastFx {
             let action_projectile = crate::classfx::action_projectile_class(c.skill).is_some();
             // A run + cast press of an own-unit skill starts only its caster overlay; the units and the
             // ticker are built at the release tick from the CastInput of that tick (origin = the caster root then).
-            if *part == crate::runcast::Part::Press && (action_projectile || crate::runcast::units_at_release(c.skill)) {
+            // The peer javelin spawn queues the model, travel sound and trail together.
+            // Wait for this actor's release before any of those side effects.
+            let peer_javelin = Caster::poison_javelin(c.skill) && caster.peer_shot(c.skill);
+            if *part == crate::runcast::Part::Press && (action_projectile || peer_javelin || crate::runcast::units_at_release(c.skill)) {
                 *part = crate::runcast::Part::Deferred {
                     release_s: release_schedule(c, cast.release.time),
                 };

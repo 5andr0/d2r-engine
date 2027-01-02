@@ -52,9 +52,14 @@ impl<'a> Caster<'a> {
         matches!(skill, 11 | 21 | 31)
     }
 
-    /// Single table missiles whose aim belongs to one drawn Amazon action.
+    pub(super) fn poison_javelin(skill: u32) -> bool {
+        use super::super::castapi::amazon::{PLAGUE_JAVELIN, POISON_JAVELIN};
+        matches!(skill, POISON_JAVELIN | PLAGUE_JAVELIN)
+    }
+
+    /// Shots whose aim belongs to one drawn Amazon action.
     pub fn amazon_shot(skill: u32, clip: &str) -> bool {
-        Self::cold_arrow(skill) || (matches!(skill, 20 | 35) && clip == "1ht_throw")
+        Self::cold_arrow(skill) || (clip == "1ht_throw" && (matches!(skill, 20 | 35) || Self::poison_javelin(skill)))
     }
 
     pub fn with_peer_aim(mut self, skill: u32, generation: u32, serial: u32, point: Option<[f32; 3]>) -> Self {
@@ -264,7 +269,9 @@ impl PeerAim {
 
     fn target(&self, root: [f32; 3]) -> Option<[f32; 3]> {
         self.point.filter(|p| p.iter().chain(root.iter()).all(|v| v.is_finite())
-            && (p[0] != root[0] || p[2] != root[2]))
+            && (p[0] != root[0] || p[2] != root[2])
+            // Match the javelin floor direction check before spawn can fall back to facing.
+            && (!Caster::poison_javelin(self.skill) || (p[0] - root[0]).hypot(p[2] - root[2]) > 1e-4))
     }
 }
 
@@ -711,11 +718,11 @@ mod tests {
 
         #[test]
         fn amazon_shots_require_the_original_peer_and_a_point_before_the_marker() {
-            for skill in [20, 35] {
+            for skill in [15, 20, 25, 35] {
                 assert!(super::Caster::amazon_shot(skill, "1ht_throw"));
                 assert!(!super::Caster::amazon_shot(skill, "1ht_attack1"));
             }
-            for skill in [11, 21, 31, 20, 35] {
+            for skill in [11, 15, 20, 21, 25, 31, 35] {
                 let mut peer = row(11, Some([6., -8.]));
                 peer.class = 0;
                 let OtherPlayerPose::Cast { skill: id, .. } = &mut peer.pose else { unreachable!() };
@@ -738,7 +745,11 @@ mod tests {
                 let f = PeerCastFrame { peer: &peer, skill, serial: 11 };
                 assert!(!aim.observe(&f, Some(9), MARK, MARK, true, |_| unreachable!()));
             }
-            for skill in [0, 6, 7, 12, 15, 22, 24, 25, 47] {
+            for skill in [15, 25] {
+                let aim = PeerAim { skill, ..wait(Some([0.00001, 3., 0.])) };
+                assert_eq!(aim.target(ROOT), None);
+            }
+            for skill in [0, 2, 6, 7, 12, 22, 24, 47] {
                 assert!(!super::Caster::amazon_shot(skill, "1ht_throw"));
                 assert!(!super::Caster::cold_arrow(skill));
             }

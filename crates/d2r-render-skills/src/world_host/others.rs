@@ -911,7 +911,7 @@ impl Others {
             let reached = actor.set_player_with_ground_leg(at, moving, dt, marker, ground);
             // Use the same sampled clock as peer release. A later point must not
             // turn an already released throw or start a second action.
-            if let OtherPlayerPose::Cast { skill: skill @ (20 | 35), serial, target_hd: Some([x, z]), .. } = pose
+            if let OtherPlayerPose::Cast { skill: skill @ (15 | 20 | 25 | 35), serial, target_hd: Some([x, z]), .. } = pose
                 && p.class == 0 && p.generation != 0 && p.corpse_of.is_none()
                 && x.is_finite() && z.is_finite()
                 && matches!(prior_pose, Some(OtherPlayerPose::Cast {
