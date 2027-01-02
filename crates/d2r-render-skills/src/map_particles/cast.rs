@@ -5467,7 +5467,7 @@ fn try_attach(
                 match caster.other {
                     // Another player's release tick waits in its own queue (`release_due_other`).
                     // The press time is the clip start: the pose may have joined the clip `joined` s in.
-                    Some(id) => player_caster::wait(id, caster.owner().is_local(), c.clone(), now - caster.joined as f64, release_s, caster.clip.clone().ok().flatten().unwrap_or_default()),
+                    Some(id) => player_caster::wait(id, caster, c.clone(), now - caster.joined as f64, release_s, caster.clip.clone().ok().flatten().unwrap_or_default()),
                     None => crate::runcast::wait_for_action(c.clone(), now, release_s, action_stamp),
                 }
                 println!("906 cast {name} run + cast: missile plan at the release tick, {release_s:.3} s after the press");

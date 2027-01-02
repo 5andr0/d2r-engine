@@ -18,7 +18,7 @@
 //! owns hits and damage. Off switch: `D2R_LOCAL_CASTS=0` (the clip only, as before).
 
 use crate::map_avatar::{AvatarId, PendingCast};
-use crate::map_particles::cast::{attach_other, release_due_other, player_caster::RootPublisher, Caster};
+use crate::map_particles::cast::{attach_other, player_caster::{PeerCastFrame, RootPublisher, release_due_other_with_peers}, Caster};
 use crate::world_frame::{OtherPlayer, OtherPlayerPose};
 use std::collections::BTreeMap;
 
@@ -393,7 +393,13 @@ impl OtherCasts {
             // Self-targeted / untargeted AoE & buff casts (e.g. Nova, Holy Shield, Warcries, Hurricane,
             // Cloak of Shadows, Poison Nova) default target to the remote caster's own feet instead of withholding.
             let t = target_hd.unwrap_or([a.at[0], a.at[2]]);
-            let target = crate::unit_ray::feet(t, floor(t[0], t[1]).unwrap_or(a.at[1]));
+            let fire_ball = skill == crate::classfx::fire_ball::ID && crate::classfx::fire_ball::on();
+            let target = if fire_ball && target_hd.is_none() {
+                // Already projected. Only the opening uses this placeholder.
+                a.at
+            } else {
+                crate::unit_ray::feet(t, floor(t[0], t[1]).unwrap_or(a.at[1]))
+            };
             if is_ring {
                 let queued = crate::classfx::war_cry_presentation::release_other(skill, u64::from(serial_n), a.at);
                 println!("world other player {} cast serial {serial_n}: warcry ring skill {skill} at {:?} (queued={queued})", p.id, a.at);
@@ -417,14 +423,29 @@ impl OtherCasts {
             crate::classfx::double_throw::set_other_worn(p.id, &p.worn);
             let caster = Caster::other(p.id, actor, a.world, &play.clip, skill).with_mirrored_level(mirrored);
             let caster = if waited { caster.joined_after_aim(play.t) } else { caster.joined_at(play.t) };
+            let caster = if fire_ball {
+                caster.with_peer_fire_ball(p.generation, serial_n, target_hd.map(|_| target))
+            } else {
+                caster
+            };
             attach_other(streamer, &root, &caster, &c);
         }
         self.local = local;
         // Due releases build their missiles from the unit root of this tick (while the unit still plays the clip).
-        release_due_other(streamer, &root, |id| {
+        release_due_other_with_peers(streamer, &root, |id, needs_peer| {
             let actor = others.actor(id)?;
             let a = others.cast_anchor(id)?;
-            Some((actor, a.world, actor.action().map(str::to_string), a.cast.map(|k| k.t)))
+            let frame = if needs_peer {
+                let peer = players.iter().find(|p| p.id == id)?;
+                others.unit_overlay_pose(id, peer.generation)?;
+                let play = a.cast.as_ref()?;
+                Some(PeerCastFrame { peer, skill: play.skill, serial: play.serial })
+            } else {
+                None
+            };
+            Some(((actor, a.world, actor.action().map(str::to_string), a.cast.map(|k| k.t)), frame))
+        }, |t| {
+            floor(t[0], t[1]).map(|y| crate::unit_ray::feet(t, y))
         });
     }
     /// A sent cast of the local hero `id` drawn by the other player path, right after `Others::action`

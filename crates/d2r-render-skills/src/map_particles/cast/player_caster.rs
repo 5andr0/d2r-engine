@@ -39,9 +39,18 @@ pub struct Caster<'a> {
     pub joined: f32,
     /// Drawn clip time when a missing peer aim became available.
     pub(super) aim_join: Option<f32>,
+    fire_ball: Option<PeerFireBall>,
 }
 
 impl<'a> Caster<'a> {
+    /// Bind the human peer's opening to its exact action, even when already aimed.
+    pub fn with_peer_fire_ball(mut self, generation: u32, serial: u32, point: Option<[f32; 3]>) -> Self {
+        self.fire_ball = Some(PeerFireBall {
+            generation, serial, stamp: self.actor.and_then(|actor| actor.action_stamp()), point,
+        });
+        self
+    }
+
     /// The local avatar casting `c`: its active actor and its skill entry (the numbers the cast path always used).
     pub fn avatar(avatars: &'a Avatars, c: &PendingCast) -> Self {
         let actor = avatars.active_actor();
@@ -58,19 +67,19 @@ impl<'a> Caster<'a> {
             item_skill: None,
             peer_level: None,
             joined: 0.0,
-            aim_join: None,
+            aim_join: None, fire_ball: None,
         }
     }
 
     /// Another player's drawn unit `id` casting `skill`: its actor, its model-to-world transform (`world`, from
     /// `Others::cast_anchor`) and the clip its cast pose plays (`clip`).
     pub fn other(id: u32, actor: &'a crate::map_actor::PlayerActor, world: [f32; 16], clip: &str, skill: u32) -> Self {
-        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None }
+        Self { actor: Some(actor), world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: None, shaped_yaw: actor.yaw(), name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None, fire_ball: None }
     }
 
     /// A shape-shifted player `id` casting `skill` while drawn through `Cows` (`shapeshift`).
     pub fn shaped(id: u32, world: [f32; 16], clip: &str, clip_s: f32, yaw: f32, skill: u32) -> Self {
-        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None }
+        Self { actor: None, world: Some(world), clip: Ok(Some(clip.to_string())), shaped_clip_s: Some(clip_s.max(0.04)), shaped_yaw: yaw, name: skill_name(skill), other: Some(id), local: false, item_skill: None, peer_level: None, joined: 0.0, aim_join: None, fire_ball: None }
     }
 
     /// An item effect is already released. It has no pose, timeline or release bone.
@@ -181,8 +190,59 @@ pub fn attach_other(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &
     attach_part(s, repo, caster, c, part, now);
 }
 
+/// A ready actor of the feed generation, with the cast actually playing on it.
+pub struct PeerCastFrame<'a> {
+    pub peer: &'a crate::world_frame::OtherPlayer,
+    pub skill: u32,
+    pub serial: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PeerFireBall {
+    generation: u32,
+    serial: u32,
+    stamp: Option<u64>,
+    point: Option<[f32; 3]>,
+}
+
+impl PeerFireBall {
+    /// A replay of the same clip must not release its predecessor's missile.
+    /// A neutral pose can outlive the feed's cast row while the original action finishes.
+    fn observe(
+        &mut self, frame: &PeerCastFrame<'_>, stamp: Option<u64>, t: f32, marker: f32, due: bool,
+        project: impl FnOnce([f32; 2]) -> Option<[f32; 3]>,
+    ) -> bool {
+        use crate::world_frame::OtherPlayerPose;
+        let peer = frame.peer;
+        if self.generation == 0 || peer.generation != self.generation || peer.corpse_of.is_some()
+            || self.stamp.is_none() || stamp != self.stamp
+            || frame.skill != crate::classfx::fire_ball::ID || frame.serial != self.serial
+        {
+            return false;
+        }
+        match peer.pose {
+            OtherPlayerPose::Cast { skill, serial, target_hd, .. }
+                if skill == frame.skill && serial == self.serial => {
+                if !due && t < marker && self.point.is_none() {
+                    self.point = target_hd.filter(|t| t.iter().all(|v| v.is_finite()))
+                        .and_then(project).filter(|p| p.iter().all(|v| v.is_finite()));
+                }
+                true
+            }
+            OtherPlayerPose::Loco(_) => true,
+            OtherPlayerPose::Cast { .. } | OtherPlayerPose::Death | OtherPlayerPose::Dead => false,
+        }
+    }
+
+    fn target(&self, root: [f32; 3]) -> Option<[f32; 3]> {
+        self.point.filter(|p| p.iter().chain(root.iter()).all(|v| v.is_finite())
+            && (p[0] != root[0] || p[2] != root[2]))
+    }
+}
+
 /// One other player's cast waiting for its release tick.
 struct OtherWait {
+    fire_ball: Option<PeerFireBall>,
     id: u32,
     local: bool,
     cast: PendingCast,
@@ -325,9 +385,15 @@ pub fn release_due(now: f64, press_t: f64, release_s: f32, drawn_t: Option<f32>)
 }
 
 /// cast hook (`attach_part`, a deferred press of another player's cast).
-pub(super) fn wait(id: u32, local: bool, cast: PendingCast, press_t: f64, release_s: f32, clip: String) {
+pub(super) fn wait(id: u32, caster: &Caster, cast: PendingCast, press_t: f64, release_s: f32, clip: String) {
     if let Ok(mut g) = OTHER_WAITS.lock() {
-        g.push(OtherWait { id, local, cast, press_t, release_s, clip });
+        let local = caster.owner().is_local();
+        let fire_ball = if !local && cast.skill == crate::classfx::fire_ball::ID {
+            caster.fire_ball
+        } else {
+            None
+        };
+        g.push(OtherWait { id, local, cast, press_t, release_s, clip, fire_ball });
     }
 }
 
@@ -377,7 +443,19 @@ pub(super) fn other_follow(id: u32, fire: Option<&crate::runcast::FireCast>, cur
 /// missile plan from the unit root of this tick (as `release_due` for the local avatar). `unit` gives a drawn
 /// unit's actor, transform, the clip it plays now and that clip's drawn time ([`release_due`]); a unit no longer
 /// drawn, or no longer playing the cast clip, drops its release (one line).
-pub fn release_due_other<'a>(s: &mut ParticleStreamer, repo: &Path, unit: impl Fn(u32) -> Option<(&'a crate::map_actor::PlayerActor, [f32; 16], Option<String>, Option<f32>)>) {
+pub fn release_due_other<'a>(s: &mut ParticleStreamer, repo: &Path, unit: impl Fn(u32) -> Option<ReleaseUnit<'a>>) {
+    release_due_other_with_peers(s, repo, |id, _| unit(id).map(|u| (u, None)), |_| None);
+}
+
+pub type ReleaseUnit<'a> = (&'a crate::map_actor::PlayerActor, [f32; 16], Option<String>, Option<f32>);
+
+/// The connected host supplies assignment evidence only for tagged waits.
+/// Use one snapshot for both the release clock and the actor used to build the missile.
+pub fn release_due_other_with_peers<'a>(
+    s: &mut ParticleStreamer, repo: &Path,
+    unit: impl Fn(u32, bool) -> Option<(ReleaseUnit<'a>, Option<PeerCastFrame<'a>>)>,
+    project: impl Fn([f32; 2]) -> Option<[f32; 3]>,
+) {
     let now = clock(f64::NAN);
     if !now.is_finite() {
         return;
@@ -388,14 +466,32 @@ pub fn release_due_other<'a>(s: &mut ParticleStreamer, repo: &Path, unit: impl F
     };
     let mut keep = Vec::new();
     let mut due = Vec::new();
-    for w in waits {
+    for mut w in waits {
         // ord26 addendum: when a connected local cast carries its FCR-scaled classic action time (`release_delay_s > 0`),
         // release on wall time (`now - press_t >= release_s`), matching `runcast::due_with_actions`.
-        let drawn_t = (w.cast.release_delay_s <= 0.0).then(|| {
-            unit(w.id).and_then(|(_, _, playing, t)| t.filter(|_| playing.as_deref() == Some(w.clip.as_str())))
-        }).flatten();
-        if release_due(now, w.press_t, w.release_s, drawn_t) {
-            due.push((w, drawn_t));
+        let wall_only = w.cast.release_delay_s > 0.0;
+        if wall_only && !release_due(now, w.press_t, w.release_s, None) {
+            keep.push(w);
+            continue;
+        }
+        let current = unit(w.id, w.fire_ball.is_some());
+        let drawn_t = current.as_ref().and_then(|((_, _, playing, t), _)| {
+            t.filter(|_| !wall_only && playing.as_deref() == Some(w.clip.as_str()))
+        });
+        let ready = wall_only || release_due(now, w.press_t, w.release_s, drawn_t);
+        if let Some(ball) = &mut w.fire_ball {
+            let Some(((actor, _, _, _), Some(frame))) = current.as_ref() else { continue };
+            let Some(t) = drawn_t.filter(|t| t.is_finite()) else { continue };
+            if !ball.observe(frame, actor.action_stamp(), t, w.release_s, ready, &project) {
+                continue;
+            }
+            if ready {
+                let Some(point) = ball.target(actor.at()) else { continue };
+                w.cast.target = point;
+            }
+        }
+        if ready {
+            due.push((w, drawn_t, current.map(|(u, _)| u)));
         } else {
             keep.push(w);
         }
@@ -403,9 +499,9 @@ pub fn release_due_other<'a>(s: &mut ParticleStreamer, repo: &Path, unit: impl F
     if let Ok(mut g) = OTHER_WAITS.lock() {
         g.extend(keep);
     }
-    for (w, drawn_t) in due {
+    for (w, drawn_t, current) in due {
         let name = skill_name(w.cast.skill);
-        let Some((actor, world, playing, _)) = unit(w.id) else {
+        let Some((actor, world, playing, _)) = current else {
             println!("906 cast {name} other player {} release dropped (the unit is not drawn)", w.id);
             continue;
         };
@@ -558,6 +654,103 @@ pub fn other_cast_rate(faster_cast_rate: u32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod fire_ball {
+        use super::{PeerCastFrame, PeerFireBall};
+        use crate::locomotion::{HeroMotion, Locomotion};
+        use crate::world_frame::{OtherPlayer, OtherPlayerPose};
+
+        const POINT: [f32; 3] = [6., 3., -8.];
+        const ROOT: [f32; 3] = [0., 3., 0.];
+        const MARK: f32 = 1. / 3.;
+
+        fn stand() -> HeroMotion {
+            HeroMotion { mode: Locomotion::Neutral, rate: 1. }
+        }
+
+        fn row(serial: u32, target_hd: Option<[f32; 2]>) -> OtherPlayer {
+            OtherPlayer {
+                id: 52, generation: 1, class: 1, ground_hd: [0., 0.], corpse_of: None, worn: vec![],
+                pose: OtherPlayerPose::Cast {
+                    skill: 47, serial, target_hd, stand: stand(), rates: None, level: Some(1),
+                },
+            }
+        }
+
+        fn frame(peer: &OtherPlayer) -> PeerCastFrame<'_> {
+            PeerCastFrame { peer, skill: 47, serial: 11 }
+        }
+
+        fn wait(point: Option<[f32; 3]>) -> PeerFireBall {
+            PeerFireBall { generation: 1, serial: 11, stamp: Some(9), point }
+        }
+
+        #[test]
+        fn first_point_before_release_survives_withdrawal_and_neutral_pose() {
+            let mut cast = wait(None);
+            let mut peer = row(11, None);
+            assert!(cast.observe(&frame(&peer), Some(9), 0.04, MARK, false, |_| unreachable!()));
+            peer = row(11, Some([6., -8.]));
+            assert!(cast.observe(&frame(&peer), Some(9), 0.12, MARK, false, |_| None));
+            assert_eq!(cast.target(ROOT), None);
+            assert!(cast.observe(&frame(&peer), Some(9), 0.32, MARK, false, |[x, z]| Some([x, 3., z])));
+            peer = row(11, Some([-6., 8.]));
+            assert!(cast.observe(&frame(&peer), Some(9), 0.33, MARK, false, |_| unreachable!()));
+            peer.pose = OtherPlayerPose::Loco(stand());
+            assert!(cast.observe(&frame(&peer), Some(9), 0.36, MARK, true, |_| unreachable!()));
+            assert_eq!(cast.target(ROOT), Some(POINT));
+            assert_eq!(cast.target(POINT), None);
+        }
+
+        #[test]
+        fn invalid_samples_do_not_fabricate_or_lock_a_direction() {
+            let mut cast = wait(None);
+            let invalid = row(11, Some([f32::NAN, 1.]));
+            assert!(cast.observe(&frame(&invalid), Some(9), 0.1, MARK, false, |_| unreachable!()));
+            let peer = row(11, Some([6., -8.]));
+            assert!(cast.observe(&frame(&peer), Some(9), 0.2, MARK, false, |_| Some([6., f32::NAN, -8.])));
+            assert_eq!(cast.target(ROOT), None);
+            assert!(cast.observe(&frame(&peer), Some(9), 0.3, MARK, false, |_| Some(POINT)));
+            assert_eq!(cast.target(ROOT), Some(POINT));
+        }
+
+        #[test]
+        fn due_or_marker_closes_sampling_but_preserves_press_aim() {
+            let peer = row(11, Some([-6., 8.]));
+            for (t, due) in [(0.2, true), (MARK, false), (MARK, true), (0.36, true)] {
+                for point in [None, Some(POINT)] {
+                    let mut cast = wait(point);
+                    assert!(cast.observe(&frame(&peer), Some(9), t, MARK, due, |_| unreachable!()));
+                    assert_eq!(cast.target(ROOT), point);
+                }
+            }
+        }
+
+        #[test]
+        fn known_and_missing_aim_require_the_original_assignment_and_action() {
+            for point in [Some(POINT), None] {
+                let mut cast = wait(point);
+                let mut peer = row(11, None);
+                let mut valid = |f: PeerCastFrame<'_>, stamp| cast.observe(&f, stamp, 0.1, MARK, false, |_| unreachable!());
+                assert!(valid(frame(&peer), Some(9)));
+                assert!(!valid(frame(&peer), Some(10)));
+                assert!(!valid(frame(&peer), None));
+                assert!(!valid(PeerCastFrame { serial: 12, ..frame(&peer) }, Some(9)));
+                assert!(!valid(PeerCastFrame { skill: 39, ..frame(&peer) }, Some(9)));
+                assert!(!valid(frame(&row(12, None)), Some(9)));
+                peer.generation = 2;
+                assert!(!valid(frame(&peer), Some(9)));
+                peer.generation = 1;
+                peer.corpse_of = Some(52);
+                assert!(!valid(frame(&peer), Some(9)));
+                peer.corpse_of = None;
+                for pose in [OtherPlayerPose::Death, OtherPlayerPose::Dead] {
+                    peer.pose = pose;
+                    assert!(!valid(frame(&peer), Some(9)));
+                }
+            }
+        }
+    }
 
     fn sample(id: u32, generation: u32, x: f32) -> (u32, Option<u32>, [f32; 3], [f32; 16]) {
         (id, Some(generation), [x, 1., 2.], glam::Mat4::IDENTITY.to_cols_array())
