@@ -133,8 +133,13 @@ fn attach_caster(read: Read, plan: &mut MissilePlan, s: &Row, overlays: &[Row]) 
     }
 }
 
-fn local_level(skill_id: u32) -> i32 {
-    i32::from(super::war_cry_presentation::local_level(skill_id).unwrap_or(1).max(1))
+/// Only cast-created Sigils use a rank. Confirmed reveals have their own remaining time.
+pub(super) fn sigil_cast_level(skill_id: u32, owner: CastOwner) -> i32 {
+    let rank = match owner {
+        CastOwner::Peer(_, rank) => rank,
+        CastOwner::Local(_) | CastOwner::Avatar => super::war_cry_presentation::local_level(skill_id),
+    };
+    i32::from(rank.unwrap_or(1).max(1))
 }
 
 fn is_warlock_demon(monstats: &str) -> bool {
@@ -192,6 +197,7 @@ fn sigil_plan(
 
 fn sigil_spawn(
     id: u32,
+    owner: CastOwner,
     label: &str,
     policy: &str,
     slot: &OnceLock<SigilConfig>,
@@ -201,7 +207,7 @@ fn sigil_spawn(
     if !cast.target.into_iter().all(f32::is_finite) {
         return Some(Err(format!("invalid {label} target")));
     }
-    let level = local_level(id);
+    let level = sigil_cast_level(id, owner);
     let frames = slot
         .get()
         .and_then(|cfg| range_expr(&cfg.range_expr, level).ok())
@@ -419,8 +425,18 @@ impl CastSkill for SigilLethargyFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         sigil_spawn(
             SIGIL_LETHARGY,
+            owner,
             "Sigil: Lethargy ground decal",
             "skills.txt 393 Sigil Lethargy placement (presentation only; server owns curse pulses)",
             &LETHARGY_CONFIG,
@@ -453,8 +469,18 @@ impl CastSkill for SigilDeathFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         sigil_spawn(
             SIGIL_DEATH,
+            owner,
             "Sigil: Death ground decal",
             "skills.txt 400 Sigil Death placement (presentation only; server owns execute pulses)",
             &DEATH_CONFIG,
@@ -1010,6 +1036,85 @@ mod tests {
         d2r_assets::gamefiles::require()
             .read(path)
             .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    #[ignore = "installed D2R 3.4, isolated process for the shared local rank cache"]
+    fn installed_sigil_cast_clocks_follow_each_owner() {
+        use crate::classfx::{war_cry_presentation::note_local_level, warlock_fire::SIGIL_RANCOR};
+        use crate::map_particles::cast::Caster;
+
+        let cases = [
+            (SIGIL_LETHARGY, "lethargy", 9, 325),
+            (SIGIL_RANCOR, "rancor", 10, 350),
+            (SIGIL_DEATH, "death", 20, 600),
+        ];
+        for (id, _, rank, _) in cases {
+            note_local_level(id, Some(rank));
+        }
+        let target = [8.0, 0.0, 6.0];
+        let cast = test_cast([0.0; 3], target);
+        let mut peers = Vec::new();
+        for (id, name, _, local_frames) in cases {
+            let effect = crate::map_particles::castapi::lookup_skill(id)
+                .expect("enable both Warlock skill families");
+            let plan = effect.plan(&read).unwrap();
+            assert!(
+                plan.program
+                    .ends_with(&format!("/vfx_seal_{name}.particles"))
+            );
+            assert!(effect.replaces_running().is_some());
+            let frames = |units: Vec<EffectUnit>| {
+                let [u] = units.as_slice() else {
+                    panic!("expected one decal for {id}")
+                };
+                assert_eq!(u.program, plan.program);
+                assert_eq!(u.anchor, target);
+                assert_eq!(u.delay_s, cast.release.time);
+                assert!(u.running_for_life);
+                let (count, hz) = u.missile_frames.unwrap();
+                assert_eq!(hz, 25.0);
+                assert_eq!(u.life_s, count / hz);
+                count
+            };
+            let sample = |owner| frames(effect.spawn_for(&plan, &cast, owner).unwrap().unwrap());
+            assert_eq!(
+                frames(effect.spawn(&plan, &cast).unwrap().unwrap()),
+                local_frames as f32
+            );
+            assert_eq!(sample(CastOwner::Avatar), local_frames as f32);
+            for local in [false, true] {
+                for (rank, want) in [(0, 125.0), (19, 575.0)] {
+                    let item = Caster::item(8, glam::Mat4::IDENTITY.to_cols_array(), 0.0, id, rank);
+                    let item = if local { item.local_player() } else { item };
+                    assert_eq!(item.with_item_rank(id, &sample), Some(want));
+                }
+                assert_eq!(sample(CastOwner::Local(8)), local_frames as f32);
+            }
+            let peer = |rank| sample(CastOwner::Peer(9, rank));
+            let before = [
+                None,
+                Some(0),
+                Some(1),
+                Some(9),
+                Some(10),
+                Some(19),
+                Some(20),
+                Some(21),
+            ]
+            .map(peer);
+            note_local_level(id, None);
+            peers.push((id, before, peer(None)));
+        }
+        eprintln!("Sigil clocks (skill, peer frames, unranked after reset) {peers:?}");
+        for (id, before, after) in peers {
+            assert_eq!(after, 125.0);
+            assert_eq!(
+                before,
+                [125.0, 125.0, 125.0, 325.0, 350.0, 575.0, 600.0, 625.0],
+                "skill {id}"
+            );
+        }
     }
 
     fn test_cast(origin: [f32; 3], target: [f32; 3]) -> CastInput {

@@ -603,10 +603,19 @@ impl CastSkill for SigilRancorFx {
     }
 
     fn spawn(&self, plan: &MissilePlan, cast: &CastInput) -> Option<Result<Vec<EffectUnit>, String>> {
+        self.spawn_for(plan, cast, CastOwner::Avatar)
+    }
+
+    fn spawn_for(
+        &self,
+        plan: &MissilePlan,
+        cast: &CastInput,
+        owner: CastOwner,
+    ) -> Option<Result<Vec<EffectUnit>, String>> {
         if !cast.target.into_iter().all(f32::is_finite) {
             return Some(Err("invalid Sigil: Rancor target".into()));
         }
-        let level = local_level(SIGIL_RANCOR);
+        let level = super::warlock_eldritch::sigil_cast_level(SIGIL_RANCOR, owner);
         let frames = SIGIL_CONFIG
             .get()
             .and_then(|cfg| range_expr(&cfg.range_expr, level).ok())
