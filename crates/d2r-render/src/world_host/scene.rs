@@ -6681,19 +6681,20 @@ impl Scene {
         }
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Assao);
         let mut assao_linear: Option<wgpu::TextureView> = None;
+        let mut monster_dither = false;
         let has_roof_ghost = self.bound_models.values().any(|w| w.has_ghost());
         self.assao.encode_with_linear_depth(&queue, &mut encoder, &f.projection, |encoder, linear| {
             assao_linear = Some(linear.view.clone());
             // Fade row 0x20000000 of the fading roofs (before the cows' borrow of `linear`).
             super::roof_ghost::RoofGhost::dither(encoder, self.bound_models.values().filter(|w| w.has_ghost()), &linear, &self.depth_v);
             if let Some(cows) = &self.cows {
-                cows.ghost_dither(&queue, encoder, linear, &self.depth_v);
+                monster_dither = cows.record_ghost_dither(&queue, encoder, linear, &self.depth_v);
             }
         })?;
         gpu_trace::end(&mut encoder, gpu_trace::Pass::Assao);
         bench_targets!(encoder, "assao_hdr" => &self.hdr);
         let assao_linear_usable = assao_linear.filter(|_| {
-            !has_roof_ghost && self.assao.depth_range() == Some(crate::zoom_depth::range())
+            liquid_depth_reusable(has_roof_ghost, monster_dither, self.assao.depth_range() == Some(crate::zoom_depth::range()))
         });
         let mut water_lava_linear: Option<wgpu::TextureView> = None;
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Ppr);
@@ -8344,6 +8345,10 @@ fn ppr_skip_empty_for(v: Option<&str>) -> bool {
     !v.is_some_and(|s| s.trim() == "0")
 }
 
+fn liquid_depth_reusable(roof: bool, monster_dither: bool, matching_range: bool) -> bool {
+    !roof && !monster_dither && matching_range
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum PprWork {
     Full,
@@ -8530,6 +8535,21 @@ pub mod pairthread_tests {
         assert_eq!(super::OTHER_FLIPS.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert_eq!(super::HAIR_DID_FLIP.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!super::super::generated::NEAR_SET_DONE.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn monster_dither_requires_fresh_liquid_depth() {
+        use super::{PprWork, liquid_depth_reusable, ppr_after_write, should_skip_empty_ppr};
+        assert!(liquid_depth_reusable(false, false, true));
+        assert!(!liquid_depth_reusable(true, false, true));
+        assert!(!liquid_depth_reusable(false, false, false));
+        let reusable = liquid_depth_reusable(false, true, true);
+        assert!(should_skip_empty_ppr(true, true, false, reusable));
+        assert!(!should_skip_empty_ppr(true, false, true, reusable));
+        assert_eq!(ppr_after_write(false, true), PprWork::Full);
+        assert!(!should_skip_empty_ppr(true, true, true, reusable),
+            "liquids must not borrow monster-dithered depth");
+        assert_eq!(ppr_after_write(true, true), PprWork::LinearizeOnly);
     }
 
     #[test]
