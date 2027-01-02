@@ -52,8 +52,14 @@ impl<'a> Caster<'a> {
         matches!(skill, 11 | 21 | 31)
     }
 
+    /// Single table missiles whose aim belongs to one drawn Amazon action.
+    pub fn amazon_shot(skill: u32, clip: &str) -> bool {
+        Self::cold_arrow(skill) || (matches!(skill, 20 | 35) && clip == "1ht_throw")
+    }
+
     pub fn with_peer_aim(mut self, skill: u32, generation: u32, serial: u32, point: Option<[f32; 3]>) -> Self {
-        if skill != crate::classfx::fire_ball::ID && !Self::cold_arrow(skill) {
+        let clip = self.clip.as_ref().ok().and_then(|c| c.as_deref()).unwrap_or_default();
+        if skill != crate::classfx::fire_ball::ID && !Self::amazon_shot(skill, clip) {
             return self;
         }
         self.peer_aim = Some(PeerAim {
@@ -63,8 +69,8 @@ impl<'a> Caster<'a> {
         self
     }
 
-    pub(super) fn peer_arrow(&self, skill: u32) -> bool {
-        !self.local && self.peer_aim.is_some_and(|aim| aim.skill == skill && Self::cold_arrow(skill))
+    pub(super) fn peer_shot(&self, skill: u32) -> bool {
+        !self.local && self.peer_aim.is_some_and(|aim| aim.skill == skill && skill != crate::classfx::fire_ball::ID)
     }
 
     /// The local avatar casting `c`: its active actor and its skill entry (the numbers the cast path always used).
@@ -198,11 +204,11 @@ pub fn attach_other(s: &mut ParticleStreamer, repo: &Path, caster: &Caster, c: &
     // As `attach` for a standing caster: an action projectile waits for its release tick (`release_due_other`),
     // the rest is built at once.
     let now = clock(f64::NAN);
-    let arrow = caster.peer_arrow(c.skill);
-    if arrow && (!now.is_finite() || caster.actor.is_none()) {
+    let shot = caster.peer_shot(c.skill);
+    if shot && (!now.is_finite() || caster.actor.is_none()) {
         return;
     }
-    let part = if arrow || (now.is_finite() && caster.actor.is_some() && crate::classfx::action_projectile_class(c.skill).is_some()) {
+    let part = if shot || (now.is_finite() && caster.actor.is_some() && crate::classfx::action_projectile_class(c.skill).is_some()) {
         crate::runcast::Part::Press
     } else {
         crate::runcast::Part::All
@@ -236,7 +242,7 @@ impl PeerAim {
         use crate::world_frame::OtherPlayerPose;
         let peer = frame.peer;
         if self.generation == 0 || peer.generation != self.generation || peer.corpse_of.is_some()
-            || (Caster::cold_arrow(self.skill) && peer.class != 0)
+            || (self.skill != crate::classfx::fire_ball::ID && peer.class != 0)
             || self.stamp.is_none() || stamp != self.stamp
             || frame.skill != self.skill || frame.serial != self.serial
         {
@@ -704,9 +710,12 @@ mod tests {
         }
 
         #[test]
-        fn cold_arrows_require_the_original_peer_and_a_point_before_the_marker() {
-            for skill in [11, 21, 31] {
-                assert!(super::Caster::cold_arrow(skill));
+        fn amazon_shots_require_the_original_peer_and_a_point_before_the_marker() {
+            for skill in [20, 35] {
+                assert!(super::Caster::amazon_shot(skill, "1ht_throw"));
+                assert!(!super::Caster::amazon_shot(skill, "1ht_attack1"));
+            }
+            for skill in [11, 21, 31, 20, 35] {
                 let mut peer = row(11, Some([6., -8.]));
                 peer.class = 0;
                 let OtherPlayerPose::Cast { skill: id, .. } = &mut peer.pose else { unreachable!() };
@@ -729,7 +738,8 @@ mod tests {
                 let f = PeerCastFrame { peer: &peer, skill, serial: 11 };
                 assert!(!aim.observe(&f, Some(9), MARK, MARK, true, |_| unreachable!()));
             }
-            for skill in [0, 6, 7, 12, 22, 47] {
+            for skill in [0, 6, 7, 12, 15, 22, 24, 25, 47] {
+                assert!(!super::Caster::amazon_shot(skill, "1ht_throw"));
                 assert!(!super::Caster::cold_arrow(skill));
             }
         }

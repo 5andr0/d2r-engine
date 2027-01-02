@@ -900,6 +900,7 @@ impl Others {
                 // Keep the current action and its original release clock.
                 actor.face([x, actor.at()[1], z]);
             }
+            let prior_pose = unit.pose;
             unit.pose = Some(pose);
             if p.corpse_of.is_some() || !matches!(p.pose, OtherPlayerPose::Loco(_)) {
                 unit.local_war_cry = None;
@@ -908,6 +909,24 @@ impl Others {
             let ground = gait.zip(leg).filter(|_| actor.action().is_none());
             unit.spin.sampled(dt);
             let reached = actor.set_player_with_ground_leg(at, moving, dt, marker, ground);
+            // Use the same sampled clock as peer release. A later point must not
+            // turn an already released throw or start a second action.
+            if let OtherPlayerPose::Cast { skill: skill @ (20 | 35), serial, target_hd: Some([x, z]), .. } = pose
+                && p.class == 0 && p.generation != 0 && p.corpse_of.is_none()
+                && x.is_finite() && z.is_finite()
+                && matches!(prior_pose, Some(OtherPlayerPose::Cast {
+                    skill: old, serial: old_serial, target_hd: None, ..
+                }) if old == skill && old_serial == serial)
+                && let Some((active, current, clip, _)) = unit.cast.as_ref()
+                && *active == skill && *current == serial && clip == "1ht_throw"
+                && actor.action() == Some(clip.as_str())
+                && let Some(t) = actor.action_time()
+                && let Some(timelines) = crate::classfx::timelines(skill)
+                && let Some(release) = crate::map_particles::cast::release_time_of(&timelines, clip)
+                && (0.0..release).contains(&t)
+            {
+                actor.face([x, actor.at()[1], z]);
+            }
             if run_phase_trace_on() {
                 run_phase_trace(p.id, moving, ground.is_some(), dt, actor.pose_key_now().ok().map(|k| k.t), actor.action().is_some());
             }

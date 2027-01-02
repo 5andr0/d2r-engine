@@ -3124,9 +3124,9 @@ impl CastFx {
         }
         let bound = state.ensure_effect(&plan.program)?;
         let dirs: Vec<[f32; 3]> = match plan.creation {
-            // A peer arrow has no opening missile. Resolve its direction only
+            // A peer shot has no opening missile. Resolve its direction only
             // when the original action reaches its marker with a real point.
-            Creation::Single if *part == crate::runcast::Part::Press && caster.peer_arrow(c.skill) => Vec::new(),
+            Creation::Single if *part == crate::runcast::Part::Press && caster.peer_shot(c.skill) => Vec::new(),
             Creation::Single => {
                 let (dx, dz) = (c.target[0] - c.origin[0], c.target[2] - c.origin[2]);
                 let l = (dx * dx + dz * dz).sqrt();
