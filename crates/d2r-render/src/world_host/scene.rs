@@ -3628,6 +3628,23 @@ impl Scene {
             })
             .collect()
     }
+    #[cfg(feature = "map-scene")]
+    fn foliage_unavailable(&self, facts: &ExtraFoliage) -> bool {
+        // With shared state, the normal bind path handles provenance and kind errors.
+        if self.foliage_shared.is_some() {
+            return false;
+        }
+        let failed = &self.foliage_kind_refused;
+        match (failed[0].is_some(), failed[1].is_some()) {
+            (false, false) => false,
+            (true, true) => true,
+            // A single-kind window cannot found another pair. Leave mixed windows
+            // pending until the other pair arrives and resolves their normal path.
+            (_, stride20) => matches!(facts, Some(Ok(f)) if f.draws > 0
+                && f.candidate.draws().iter().all(|draw| draw.foliage20 == stride20)),
+        }
+    }
+
     pub fn start_domains_missing(&self, src: &Source, k: &String) -> Option<&'static str> {
         let c = src.prepared.get(k)?;
         // bank_template P3 dropped the payload: every domain was settled.
@@ -3638,7 +3655,7 @@ impl Scene {
             self.args.foliage
                 && matches!(&c.foliage, Some(Ok(ff)) if ff.draws > 0)
                 && !self.bind_refused.contains(&(1, k.clone()))
-                && !(self.foliage_shared.is_none() && self.foliage_kind_refused.iter().all(Option::is_some)),
+                && !self.foliage_unavailable(&c.foliage),
             self.bound_foliage.contains_key(k),
         );
         #[cfg(not(feature = "map-scene"))]
@@ -8141,7 +8158,7 @@ impl Scene {
             || self.bind_refused.contains(&(1, k.clone()))
             || matches!(&c.foliage, Some(Err(_)))
             || matches!(&c.foliage, Some(Ok(f)) if f.draws == 0)
-            || (self.foliage_shared.is_none() && self.foliage_kind_refused.iter().all(Option::is_some));
+            || self.foliage_unavailable(&c.foliage);
         #[cfg(not(feature = "map-scene"))]
         let foliage = true;
         [!standard, !grass, !foliage]
