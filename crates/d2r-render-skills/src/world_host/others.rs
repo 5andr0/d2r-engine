@@ -1456,7 +1456,8 @@ fn new_actor(look: &Look, at: [f32; 3]) -> Result<PlayerActor, String> {
     for n in notes {
         eprintln!("world other player look {}: {n}", look.key);
     }
-    actor.jump_to(at);
+    // A cast can face its target before the first movement sample updates the actor.
+    actor.place(at, actor.yaw());
     Ok(actor)
 }
 
@@ -2026,7 +2027,9 @@ mod tests {
             let look = look.unwrap_or_else(|e| panic!("class {class}: {e}"));
             assert!(look.neutral().is_some() && look.clips.dead.is_some() && look.clips.death.is_some(), "class {class}: {:?}", look.clips.notes);
             println!("others class {class} {} family {} loco {:?} death {:?} dead {:?}", look.key, look.family, look.clips.loco.iter().map(|r| &r.2).collect::<Vec<_>>(), look.clips.death, look.clips.dead);
-            new_actor(&look, [0.; 3]).unwrap();
+            let spawn = [41., 2., 65.];
+            let actor = new_actor(&look, spawn).unwrap();
+            assert_eq!(actor.at(), spawn, "class {class} before the first movement sample");
         }
         let worn = [("ssd".to_string(), "rarm".to_string()), ("buc".to_string(), "larm".to_string()), ("qui".to_string(), "tors".to_string())];
         let (a, models) = l.load(1, &worn);
