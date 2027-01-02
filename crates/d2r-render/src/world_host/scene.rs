@@ -1583,6 +1583,7 @@ pub struct Scene {
     pub resident_keys: BTreeSet<d2r_map::map_vfx::WindowKey>,
     pub bound_models: BTreeMap<String, sm::StandardWindow>,
     pub bound_grass: BTreeMap<String, gr::GrassWindow>,
+    /// Consumed grass facts need rebuilding on eviction even if binding failed.
     pub grass_released: BTreeSet<String>,
     #[cfg(feature = "map-scene")]
     pub bound_foliage: BTreeMap<String, fo::FoliageWindow>,
@@ -3013,11 +3014,11 @@ impl Scene {
             // never unregister a later occupant of this key.
             let retired = g.detach_frame();
             self.dropper.drop_after_frame(f, (g, retired));
-            if self.grass_released.remove(k) {
-                // bank_template P3: a payload-less window is re-produced before it binds again.
-                if let Some((c, p)) = src.prepared.get(k).and_then(|c| Some((c, c.prepared.as_ref()?))) {
-                    let _ = self.extra_tx.send((k.to_string(), c.window.clone(), p.clone()));
-                }
+        }
+        if self.grass_released.remove(k) {
+            // bank_template P3: a payload-less window is re-produced before it binds again.
+            if let Some((c, p)) = src.prepared.get(k).and_then(|c| Some((c, c.prepared.as_ref()?))) {
+                let _ = self.extra_tx.send((k.to_string(), c.window.clone(), p.clone()));
             }
         }
         #[cfg(feature = "map-scene")]
@@ -8020,6 +8021,7 @@ impl Scene {
                         self.refusals.refuse("grass_bind", &w.key, frame, &e);
                         if let Some(c) = src.prepared.get_mut(&w.key) {
                             c.grass = None;
+                            self.grass_released.insert(w.key.clone());
                         }
                         // bank_template P3: grass settled (refused) for the payload release.
                         self.bind_refused.insert((3, w.key.clone()));
