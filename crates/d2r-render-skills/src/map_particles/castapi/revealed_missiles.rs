@@ -62,26 +62,21 @@ pub(crate) struct Reveal {
 }
 
 impl Reveal {
-    pub(crate) fn new(missile: u16, remaining_s: f32, now: std::time::Instant) -> Result<Self, String> {
-        Self::admit(missile, remaining_s, now, super::warlock_flights_enabled)
-    }
-
-    fn admit(missile: u16, remaining_s: f32, now: std::time::Instant, enabled: impl FnOnce() -> bool) -> Result<Self, String> {
+    pub(crate) fn from_view(
+        missile: u16, frame: std::time::Instant, expires: std::time::Instant,
+        admission: std::time::Instant, enabled: impl FnOnce() -> bool,
+    ) -> Result<Option<(Self, f32)>, String> {
         let native_fire = matches!(missile, 709 | 716);
-        if native_fire && !enabled() {
+        let deadline = (native_fire || sigils::contains(missile)).then_some(expires);
+        let reveal = Self { deadline, native_fire };
+        if !reveal.session_valid(enabled) {
             return Err("expired Warlock missile session".into());
         }
-        let deadline = if sigils::contains(missile) || native_fire {
-            let time = std::time::Duration::try_from_secs_f32(remaining_s)
-                .map_err(|_| "invalid reveal countdown")?;
-            if time.is_zero() {
-                return Err("expired reveal".into());
-            }
-            Some(now.checked_add(time).ok_or("reveal deadline overflow")?)
-        } else {
-            None
-        };
-        Ok(Self { deadline, native_fire })
+        // Floor and collision work can consume the remaining time. Keep the exact
+        // deadline for stall checks. Ordinary effects retain their frame sample.
+        let start = if deadline.is_some() { admission.max(frame) } else { frame };
+        let left = expires.saturating_duration_since(start);
+        Ok((!left.is_zero()).then_some((reveal, left.as_secs_f32())))
     }
 
     pub(crate) fn in_scope(&self) -> bool {
@@ -101,23 +96,24 @@ impl Reveal {
 fn confirmed_warlock_sigils_expire_even_after_a_render_stall() {
     use std::time::{Duration, Instant};
     let now = Instant::now();
+    let end = now + Duration::from_millis(500);
+    let view = |id| Reveal::from_view(id, now, end, now, || panic!("not fire"));
     for missile in [686, 687, 688, 699, 700, 701, 702, 703, 704] {
-        let reveal = Reveal::new(missile, 0.5, now).unwrap();
+        let (reveal, _) = view(missile).unwrap().unwrap();
         assert_eq!(reveal.stop_age(now + Duration::from_millis(499), 2), None);
         assert_eq!(reveal.stop_age(now + Duration::from_millis(500), 0), Some(0.));
         assert_eq!(reveal.stop_age(now + Duration::from_secs(3), 6), Some(0.1));
         for time in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
-            assert!(Reveal::new(missile, time, now).is_err());
+            assert!(warlock_fire::clock_frames(missile, 50., time).is_none());
         }
     }
     for missile in [69, 104, 105, 117, 328, 705] {
-        let reveal = Reveal::new(missile, 0.5, now).unwrap();
+        let (reveal, _) = view(missile).unwrap().unwrap();
         assert_eq!(reveal.stop_age(now + Duration::from_secs(3), 6), None);
     }
 }
 
-/// The view host has already subtracted time spent waiting for a floor or a
-/// bound program. Keep the disclosed anchor and the remaining fractional tick.
+/// Use the disclosed anchor and the remaining fractional tick at admission.
 pub(crate) fn unit(
     missile: u16, plan: &MissilePlan, anchor: [f32; 3], life_s: f32, owner: (u8, u32), light: bool,
 ) -> Result<EffectUnit, String> {
@@ -214,12 +210,13 @@ mod tests {
     fn confirmed_warlock_flight_deadline_survives_stalls_and_requires_live_capability() {
         use std::time::{Duration, Instant};
         let now = Instant::now();
+        let end = now + Duration::from_millis(500);
         for id in [709, 716] {
-            assert!(Reveal::admit(id, 0.5, now, || false).is_err());
+            assert!(Reveal::from_view(id, now, end, now, || false).is_err());
             for invalid in [0., -1., f32::NAN, f32::INFINITY, f32::MAX] {
-                assert!(Reveal::admit(id, invalid, now, || true).is_err());
+                assert!(warlock_fire::clock_frames(id, 50., invalid).is_none());
             }
-            let reveal = Reveal::admit(id, 0.5, now, || true).unwrap();
+            let (reveal, _) = Reveal::from_view(id, now, end, now, || true).unwrap().unwrap();
             assert!(reveal.session_valid(|| true));
             assert!(!reveal.session_valid(|| false));
             assert_eq!(reveal.stop_age(now + Duration::from_millis(499), 2), None);
@@ -227,7 +224,8 @@ mod tests {
             assert_eq!(reveal.stop_age(now + Duration::from_secs(2), 3), Some(0.05));
         }
         for id in [69, 104, 105, 117, 328, 705, 686, 704] {
-            assert!(Reveal::admit(id, 0.5, now, || panic!("existing route")).unwrap().in_scope());
+            let (reveal, _) = Reveal::from_view(id, now, end, now, || panic!("existing route")).unwrap().unwrap();
+            assert!(reveal.in_scope());
         }
     }
 
@@ -331,5 +329,67 @@ mod tests {
             }
         }
         assert!(found);
+    }
+}
+
+#[test]
+fn sigil_view_uses_the_original_expiry_at_admission() {
+    use std::time::{Duration, Instant};
+    let frame = Instant::now();
+    let at = |ms| frame + Duration::from_millis(ms);
+    for id in [686, 687, 688, 699, 700, 701, 702, 703, 704] {
+        let view = |end, admission| Reveal::from_view(id, frame, end, admission, || panic!("not fire")).unwrap();
+        let (first, full) = view(at(125), frame).unwrap();
+        assert_eq!(full, 0.125);
+        let (late, left) = view(at(125), at(75)).unwrap();
+        assert_eq!(left, 0.05);
+        assert_eq!(late.stop_age(at(124), 0), None);
+        assert_eq!(late.stop_age(at(125), 0), Some(0.0));
+        assert_eq!(late.stop_age(at(150), 3), Some(0.05));
+        assert!(view(at(125), at(125)).is_none());
+        assert!(view(at(125), at(150)).is_none());
+        assert!(view(frame, frame).is_none());
+        // An f32 lifetime cannot preserve the last nanosecond of a long wait.
+        let end = at(60_000) + Duration::from_nanos(1);
+        let (second, _) = view(end, at(75)).unwrap();
+        assert_eq!(first.stop_age(at(125), 0), Some(0.0));
+        assert_eq!(second.stop_age(at(60000), 0), None);
+        assert_eq!(second.stop_age(end, 0), Some(0.0));
+        assert_eq!(Reveal::from_view(id, at(75), at(125), frame, || false).unwrap().unwrap().1, left);
+    }
+    for id in [69, 104, 105, 117, 328, 705] {
+        let (ordinary, left) = Reveal::from_view(id, frame, at(125), at(75), || panic!("not fire"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(left, 0.125);
+        assert_eq!(ordinary.stop_age(at(150), 0), None);
+        // Waiting inside this frame does not change ordinary or derived effects.
+        let (_, held) = Reveal::from_view(id, frame, at(125), at(150), || panic!("not fire"))
+            .unwrap().unwrap();
+        assert_eq!(held, left);
+    }
+}
+
+#[test]
+fn native_fire_view_keeps_deadline_and_live_session() {
+    use std::time::{Duration, Instant};
+    let frame = Instant::now();
+    let at = |ms| frame + Duration::from_millis(ms);
+    for id in [709, 716] {
+        let view = |ms, enabled| Reveal::from_view(id, frame, at(125), at(ms), || enabled);
+        for lag in [75, 150] {
+            assert!(view(lag, false).is_err());
+        }
+        let (late, left) = view(75, true).unwrap().unwrap();
+        assert_eq!(left, 0.05);
+        assert!(late.session_valid(|| true));
+        assert!(!late.session_valid(|| false));
+        assert_eq!(late.stop_age(at(124), 0), None);
+        assert_eq!(late.stop_age(at(125), 0), Some(0.0));
+        assert_eq!(late.stop_age(at(150), 3), Some(0.05));
+        assert!(view(125, true).unwrap().is_none());
+        assert!(view(150, true).unwrap().is_none());
+        let frames = warlock_fire::clock_frames(id, 50., left).unwrap();
+        assert_eq!(frames, if id == 709 { 50. } else { 1.25 });
     }
 }

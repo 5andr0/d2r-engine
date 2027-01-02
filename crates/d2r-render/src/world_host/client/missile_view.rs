@@ -84,9 +84,15 @@ impl MissileViews {
                 }
             }
         }
+        self.admit_effects(floor, now, casts, CastFx::revealed_missile);
+    }
+
+    fn admit_effects(
+        &mut self, floor: &impl Fn(f32, f32) -> Option<f32>, now: Instant, casts: &mut Vec<CastFx>,
+        mut build: impl FnMut(u16, [f32; 3], Instant, Instant, (u8, u32), bool) -> crate::Result<Option<CastFx>>,
+    ) {
         self.effects.retain(|flame| {
-            let remaining = flame.expires.saturating_duration_since(now);
-            if remaining.is_zero() {
+            if now >= flame.expires {
                 return false;
             }
             if now < flame.begins {
@@ -94,7 +100,7 @@ impl MissileViews {
             }
             let [x, z] = flame.ground;
             let Some(y) = floor(x, z) else { return true };
-            match CastFx::revealed_missile(flame.missile, crate::unit_ray::feet([x, z], y), remaining.as_secs_f32(), flame.owner, flame.light) {
+            match build(flame.missile, crate::unit_ray::feet([x, z], y), now, flame.expires, flame.owner, flame.light) {
                 Ok(Some(fx)) => casts.push(fx),
                 Ok(None) => return true,
                 Err(err) => eprintln!("world: revealed missile {} owner {}/{}: {err}", flame.missile, flame.owner.0, flame.owner.1),
@@ -134,4 +140,71 @@ fn view_rng(owner: (u8, u32), start: [i32; 2], aim: [i32; 2]) -> Seed {
     let mut rng = Seed { low, high: PATH_HIGH_SEED };
     rng.roll(); // View entry initializes the graphic animation frame before the first do function.
     rng
+}
+
+#[cfg(test)]
+fn stationary_view(missile: u16, received: Instant, expires: Instant) -> RevealedMissile {
+    RevealedMissile {
+        missile, owner: (0, 7), ground_xz: [11., 19.], first_point_xz: None, received, expires,
+    }
+}
+
+#[test]
+fn pending_sigil_disclosures_expire_and_reset_independently() {
+    let now = Instant::now();
+    let at = |ms| now + Duration::from_millis(ms);
+    let mut views = MissileViews::default();
+    let collision = OnceLock::new();
+    let evidence = OnceLock::new();
+    let step = |views: &mut MissileViews, time| {
+        let mut casts = Vec::new();
+        views.frame(&collision, &|_, _| None, &evidence, time, &mut casts);
+        assert!(casts.is_empty());
+    };
+    for (begin, end) in [(0, 40), (0, 80), (0, 0), (10, 0)] {
+        views.push(stationary_view(687, at(begin), at(end)), &collision);
+    }
+    step(&mut views, now);
+    assert_eq!(views.effects.len(), 2);
+    step(&mut views, at(40));
+    assert_eq!(views.effects.len(), 1);
+    assert_eq!(views.effects[0].expires, at(80));
+    views.clear();
+    step(&mut views, at(41));
+    assert!(views.effects.is_empty());
+    views.push(stationary_view(687, at(42), at(82)), &collision);
+    step(&mut views, at(80));
+    assert_eq!(views.effects.len(), 1);
+    step(&mut views, at(82));
+    assert!(views.effects.is_empty());
+}
+
+#[test]
+fn floor_ready_reveals_forward_the_original_instants() {
+    let now = Instant::now();
+    let frame = now + Duration::from_millis(35);
+    let mut views = MissileViews::default();
+    let collision = OnceLock::new();
+    let mut expected = Vec::new();
+    for (missile, ms) in [(687, 160), (709, 200), (716, 280), (705, 320)] {
+        let expires = now + Duration::from_millis(ms);
+        views.push(stationary_view(missile, now, expires), &collision);
+        expected.push((missile, frame, expires));
+    }
+    let mut seen = Vec::new();
+    let mut casts = Vec::new();
+    views.admit_effects(&|_, _| None, now, &mut casts, |_, _, _, _, _, _| panic!("floor unavailable"));
+    views.admit_effects(&|_, _| Some(0.), frame, &mut casts, |id, _, sample, end, owner, light| {
+        assert_eq!(owner, (0, 7));
+        assert!(light);
+        seen.push((id, sample, end));
+        Ok(None)
+    });
+    assert_eq!(seen, expected);
+    assert_eq!(views.effects.len(), expected.len());
+    views.frame(
+        &collision, &|_, _| panic!("expired before floor"), &OnceLock::new(),
+        now + Duration::from_millis(320), &mut casts,
+    );
+    assert!(views.effects.is_empty() && casts.is_empty());
 }

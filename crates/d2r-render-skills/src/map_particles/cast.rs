@@ -3652,12 +3652,16 @@ impl CastFx {
         self.revealed_missile.is_some()
     }
 
+    /// Keep the host frame sample and the original disclosure deadline distinct.
+    /// Floor lookup and admission may span several simulation ticks.
     #[cfg(feature = "map-viewer")]
     pub fn revealed_missile(
-        missile: u16, anchor: [f32; 3], life_s: f32, owner: (u8, u32), light: bool,
+        missile: u16, anchor: [f32; 3], frame: std::time::Instant, expires: std::time::Instant,
+        owner: (u8, u32), light: bool,
     ) -> Result<Option<Self>> {
-        let reveal = super::castapi::revealed_missiles::Reveal::new(missile, life_s, std::time::Instant::now())
-            .map_err(bad)?;
+        let Some((reveal, life_s)) = super::castapi::revealed_missiles::Reveal::from_view(
+            missile, frame, expires, std::time::Instant::now(), super::castapi::warlock_flights_enabled,
+        ).map_err(bad)? else { return Ok(None) };
         let mut guard = STATE.lock().map_err(|_| bad("cast state poisoned"))?;
         let Some(state) = guard.as_mut() else { return Ok(None) };
         let plan = match state.plans.get(&crate::map_monster_missile::plan_key(i32::from(missile))) {
