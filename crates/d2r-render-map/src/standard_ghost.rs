@@ -313,6 +313,56 @@ fn group1_from_recipe(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, bin
     Some(device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some(label), layout, entries: &entries }))
 }
 
+/// Merge the sorted Standard draws and the other material's sort words without
+/// allocating another list. Each layer has to finish before either colour row.
+fn ghost_phases(
+    mut items: &[(u32, usize, usize)],
+    groups: BTreeSet<u32>,
+    mut record: impl FnMut(&[(u32, usize, usize)], u32, bool, bool) -> usize,
+) -> usize {
+    let mut groups = groups.into_iter().peekable();
+    let mut weighted = 0;
+    while let Some(group) = items.first().map(|x| x.0).into_iter().chain(groups.peek().copied()).min() {
+        let extra = groups.peek() == Some(&group);
+        if extra {
+            let _ = groups.next();
+        }
+        let count = items.iter().take_while(|x| x.0 == group).count();
+        let (batch, rest) = items.split_at(count);
+        record(batch, group, true, extra);
+        weighted += record(batch, group, false, extra);
+        items = rest;
+    }
+    weighted
+}
+
+fn ghost_model_row(root: &[u8], model: usize, masks: Option<&[Option<u32>]>, receivers: Option<&[bool]>, decal: bool) -> Vec<u8> {
+    let mask = masks.and_then(|rows| rows[model]);
+    compose_roots16(std::iter::once((root, mask)), decal && receivers.is_none_or(|rows| rows[model]))
+}
+
+fn fill_dither_banks(staged: &mut Vec<u8>, banks: &[Option<FrameRootBytes>], camera_row: &[u8], range_row: [f32; 4]) -> bool {
+    if banks.is_empty() || banks.iter().any(Option::is_none) || camera_row.len() != 16 {
+        return false;
+    }
+    staged.resize(banks.len() * BANK_BYTES, 0);
+    for (gi, roots) in banks.iter().enumerate() {
+        let roots = roots.as_ref().unwrap();
+        let base = gi * BANK_BYTES;
+        for (ri, &root_idx) in FRAME_ROOTS.iter().enumerate() {
+            let dst = base + root_idx * 1536;
+            staged[dst..dst + 1536].copy_from_slice(&roots[ri]);
+        }
+        let cam = base + 17 * 1536 + 37 * 16;
+        staged[cam..cam + 16].copy_from_slice(camera_row);
+        let range = base + 24 * 1536 + 53 * 16;
+        for (j, v) in range_row.iter().enumerate() {
+            staged[range + j * 4..range + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    true
+}
+
 impl StandardWindow {
     /// The fade rows are bound on this window's pipeline.
     pub fn ghost_ready(&self) -> bool {
@@ -465,15 +515,29 @@ impl StandardWindow {
     /// Fade rows 0x800000 and 0x1000000 in one pass (colour = the weighted targets, depth = the layer depth): per sort
     /// group the layer depth of every item, then the weighted colour of every item.
     pub fn record_ghost(&self, pass: &mut wgpu::RenderPass<'_>, offsets: &[u32]) -> usize {
-        let Some(g) = &self.ghost else { return 0 };
+        self.record_ghost_with(pass, offsets, BTreeSet::new(), |_, _, _| 0)
+    }
+
+    /// Interleave another material's groups with Standard. Each supplied group
+    /// gets one depth (true) and one weighted (false) callback, even without
+    /// Standard draws. Both recorders bind their own state. Count colour only.
+    pub fn record_ghost_with(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        offsets: &[u32],
+        groups: std::collections::BTreeSet<u32>,
+        mut extra: impl FnMut(&mut wgpu::RenderPass<'_>, u32, bool) -> usize,
+    ) -> usize {
+        if groups.is_empty() && self.ghost.as_ref().is_none_or(|g| g.values.is_empty()) {
+            return 0;
+        }
         let items = self.ghost_draws();
-        let mut start = 0;
-        while start < items.len() {
-            let group = items[start].0;
-            let end = start + items[start..].iter().take_while(|x| x.0 == group).count();
-            for rows in [&g.rows.depth, &g.rows.weighted] {
+        ghost_phases(&items, groups, |batch, group, layer, has_extra| {
+            if let Some(g) = &self.ghost {
+                let rows = if layer { &g.rows.depth } else { &g.rows.weighted };
+                // The callback may replace the pipeline and every binding.
                 let mut mirrored = None;
-                for &(_, k, di) in &items[start..end] {
+                for &(_, k, di) in batch {
                     let d = &self.draws[di];
                     if mirrored != Some(d.mirrored) {
                         mirrored = Some(d.mirrored);
@@ -487,40 +551,39 @@ impl StandardWindow {
                     pass.draw_indexed(0..d.count, 0, 0..1);
                 }
             }
-            start = end;
-        }
-        items.len()
+            batch.len() + if has_extra { extra(pass, group, layer) } else { 0 }
+        })
     }
-    /// Stages the dither's private frame roots: this frame's own banks with CB3[37] (root 17 row 37) = the
-    /// linear-depth camera row and CB10[53] (root 24 row 53) = the linear-depth range.
-    pub fn stage_ghost_dither(&self, camera_row: &[u8], range_row: [f32; 4]) -> bool {
-        let (Some(g), Some(own)) = (&self.ghost, &self.own) else { return false };
-        let Some(d) = &g.dither else { return false };
-        if !self.has_ghost() || own.last_roots.is_empty() || own.last_roots.iter().any(Option::is_none) {
+
+    /// Private CB2 copy for a valid facts model index, including models without
+    /// Standard draws. Call after applying the current frame's placement masks.
+    pub fn ghost_root16_row(&self, model: usize) -> Vec<u8> {
+        let masks = self.light_masks.as_deref().filter(|_| self.masks_bound);
+        ghost_model_row(&self.facts.models[model].root16, model, masks, self.decal_receivers.as_deref(), self.decal_bit)
+    }
+
+    /// Upload every own-bank group to a private COPY_DST buffer, independently
+    /// of Standard fade slots. Skip the dither draw if staging returns false.
+    pub fn write_dither_banks(&self, buffer: &wgpu::Buffer, camera_row: &[u8], range_row: [f32; 4]) -> bool {
+        self.upload_dither_banks(buffer, camera_row, range_row, &mut Vec::new())
+    }
+
+    fn upload_dither_banks(&self, buffer: &wgpu::Buffer, camera_row: &[u8], range_row: [f32; 4], staged: &mut Vec<u8>) -> bool {
+        let Some(own) = &self.own else { return false };
+        if buffer.size() < (own.last_roots.len() * BANK_BYTES) as u64
+            || !buffer.usage().contains(wgpu::BufferUsages::COPY_DST)
+            || !fill_dither_banks(staged, &own.last_roots, camera_row, range_row)
+        {
             return false;
         }
-        let mut staged = d.staged.lock().unwrap();
-        let total = own.last_roots.len() * BANK_BYTES;
-        if staged.len() != total {
-            staged.resize(total, 0);
-        }
-        for (gi, roots) in own.last_roots.iter().enumerate() {
-            let roots = roots.as_ref().unwrap();
-            let base = gi * BANK_BYTES;
-            for (ri, &root_idx) in FRAME_ROOTS.iter().enumerate() {
-                let dst = base + root_idx * 1536;
-                staged[dst..dst + 1536].copy_from_slice(&roots[ri]);
-            }
-            let cam = base + 17 * 1536 + 37 * 16;
-            let n = camera_row.len().min(1536 - 37 * 16);
-            staged[cam..cam + n].copy_from_slice(&camera_row[..n]);
-            let range = base + 24 * 1536 + 53 * 16;
-            for (j, v) in range_row.iter().enumerate() {
-                staged[range + j * 4..range + j * 4 + 4].copy_from_slice(&v.to_le_bytes());
-            }
-        }
-        crate::frame_upload::write(&self.gpu.1, &d.bank, 0, &staged);
+        crate::frame_upload::write(&self.gpu.1, buffer, 0, staged);
         true
+    }
+
+    /// Stage the Standard dither's private camera and linear-depth range.
+    pub fn stage_ghost_dither(&self, camera_row: &[u8], range_row: [f32; 4]) -> bool {
+        let Some(d) = self.ghost.as_ref().and_then(|g| g.dither.as_ref()) else { return false };
+        self.has_ghost() && self.upload_dither_banks(&d.bank, camera_row, range_row, &mut d.staged.lock().unwrap())
     }
     /// Fade row 0x20000000 (colour = the R32Float linear depth, MIN; depth = the scene depth, read only).
     pub fn record_ghost_dither(&self, pass: &mut wgpu::RenderPass<'_>) -> usize {
@@ -557,6 +620,90 @@ impl StandardWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ghost_groups_interleave_materials_and_count_only_weighted_draws() {
+        let items = [(2, 8, 1), (2, 4, 3), (6, 1, 0)];
+        let mut calls = Vec::new();
+        let count = ghost_phases(&items, BTreeSet::from([4, 2, 1]), |batch, group, layer, extra| {
+            for &(_, _, draw) in batch {
+                calls.push((group, layer, Some(draw)));
+            }
+            if extra {
+                calls.push((group, layer, None));
+            }
+            if layer { 99 } else { batch.len() + if extra { 2 } else { 0 } }
+        });
+        assert_eq!(count, 9);
+        assert_eq!(calls, [
+            (1, true, None), (1, false, None),
+            (2, true, Some(1)), (2, true, Some(3)), (2, true, None),
+            (2, false, Some(1)), (2, false, Some(3)), (2, false, None),
+            (4, true, None), (4, false, None),
+            (6, true, Some(0)), (6, false, Some(0)),
+        ]);
+    }
+
+    #[test]
+    fn ghost_groups_allow_alpha_only_standard_only_and_empty_windows() {
+        let mut phases = Vec::new();
+        let n = ghost_phases(&[], BTreeSet::from([u32::MAX, 0]), |batch, group, layer, extra| {
+            assert!(batch.is_empty() && extra);
+            phases.push((group, layer));
+            1
+        });
+        assert_eq!(n, 2);
+        assert_eq!(phases, [(0, true), (0, false), (u32::MAX, true), (u32::MAX, false)]);
+        assert_eq!(ghost_phases(&[(0, 0, 0)], BTreeSet::new(), |batch, _, _, extra| {
+            assert!(!extra);
+            batch.len()
+        }), 1);
+        assert_eq!(ghost_phases(&[], BTreeSet::new(), |_, _, _, _| unreachable!()), 0);
+    }
+
+    #[test]
+    fn ghost_copy_uses_model_mask_and_receiver_without_editing_the_source() {
+        let mut root = [0; 1536];
+        root[320] = 0x82;
+        let masks = [Some(0), Some(19)];
+        let row = |mask, receiver| ghost_model_row(&root, 1, mask, Some(&[false, receiver]), true);
+        let mut private = row(Some(&masks[..]), true);
+        assert_eq!(private.len(), 1536);
+        assert_eq!(private[320], 0x92);
+        ghost_root16(&mut private, 0.25, 0.5);
+        assert_eq!(row(Some(&masks[..]), false).as_slice(), root.as_slice());
+        assert_eq!(row(Some(&[None, Some(16)][..]), true)[320], 0x90);
+        assert_eq!(row(None, true)[320], 0x92);
+        assert_eq!(root[312..316], [0; 4]);
+    }
+
+    #[test]
+    fn ghost_dither_requires_complete_banks_and_patches_every_group() {
+        let mut staged = Vec::new();
+        let banks = [Some([[11; 1536]; FRAME_ROOTS.len()]), Some([[22; 1536]; FRAME_ROOTS.len()])];
+        let camera = [42; 16];
+        let range = [1.0, -2.0, 0.25, 9.0];
+        assert!(!fill_dither_banks(&mut staged, &[], &camera, range));
+        assert!(!fill_dither_banks(&mut staged, &banks, &camera[..15], range));
+        assert!(fill_dither_banks(&mut staged, &banks, &camera, range));
+        assert_eq!(staged.len(), 2 * BANK_BYTES);
+        for (i, marker) in [11, 22].into_iter().enumerate() {
+            let base = i * BANK_BYTES;
+            for root in FRAME_ROOTS {
+                assert_eq!(staged[base + root * 1536], marker);
+            }
+            let cam = base + 17 * 1536 + 37 * 16;
+            assert_eq!(staged[cam..cam + 16], camera);
+            assert_eq!(staged[cam + 16], marker);
+            let at = base + 24 * 1536 + 53 * 16;
+            for (j, value) in range.into_iter().enumerate() {
+                assert_eq!(staged[at + j * 4..at + j * 4 + 4], value.to_le_bytes());
+            }
+        }
+        let before = staged.clone();
+        assert!(!fill_dither_banks(&mut staged, &[banks[0], None], &camera, range));
+        assert_eq!(staged, before);
+    }
 
     /// A wall without a recipe must keep the stand-in even when no draw needs a slot; it would be invisible otherwise.
     #[test]

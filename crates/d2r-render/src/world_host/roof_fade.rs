@@ -645,8 +645,46 @@ struct Placed {
     wall: WallFade,
 }
 
+type GhostRequests = BTreeMap<usize, (f32, f32, u32)>;
+
+fn suppress_alpha_roof(values: &mut GhostRequests, meshes: &[usize]) {
+    if !values.is_empty() {
+        for mesh in meshes {
+            values.remove(mesh);
+        }
+    }
+}
+
+// Slots also filter by individual caster rule. Exclude wall placements here.
+fn alpha_roof_requests(entities: &[Placed], values: &GhostRequests) -> GhostRequests {
+    values.iter().filter_map(|(&mesh, &value)| {
+        let (fade, settle, group) = value;
+        let e = &entities.get(group as usize)?.entity;
+        (!e.target.is_empty() && !e.wall_transparency
+            && (CASTER_OPACITY_MIN..=1.).contains(&fade)
+            && (0.0..=1.).contains(&settle) && (fade < 1. || settle < 1.))
+            .then_some((mesh, value))
+    }).collect()
+}
+
+// Keep a window pending through settling. An unchanged value still needs
+// this frame's composed masks. Send the final empty map exactly once.
+fn sync_alpha_roof(pending: &mut BTreeSet<String>, key: &str, ready: bool, values: &GhostRequests, apply: impl FnOnce(&GhostRequests)) {
+    if !ready || values.is_empty() {
+        if pending.is_empty() || !pending.remove(key) {
+            return;
+        }
+        return apply(&GhostRequests::new());
+    }
+    if !pending.contains(key) {
+        pending.insert(key.to_owned());
+    }
+    apply(values);
+}
+
 #[derive(Default)]
 pub struct RoofFade {
+    alpha_pending: BTreeSet<String>,
     set: FadeSet,
     /// Per window: its fading entities (read once from the provenance when the window is bound), in key order.
     windows: BTreeMap<String, Vec<Placed>>,
@@ -671,6 +709,10 @@ pub struct RoofFade {
 }
 
 impl RoofFade {
+    pub(super) fn alpha_pending(&self, key: &str) -> bool {
+        !self.alpha_pending.is_empty() && self.alpha_pending.contains(key)
+    }
+
     /// Provide the active camera view and projection matrices so ray-based wall cutaway checks honor
     /// Orthographic, Perspective, and Zoom modes accurately.
     pub fn set_camera(&mut self, view: crate::map_viewer::M4, projection: crate::map_viewer::M4) {
@@ -823,6 +865,11 @@ impl RoofFade {
     ) -> Vec<String> {
         let mut lines = Vec::new();
         if !on() {
+            for k in std::mem::take(&mut self.alpha_pending) {
+                if let Some(a) = alpha.get_mut(&k) {
+                    a.set_ghost(&BTreeMap::new());
+                }
+            }
             return lines;
         }
         // Windows bound since the last frame: their fading entities; unbound ones drop their records.
@@ -830,6 +877,9 @@ impl RoofFade {
         for k in gone {
             for p in self.windows.remove(&k).into_iter().flatten() {
                 self.set.remove(p.slot);
+            }
+            if self.alpha_pending.remove(&k) && let Some(a) = alpha.get_mut(&k) {
+                a.set_ghost(&BTreeMap::new());
             }
             self.events.remove(&k);
             self.warp_draws.remove(&k);
@@ -1001,21 +1051,32 @@ impl RoofFade {
                     }
                 }
             }
+            let mut alpha_values = if ghost_values.is_empty() || !alpha.contains_key(k) {
+                GhostRequests::new()
+            } else {
+                alpha_roof_requests(entities, &ghost_values)
+            };
             if let Some(evs) = self.events.get(k) {
                 for e in evs.values() {
                     let triggered = (e.pop_group > 0 && self.triggered_groups.contains(&e.pop_group))
                         || e.event_name.as_deref().is_some_and(|n| self.triggered_events.contains(n));
                     let visible = if triggered { e.visible_on_event } else { !e.visible_on_event };
                     if !visible {
+                        // Fading draws are hidden too. Only an event vetoes the private rows.
+                        suppress_alpha_roof(&mut alpha_values, &e.meshes);
                         hidden.extend(e.meshes.iter().copied());
                         shadowless.extend(e.meshes.iter().copied());
                     }
                 }
             }
+            let mut alpha_ready = false;
             let mut changed = models.get_mut(k).is_some_and(|m| m.set_hidden(&hidden));
             if let Some(m) = models.get_mut(k) {
                 changed |= m.set_transparent(&transparent);
                 let ghost_changed = m.set_ghost(&ghost_values);
+                // A failed Standard slot can withdraw the window during set_ghost.
+                // A ready window with only cutout requests still has no Standard draws.
+                alpha_ready = m.ghost_ready();
                 if ghost_changed && !ghost_values.is_empty() {
                     let (fading, settling) = ghost_values.values().fold((0, 0), |(f, s), v| if v.0 < 1. { (f + 1, s) } else { (f, s + 1) });
                     let line = format!("roof_ghost window {k}: {fading} draws in the fade rows, {settling} settling (ready {}; D2R_ROOF_GHOST=0 = stand-in)", m.ghost_ready());
@@ -1040,6 +1101,11 @@ impl RoofFade {
             // The alpha-tested parts (thatch: AlphaThreshold draws of the same packet) leave their passes too.
             if let Some(a) = alpha.get_mut(k) {
                 changed |= a.set_hidden(&hidden, &shadowless);
+                sync_alpha_roof(&mut self.alpha_pending, k, alpha_ready, &alpha_values, |values| {
+                    a.set_ghost(values);
+                });
+            } else if !self.alpha_pending.is_empty() {
+                self.alpha_pending.remove(k);
             }
             if let Some(c) = casters.get_mut(k) {
                 c.set_hidden(&shadowless);
@@ -1068,6 +1134,67 @@ mod tests {
     fn placed(entities: BTreeMap<(String, String), Entity>) -> Vec<Placed> {
         entities.into_values().map(|entity| Placed { entity, slot: usize::MAX, wall: WallFade::OPAQUE }).collect()
     }
+    #[test]
+    fn alpha_roof_requests_exclude_walls_and_invalid_rows() {
+        let rows = placed(entities(&[
+            json!({"entity":"a", "fadeTarget":"roof"}),
+            json!({"entity":"b", "fadeTarget":"roof", "wallTransparency":true}),
+            json!({"entity":"c", "wallTransparency":true}),
+        ]));
+        let values = GhostRequests::from([
+            (1, (CASTER_OPACITY_MIN, 1., 0)), (2, (0.5, 1., 1)), (3, (0.5, 1., 2)),
+        ]);
+        assert_eq!(alpha_roof_requests(&rows, &values), GhostRequests::from([(1, values[&1])]));
+        for invalid in [(0., 1., 0), (1., 1., 0), (f32::NAN, 1., 0), (0.5, f32::NAN, 0), (0.5, 1., 3)] {
+            assert!(alpha_roof_requests(&rows, &GhostRequests::from([(1, invalid)])).is_empty());
+        }
+    }
+
+    #[test]
+    fn alpha_roof_event_veto_removes_fade_and_settle_only_for_its_meshes() {
+        let mut requests = GhostRequests::from([
+            (1, (0.25, 1., 0)), (2, (1., 0.25, 1)), (3, (0.5, 1., 2)),
+        ]);
+        suppress_alpha_roof(&mut requests, &[1, 2, 4]);
+        assert_eq!(requests, GhostRequests::from([(3, (0.5, 1., 2))]));
+        suppress_alpha_roof(&mut requests, &[3]);
+        assert!(requests.is_empty());
+    }
+
+    #[test]
+    fn alpha_roof_withdrawal_clears_active_cutout_once() {
+        let mut pending = BTreeSet::new();
+        let fade = GhostRequests::from([(254, (0.5, 1., 0))]);
+        let mut calls = Vec::new();
+        // A ready alpha-only frame, then a Standard slot fails while the cutout still fades.
+        for ready in [true, false, false] {
+            sync_alpha_roof(&mut pending, "roof", ready, &fade, |v| calls.push(v.clone()));
+        }
+        assert_eq!(calls, [fade, GhostRequests::new()]);
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn alpha_roof_withdrawal_rejects_first_request() {
+        let mut pending = BTreeSet::new();
+        let fade = GhostRequests::from([(254, (0.5, 1., 0))]);
+        sync_alpha_roof(&mut pending, "roof", false, &fade, |_| panic!("cutout admitted after withdrawal"));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn alpha_roof_settling_remains_pending_until_clear() {
+        let mut roof = RoofFade::default();
+        let requests = GhostRequests::from([(254, (1., 0.5, 0))]);
+        let mut calls = Vec::new();
+        for values in [&requests, &requests, &GhostRequests::new(), &GhostRequests::new()] {
+            sync_alpha_roof(&mut roof.alpha_pending, "roof", true, values, |v| calls.push(v.len()));
+            assert_eq!(roof.alpha_pending("roof"), !values.is_empty());
+            assert!(!roof.alpha_pending("other"));
+        }
+        assert_eq!(calls, [1, 1, 0]);
+    }
+
     fn walls(rf: &RoofFade) -> Vec<WallFade> {
         rf.windows.values().flatten().filter(|p| p.entity.wall_transparency).map(|p| p.wall).collect()
     }

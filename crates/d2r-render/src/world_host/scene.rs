@@ -5010,6 +5010,7 @@ impl Scene {
         let model_windows = drawn.iter().filter(|(k, _)| self.bound_models.contains_key(k)).count();
         let audit_pick = if model_windows > 0 { (frame % model_windows as u64) as usize } else { 0 };
         let mut model_index = 0;
+        let mut alpha_ghost_windows = Vec::new();
         let mut model_decal_windows = 0usize; // receives_decals
         let world_spot_on = self.world_spot.is_some();
         let mut std_bank_cache = sm::StandardFrameBankCache::default();
@@ -5131,6 +5132,14 @@ impl Scene {
                     | (u64::from(spot_offsets) << 3)
                     | (u64::from(m.shadow_quality().map_or(0, |q| q + 1)) << 8);
                 drawn_models.push((k.clone(), m.stage_frame_cached(&bank, &mut self.ring_m, audit, &mut std_bank_cache, bank_variant)?));
+                // Copy current root 16 after light/decal composition, including
+                // settling frames which have no fractional pass of their own.
+                if self.roof.alpha_pending(k) && let Some(a) = self.bound_alpha.get(k) {
+                    a.write_ghost(&queue, m);
+                    if a.has_ghost() {
+                        alpha_ghost_windows.push(drawn_models.len() - 1);
+                    }
+                }
                 model_decal_windows += usize::from(decal_window);
             }
         }
@@ -6682,11 +6691,19 @@ impl Scene {
         gpu_trace::begin(&mut encoder, gpu_trace::Pass::Assao);
         let mut assao_linear: Option<wgpu::TextureView> = None;
         let mut monster_dither = false;
-        let has_roof_ghost = self.bound_models.values().any(|w| w.has_ghost());
+        let has_roof_ghost = !alpha_ghost_windows.is_empty() || self.bound_models.values().any(|w| w.has_ghost());
         self.assao.encode_with_linear_depth(&queue, &mut encoder, &f.projection, |encoder, linear| {
             assao_linear = Some(linear.view.clone());
             // Fade row 0x20000000 of the fading roofs (before the cows' borrow of `linear`).
-            super::roof_ghost::RoofGhost::dither(encoder, self.bound_models.values().filter(|w| w.has_ghost()), &linear, &self.depth_v);
+            if has_roof_ghost {
+                let alpha = alpha_ghost_windows.iter().map(|&i| {
+                    let k = &drawn_models[i].0;
+                    (&self.bound_models[k], &self.bound_alpha[k])
+                });
+                super::roof_ghost::RoofGhost::dither_with_alpha(
+                    encoder, self.bound_models.values().filter(|w| w.has_ghost()), alpha, &linear, &self.depth_v,
+                );
+            }
             if let Some(cows) = &self.cows {
                 monster_dither = cows.record_ghost_dither(&queue, encoder, linear, &self.depth_v);
             }
@@ -6892,10 +6909,13 @@ impl Scene {
             }
         }
         // The original fade rows of the fading roofs (layer depth + weighted colour, own resolve).
-        if drawn_models.iter().any(|(k, _)| self.bound_models[k].has_ghost()) {
+        if has_roof_ghost {
             let (hdr, hdr_v) = hdr_now(&self.hdr, &self.hdr_v);
-            let windows: Vec<(&sm::StandardWindow, &[u32])> = drawn_models.iter().map(|(k, offs)| (&self.bound_models[k], offs.as_slice())).collect();
-            if let Err(e) = self.roof_ghost.encode(&device, &queue, &mut encoder, &windows, self.depth_v.texture(), &hdr, &hdr_v) {
+            let windows = drawn_models.iter().map(|(k, offs)| {
+                let alpha = if alpha_ghost_windows.is_empty() { None } else { self.bound_alpha.get(k) };
+                (&self.bound_models[k], offs.as_slice(), alpha)
+            });
+            if let Err(e) = self.roof_ghost.encode_with_alpha(&device, &queue, &mut encoder, windows, self.depth_v.texture(), &hdr, &hdr_v) {
                 self.refusals.refuse("roof_ghost", "roof", frame, &e);
             }
         }

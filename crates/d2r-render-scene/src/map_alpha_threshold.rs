@@ -70,6 +70,9 @@
 //! NOT ported: the Standard key-4 prepass (the Standard bank draws stay after the terrain with the
 //! host GreaterEqual), stencil records, terrain HS/DS tessellation. Bit-exact depth between the
 //! terrain and a coplanar model is UNRESOLVED: rounding can still split such a tie.
+#[path = "alpha_ghost.rs"]
+mod alpha_ghost;
+
 use crate::alpha_threshold as at;
 use crate::map_shadows::{self as sh, CasterCull, CasterPipeline, DepthPolicy};
 use crate::map_standard::{ModelFacts, StandardPipeline, StandardShadows, StandardWindow, standard_program_draw};
@@ -259,6 +262,7 @@ fn prepare_colour(vs: &d2r_shader_iridia::SourceShader, ps: &d2r_shader_iridia::
 
 /// The three prepared pairs (CPU, backend specific).
 pub struct AlphaThresholdPrograms {
+    ghost: Option<alpha_ghost::Programs>,
     pub prepass: PreparedGraphics,
     pub colour: at::ColourPair,
     pub casters: PreparedGraphics,
@@ -360,11 +364,16 @@ impl AlphaThresholdPrograms {
                 }
             }
         });
+        let ghost = alpha_ghost::Programs::prepare(&shadows_vs, &models_vs, &target, &colour)
+            .map_err(|e| warnings.push(format!("AlphaThreshold roof rows withheld: {e}"))).ok();
         let id = |p: &PreparedGraphics| serde_json::json!({"vertex": p.vertex.identity().payload_sha256, "fragment": p.fragment.identity().payload_sha256});
         let receipt = serde_json::json!({
             "profiles": {"prepass": at::PREPASS_PROFILE, "colour": colour.receipt["profile"], "casters": at::CASTERS_PROFILE},
             "programs": {"prepass": [PREPASS_VS, PREPASS_PS], "colour": [COLOUR_VS, COLOUR_PS], "casters": [PREPASS_VS, CASTERS_PS]},
             "payloads": {"prepass": id(&prepass), "colour": id(&colour.pair), "casters": id(&casters)},
+            "roofGhost": ghost.as_ref().map(|g| serde_json::json!({
+                "weighted": id(&g.weighted.pair), "dither": g.dither.as_ref().map(id)
+            })),
             "colourNullImages": colour.null_images,
             "colourAuthority": colour.receipt,
             "grunge": grunge.as_ref().map(crate::map_grunge::program_receipt),
@@ -373,7 +382,7 @@ impl AlphaThresholdPrograms {
             "backend": backend,
             "prepare_ms": t0.elapsed().as_secs_f64() * 1e3,
         });
-        Ok(Self { prepass, colour, casters, grunge, receipt })
+        Ok(Self { prepass, colour, casters, grunge, ghost, receipt })
     }
 }
 
@@ -467,6 +476,9 @@ enum PassKind {
     Casters(DepthPolicy),
     /// parts 2f: the GrungeMaterial weighted pass (key 2).
     Grunge,
+    RoofLayer,
+    RoofWeighted,
+    RoofDither,
 }
 /// Original raw20 vertex stream at the registers the VS reads (as the Standard and caster pairs).
 fn raw20_attributes(vs: &ps::StagePayload) -> Result<Vec<wgpu::VertexAttribute>> {
@@ -492,7 +504,7 @@ fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32],
             bindings.push((b.group, b.binding, b.kind));
         }
     }
-    let vs = vs.for_depth_pair(owner, matches!(kind, PassKind::Prepass | PassKind::Colour)).map_err(bad)?;
+    let vs = vs.for_depth_pair(owner, matches!(kind, PassKind::Prepass | PassKind::Colour | PassKind::RoofLayer | PassKind::RoofWeighted)).map_err(bad)?;
     let mut dyn_g0 = Vec::new();
     let mods = if at_dyn_bg_on() {
         let mut dyn_set = std::collections::BTreeSet::new();
@@ -522,11 +534,18 @@ fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32],
     let silent = [target(o0, wgpu::ColorWrites::empty()), target(o1, wgpu::ColorWrites::empty())];
     let written = [target(o0, wgpu::ColorWrites::ALL), target(o1, wgpu::ColorWrites::ALL)];
     let weighted = crate::map_hair_weighted::weighted_targets();
+    let layer = weighted.clone().map(|t| t.map(|t| wgpu::ColorTargetState { blend: None, write_mask: wgpu::ColorWrites::empty(), ..t }));
+    let min = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::One, operation: wgpu::BlendOperation::Min };
+    let nearest = [Some(wgpu::ColorTargetState { format: wgpu::TextureFormat::R32Float, blend: Some(wgpu::BlendState { color: min, alpha: min }), write_mask: wgpu::ColorWrites::ALL })];
+    let host = Some(crate::map_terrain::HOST_DEPTH.compare());
     let (targets, depth): (&[Option<wgpu::ColorTargetState>], wgpu::DepthStencilState) = match kind {
         // Original key 4 GREATER + write (D2R_AT_ORDER=0: former GreaterEqual)
         PassKind::Prepass => (&silent, prepass_depth_state(original_order())),
         // original key 1: depth 0x20001 = EQUAL, no write
         PassKind::Colour => (&written, colour_depth_state()),
+        PassKind::RoofLayer => (&layer, wgpu::DepthStencilState { depth_compare: host, ..prepass_depth_state(true) }),
+        PassKind::RoofWeighted => (&weighted, colour_depth_state()),
+        PassKind::RoofDither => (&nearest, wgpu::DepthStencilState { depth_compare: host, ..colour_depth_state() }),
         PassKind::Casters(d) => (&[], wgpu::DepthStencilState { format: sh::SHADOW_FORMAT, depth_write_enabled: Some(true), depth_compare: Some(d.compare), stencil: Default::default(), bias: d.bias }),
         // parts 2f: grunge key 2: the state bytes of the hair weighted pass row (depth 0x40001 =
         // GREATER, no write; RT0 ONE+ONE; RT1 ZERO+SRC_COLOR / ZERO+INV_SRC_ALPHA), STATIC.
@@ -562,6 +581,7 @@ fn pass_gpu(owner: &ps::PreciseOwner, p: &PreparedGraphics, null_images: &[u32],
 
 /// The device pipelines of the three passes.
 pub struct AlphaThresholdPipelines {
+    ghost: Option<alpha_ghost::Pipes>,
     prepass: PassGpu,
     colour: PassGpu,
     casters: PassGpu,
@@ -670,6 +690,34 @@ impl AlphaThresholdPipelines {
                 }
             }
         }
+        // Optional passes must use the existing surface table. A new sampler or
+        // typed null must never cause ordinary alpha preparation to fail.
+        let ghost = programs.ghost.as_ref().and_then(|program| {
+            let build = || -> Result<alpha_ghost::Pipes> {
+                let mut rows = alpha_ghost::checked(device, || alpha_ghost::Pipes::new(owner, &programs.prepass, program, &colour))?;
+                let validate = |pass: &PassGpu| -> Result<()> {
+                    for (g, b, kind) in &pass.bindings {
+                        match binding_source(*g, *b, kind, &pass.null_images)? {
+                            Source::Sampler(s) if s >= 2 => need(table.contains_key(&s), "roof sampler unavailable")?,
+                            Source::NullImage(_) | Source::DecalArray(_) | Source::ShadowArray(_) => {
+                                if let ps::BindingKind::Texture { dim, sample, .. } = kind {
+                                    need(nulls.contains_key(&(*dim, matches!(sample, ps::SampleKind::Depth))), "roof fallback view unavailable")?;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    Ok(())
+                };
+                validate(&rows.weighted)?;
+                if let Some(pass) = &rows.dither && let Err(e) = validate(pass) {
+                    eprintln!("AlphaThreshold roof dither resources withheld: {e}");
+                    rows.dither = None;
+                }
+                Ok(rows)
+            };
+            build().map_err(|e| eprintln!("AlphaThreshold roof pipelines withheld: {e}")).ok()
+        });
         let list = |p: &PassGpu| p.bindings.iter().map(|(g, b, _)| format!("({g},{b})")).collect::<Vec<_>>();
         let receipt = serde_json::json!({
             "programs": programs.receipt,
@@ -683,7 +731,7 @@ impl AlphaThresholdPipelines {
         let mut receipt = receipt;
         receipt["shadowReceiver"] = serde_json::json!({"colour": colour.shadows, "grunge": grunge.as_ref().map(|g| g.shadows)});
         let grunge = grunge.map(|g| (g, Arc::new(crate::map_grunge::GrungeFrame::default())));
-        Ok(Self { prepass, colour, casters, grunge, draw_word, table, nulls, shadow_fallback, receipt })
+        Ok(Self { prepass, colour, casters, grunge, ghost, draw_word, table, nulls, shadow_fallback, receipt })
     }
 }
 
@@ -772,6 +820,7 @@ struct DrawGpu {
 }
 /// The AlphaThreshold draws of one own-bank Standard window.
 pub struct AlphaThresholdWindow {
+    ghost: Option<alpha_ghost::WindowRows>,
     window: Window,
     /// parts B1.0: the bound buffers, views and their lease.
     input: Arc<AlphaThresholdBindInput>,
@@ -1085,6 +1134,22 @@ impl AlphaThresholdWindow {
         let mut casters_g1_cache: AtG1Cache = std::collections::HashMap::new();
         let mut grunge_g1_cache: AtG1Cache = std::collections::HashMap::new();
         let mut next_g1_id = 0u32;
+        let mut ghost = pipes.ghost.as_ref().and_then(|gp| {
+            let count = alpha_threshold_draws(facts).filter(|(_, m)| rules.get(m.mesh - 1).is_some_and(|r| r.ghost_roof)).count();
+            if count == 0 {
+                return None;
+            }
+            let (rows, weighted_g0) = alpha_ghost::checked(device, || {
+                let rows = alpha_ghost::WindowRows::new(device, gp, count, facts.group_sources.len());
+                Ok((rows, make_shared_g0(&gp.weighted, false)?))
+            }).map_err(|e| eprintln!("AlphaThreshold roof window withheld: {e}")).ok()?;
+            // Some(None) means a valid static pass, with G0 built per model.
+            let dither_g0 = gp.dither.as_ref().filter(|_| rows.banks.is_some()).and_then(|pass| {
+                alpha_ghost::checked(device, || make_shared_g0(pass, false))
+                    .map_err(|e| eprintln!("AlphaThreshold roof dither layout withheld: {e}")).ok()
+            });
+            Some((gp, rows, weighted_g0, dither_g0))
+        });
         for (i, m) in appended_draws(facts) {
             let is_grunge = grunge_draw(m.mesh, facts.grunge_first);
             let rule = rules.get(m.mesh - 1).ok_or_else(|| bad("caster rule index"))?;
@@ -1100,7 +1165,8 @@ impl AlphaThresholdWindow {
             let mut groups = |p: &PassGpu,
                               view3: View3,
                               shared_g0: Option<&Arc<wgpu::BindGroup>>,
-                              g1_cache: &mut AtG1Cache|
+                              g1_cache: &mut AtG1Cache,
+                              private: Option<(&wgpu::Buffer, u64, &wgpu::Buffer)>|
              -> Result<(Vec<Arc<wgpu::BindGroup>>, u32)> {
                 let mut out = Vec::with_capacity(p.layouts.len());
                 let mut g1_id = 0u32;
@@ -1111,7 +1177,9 @@ impl AlphaThresholdWindow {
                         out.push(Arc::clone(g0));
                         continue;
                     }
-                    if g == 1 && dyn_on {
+                    // A private material must have its own G1 identity even if
+                    // the underlying ordinary model and textures were aliased.
+                    if alpha_ghost::cache_group(g, dyn_on, private.is_some()) {
                         let mut has_frame = false;
                         let mut has_r16 = false;
                         let mut has_bank = false;
@@ -1183,8 +1251,11 @@ impl AlphaThresholdWindow {
                                 View3::Shadow(slot) => root(&casters.view_cb, slot * 1536),
                             },
                             Source::DrawWord => pipes.draw_word.as_entire_binding(),
-                            Source::FrameRoot(r) => root(banks, banks_at + r as u64 * 1536),
-                            Source::Root16 => root(roots16, (i * 1536) as u64),
+                            Source::FrameRoot(r) => root(private.map_or(banks, |(_, _, frames)| frames), banks_at + r as u64 * 1536),
+                            Source::Root16 => match private {
+                                Some((rows, offset, _)) => root(rows, offset),
+                                None => root(roots16, (i * 1536) as u64),
+                            },
                             Source::BankRoot(r) => wgpu::BindingResource::Buffer(bank.binding(r as u64 * 1536, wgpu::BufferSize::new(1536))),
                             Source::Lights(k) => lights(p, standard_pipe, decals)[k].as_entire_binding(),
                             Source::DecalArray(k) => wgpu::BindingResource::TextureView(decal_view(pipes, decals, kind, k)?),
@@ -1222,7 +1293,7 @@ impl AlphaThresholdWindow {
                     println!("906 grunge unit mask: model type of {} not recorded; its decals stay unmasked", rule.source);
                     false
                 });
-                let (colour, colour_g1_id) = groups(gp, View3::Camera, grunge_g0.as_ref(), &mut grunge_g1_cache)?;
+                let (colour, colour_g1_id) = groups(gp, View3::Camera, grunge_g0.as_ref(), &mut grunge_g1_cache, None)?;
                 if floor { &mut grunge } else { &mut grunge_rest }.push(DrawGpu {
                     prepass: vec![],
                     colour,
@@ -1241,22 +1312,41 @@ impl AlphaThresholdWindow {
                 });
                 continue;
             }
-            let (prepass, prepass_g1_id) = groups(&pipes.prepass, View3::Camera, prepass_g0.as_ref(), &mut prepass_g1_cache)?;
-            let (colour, colour_g1_id) = groups(&pipes.colour, View3::Camera, colour_g0.as_ref(), &mut colour_g1_cache)?;
+            let (prepass, prepass_g1_id) = groups(&pipes.prepass, View3::Camera, prepass_g0.as_ref(), &mut prepass_g1_cache, None)?;
+            let (colour, colour_g1_id) = groups(&pipes.colour, View3::Camera, colour_g0.as_ref(), &mut colour_g1_cache, None)?;
             // A model with a shadow proxy casts with the proxy only (`CasterWindow`).
             let (caster_groups, casters_g1_id) = if rule.shadow_mask & caster_mask != 0 && rule.proxy.is_none() {
-                let (c0, cid) = groups(&pipes.casters, View3::Shadow(0), casters_g0.as_ref(), &mut casters_g1_cache)?;
+                let (c0, cid) = groups(&pipes.casters, View3::Shadow(0), casters_g0.as_ref(), &mut casters_g1_cache, None)?;
                 if dyn_on {
                     (Some([c0.clone(), c0.clone(), c0]), cid)
                 } else {
-                    let (c1, _) = groups(&pipes.casters, View3::Shadow(1), None, &mut casters_g1_cache)?;
-                    let (c2, _) = groups(&pipes.casters, View3::Shadow(2), None, &mut casters_g1_cache)?;
+                    let (c1, _) = groups(&pipes.casters, View3::Shadow(1), None, &mut casters_g1_cache, None)?;
+                    let (c2, _) = groups(&pipes.casters, View3::Shadow(2), None, &mut casters_g1_cache, None)?;
                     (Some([c0, c1, c2]), cid)
                 }
             } else {
                 gated += 1;
                 (None, 0)
             };
+            if let Some((gp, rows, weighted_g0, dither_g0)) = ghost.as_mut().filter(|_| rule.ghost_roof) {
+                let result = alpha_ghost::bind_slot(&mut rows.slots, m.mesh, |offset| {
+                    let mut bind = |pass: &PassGpu, frames: &wgpu::Buffer, shared: &Option<Arc<wgpu::BindGroup>>| {
+                        groups(pass, View3::Camera, shared.as_ref(), &mut colour_g1_cache, Some((&rows.roots, offset, frames)))
+                    };
+                    let (settling, weighted) = alpha_ghost::checked(device, || {
+                        Ok((bind(&pipes.colour, banks, &colour_g0)?, bind(&gp.weighted, banks, weighted_g0)?))
+                    })?;
+                    let dither = gp.dither.as_ref().zip(rows.banks.as_ref()).zip(dither_g0.as_ref())
+                        .and_then(|((pass, frames), shared)| {
+                            alpha_ghost::checked(device, || bind(pass, frames, shared))
+                                .map_err(|e| eprintln!("AlphaThreshold roof mesh {} dither withheld: {e}", m.mesh)).ok()
+                        });
+                    Ok(alpha_ghost::Slot { model: i, offset, settling, weighted, dither })
+                });
+                if let Err(e) = result {
+                    eprintln!("AlphaThreshold roof mesh {} withheld: {e}", m.mesh);
+                }
+            }
             draws.push(DrawGpu {
                 prepass,
                 colour,
@@ -1302,6 +1392,7 @@ impl AlphaThresholdWindow {
         let window_bounds = all_draws_bounded.then_some([w_lo, w_hi]);
         let caster_bounds = (caster_count > 0 && all_bounded).then_some([lo, hi]);
         let mut w = Self {
+            ghost: ghost.map(|(_, rows, _, _)| rows),
             window: window.clone(),
             input,
             draws,
@@ -1616,13 +1707,13 @@ impl AlphaThresholdWindow {
     pub fn gated_count(&self) -> usize {
         self.gated
     }
-    fn record_with(
-        &self,
+    fn record_with<'a>(
+        &'a self,
         pass: &mut wgpu::RenderPass<'_>,
         pipelines: &[wgpu::RenderPipeline; 3],
         dyn_g0: &[Source],
         view3_override: Option<u32>,
-        groups: impl Fn(&DrawGpu) -> Option<(&[Arc<wgpu::BindGroup>], u32)>,
+        groups: impl Fn(&'a DrawGpu) -> Option<(&'a [Arc<wgpu::BindGroup>], u32)>,
         keep: impl Fn(&DrawGpu) -> bool,
     ) -> usize {
         let dyn_on = at_dyn_bg_on();
@@ -1801,11 +1892,11 @@ impl AlphaThresholdWindow {
         if crate::grass_probe::on("noatcolour") {
             return 0;
         }
-        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty()) {
+        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty() && !self.settling()) {
             pass.execute_bundles(std::iter::once(b));
             return self.draws.len();
         }
-        self.record_with(pass, &self.colour, &self.colour_dyn_g0, None, |d| Some((&d.colour, d.colour_g1_id)), |d| !self.hidden.contains(&d.mesh))
+        self.record_with(pass, &self.colour, &self.colour_dyn_g0, None, |d| Some(self.colour_groups(d)), |d| !self.hidden.contains(&d.mesh))
     }
     /// [`Self::record_colour`] with whole-window (and per-draw fallback) view-frustum culling against `clip`.
     pub fn record_colour_culled(&self, pass: &mut wgpu::RenderPass<'_>, clip: &sh::M4) -> usize {
@@ -1817,7 +1908,7 @@ impl AlphaThresholdWindow {
         {
             return 0;
         }
-        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty()) {
+        if let Some(b) = self.bundles[1].as_ref().filter(|_| at_bundle() && self.hidden.is_empty() && !self.settling()) {
             pass.execute_bundles(std::iter::once(b));
             return self.draws.len();
         }
@@ -1826,7 +1917,7 @@ impl AlphaThresholdWindow {
             &self.colour,
             &self.colour_dyn_g0,
             None,
-            |d| Some((&d.colour, d.colour_g1_id)),
+            |d| Some(self.colour_groups(d)),
             |d| !self.hidden.contains(&d.mesh) && d.bounds.is_none_or(|b| sh::box_in_clip(&b, clip)),
         )
     }
@@ -1952,6 +2043,16 @@ mod tests {
         assert!(binding_source(0, 10, &u, none).is_err());
         assert!(binding_source(1, 5, &u, none).is_err());
         assert!(binding_source(1, 96, &B::Sampler { comparison: true }, none).is_err());
+    }
+
+    #[test]
+    fn installed_roof_programs_preserve_alpha_cutout_inputs() {
+        d2r_assets::gamefiles::require();
+        let p = AlphaThresholdPrograms::prepare("vulkan").unwrap();
+        let roof = &p.receipt["roofGhost"];
+        assert!(roof["weighted"]["fragment"].is_string(), "missing weighted cutout pair: {}", p.receipt["warnings"]);
+        assert!(roof["dither"]["fragment"].is_string(), "missing cutout dither pair: {}", p.receipt["warnings"]);
+        assert_ne!(roof["weighted"]["fragment"], p.receipt["payloads"]["colour"]["fragment"]);
     }
 
     /// Every binding the three prepared pairs declare resolves under the map rule, and the image

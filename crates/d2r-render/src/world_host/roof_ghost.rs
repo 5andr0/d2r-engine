@@ -1,6 +1,6 @@
 //! The passes of the original roof fade rows ([`crate::map_standard::GhostRows`]).
 //!
-//! - Fade rows 0x800000 (layer depth) and 0x1000000 (weighted colour) in one pass over the fading Standard draws, the
+//! - Fade rows 0x800000 (layer depth) and 0x1000000 (weighted colour) in one pass over fading Standard and alpha draws, the
 //!   weighted targets cleared (RT0 0, RT1 1), the layer depth a private copy of the scene depth; then the original
 //!   transparent resolve (`vs/ps_transparent_resolve`, `WeightedResolve`) into the HDR target.
 //! - Fade row 0x20000000 (ghost depth dither) inside the host ASSAO's linear-depth hook, MIN into the R32Float linear
@@ -9,7 +9,16 @@
 //! HOST POLICY (labelled, as the hair / ghostly / ethereal weighted families): own accumulation targets and an own
 //! resolve right after the actors' weighted passes, before the stand-in pass; whether the original shares one OIT
 //! target set with the other weighted families and where the resolve sits in its frame is UNRESOLVED.
+use crate::map_alpha_threshold::AlphaThresholdWindow;
 use crate::map_standard::StandardWindow;
+
+fn stage_dither<T, U>(
+    standard: impl Iterator<Item = T>, alpha: impl Iterator<Item = U>,
+    stage_standard: impl FnMut(&T) -> bool, stage_alpha: impl FnMut(&U) -> bool,
+) -> (Vec<T>, Vec<U>) {
+    // Each family has its own optional pipeline and private camera banks.
+    (standard.filter(stage_standard).collect(), alpha.filter(stage_alpha).collect())
+}
 
 struct Targets {
     weighted: crate::map_hair_weighted::WeightedTargets,
@@ -54,7 +63,16 @@ impl RoofGhost {
     #[allow(clippy::too_many_arguments)]
     pub fn encode(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, windows: &[(&StandardWindow, &[u32])],
         scene_depth: &wgpu::Texture, hdr: &wgpu::Texture, hdr_view: &wgpu::TextureView) -> Result<usize, String> {
-        if !windows.iter().any(|(w, _)| w.has_ghost()) {
+        self.encode_with_alpha(device, queue, encoder, windows.iter().map(|&(w, offs)| (w, offs, None)), scene_depth, hdr, hdr_view)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode_with_alpha<'a>(
+        &mut self, device: &wgpu::Device, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder,
+        windows: impl Iterator<Item = (&'a StandardWindow, &'a [u32], Option<&'a AlphaThresholdWindow>)> + Clone,
+        scene_depth: &wgpu::Texture, hdr: &wgpu::Texture, hdr_view: &wgpu::TextureView,
+    ) -> Result<usize, String> {
+        if !windows.clone().any(|(w, _, a)| w.has_ghost() || a.is_some_and(|a| a.has_ghost())) {
             return Ok(0);
         }
         let size = scene_depth.size();
@@ -75,8 +93,15 @@ impl RoofGhost {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for (w, offs) in windows {
-                n += w.record_ghost(&mut pass, offs);
+            for (w, offs, alpha) in windows {
+                // Standard merges the sort groups and runs both families' layer
+                // depths before either colour. Only weighted draws count.
+                n += match alpha.filter(|a| a.has_ghost()) {
+                    Some(a) => w.record_ghost_with(&mut pass, offs, a.ghost_groups(), |pass, group, layer| {
+                        a.record_ghost(pass, group, layer)
+                    }),
+                    None => w.record_ghost(&mut pass, offs),
+                };
             }
         }
         t.weighted.resolve.encode(encoder, hdr, hdr_view).map_err(|e| format!("{e:?}"))?;
@@ -86,8 +111,20 @@ impl RoofGhost {
     /// Fade row 0x20000000 of every own-bank window with fading draws into the ASSAO linear depth.
     pub fn dither<'a>(encoder: &mut wgpu::CommandEncoder, windows: impl Iterator<Item = &'a StandardWindow>, linear: &crate::map_assao::LinearDepthTarget<'_>,
         scene_depth: &wgpu::TextureView) -> usize {
-        let live: Vec<&StandardWindow> = windows.filter(|w| w.stage_ghost_dither(linear.camera_row, linear.range_row)).collect();
-        if live.is_empty() {
+        Self::dither_with_alpha(encoder, windows, std::iter::empty(), linear, scene_depth)
+    }
+
+    pub(super) fn dither_with_alpha<'a>(
+        encoder: &mut wgpu::CommandEncoder, windows: impl Iterator<Item = &'a StandardWindow>,
+        alpha: impl Iterator<Item = (&'a StandardWindow, &'a AlphaThresholdWindow)>,
+        linear: &crate::map_assao::LinearDepthTarget<'_>, scene_depth: &wgpu::TextureView,
+    ) -> usize {
+        let (live, cutouts) = stage_dither(
+            windows, alpha,
+            |w| w.stage_ghost_dither(linear.camera_row, linear.range_row),
+            |(w, a)| a.stage_ghost_dither(w, linear.camera_row, linear.range_row),
+        );
+        if live.is_empty() && cutouts.is_empty() {
             return 0;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -98,6 +135,21 @@ impl RoofGhost {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        live.iter().map(|w| w.record_ghost_dither(&mut pass)).sum()
+        let standard: usize = live.iter().map(|w| w.record_ghost_dither(&mut pass)).sum();
+        standard + cutouts.iter().map(|(_, a)| a.record_ghost_dither(&mut pass)).sum::<usize>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stage_dither;
+
+    #[test]
+    fn alpha_roof_dither_staging_is_independent() {
+        for (standard, alpha) in [(false, true), (true, false), (true, true), (false, false)] {
+            let (s, a) = stage_dither(0..2, 0..2, |i| standard && *i == 0, |i| alpha && *i == 1);
+            assert_eq!(s, if standard { vec![0] } else { vec![] });
+            assert_eq!(a, if alpha { vec![1] } else { vec![] });
+        }
     }
 }
