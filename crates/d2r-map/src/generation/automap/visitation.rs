@@ -203,3 +203,53 @@ fn installed_monastery_border_distinguishes_marks_from_discovery() {
     assert!(positions > 0);
     assert!(best.is_some_and(|(discovered, _, _, _)| discovered > 0));
 }
+
+#[test]
+#[ignore = "installed Monastery plan with default tile visibility"]
+fn installed_monastery_unexplored_preview_wall_keeps_its_variant() {
+    let map = joined(1_234_179_226, &[5, 6, 7, 26, 27, 28]);
+    assert_eq!((map.rooms.len(), map.cells.len()), (382, 4269));
+    let wall = &map.cells[2555];
+    assert_eq!((wall.tile, wall.kind, wall.n), ([132., 86.], KIND_WALL, 2));
+    assert_eq!(&wall.cands[..2], &[20, 38]);
+    let preview = |r: &Reveal| {
+        assert_eq!(r.current_room(), Some(217));
+        assert_eq!(map.rooms[217].level, 27);
+        assert_eq!(r.chosen(2555), UNCHOSEN);
+        assert!(!r.is_drawn(2555));
+        let at_wall = |cells: Vec<([f32; 2], u16)>| {
+            cells
+                .into_iter()
+                .filter_map(|(tile, cel)| (tile == wall.tile).then_some(cel))
+                .collect::<Vec<_>>()
+        };
+        let actual = r.drawn_cells(&map);
+        let all = r.drawn_cells_with_full_reveal(&map, Some(27), false);
+        assert_eq!(r.drawn_cells(&map), actual);
+        assert!(at_wall(actual).is_empty());
+        let shown = at_wall(all);
+        assert_eq!(shown.len(), 1);
+        assert!([20, 38].contains(&shown[0]));
+        shown[0]
+    };
+    let mut r = Reveal::with_rule(&map, RevealRule::Screen);
+    assert!(r.update(&map, [1266., 936.]));
+    assert_eq!(r.cell_order().len(), 27);
+    let initial = preview(&r);
+    // Keep only the three intervening samples that add drawn marks.
+    for at in [
+        [1265.7539, 935.5879],
+        [1265.0918, 934.4824],
+        [1261.418, 928.3428],
+    ] {
+        assert!(!r.update(&map, at));
+    }
+    assert_eq!(preview(&r), initial);
+    assert!(r.update(&map, [1261.8066, 925.94824]));
+    assert_eq!(r.cell_order().len(), 35);
+    assert_eq!(
+        preview(&r),
+        initial,
+        "unrelated discoveries changed the same unseen wall"
+    );
+}

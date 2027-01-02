@@ -1249,14 +1249,15 @@ impl Reveal {
             }
             let _ = room_idx;
             for c in room.cells.clone() {
-                if self.chosen[c as usize] != UNCHOSEN {
+                if map.cells[c as usize].n == 0 {
                     continue;
                 }
-                let cell = &map.cells[c as usize];
-                if cell.n == 0 {
-                    continue;
+                // Keep each tile's preview roll stable as other tiles become explored.
+                // Discovered cells still draw their original choices.
+                let preview = map.choose_cell(c, &mut preview_rng);
+                if self.chosen[c as usize] == UNCHOSEN {
+                    extra.push((c, preview));
                 }
-                extra.push((c, map.choose_cell(c, &mut preview_rng)));
             }
         }
         if extra.is_empty() {

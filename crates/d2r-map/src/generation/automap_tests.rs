@@ -1304,3 +1304,63 @@ fn full_reveal_overlay_is_non_destructive_and_fade_parses_yes_alias() {
     assert_eq!(r.cell_order().len(), 1);
     assert_eq!(r.drawn_cells(&map).len(), 1);
 }
+
+#[test]
+fn preview_keeps_unseen_variants_and_respects_discovered_choices() {
+    let cell = |x, kind, n, cands| Cell {
+        tile: [x, 1.],
+        kind,
+        n,
+        cands,
+        lower: false,
+    };
+    let map = AutomapGrid {
+        cells: vec![
+            cell(1., KIND_OBJECT, 1, [100, 0, 0, 0]),
+            cell(2., KIND_WALL, 1, [407, 0, 0, 0]),
+            cell(3., KIND_WALL, 1, [20, 0, 0, 0]),
+            cell(4., KIND_FLOOR, 3, [6, 7, 8, 0]),
+        ],
+        fixed_wall_cells: vec![1],
+        rooms: vec![Room {
+            rect: [0, 0, 8, 8],
+            level: 2,
+            cells: 0..4,
+            at_init: false,
+            warp: 0,
+        }],
+        near: vec![vec![0]],
+        level_rooms: vec![(2, vec![0])],
+        ..Default::default()
+    };
+    let initial = Reveal::with_rule(&map, RevealRule::Screen);
+    for (level, all) in [(Some(2), false), (None, true)] {
+        let preview = |r: &Reveal| {
+            let mut cells = r.drawn_cells_with_full_reveal(&map, level, all);
+            cells.sort_by_key(|(tile, _)| tile[0] as i32);
+            cells.into_iter().map(|(_, cel)| cel).collect::<Vec<_>>()
+        };
+        // Only the ordinary wall rolls before the floor in preview storage order.
+        let mut r = initial.clone();
+        assert_eq!(preview(&r), [100, 407, 20, 8]);
+        assert!(r.add_cell(&map, 2));
+        let before = r.clone();
+        assert_eq!(preview(&r), [100, 407, 20, 8]);
+        assert_eq!(
+            r.drawn_cells_with_full_reveal(&map, None, false),
+            vec![([3., 1.], 20)]
+        );
+        assert_eq!(r.rng, before.rng);
+        assert_eq!(r.chosen, before.chosen);
+        assert_eq!(r.cell_order(), before.cell_order());
+        assert_eq!(r.generation, before.generation);
+        // Actual first discovery can choose a different floor than the preview.
+        let mut floor_first = initial.clone();
+        assert!(floor_first.add_cell(&map, 3));
+        assert_eq!(preview(&floor_first), [100, 407, 20, 6]);
+        assert_eq!(floor_first.chosen(3), 6);
+        assert!(r.add_cell(&map, 3));
+        assert_eq!(r.chosen(3), 8);
+        assert_eq!(preview(&r), [100, 407, 20, 8]);
+    }
+}
