@@ -772,6 +772,33 @@ struct Work{
     shared_pending:Vec<(usize,Arc<Asset>)>,
     retry:VecDeque<usize>,
 }
+
+impl Work {
+    fn recheck_shared(&mut self, assets: &mut Vec<Arc<Asset>>) {
+        let mut abandoned = Vec::new();
+        self.shared_pending.retain(|(index, asset)| {
+            if asset.ready.load(Ordering::Acquire) {
+                return false;
+            }
+            if !asset.cancelled.load(Ordering::Acquire) && !asset.owner_epoch.closed() {
+                return true;
+            }
+            // A flight can finish while its owner's epoch is being sealed.
+            if !asset.ready.load(Ordering::Acquire) {
+                self.retry.push_back(*index);
+                abandoned.push(Arc::clone(asset));
+            }
+            false
+        });
+        if !abandoned.is_empty() {
+            // Each deferred borrow appends to both lists together, including on
+            // retry. Stable removal preserves that order even across plan indices.
+            let mut lost = abandoned.into_iter().peekable();
+            assets.retain(|asset| lost.next_if(|a| Arc::ptr_eq(a, asset)).is_none());
+            debug_assert!(lost.next().is_none());
+        }
+    }
+}
 struct Inner{
     /// bank_template P3 (S2): the payload is held only until the upload completes; the token
     /// (no payload) answers every later check and association.
@@ -1761,19 +1788,7 @@ impl Store{
                 loop{
                     if work.current.is_none()&&work.retry.is_empty()&&work.resource==work.plan.resources.len(){
                         if !work.shared_pending.is_empty(){
-                            let mut still=Vec::new();
-                            for (ri,a) in std::mem::take(&mut work.shared_pending){
-                                if a.ready.load(Ordering::Acquire){
-                                    continue;
-                                }
-                                if a.cancelled.load(Ordering::Acquire)||a.owner_epoch.closed(){
-                                    i.assets.retain(|x|!Arc::ptr_eq(x,&a));
-                                    work.retry.push_back(ri);
-                                }else{
-                                    still.push((ri,a));
-                                }
-                            }
-                            work.shared_pending=still;
+                            work.recheck_shared(&mut i.assets);
                             if !work.retry.is_empty(){
                                 continue;
                             }
@@ -1840,6 +1855,9 @@ impl Store{
                         let ns=t_create.elapsed().as_nanos() as u64;
                         i.probe.create_ns+=ns;i.probe.creates+=1;i.probe.create_max_ns=i.probe.create_max_ns.max(ns);
                         let Some(asset)=created else{
+                            // A cancelled borrow can pin the capacity needed to reach the final sweep.
+                            drop(_gate);
+                            work.recheck_shared(&mut i.assets);
                             i.work=Some(work);
                             if did_res==0{i.probe.note("destination ledger full");}
                             return Ok(());
