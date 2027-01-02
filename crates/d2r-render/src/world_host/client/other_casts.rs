@@ -39,8 +39,8 @@ pub const WAIT_S: f32 = 2.0;
 #[derive(Default)]
 pub struct OtherCasts {
     roots: RootPublisher,
-    // Preserve the last admitted shot across gaps in the visible-player list.
-    shot_serials: BTreeMap<u32, (u32, u32)>,
+    // Own the wait before a clip exists. Preserve the last handled serial across gaps.
+    shot_serials: BTreeMap<u32, (u32, Option<u32>)>,
     /// Unit id -> the last serial whose effect started or was withheld.
     done: BTreeMap<u32, u32>,
     /// Unit id -> (serial, seconds waited, drawn clip blocked by missing aim).
@@ -63,6 +63,14 @@ pub enum Step {
     Start,
 }
 
+// Missing clips may only wait or time out. A real clip still has to qualify for release.
+fn track_amazon_shot(skill: u32, clip: Option<&str>) -> bool {
+    match clip {
+        None => Caster::cold_arrow(skill) || matches!(skill, 15 | 20 | 25 | 35),
+        Some(name) => Caster::amazon_shot(skill, name),
+    }
+}
+
 #[test]
 fn cold_arrow_admission_does_not_replay_a_lost_peer_action() {
     let mut host = OtherCasts::default();
@@ -75,6 +83,34 @@ fn cold_arrow_admission_does_not_replay_a_lost_peer_action() {
     assert_eq!(host.shot_step(52, 1, 11, true, 0.04), Step::Idle);
     assert_eq!(host.shot_step(52, 2, 12, true, 0.04), Step::Start);
     assert_eq!(host.shot_step(53, 1, 12, true, 0.04), Step::Start);
+}
+
+#[test]
+fn late_throw_after_reassignment_cannot_reopen_an_expired_serial() {
+    for skill in [15, 20, 25, 35] {
+        assert!(track_amazon_shot(skill, None));
+        assert!(track_amazon_shot(skill, Some("1ht_throw")));
+        assert!(!track_amazon_shot(skill, Some("1ht_attack1")));
+        for previous in [false, true] {
+            let mut host = OtherCasts::default();
+            if previous {
+                assert_eq!(host.shot_step(52, 1, 1, true, 0.), Step::Start);
+            }
+            // No clip yet. The assignment owns the wait from the first sample.
+            assert_eq!(host.shot_step(52, 2, 2, false, WAIT_S), Step::Wait);
+            assert_eq!(host.shot_step(52, 2, 2, false, WAIT_S), Step::Withhold);
+            assert_eq!(host.shot_step(52, 2, 2, true, 0.), Step::Idle);
+            host.done.clear(); // The peer can disappear before its actor returns.
+            assert_eq!(host.shot_step(52, 2, 2, true, 0.), Step::Idle);
+            assert_eq!(host.shot_step(52, 2, 3, true, 0.), Step::Start);
+            assert_eq!(host.shot_step(52, 2, 3, true, 0.), Step::Idle);
+            assert_eq!(host.shot_step(52, 3, 3, true, 0.), Step::Start);
+        }
+    }
+    let mut host = OtherCasts::default();
+    assert_eq!(host.shot_step(52, 1, 1, false, WAIT_S), Step::Wait);
+    assert_eq!(host.shot_step(52, 2, 1, false, WAIT_S), Step::Wait);
+    assert_eq!(host.shot_step(52, 2, 1, true, 0.), Step::Start);
 }
 
 // A cached action can still have an anchor while its floor is unavailable.
@@ -256,7 +292,7 @@ impl OtherCasts {
 
     fn shot_step(&mut self, id: u32, generation: u32, serial: u32, ready: bool, dt: f32) -> Step {
         if let Some(&(owner, previous)) = self.shot_serials.get(&id) {
-            if owner == generation && serial <= previous {
+            if owner == generation && previous.is_some_and(|last| serial <= last) {
                 return Step::Idle;
             }
             if owner != generation {
@@ -265,9 +301,10 @@ impl OtherCasts {
                 self.shot_serials.remove(&id);
             }
         }
+        self.shot_serials.entry(id).or_insert((generation, None));
         let step = self.step(id, Some(serial), ready, dt);
         if matches!(step, Step::Start | Step::Withhold) {
-            self.shot_serials.insert(id, (generation, serial));
+            self.shot_serials.insert(id, (generation, Some(serial)));
         }
         step
     }
@@ -333,7 +370,7 @@ impl OtherCasts {
         let cows_clip_s = |monstats: &str, clip: &str| {
             cows.and_then(|c| c.clip_seconds(monstats, clip))
         };
-        let Some(others) = scene.others.as_ref() else {
+        let Some(others) = scene.others.as_mut() else {
             self.roots.publish(std::iter::empty());
             return;
         };
@@ -398,7 +435,7 @@ impl OtherCasts {
             let shaped_bolt = skill == crate::classfx::MIASMA_BOLT && shaped.is_some();
             let ready = shaped_bolt || peer_cast_ready(skill, target_hd, play.is_some() || shaped.is_some());
             let shot = p.class == 0 && p.generation != 0 && shaped.is_none() && serial.is_some()
-                && Caster::amazon_shot(skill, play.as_ref().map_or("", |a| a.clip.as_str()));
+                && track_amazon_shot(skill, play.as_ref().map(|a| a.clip.as_str()));
             if shot && p.corpse_of.is_some() {
                 continue;
             }
@@ -411,6 +448,7 @@ impl OtherCasts {
             match step {
                 Step::Idle | Step::Wait => continue,
                 Step::Withhold => {
+                    others.expire_staged_throw(p);
                     println!("world other player {} cast serial {serial_n}: skill {skill} effect WITHHELD (clip or required aim unavailable within {WAIT_S} s)", p.id);
                     continue;
                 }
@@ -478,6 +516,7 @@ impl OtherCasts {
             attach_other(streamer, &root, &caster, &c);
         }
         self.local = local;
+        let others = &*others;
         // Due releases build their missiles from the unit root of this tick (while the unit still plays the clip).
         release_due_other_with_peers(streamer, &root, |id, needs_peer| {
             let actor = others.actor(id)?;

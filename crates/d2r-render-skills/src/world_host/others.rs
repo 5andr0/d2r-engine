@@ -111,6 +111,12 @@ pub struct Look {
 }
 
 impl Look {
+    fn peer_throw(&self, p: &OtherPlayer) -> bool {
+        p.class == 0 && p.generation != 0 && p.corpse_of.is_none() && self.family == "1ht"
+            && matches!(p.pose, OtherPlayerPose::Cast { skill: skill @ (15 | 20 | 25 | 35), .. }
+                if self.actions.for_skill(skill).is_some_and(|(_, clip)| clip == "1ht_throw"))
+    }
+
     /// The actions whose clips are loaded now.
     pub fn actions_now(&self) -> &crate::equip::Actions {
         if self.actions_ready { &self.actions } else { &self.early }
@@ -452,6 +458,8 @@ pub struct Others {
     rx: Option<mpsc::Receiver<Loaded>>,
     looks: BTreeMap<String, LookState>,
     units: BTreeMap<u32, Unit>,
+    // Expiry can precede the floor, look or actor. Keep one exact refusal per peer id.
+    expired_throws: BTreeMap<u32, (u32, u32, u32)>,
     items: BTreeMap<String, (ModelInstances, usize)>,
     /// The CPU rigs of the skinned held items (key `equip::skin_key`).
     item_rigs: BTreeMap<String, Vec<crate::weaponcast::ItemRig>>,
@@ -575,7 +583,7 @@ impl Others {
                 (None, None)
             }
         };
-        Self { tx, rx, looks: BTreeMap::new(), units: BTreeMap::new(), items: BTreeMap::new(), item_rigs: BTreeMap::new(), held_inputs: BTreeMap::new(), held_draws: BTreeMap::new(), held_shadow_inputs: Default::default(), first_stage: BTreeMap::new(), pick_half: BTreeMap::new(), ring: None, ring_frame: 0, next_spin_owner: None, fitted_sample: None, fitted_stage: None, staged_units: vec![], peer_overheads: Default::default(), staged_items: vec![], given: 0, drawn: [0; 2],
+        Self { tx, rx, looks: BTreeMap::new(), units: BTreeMap::new(), expired_throws: BTreeMap::new(), items: BTreeMap::new(), item_rigs: BTreeMap::new(), held_inputs: BTreeMap::new(), held_draws: BTreeMap::new(), held_shadow_inputs: Default::default(), first_stage: BTreeMap::new(), pick_half: BTreeMap::new(), ring: None, ring_frame: 0, next_spin_owner: None, fitted_sample: None, fitted_stage: None, staged_units: vec![], peer_overheads: Default::default(), staged_items: vec![], given: 0, drawn: [0; 2],
             tint, copies: BTreeMap::new(), body: BTreeMap::new(), avatar: None, avatar_body: Default::default(), warm, root: root_path,
             #[cfg(feature = "map-viewer")]
             holy_shields: BTreeMap::new() }
@@ -708,6 +716,15 @@ impl Others {
         }
     }
 
+    /// Record the host's decision even if this assignment has no sampled actor yet.
+    pub fn expire_staged_throw(&mut self, p: &OtherPlayer) {
+        if p.class == 0 && p.generation != 0 && p.corpse_of.is_none()
+            && let OtherPlayerPose::Cast { skill: skill @ (15 | 20 | 25 | 35), serial, .. } = p.pose
+        {
+            self.expired_throws.insert(p.id, (p.generation, skill, serial));
+        }
+    }
+
     /// This frame's other players (plan HD): adopt finished looks, request new ones, place and pose the actors.
     pub fn sample(&mut self, players: &[OtherPlayer], floor: &dyn Fn(f32, f32) -> Option<f32>, dt: f32) {
         self.sample_with_local_ground(players, floor, dt, None);
@@ -822,11 +839,13 @@ impl Others {
             // The look's action clips arrived (a second set over the same meshes and textures): the unit
             // takes it while it walks, runs or stands and plays no action, so no clip is cut.
             if let (Some((have, actor)), Some(LookState::Ready(full))) = (unit.actor.as_mut(), self.looks.get(&request)) {
-                // A stationary Warlock peer can hold its cast pose through the whole load.
-                // Retry a withheld or new serial, preserving a cast consumed before a swap.
-                let pending_cast = !have.actions_ready && p.class == 7 && p.generation != 0 && p.corpse_of.is_none()
+                // A stationary peer can hold the cast pose through both stages.
+                // Only retry the current serial while its action is still pending.
+                let pending_cast = !have.actions_ready && full.actions_ready
                     && matches!(p.pose, OtherPlayerPose::Cast { .. })
-                    && (!unit.cast_consumed || cast::starts(p.pose, unit.pose));
+                    && (!unit.cast_consumed || cast::starts(p.pose, unit.pose))
+                    && ((p.class == 7 && p.generation != 0 && p.corpse_of.is_none())
+                        || (unit.request == request && unit.corpse_of.is_none() && full.peer_throw(p)));
                 if full.actions_ready && !Arc::ptr_eq(have, full) && have.key == full.key
                     && (matches!(p.pose, OtherPlayerPose::Loco(_)) || pending_cast) && actor.action().is_none()
                 {
@@ -860,6 +879,9 @@ impl Others {
             // Keep drawing the resident actor while its replacement loads. Apply only
             // the stand for a new peer cast so the old family cannot consume its serial.
             let pose = match p.pose {
+                OtherPlayerPose::Cast { skill, serial, stand, .. }
+                    if self.expired_throws.get(&p.id) == Some(&(p.generation, skill, serial))
+                        && look.peer_throw(p) => OtherPlayerPose::Loco(stand),
                 OtherPlayerPose::Cast { skill, stand, .. }
                     if p.class == 7 && p.generation != 0 && p.corpse_of.is_none()
                         && unit.request != request && crate::classfx::warlock_peer_needs_hands(skill)
@@ -1888,6 +1910,99 @@ mod tests {
         rows[2].pose = cast(2, 1);
         actors.sample(&rows, &floor, 0.016);
         assert_eq!(current(&actors, 11).0, 2);
+    }
+
+    #[test]
+    #[ignore = "installed Amazon locomotion and action clips, serial CPU batch"]
+    fn installed_peer_throw_uses_only_the_current_pending_serial() {
+        let root = PathBuf::from(std::env::var_os("D2R_ROOT").expect("D2R_ROOT"));
+        d2r_assets::gamefiles::init_from_env().unwrap();
+        let mut loader = Loader::open(&root).unwrap();
+        let worn = vec![("jav".into(), "rarm".into())];
+        let key = request_key(0, &worn);
+        let early = loader.load_loco(0, &worn).0.unwrap();
+        let full = loader.actions(&early).unwrap();
+        let mut actors = Others::new(root);
+        let stand = crate::locomotion::HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+        let cast = |skill, serial| OtherPlayerPose::Cast {
+            skill, serial, target_hd: Some([28., 24.]), stand, rates: None, level: Some(1),
+        };
+        let peer = |id, pose| OtherPlayer {
+            id, generation: 1, class: 0, worn: worn.clone(), ground_hd: [20., 24.], corpse_of: None, pose,
+        };
+        let idle = OtherPlayerPose::Loco(stand);
+        let mut rows = [
+            peer(1, cast(15, 1)), peer(2, cast(20, 1)), peer(3, cast(35, 1)), peer(4, idle),
+            peer(5, cast(20, 1)), peer(6, cast(35, 1)), peer(7, cast(15, 1)), peer(8, cast(20, 1)),
+        ];
+        rows[7].generation = 0;
+        let sample = |a: &mut Others, rows: &[OtherPlayer]| a.sample(rows, &|_, _| Some(0.), 0.);
+        let played = |a: &Others, id| a.cast_anchor(id).unwrap().cast.map(|c| {
+            assert_eq!(c.clip, "1ht_throw");
+            (c.skill, c.serial, a.actor(id).unwrap().action_stamp().unwrap())
+        });
+        actors.looks.insert(key.clone(), LookState::Ready(early.clone()));
+        sample(&mut actors, &rows);
+        rows[1].pose = cast(20, 2);
+        sample(&mut actors, &rows);
+        assert!(rows.iter().all(|p| played(&actors, p.id).is_none()));
+        let mut stale = peer(1, cast(15, 1));
+        stale.generation += 1;
+        actors.expire_staged_throw(&stale);
+        actors.expire_staged_throw(&peer(2, cast(20, 1)));
+        actors.expire_staged_throw(&rows[6]);
+        rows[2].pose = cast(25, 2);
+        rows[3].pose = cast(35, 1);
+        rows[4].pose = idle;
+        rows[5].generation += 1;
+        rows[5].pose = idle;
+        actors.looks.insert(key.clone(), LookState::Ready(full.clone()));
+        sample(&mut actors, &rows);
+        let started = [1, 2, 3, 4].map(|id| played(&actors, id).unwrap());
+        assert_eq!(started.map(|(s, n, _)| (s, n)), [(15, 1), (20, 2), (25, 2), (35, 1)]);
+        assert!([5, 6, 7, 8].into_iter().all(|id| played(&actors, id).is_none()));
+        rows[6].pose = cast(15, 2);
+        sample(&mut actors, &rows);
+        assert_eq!(played(&actors, 7).unwrap().1, 2);
+        assert_eq!([1, 2, 3, 4].map(|id| played(&actors, id).unwrap()), started);
+
+        // A consumed serial survives a hand change and a staged return to the javelin.
+        let bare = loader.load(0, &[]).0.unwrap();
+        assert!(bare.actions_ready && bare.family != "1ht" && !bare.peer_throw(&rows[0]));
+        actors.looks.insert(request_key(0, &[]), LookState::Ready(bare));
+        rows[0].worn.clear();
+        sample(&mut actors, &rows[..1]);
+        assert!(played(&actors, 1).is_none());
+        rows[0].worn = worn.clone();
+        actors.looks.insert(key.clone(), LookState::Ready(early.clone()));
+        sample(&mut actors, &rows[..1]);
+        assert!(played(&actors, 1).is_none());
+        actors.looks.insert(key.clone(), LookState::Ready(full.clone()));
+        sample(&mut actors, &rows[..1]);
+        assert!(played(&actors, 1).is_none());
+        rows[0].pose = cast(20, 2);
+        sample(&mut actors, &rows[..1]);
+        assert_eq!(played(&actors, 1).unwrap().1, 2);
+
+        // The host can time out before the first sample, or while the floor is missing.
+        let mut late = [peer(9, cast(15, 1)), peer(10, cast(35, 1))];
+        actors.sample(&late[..1], &|_, _| None, 0.);
+        for p in &late {
+            assert!(actors.actor(p.id).is_none());
+            actors.expire_staged_throw(p);
+        }
+        sample(&mut actors, &late[..1]); // Full look arrives directly.
+        actors.looks.insert(key.clone(), LookState::Ready(early.clone()));
+        sample(&mut actors, &late);
+        actors.looks.insert(key.clone(), LookState::Ready(full.clone()));
+        sample(&mut actors, &late);
+        assert!(late.iter().all(|p| played(&actors, p.id).is_none()));
+        assert!(late.iter().all(|p| actors.actor(p.id).unwrap().action_stamp().is_none()));
+        late[0].generation += 1;
+        late[1].pose = cast(35, 2);
+        sample(&mut actors, &late);
+        assert_eq!(played(&actors, 9).unwrap().1, 1);
+        assert_eq!(played(&actors, 10).unwrap().1, 2);
     }
 
     #[test]
