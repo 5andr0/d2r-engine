@@ -6142,7 +6142,7 @@ impl PlayerActor {
                     if crate::fur_shared::on() && crate::fur_shared::hair_cache_on() {
                         let t_shared = std::time::Instant::now();
                         let programs = std::sync::Arc::new(programs);
-                        let shared = std::sync::Arc::new(crate::map_hair::HairShared::new(owner, root, &programs, &self.set.hair, &self.set.reflectance)?);
+                        let shared = std::sync::Arc::new(crate::map_hair::HairShared::build(owner, root, &programs, crate::map_hair::HairMeshInputs::MaterialsOnly(&self.set.hair), &self.set.reflectance)?);
                         crate::fur_shared::insert_ready(owner, &self.set, (programs.clone(), shared.clone()), t_shared.elapsed().as_secs_f64() * 1e3);
                         return crate::map_hair::HairGpu::bind_shared(owner, &programs, &shared, &self.set.hair, views, &crate::spot_shadow::lights(pipeline), &b);
                     }
