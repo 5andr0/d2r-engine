@@ -7823,7 +7823,7 @@ mod tests {
     #[test]
     fn delayed_peer_aim_preserves_the_drawn_release_and_clip_end() {
         use super::super::castapi::CastOwner::{Avatar, Local, Peer};
-        use crate::classfx::{warlock_blades::{BLADE_WARP, CLEAVE}, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
+        use crate::classfx::{warlock_blades::{BLADE_WARP, CLEAVE, ECHOING_STRIKE}, warlock_eldritch::{ABYSS, MIASMA_CHAINS}};
         use crate::runcast::Part;
         let schedule = |skill, owner, joined, part, action| {
             let cast = PendingCast {
@@ -7833,7 +7833,7 @@ mod tests {
         };
         let peer = Peer(9, None);
         let full = Some((0.375, 0.625));
-        for skill in [BLADE_WARP, MIASMA_CHAINS, ABYSS] {
+        for skill in [ECHOING_STRIKE, BLADE_WARP, MIASMA_CHAINS, ABYSS] {
             assert!(crate::classfx::action_projectile_class(skill).is_none());
             assert_eq!(schedule(skill, peer, None, Part::All, 0.), full);
             assert_eq!(schedule(skill, peer, Some(0.), Part::All, 0.), full);

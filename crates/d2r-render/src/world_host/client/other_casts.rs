@@ -108,7 +108,7 @@ fn installed_adjacent_peer_aim_requires_a_drawn_assignment() {
     }
 
     let mut failures = Vec::new();
-    for skill in [390, 399, 402] {
+    for skill in [388, 390, 399, 402] {
         player.id = skill;
         player.pose = OtherPlayerPose::Loco(HeroMotion {
             mode: Locomotion::Neutral,
@@ -655,4 +655,42 @@ fn delayed_peer_aim_only_joins_its_own_playing_clip() {
     assert_eq!(sample(Some(6), point, false), (Step::Wait, false));
     assert_eq!(sample(None, point, false), (Step::Idle, false));
     assert_eq!(sample(Some(7), point, true), (Step::Start, false));
+}
+
+#[test]
+fn echo_peer_consumes_only_an_aimed_release() {
+    use crate::classfx::warlock_blades::ECHOING_STRIKE;
+    let mut host = OtherCasts::default();
+    let mut frame = |skill, serial, target, dt| {
+        let ready = peer_cast_ready(skill, target, true);
+        host.peer_step(9, Some(serial), ready, true, dt)
+    };
+    let aim = Some([28., 24.]);
+    let late = [
+        frame(ECHOING_STRIKE, 11, None, 0.01),
+        frame(ECHOING_STRIKE, 11, aim, 0.01),
+        frame(ECHOING_STRIKE, 11, aim, 0.01),
+    ];
+    let lost = [
+        frame(ECHOING_STRIKE, 12, None, WAIT_S + 0.01),
+        frame(ECHOING_STRIKE, 12, aim, 0.01),
+        frame(ECHOING_STRIKE, 13, aim, 0.01),
+    ];
+    // Nova is centered on its caster and needs no target.
+    assert_eq!(frame(48, 14, None, 0.01), (Step::Start, false));
+    assert_eq!(
+        (late, lost),
+        (
+            [
+                (Step::Wait, false),
+                (Step::Start, true),
+                (Step::Idle, false)
+            ],
+            [
+                (Step::Withhold, false),
+                (Step::Idle, false),
+                (Step::Start, false)
+            ],
+        )
+    );
 }
