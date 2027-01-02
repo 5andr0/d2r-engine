@@ -3164,6 +3164,18 @@ impl CastFx {
         // The connected Fire Bolt carries its classic SC action time. Keep the HD
         // AnimationReleasePoint for the authored bone sample below.
         let release_s = release_schedule(c, release.time);
+        // A peer Bolt uses the single table missile, outside the custom unit path.
+        // Keep the authored bone sample, installed overlay clock and full flight.
+        // Convert the remaining clip delay to simulation seconds for the missile
+        // and its travel sound. An expired action cannot launch a late Bolt.
+        let (launch_delay, overlay_s) = if c.skill == crate::classfx::MIASMA_BOLT && caster.aim_join.is_some() {
+            let (remaining, fallback) = unit_schedule(c, part, caster.owner(), caster.aim_join, release.time, clip_s)
+                .ok_or_else(|| bad("peer cast clip expired before aim"))?;
+            let rate = caster.actor.and_then(|actor| actor.forwarded_rate()).unwrap_or(1.0);
+            (remaining / rate, fallback)
+        } else {
+            (crate::runcast::delay(release_s, part), clip_s)
+        };
         // A run + cast press of the table chain starts only its caster overlay; the plan waits for the release.
         if *part == crate::runcast::Part::Press {
             *part = crate::runcast::Part::Deferred { release_s };
@@ -3309,7 +3321,7 @@ impl CastFx {
                 range_s: wall_range_s(contacts[i].as_ref(), plan.range_s()),
                 offset: plan.offset,
                 track,
-                release_delay_s: crate::runcast::delay(release_s, part),
+                release_delay_s: launch_delay,
                 start: None,
                 position: c.origin,
                 frames: Vec::new(),
@@ -3465,7 +3477,7 @@ impl CastFx {
         // Caster overlay: one instance on the caster from the cast start (this frame), last in the list.
         // Not at the release-tick build (the overlay started at the press).
         if part.overlay() {
-            if let Some(fx) = caster_fx(state, &plan, c, caster.other, clip_s, &clip, count)? {
+            if let Some(fx) = caster_fx(state, &plan, c, caster.other, overlay_s, &clip, count)? {
                 out.push(fx);
             }
         }
@@ -7833,7 +7845,7 @@ mod tests {
         };
         let peer = Peer(9, None);
         let full = Some((0.375, 0.625));
-        for skill in [ECHOING_STRIKE, BLADE_WARP, MIASMA_CHAINS, ABYSS] {
+        for skill in [ECHOING_STRIKE, BLADE_WARP, 395, MIASMA_CHAINS, ABYSS] {
             assert!(crate::classfx::action_projectile_class(skill).is_none());
             assert_eq!(schedule(skill, peer, None, Part::All, 0.), full);
             assert_eq!(schedule(skill, peer, Some(0.), Part::All, 0.), full);
@@ -7846,6 +7858,10 @@ mod tests {
                 assert!(schedule(skill, peer, Some(t), Part::All, 0.).is_none());
             }
         }
+        assert_eq!(schedule(395, peer, Some(0.25), Part::All, 0.5), Some((0.25, 0.375)));
+        assert_eq!(schedule(395, peer, Some(0.25), Part::Press, 0.), full);
+        assert_eq!(schedule(395, peer, Some(0.25), Part::Release { shift_s: 0.125 }, 0.), Some((0.25, 0.625)));
+        assert_eq!(schedule(394, peer, Some(0.25), Part::All, 0.), full);
         assert_eq!(schedule(CLEAVE, peer, Some(0.25), Part::All, 0.), full);
     }
 

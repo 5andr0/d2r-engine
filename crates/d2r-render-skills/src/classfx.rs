@@ -300,11 +300,13 @@ pub(crate) fn physical_stun_unit_hit(registry: &mut crate::map_units::UnitRegist
     Some(accepted)
 }
 
+pub const MIASMA_BOLT: u32 = 395;
+
 /// Peer effects that wait for a target and join a playing action at its current clip time.
 pub fn warlock_peer_needs_aim(skill: u32) -> bool {
     use warlock_blades::{BLADE_WARP, ECHOING_STRIKE, MIRRORED_BLADES};
     use warlock_eldritch::{ABYSS, MIASMA_CHAINS};
-    matches!(skill, ECHOING_STRIKE | BLADE_WARP | MIRRORED_BLADES | MIASMA_CHAINS | ABYSS)
+    matches!(skill, ECHOING_STRIKE | BLADE_WARP | MIRRORED_BLADES | MIASMA_BOLT | MIASMA_CHAINS | ABYSS)
 }
 
 /// The Warlock's generic cast and Cleave both bind different clips per weapon family.

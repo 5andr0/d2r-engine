@@ -108,7 +108,7 @@ fn installed_adjacent_peer_aim_requires_a_drawn_assignment() {
     }
 
     let mut failures = Vec::new();
-    for skill in [388, 390, 399, 402] {
+    for skill in [388, 390, 395, 399, 402] {
         player.id = skill;
         player.pose = OtherPlayerPose::Loco(HeroMotion {
             mode: Locomotion::Neutral,
@@ -358,7 +358,10 @@ impl OtherCasts {
                 None
             };
             let serial_n = serial.unwrap_or(0);
-            let ready = peer_cast_ready(skill, target_hd, play.is_some() || shaped.is_some());
+            // A shaped actor has no serial-bound action clock. Preserve its
+            // original admission and never transfer a waiting human Bolt to it.
+            let shaped_bolt = skill == crate::classfx::MIASMA_BOLT && shaped.is_some();
+            let ready = shaped_bolt || peer_cast_ready(skill, target_hd, play.is_some() || shaped.is_some());
             let (step, waited) = self.peer_step(p.id, serial, ready, play.is_some(), dt);
             match step {
                 Step::Idle | Step::Wait => continue,
@@ -367,6 +370,9 @@ impl OtherCasts {
                     continue;
                 }
                 Step::Start => {}
+            }
+            if shaped_bolt && waited {
+                continue;
             }
             if let Some((clip, origin, facing, clip_s)) = shaped {
                 let t = target_hd.unwrap_or([origin[0], origin[2]]);
@@ -693,4 +699,98 @@ fn echo_peer_consumes_only_an_aimed_release() {
             ],
         )
     );
+}
+
+#[test]
+fn bolt_aim_does_not_transfer_to_another_action() {
+    let mut host = OtherCasts::default();
+    let mut sample = |skill, serial, target, drawn| {
+        let ready = peer_cast_ready(skill, target, drawn);
+        host.peer_step(9, serial, ready, drawn, 0.04)
+    };
+    let point = Some([20., 24.]);
+    let first = sample(395, Some(1), None, true);
+    let cancel = sample(0, None, None, false);
+    let next = sample(395, Some(2), point, true);
+    let waiting = sample(395, Some(3), None, true);
+    let superseded = sample(394, Some(4), None, true);
+    let fresh = sample(395, Some(5), point, true);
+    assert_eq!((cancel, next), ((Step::Idle, false), (Step::Start, false)));
+    assert_eq!((superseded, fresh), ((Step::Start, false), (Step::Start, false)));
+    assert_eq!((first, waiting), ((Step::Wait, false), (Step::Wait, false)));
+}
+
+#[test]
+#[ignore = "installed Warlock dagger and action clips, CPU only"]
+fn installed_peer_bolt_faces_once_without_restarting_the_clip() {
+    use crate::locomotion::{HeroMotion, Locomotion};
+    use crate::world_host::others::Others;
+    use std::time::{Duration, Instant};
+    let _game = d2r_assets::gamefiles::require();
+    let mut actors = Others::new(std::path::PathBuf::new());
+    let stand = HeroMotion { mode: Locomotion::Neutral, rate: 1. };
+    let mut p = OtherPlayer {
+        id: 9, generation: 1, class: 7, ground_hd: [20., 24.], corpse_of: None,
+        pose: OtherPlayerPose::Loco(stand), worn: vec![("dgr".into(), "rarm".into())],
+    };
+    actors.prewarm(7, &p.worn);
+    let start = Instant::now();
+    while !actors.actions_settled() {
+        assert!(start.elapsed() < Duration::from_secs(600));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    actors.sample(std::slice::from_ref(&p), &|_, _| Some(0.), 0.);
+    let sample = |actors: &mut Others, p: &mut OtherPlayer, serial, target_hd| {
+        p.pose = OtherPlayerPose::Cast { skill: 395, serial, target_hd, rates: None, level: Some(1), stand };
+        actors.sample(std::slice::from_ref(p), &|_, _| Some(0.), 0.04);
+        let a = human_cast_anchor(actors, p, 395, Some(serial)).unwrap();
+        let play = a.cast.unwrap();
+        assert_eq!(play.clip, "1ht_cast");
+        (a.yaw, actors.actor(p.id).unwrap().action_stamp().unwrap(), play.t)
+    };
+    let right = Some([28., 24.]);
+    let left = Some([12., 24.]);
+    let direct = sample(&mut actors, &mut p, 1, right);
+    let away = sample(&mut actors, &mut p, 2, left);
+    assert!((away.0 - direct.0).abs() > 0.1);
+    let same = sample(&mut actors, &mut p, 3, Some([20., 24.]));
+    assert_eq!(same.0, away.0);
+    let before = sample(&mut actors, &mut p, 4, None);
+    let late = sample(&mut actors, &mut p, 4, right);
+    let held = sample(&mut actors, &mut p, 4, right);
+    assert_eq!((late.1, held.1), (before.1, before.1));
+    assert!(before.2 < late.2 && late.2 < held.2);
+    assert_eq!((late.0, held.0), (direct.0, direct.0));
+}
+
+#[test]
+#[ignore = "installed Miasma Bolt plan, CPU only"]
+fn installed_peer_bolt_needs_direction_before_spending_the_serial() {
+    use crate::map_particles::cast::{plan, Creation};
+    let game = d2r_assets::gamefiles::require();
+    let read = |path: &str| game.read(path).map_err(|e| e.to_string());
+    let bolt = plan(&read, 395).unwrap();
+    assert_eq!(bolt.creation, Creation::Single);
+    assert_eq!(bolt.missile, "miasmabolt");
+    assert_eq!(bolt.entity, "miasma_bolt_missile");
+    assert!(bolt.program.ends_with("/vfx_chaos_miasma_bolt_missile.particles"));
+    assert_eq!((bolt.vel, bolt.range_frames), (20, 50.));
+    assert!(bolt.explosion.is_none() && bolt.subs.is_empty());
+    let mut host = OtherCasts::default();
+    let mut frame = |serial, target, dt| {
+        let ready = peer_cast_ready(395, target, true);
+        host.peer_step(9, Some(serial), ready, true, dt).0
+    };
+    let aim = Some([18., 28.]);
+    let replacement = Some([7., 40.]);
+    assert_eq!(frame(1, aim, 0.04), Step::Start);
+    assert_eq!(frame(1, aim, 0.04), Step::Idle);
+    let late = [frame(2, None, 0.04), frame(2, aim, 0.04), frame(2, aim, 0.04)];
+    let lost = [frame(3, None, 0.04), frame(3, None, WAIT_S), frame(3, replacement, 0.04)];
+    let fresh = [frame(4, replacement, 0.04), frame(4, replacement, 0.04)];
+    assert_eq!(fresh, [Step::Start, Step::Idle]);
+    assert_eq!((late, lost), (
+        [Step::Wait, Step::Start, Step::Idle],
+        [Step::Wait, Step::Withhold, Step::Idle],
+    ));
 }

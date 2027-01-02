@@ -884,6 +884,21 @@ impl Others {
                     }
                     unit.cast_consumed = unit.cast.is_some();
                 }
+            } else if let OtherPlayerPose::Cast {
+                skill: crate::classfx::MIASMA_BOLT, serial, target_hd: Some([x, z]), ..
+            } = pose
+                && p.class == 7 && p.generation != 0 && p.corpse_of.is_none()
+                && matches!(unit.pose, Some(OtherPlayerPose::Cast {
+                    skill: crate::classfx::MIASMA_BOLT, target_hd: None, ..
+                }))
+                && let Some((skill, active, clip, duration)) = unit.cast.as_ref()
+                && *skill == crate::classfx::MIASMA_BOLT && *active == serial
+                && actor.action() == Some(clip.as_str())
+                && actor.action_time().is_some_and(|t| (0.0..*duration).contains(&t))
+            {
+                // Use the ordinary cast facing once when its point arrives.
+                // Keep the current action and its original release clock.
+                actor.face([x, actor.at()[1], z]);
             }
             unit.pose = Some(pose);
             if p.corpse_of.is_some() || !matches!(p.pose, OtherPlayerPose::Loco(_)) {
@@ -1641,7 +1656,7 @@ mod tests {
         assert!(old.actions_ready && new.actions_ready);
 
         let mut failures = Vec::new();
-        for skill in [388, 390, 391, 399, 402] {
+        for skill in [388, 390, 391, 395, 399, 402] {
             let (from, to) = if skill == 391 {
                 ("1hs_skill4_A1", "1ht_skill4_A1")
             } else {
